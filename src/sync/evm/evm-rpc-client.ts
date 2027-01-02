@@ -60,9 +60,13 @@ export type EvmRpcOptions = {
   fetchImpl?: FetchLike;
   openSocket?: EvmSocketFactory;
   timeoutMs?: number;
+  /** An answer that is longer is none; {@link MAX_ANSWER_BYTES} when absent. */
+  maxAnswerBytes?: number;
 };
 
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+/** For a client that has to read whole blocks: more than a full block of any of the networks with all its calldata. */
+export const WHOLE_BLOCK_BYTES = 32 * 1024 * 1024;
 /** The one request of the connection of a subscription. */
 const SUBSCRIBE_ID = 1;
 /** A request without an answer for this long is given up. */
@@ -144,7 +148,7 @@ export class EvmRpcClient {
         await discard(response.body);
         text = '';
       } else {
-        text = await readLimited(response, MAX_ANSWER_BYTES, network);
+        text = await readLimited(response, this.options.maxAnswerBytes ?? MAX_ANSWER_BYTES, network);
       }
     } catch {
       throw this.unavailable(method, 'no answer');

@@ -215,6 +215,7 @@ describe('the statements of the account data', () => {
       'evm_address',
       'evm_address',
       'evm_outgoing_transaction',
+      'evm_outgoing_transaction',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });

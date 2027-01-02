@@ -7,15 +7,17 @@ export type ComputeCost = { readonly units: number; readonly throughput: number 
 /**
  * What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment, and no
  * number of looks at the transfer index (`index`) a balance (`accounts`). `payment` estimates and sends, `follow` is what
- * becomes of a payment: it leaves room for 27 sends a minute, and {@link SendsCap} leaves room for it.
+ * becomes of a payment: it leaves room for 27 sends a minute, and {@link SendsCap} leaves room for it. `proof` is what a
+ * payment far below the head needs: it never delays a balance, and no look at the index and no history holds it back.
  */
-export type ComputeUse = 'payment' | 'follow' | 'head' | 'accounts' | 'index' | 'history';
+export type ComputeUse = 'payment' | 'follow' | 'head' | 'accounts' | 'proof' | 'index' | 'history';
 
 const SHARES: Readonly<Record<ComputeUse, number>> = {
   payment: 1,
   follow: 0.97,
   head: 0.95,
   accounts: 0.85,
+  proof: 0.8,
   index: 0.75,
   history: 0.5,
 };
@@ -80,23 +82,43 @@ export class SlidingWindow {
 export const SENDS_PER_MINUTE = 300;
 
 /**
- * The cap of these requests (`charge` of `EvmRpcOptions`), so no number of payments to send keeps others from being
- * followed.
+ * The requests of the proofs far below the head of one network in any minute: at most 6,240 of its 36,000 units, so
+ * beside them the accounts keep 24,360 of the 30,600 of their share.
  */
-export class SendsCap {
-  private readonly minute = new SlidingWindow(SENDS_PER_MINUTE, MINUTE);
+export const PROOFS_PER_MINUTE = 240;
+
+/** A cap of the requests of one caller in any minute (`charge` of `EvmRpcOptions`), beside its share of the budget. */
+class RequestsCap {
+  private readonly minute: SlidingWindow;
 
   constructor(
-    private readonly network: EvmNetworkId,
-    private readonly now: () => number = Date.now,
-  ) {}
+    limit: number,
+    private readonly what: string,
+    private readonly now: () => number,
+  ) {
+    this.minute = new SlidingWindow(limit, MINUTE);
+  }
 
   take(): void {
     const now = this.now();
     if (this.minute.waitFor(1, 1, now) > 0) {
-      throw new EvmBudgetUsedUp(`${this.network}: the requests to send payments of the minute are used up`);
+      throw new EvmBudgetUsedUp(`${this.what} of the minute are used up`);
     }
     this.minute.take(1, now);
+  }
+}
+
+/** So no number of payments to send keeps others from being followed. */
+export class SendsCap extends RequestsCap {
+  constructor(network: EvmNetworkId, now: () => number = Date.now) {
+    super(SENDS_PER_MINUTE, `${network}: the requests to send payments`, now);
+  }
+}
+
+/** So no payment, however far below the head, keeps the balances from being read. */
+export class ProofsCap extends RequestsCap {
+  constructor(network: EvmNetworkId, now: () => number = Date.now) {
+    super(PROOFS_PER_MINUTE, `${network}: the requests to prove old blocks`, now);
   }
 }
 

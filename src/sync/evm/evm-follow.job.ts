@@ -4,9 +4,17 @@ import type { EvmAccountStore } from './evm-account-store';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, paymentReport } from './evm-broadcast.job';
 import type { EvmPaymentDependencies } from './evm-estimates.job';
 import { EvmFlights } from './evm-flights';
+import { EvmUnfinished } from './evm-hops';
 import { EvmPaymentProof, EvmUndecided } from './evm-payment-proof';
 import type { EvmOutgoing } from './evm-payment-store';
-import { EvmBlock, EvmBudgetUsedUp, EvmProviderUnavailable, EvmReceipt, hasTransfer } from './evm-provider';
+import {
+  EvmBlock,
+  EvmBudgetUsedUp,
+  EvmProvider,
+  EvmProviderUnavailable,
+  EvmReceipt,
+  hasTransfer,
+} from './evm-provider';
 
 /**
  * Each head, each read of an address and each send starts the following, and a wake-up at its moment everything that
@@ -27,6 +35,17 @@ class EvmMoved extends EvmProviderUnavailable {
 }
 
 /**
+ * A proof that is not finished goes on when the minute of its budget is over, and one nobody can give yet is tried again
+ * then too; everything else a node did not answer is asked again soon.
+ */
+function pauseAfter(error: EvmProviderUnavailable): number {
+  if (error instanceof EvmUndecided || error instanceof EvmUnfinished) {
+    return LOOK_AGAIN_MS;
+  }
+  return error instanceof EvmMoved ? MOVED_MS : MIN_BACKOFF_MS;
+}
+
+/**
  * Follows the payments of one network to their end (docs/evm-foundation.md, section 9, "Follower"): their block, its
  * depth, their nonce, and with these what the customer is told. It sends nothing and never waits for a send: a payment no
  * node knows anymore is marked for `EvmBroadcastJob`. Each payment is followed in a flight of its own (`EvmFlights`), so
@@ -34,7 +53,7 @@ class EvmMoved extends EvmProviderUnavailable {
  *
  * Nothing ends here without its proof (`EvmPaymentProof`): a used nonce, a missing receipt and a row of the history only
  * say where to look. Until the transaction that used the nonce is proven the payment stays live, followed and reserved,
- * however long that takes.
+ * however long that takes; each look for it goes on where the one before ended.
  */
 export class EvmFollowJob implements SyncJob {
   readonly name: string;
@@ -45,10 +64,15 @@ export class EvmFollowJob implements SyncJob {
 
   /** `onLost`: a payment has to be sent again. */
   constructor(
-    private readonly deps: EvmPaymentDependencies & { heads: Pick<EvmAccountStore, 'head'>; onLost(): void },
+    private readonly deps: EvmPaymentDependencies & {
+      heads: Pick<EvmAccountStore, 'head'>;
+      /** For what is far below the head (`EvmPaymentProof`); `provider` when absent. */
+      proofProvider?: EvmProvider;
+      onLost(): void;
+    },
   ) {
     this.name = `evm.${deps.network.id}.follow`;
-    this.proof = new EvmPaymentProof(deps.network, deps.provider, deps.parents);
+    this.proof = new EvmPaymentProof(deps.network, deps.provider, deps.parents, deps.proofProvider);
     this.report = paymentReport(deps);
     this.flights = new EvmFlights(LOOKS_AT_ONCE, () => deps.wake.in(0));
   }
@@ -66,7 +90,7 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     const confirmed = this.confirmedHeight(head);
-    await store.followBlocks(network.id, head, confirmed, MIN_BACKOFF_MS);
+    await store.followBlocks(network.id, head, confirmed);
     const { free } = this.flights;
     if (free > 0) {
       for (const payment of await store.takeDue(network.id, confirmed, MIN_BACKOFF_MS, free, this.flights.ids)) {
@@ -96,10 +120,7 @@ export class EvmFollowJob implements SyncJob {
       if (error instanceof EvmBudgetUsedUp) {
         this.report.budgetStop();
       }
-      // One in a block keeps the pause it was taken with.
-      const nextMs =
-        error instanceof EvmMoved ? MOVED_MS : error instanceof EvmUndecided ? LOOK_AGAIN_MS : MIN_BACKOFF_MS;
-      await this.deps.store.saveUnseen(payment, nextMs);
+      await this.deps.store.saveUnseen(payment, pauseAfter(error));
     }
   }
 
@@ -107,7 +128,7 @@ export class EvmFollowJob implements SyncJob {
   private async confirm(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
     const { network, store } = this.deps;
     const mined = await this.proof.minedOf(head, payment);
-    if (mined === null || mined === 'ahead') {
+    if (mined === null || 'ahead' in mined) {
       // A node that is behind, or ahead of the head; it is asked again. A reorg is found by the head job.
       this.report.note('evm receipt of a payment not read', payment);
       return;
@@ -151,11 +172,11 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     const mined = await this.proof.minedOf(head, payment);
-    if (mined === 'ahead') {
-      await store.saveUnseen(payment, MIN_BACKOFF_MS);
-      return;
-    }
     if (mined !== null) {
+      if ('ahead' in mined) {
+        await store.saveUnseen(payment, MIN_BACKOFF_MS, mined.ahead);
+        return;
+      }
       await this.saveMined(head, payment, mined);
       this.noteGap(payment, mined.receipt.height);
       return;
@@ -166,13 +187,13 @@ export class EvmFollowJob implements SyncJob {
     const nextMs = isSoon ? MIN_BACKOFF_MS : LOOK_AGAIN_MS;
     if (known !== null && payment.status === 'queued') {
       // Its answer was lost, not the payment: without this it could be neither sped up nor cancelled while it waits.
-      if (await store.saveSeen(network.id, payment, nextMs)) {
+      if (await store.saveSeen(network.id, payment)) {
         this.report.count('broadcast');
       }
       payment = { ...payment, status: 'broadcast' };
     }
     if (known !== null && known.height !== null) {
-      await store.saveUnseen(payment, nextMs);
+      await store.saveUnseen(payment, nextMs, known.height > head.height ? known.height : null);
       return;
     }
     const isUsed = Number(payment.addressNonce) > Number(payment.nonce);
@@ -202,7 +223,7 @@ export class EvmFollowJob implements SyncJob {
       case 'unused':
         return false;
       case 'ahead':
-        await store.saveUnseen(payment, MIN_BACKOFF_MS);
+        await store.saveUnseen(payment, MIN_BACKOFF_MS, user.height);
         return true;
       case 'ours':
         await this.saveMined(head, user.version, user);

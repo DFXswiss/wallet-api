@@ -1,0 +1,169 @@
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { PROOFS_PER_MINUTE } from '../../../src/sync/evm/compute-budget';
+import { ANCESTRY_STEPS } from '../../../src/sync/evm/evm-ancestry';
+import { EvmHops, EvmUnfinished } from '../../../src/sync/evm/evm-hops';
+import { EvmPaymentProof } from '../../../src/sync/evm/evm-payment-proof';
+import { ANCESTOR_BLOCKS, EvmBudgetUsedUp, EvmProvider } from '../../../src/sync/evm/evm-provider';
+import { EVM_METHOD_COSTS } from '../../../src/sync/evm/evm-rpc-client';
+
+const TOP = 500_000_123;
+const blockHash = (height: number, chain = 'a'): Hex => `0x${chain}${height.toString(16).padStart(63, '0')}`;
+const heightOf = (hash: Hex) => parseInt(hash.slice(3), 16);
+const headAt = (height: number, chain = 'a') => ({ height, hash: blockHash(height, chain), time: new Date(0) });
+const FROM: Hex = `0x${'a1'.repeat(20)}`;
+const WINNER: Hex = `0x${'9'.repeat(64)}`;
+
+/**
+ * A chain on which the address used its nonce 4 in the block `usedAt`. Every request about an old block is counted, and
+ * only `left` of them are answered until somebody sets it again.
+ */
+function chain(usedAt = Infinity) {
+  const asked = { ancestor: 0, nonce: 0, nonceUser: 0 };
+  const budget = { left: Infinity };
+  const count = (what: keyof typeof asked) => {
+    if (budget.left <= 0) {
+      throw new EvmBudgetUsedUp('used up');
+    }
+    budget.left -= 1;
+    asked[what] += 1;
+  };
+  const far = {
+    ancestor: async (hash: Hex, height: number) => {
+      count('ancestor');
+      const distance = heightOf(hash) - height;
+      if (distance < 1 || distance > ANCESTOR_BLOCKS) {
+        throw new Error('no network keeps the hash of this block');
+      }
+      return blockHash(height, hash[2]);
+    },
+    nonce: async (_address: Hex, hash: Hex) => {
+      count('nonce');
+      return heightOf(hash) >= usedAt ? 5 : 4;
+    },
+    nonceUser: async (height: number) => {
+      count('nonceUser');
+      return { hash: blockHash(height), user: height === usedAt ? WINNER : null, next: null as null };
+    },
+  };
+  const headers: number[] = [];
+  const near = {
+    receipt: async (): Promise<null> => null,
+    header: async (height: number) => {
+      headers.push(height);
+      return { hash: blockHash(height), parentHash: blockHash(height - 1) };
+    },
+    nonce: async (_address: Hex, hash: Hex) => (heightOf(hash) >= usedAt ? 5 : 4),
+  };
+  const requests = () => asked.ancestor + asked.nonce + asked.nonceUser;
+  return { asked, budget, far, near, headers, requests };
+}
+
+/** What a stop of this many blocks costs at most, as docs/evm-foundation.md has it in section 9, "Proof of a block". */
+function worstCase(blocks: number) {
+  const depth = Math.ceil(Math.log2(blocks));
+  const hops = Math.ceil((2 * blocks) / ANCESTOR_BLOCKS) + 2 * depth + 4;
+  const nonces = 2 * depth + 3;
+  return { known: Math.ceil(blocks / ANCESTOR_BLOCKS) + 1, requests: hops + nonces + 1, hops, nonces };
+}
+
+describe('the way to a block far below the head', () => {
+  it.each([28_800, 1_500_000])(
+    'takes a request per 250 blocks for one %i blocks below, and is known then',
+    async (blocks) => {
+      const { asked, far } = chain();
+      const hops = new EvmHops(EVM_NETWORKS.Arbitrum, far);
+      expect(await hops.hashAt(headAt(TOP), TOP - blocks)).toBe(blockHash(TOP - blocks));
+      expect(asked.ancestor).toBeLessThanOrEqual(worstCase(blocks).known);
+      // A later head costs the hops down to where the two walks meet.
+      const before = asked.ancestor;
+      expect(await hops.hashAt(headAt(TOP + 300), TOP - blocks)).toBe(blockHash(TOP - blocks));
+      expect(asked.ancestor - before).toBeLessThanOrEqual(2);
+    },
+  );
+
+  it('ends after any stop: each attempt goes on where the budget ended the one before, whatever head it has', async () => {
+    const { asked, budget, far } = chain();
+    const hops = new EvmHops(EVM_NETWORKS.Arbitrum, far);
+    // More hops than are remembered one by one.
+    const target = TOP - 3_000_000;
+    let found: Hex | null = null;
+    let attempts = 0;
+    while (found === null && attempts < 100) {
+      budget.left = PROOFS_PER_MINUTE;
+      found = await hops.hashAt(headAt(TOP + attempts * 200), target).catch((error) => {
+        expect(error).toBeInstanceOf(EvmUnfinished);
+        return null;
+      });
+      attempts += 1;
+    }
+    expect(found).toBe(blockHash(target));
+    // At most three hops of each attempt lead from its head to what is known, with those that were forgotten meanwhile.
+    expect(attempts).toBeLessThanOrEqual(Math.ceil(12_001 / (PROOFS_PER_MINUTE - 3)));
+    expect(asked.ancestor).toBeLessThanOrEqual(12_001 + 3 * attempts);
+  });
+
+  it('is that of the chain of the head, and asked for once by all who need it at the same time', async () => {
+    const { asked, far } = chain();
+    const hops = new EvmHops(EVM_NETWORKS.Base, far);
+    const both = await Promise.all([1, 2].map(() => hops.hashAt(headAt(TOP), TOP - 1_000)));
+    expect(both).toEqual([blockHash(TOP - 1_000), blockHash(TOP - 1_000)]);
+    expect(asked.ancestor).toBe(5);
+    expect(await hops.hashAt(headAt(TOP, 'b'), TOP - 1_000)).toBe(blockHash(TOP - 1_000, 'b'));
+  });
+});
+
+describe('who used a nonce far below the head', () => {
+  const stops: [EvmNetworkId, number, number, number][] = [
+    // Network, blocks, requests and compute units at most: the table of docs/evm-foundation.md.
+    ['Ethereum', 600, 53, 1_234],
+    ['BinanceSmartChain', 16_000, 192, 4_800],
+    ['Polygon', 4_800, 99, 2_394],
+    ['Arbitrum', 28_800, 299, 7_570],
+    ['Optimism', 3_600, 85, 2_042],
+    ['Base', 36_000, 360, 9_144],
+    ['Ethereum', 7_200, 118, 2_888],
+    ['BinanceSmartChain', 192_000, 1_616, 41_776],
+    ['Polygon', 57_600, 533, 13_642],
+    ['Arbitrum', 345_600, 2_849, 73_822],
+    ['Optimism', 43_200, 418, 10_652],
+    ['Base', 432_000, 3_540, 91_788],
+  ];
+  const versions = [{ id: '1', hash: `0x${'1'.repeat(64)}` as Hex, from: FROM, nonce: '4', callTo: FROM }];
+
+  it.each(stops)(
+    'on %s after %i blocks is proven within %i requests and %i units',
+    async (id, blocks, requests, units) => {
+      const { eth_call: call, eth_getTransactionCount: count, eth_getBlockByNumber: block } = EVM_METHOD_COSTS;
+      const { hops, nonces, ...most } = worstCase(blocks);
+      expect(most.requests).toBe(requests);
+      expect(hops * call.units + nonces * count.units + block.units).toBe(units);
+      const network = EVM_NETWORKS[id];
+      const usedAt = TOP - blocks;
+      const own = chain(usedAt);
+      const proof = new EvmPaymentProof(network, own.near as never, undefined, own.far as unknown as EvmProvider);
+      let attempts = 0;
+      // A new head for each attempt, as it is after the minute of the budget.
+      for (let head = headAt(TOP); ; head = headAt(head.height + 200)) {
+        own.budget.left = PROOFS_PER_MINUTE;
+        attempts += 1;
+        const user = await proof
+          .userOfNonce(head, head.height - network.confirmations + 1, versions[0], async () => versions)
+          .catch((error) => {
+            expect(error).toBeInstanceOf(EvmUnfinished);
+            return null;
+          });
+        if (user !== null) {
+          const at = { height: usedAt, hash: blockHash(usedAt), provenBelow: head.hash };
+          expect(user).toEqual({ by: 'other', transaction: { hash: WINNER, block: at } });
+          break;
+        }
+      }
+      // Each further attempt has two hops from its head to what the one before knows.
+      expect(own.requests()).toBeLessThanOrEqual(requests + 2 * attempts);
+      expect(attempts).toBeLessThanOrEqual(Math.ceil((requests + 2 * attempts) / PROOFS_PER_MINUTE));
+      // What is asked in the share of the follower does not grow with the stop.
+      expect(own.headers.length).toBeLessThanOrEqual(attempts * (ANCESTRY_STEPS + 10));
+    },
+  );
+});

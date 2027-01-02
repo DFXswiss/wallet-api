@@ -10,7 +10,7 @@ import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
-import { ComputeBudget, ComputeUse, SendsCap } from './compute-budget';
+import { ComputeBudget, ComputeUse, ProofsCap, SendsCap } from './compute-budget';
 import { DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
 import {
   DeuroFrankencoinAccountsJob,
@@ -35,7 +35,7 @@ import { EvmHistoryJob } from './evm-history.job';
 import { EvmIndexJob } from './evm-index.job';
 import { EvmPaymentSyncStore } from './evm-payment-store';
 import type { EvmProvider } from './evm-provider';
-import { EvmRpcClient, EvmRpcOptions } from './evm-rpc-client';
+import { EvmRpcClient, EvmRpcOptions, WHOLE_BLOCK_BYTES } from './evm-rpc-client';
 import type { EvmSocketFactory } from './evm-socket';
 import { EvmStore } from './evm-store';
 import { EvmWake } from './evm-wake';
@@ -46,7 +46,7 @@ export function createEvmProvider(
   access: Exclude<EvmAccess, { kind: 'missing' }>,
   use: ComputeUse,
   budget: ComputeBudget,
-  options: Pick<EvmRpcOptions, 'fetchImpl' | 'openSocket' | 'onUnits' | 'charge'> = {},
+  options: Pick<EvmRpcOptions, 'fetchImpl' | 'openSocket' | 'onUnits' | 'charge' | 'maxAnswerBytes'> = {},
 ): EvmProvider {
   const endpoint =
     access.kind === 'alchemy'
@@ -102,6 +102,8 @@ export function evmModule(
           openSocket: options.openSocket,
           onUnits,
           charge,
+          // Only these two read a whole block, whatever its size: a proof has to see every transaction of it.
+          ...(use === 'follow' || use === 'proof' ? { maxAnswerBytes: WHOLE_BLOCK_BYTES } : {}),
         });
       const provider = providerFor('head');
       const guard = new EvmChainGuard(network.id, chainId, provider);
@@ -190,8 +192,10 @@ export function evmModule(
         ...paymentsFor(broadcastWake, 'payment', () => sends.take()),
         onSent: () => trigger(follow.name),
       });
+      const proofs = new ProofsCap(network.id);
       const follow: EvmFollowJob = new EvmFollowJob({
         ...paymentsFor(followWake, 'follow'),
+        proofProvider: providerFor('proof', () => proofs.take()),
         heads: accountStore,
         onLost: () => trigger(broadcast.name),
       });

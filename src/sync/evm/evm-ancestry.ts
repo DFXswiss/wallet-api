@@ -6,7 +6,7 @@ export type EvmBlockRef = Pick<EvmBlock, 'height' | 'hash'>;
 /** Where a walk begins: a head, with its parent when the answer that told of it named one. */
 export type EvmTop = EvmBlockRef & Pick<EvmBlock, 'parentHash'>;
 
-/** A block the parent hashes of this head lead to. Only {@link EvmAncestry} makes one. */
+/** A block the hashes of this head lead to. Only {@link EvmAncestry} and `EvmPaymentProof` make one. */
 export type EvmProvenBlock = EvmBlockRef & { readonly provenBelow: Hex };
 
 /** Headers one walk asks for; the next one goes on where it ended. More than the confirmed depth of any network. */
@@ -48,7 +48,7 @@ export class EvmParents {
 }
 
 /** The oldest entry goes for a new one. */
-function remember<T>(map: Map<Hex, T>, key: Hex, value: T, limit: number): void {
+export function remember<K, T>(map: Map<K, T>, key: K, value: T, limit: number): void {
   map.set(key, value);
   if (map.size > limit) {
     map.delete(map.keys().next().value);
@@ -64,8 +64,8 @@ export class EvmUnproven extends EvmProviderUnavailable {
 }
 
 /**
- * The one proof that a block is on the chain of a head (docs/evm-foundation.md, section 9, "Proof of a block"): an
- * unbroken row of parent hashes from that head down to it. Nothing else is one. Two answers of the provider that agree
+ * The proof that a block is on the chain of a head (docs/evm-foundation.md, section 9, "Proof of a block"): an unbroken
+ * row of parent hashes from that head down to it; far below the head of a payment the row of `EvmHops`. Two answers of the provider that agree
  * with each other can both be of a fork, and a checkpoint that is stored beside the head can be of a block the head is
  * not on. Where a parent is missing there is no answer, and never an acceptance.
  */

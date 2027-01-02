@@ -2213,8 +2213,9 @@ requests before everything else, each from a share of its own:
   stored, after each send (table below), and when a payment is due, at the latest every 60 s, finds out what became of
   the payments. After an attempt without an answer the chain is asked for the payment, so it is `broadcast` when a node
   shows that it waits there. A receipt counts only when it names the asked transaction, its sender, its target and a
-  success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the parent hashes
-  lead from the stored head down to it. A payment ends as replaced only by the transaction that used its nonce, proven in
+  success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the hashes the chain
+  itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
+  of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, proven in
   the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
   nonce the confirmed depth, not with the timer.
 
@@ -2229,6 +2230,7 @@ ends. So a node that does not answer one payment holds neither another one nor a
 | a payment that is worked on  | left out of every run until its work ends, and taken again when it is due                                                 |
 | a payment that finds no room | stays due in its row, and the next end of a send or of a look starts the run that takes it, the longest due first         |
 | the budget                   | sends at most 300 requests and so a third of the minute; the following leaves 3 % of it to the sends                      |
+| proofs of old blocks         | 240 requests in any minute, below the share of the balances; what is left goes on a minute later                          |
 | a notification, a head       | starts a run at once, which waits only for the statements of the run before, never for a request                          |
 | a stop of the service        | starts nothing new, waits for the open requests, at most their bounds above, and closes the database after the last write |
 
@@ -2259,6 +2261,19 @@ timer is only the safety net.
 
 `test/evm/evm-start-check.spec.ts` holds the writer right after the commit of each of the first five and sees the wake-up.
 
+The run that is woken takes the payment up, whatever look was planned for it. No write above asks when that is:
+
+| Write                                               | What makes the payment due                                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                    |
+| a snapshot with a used nonce, or the head after it  | the note of the block that used it, once that has the confirmed depth (`nonce_height`)            |
+| a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`) |
+| a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                    |
+| a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before |
+
+`test/sync/evm/evm-payments.db-spec.ts` has each of them with the next look a few seconds and nearly a minute away, and
+with a look that is on its way.
+
 What to watch of them:
 
 - `wallet_sync_evm_outgoing{status}`: how many payments wait for a node (`queued`) and for their confirmed block
@@ -2267,8 +2282,9 @@ What to watch of them:
 - `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
   refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
   `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
-  the provider is in trouble. The same payment over and over with `who used the nonce of a payment is not known`: the
-  provider does not show the transaction that used it. The payment stays reserved until it does.
+  the provider is in trouble. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
+  stop. The same payment over and over with `who used the nonce of a payment is not known`: its whole block names no
+  transaction that used it (evm-foundation.md, "What can keep a payment uncertain"). The payment stays reserved.
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,

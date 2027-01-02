@@ -23,7 +23,7 @@ import {
 import type { Queryable, SyncDatabase } from '../database';
 import { lockHead } from './evm-ledger-store';
 import type { EvmProvenTransaction, EvmSignedVersion } from './evm-payment-proof';
-import { EvmChange, EvmNonce, changeVersions, readVersions } from './evm-payment-versions';
+import { EvmChange, EvmNonce, changeVersions, newsAt, readVersions } from './evm-payment-versions';
 import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
 import { REQUEST_START_MS, REQUEST_TIMEOUT_MS } from './evm-rpc-client';
 
@@ -71,7 +71,7 @@ export type EvmOutgoing = {
   lookAt: string | null;
 };
 
-/** The answer of a node to a start. `nextMs`: when a payment a node can have is looked for. */
+/** The answer of a node to a start. `nextMs`: when, at the latest, a payment a node can have is looked for. */
 export type EvmSendOutcome = { answer: EvmBroadcastAnswer; nextMs: number };
 
 /** One version, with what all versions of its payment share. */
@@ -354,15 +354,15 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * A node shows a queued version as waiting, whose starts had no answer: it is sent, and looked for again after
-   * `nextMs`. Its latest start stays noted: what of it is still on its way can arrive later. False when it is not queued
-   * anymore.
+   * A node shows a queued version as waiting, whose starts had no answer: it is sent. Its latest start stays noted: what
+   * of it is still on its way can arrive later. The look that found it says when the next one is ({@link saveUnseen}).
+   * False when it is not queued anymore.
    */
-  async saveSeen(network: EvmNetworkId, payment: EvmVersionOf, nextMs: number): Promise<boolean> {
+  async saveSeen(network: EvmNetworkId, payment: EvmVersionOf): Promise<boolean> {
     const changed = await this.db.transaction((tx) =>
       changeVersions(tx, network, [payment], (versions) => ({
         versions: afterEvent(versions, { type: 'seen', id: payment.id }),
-        due: lookWhenChanged(nextMs),
+        due: KEPT,
       })),
     );
     return changed > 0;
@@ -382,7 +382,7 @@ export class EvmPaymentSyncStore {
       `UPDATE "evm_outgoing_transaction" SET "last_error" = $2,
          "attempts" = greatest("attempts" - CASE WHEN "status" = 'queued' THEN $4::integer ELSE 0 END, 0),
          "next_attempt_at" = CASE WHEN "status" = 'queued' THEN ${inMs('$3')} END,
-         "next_look_at" = CASE WHEN $6::float IS NULL THEN "next_look_at" ELSE least("next_look_at", ${inMs('$6')}) END,
+         "next_look_at" = CASE WHEN $6::float IS NULL THEN "next_look_at" ELSE ${newsAt('"next_look_at"', '$6::float')} END,
          ${UPDATED}
        WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "sends" = $5`,
       [
@@ -397,24 +397,25 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * Makes due at once what the address data has news of: a payment whose transaction it names, and one whose nonce the
-   * chain counts ({@link followNonces}). Both say where to look and decide nothing: the block of a payment is stored by
-   * {@link saveHeight} alone, with its proof. One that is looked for within `againMs` anyway is left, so a node that has
-   * no receipt yet is not asked without a pause. Nothing is asked of the provider. Nothing is written when a reorg took
-   * the head meanwhile, and nothing of what the address data has above it: the next head covers that.
+   * Makes due at once what there is news of, whenever it was to be looked for: a payment whose transaction the address
+   * data names, one a node named a block for that the head has reached by now, and one whose nonce the chain counts
+   * ({@link followNonces}). All of it says where to look and decides nothing: the block of a payment is stored by
+   * {@link saveHeight} alone, with its proof. Each block makes it due once, so a node that has no receipt yet is not
+   * asked without a pause. Nothing is asked of the provider. Nothing is written when a reorg took the head meanwhile, and
+   * nothing of what the address data has above it: the next head covers that.
    */
-  async followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number, againMs: number): Promise<void> {
+  async followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (!(await lockHead(tx, network, head))) {
         return;
       }
       const named = await tx.query<EvmVersionOf>(
         `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce"
-         FROM "evm_outgoing_transaction" o
-         JOIN "evm_transaction" t ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
+         FROM "evm_outgoing_transaction" o LEFT JOIN "evm_transaction" t
+           ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
          WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-           AND (o."next_look_at" IS NULL OR o."next_look_at" > ${inMs('$3')})`,
-        [network, head.height, againMs],
+           AND (t."height" <> coalesce(o."named_height", -1) OR o."ahead_height" <= $2)`,
+        [network, head.height],
       );
       const used = await usedNonces(tx, network, head.height, confirmedHeight);
       if (named.length + used.length > 0) {
@@ -426,9 +427,15 @@ export class EvmPaymentSyncStore {
       }
       if (named.length > 0) {
         await tx.query(
-          `UPDATE "evm_outgoing_transaction" SET "next_look_at" = clock_timestamp(), ${UPDATED}
-           WHERE "id" = ANY($1::bigint[]) AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NULL`,
-          [named.map(({ id }) => id)],
+          `UPDATE "evm_outgoing_transaction" o SET "next_look_at" = ${newsAt('o."next_look_at"', '0')},
+             "named_height" = coalesce((
+               SELECT t."height" FROM "evm_transaction" t
+               WHERE t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
+             ), o."named_height"),
+             "ahead_height" = CASE WHEN o."ahead_height" > $2 THEN o."ahead_height" END,
+             "updated_at" = greatest(o."updated_at", clock_timestamp())
+           WHERE o."id" = ANY($1::bigint[]) AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL`,
+          [named.map(({ id }) => id), head.height],
         );
       }
     });
@@ -488,15 +495,20 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * The payment is in no block: it is looked for again after this time. Only while its time is the one its look was taken
-   * with: news that came meanwhile, as of a used nonce or a reorg, made it due for a look of their own.
+   * A look found nothing to store: the payment is looked for again after this time, or as soon as the head has reached
+   * `aheadHeight`, the block a node named for it. Only while its block and its time are those the look was taken with:
+   * news that came meanwhile, as of a used nonce or a reorg, made it due for a look of its own ({@link newsAt}).
    */
-  async saveUnseen({ id, lookAt }: Pick<EvmOutgoing, 'id' | 'lookAt'>, nextMs: number): Promise<void> {
+  async saveUnseen(
+    { id, lookAt, height }: Pick<EvmOutgoing, 'id' | 'lookAt' | 'height'>,
+    nextMs: number,
+    aheadHeight: number | null = null,
+  ): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_outgoing_transaction" SET "next_look_at" = ${inMs('$2')}, ${UPDATED}
-       WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NULL
+      `UPDATE "evm_outgoing_transaction" SET "next_look_at" = ${inMs('$2')}, "ahead_height" = $4::bigint, ${UPDATED}
+       WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NOT DISTINCT FROM $5::bigint
          AND "next_look_at" = $3::timestamptz`,
-      [id, nextMs, lookAt],
+      [id, nextMs, lookAt, aheadHeight, height],
     );
   }
 
@@ -594,7 +606,7 @@ export class EvmPaymentSyncStore {
   }
 }
 
-/** What changed is looked for after this time; one that got a block is due as soon as that has the confirmed depth. */
+/** What changed is looked for after this time at the latest; one that got a block is due as soon as that has the confirmed depth. */
 const lookWhenChanged =
   (lookMs: number): EvmChange['due'] =>
   (_version, isChanged) =>
@@ -682,7 +694,7 @@ async function followNonces(
     `UPDATE "evm_outgoing_transaction" o SET
        "nonce_height" = CASE WHEN ${used} THEN CASE WHEN ${at} <= $3::bigint THEN $2::bigint ELSE ${at} END END,
        "next_look_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
-         THEN least(o."next_look_at", clock_timestamp()) ELSE o."next_look_at" END,
+         THEN ${newsAt('o."next_look_at"', '0')} ELSE o."next_look_at" END,
        "updated_at" = greatest(o."updated_at", clock_timestamp())
      FROM "evm_address" e WHERE ${NONCE_NEWS} AND o."id" = ANY($4::bigint[])`,
     [network, headHeight, confirmedHeight, versions.map(({ id }) => id)],

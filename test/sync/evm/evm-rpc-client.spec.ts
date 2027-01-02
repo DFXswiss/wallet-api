@@ -7,6 +7,7 @@ import {
   EvmRpcOptions,
   REQUEST_START_MS,
   UNITS_PER_EVENT_BYTE,
+  WHOLE_BLOCK_BYTES,
 } from '../../../src/sync/evm/evm-rpc-client';
 import type { EvmSocket } from '../../../src/sync/evm/evm-socket';
 import { observe, pollUntil } from '../../support/poll';
@@ -155,6 +156,12 @@ describe('the JSON-RPC client of the EVM provider', () => {
     const { rpc } = client(answer);
     const error = await errorOf(rpc.result('eth_getTransactionCount', [ADDRESS, '0x1']));
     expect(error.message).toBe(`Ethereum eth_getTransactionCount: ${reason}`);
+  });
+
+  it('takes a longer answer where whole blocks have to be read', async () => {
+    const block = 'x'.repeat(4 * 1024 * 1024 + 1);
+    const { rpc } = client(reply({ result: block }), { maxAnswerBytes: WHOLE_BLOCK_BYTES });
+    expect((await rpc.result('eth_getBlockByNumber', ['0x1', true])) === block).toBe(true);
   });
 
   it('hands the error of the node to a method that reads it, and says so when its status was 400', async () => {

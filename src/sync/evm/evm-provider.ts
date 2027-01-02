@@ -21,6 +21,19 @@ export interface EvmProvider {
    */
   blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
   /**
+   * The hash of the block of this height, from the state after the block of this hash, which is at most
+   * {@link ANCESTOR_BLOCKS} above it. The chain itself keeps these, so the answer is an ancestor of that very block,
+   * whatever chain the node is on now; one it does not keep is no answer.
+   */
+  ancestor(blockHash: Hex, height: number): Promise<Hex>;
+  /**
+   * Who used this nonce of the address in the block of a height; null when the chain has none there. `user` is the
+   * transaction the address sent with it, or else the one with its authorization of that nonce (EIP-7702). The whole
+   * block is read for that, and the authorizations a page at a time: `next` is where the next one begins, null once
+   * there is none left.
+   */
+  nonceUser(height: number, address: Hex, nonce: number, skip?: number): Promise<EvmNonceRead | null>;
+  /**
    * One subscription to the new blocks of the chain, also to those that replace others in a reorg. Answers how to end
    * it. It does not connect again by itself: `EvmHeadSubscription` does.
    */
@@ -102,6 +115,12 @@ export type EvmBlock = {
   /** The block below it, as the provider named it; absent for a head that was read from the database. */
   parentHash?: Hex;
 };
+
+/** How far below a block `ancestor` reaches: every network keeps the hashes of the 256 blocks below each one. */
+export const ANCESTOR_BLOCKS = 250;
+
+/** One page of `nonceUser`: the block that was read, its transaction that used the nonce, and where the next begins. */
+export type EvmNonceRead = { hash: Hex; user: Hex | null; next: number | null };
 
 export type EvmBlockTransactions = {
   hash: Hex;

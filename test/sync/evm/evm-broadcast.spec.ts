@@ -13,6 +13,7 @@ import {
 import { AlchemyProvider } from '../../../src/sync/evm/alchemy-provider';
 import type { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
+import { EvmUnfinished } from '../../../src/sync/evm/evm-hops';
 import type { EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
 import { SENDING_MS } from '../../../src/sync/evm/evm-payment-store';
 import type { EvmBroadcastAnswer, EvmProvider, EvmReceipt } from '../../../src/sync/evm/evm-provider';
@@ -116,7 +117,7 @@ function payment(versions: EvmFollowedVersion[]) {
     /** The block from which on the chain counts the nonce of the payment as used. */
     usedAt: Infinity,
     /** The transactions the provider has in that block. */
-    transactions: [] as object[],
+    transactions: [] as { hash: Hex; from: Hex; nonce: number }[],
   };
   const parents = new EvmParents();
   for (let height = 1; height <= HEAD.height; height += 1) {
@@ -180,9 +181,10 @@ function payment(versions: EvmFollowedVersion[]) {
     followBlocks: async () => undefined as void,
     takeDue: async () => due.splice(0).map(row) as object[],
     sendAgain: async ({ id }: { id: string }) => void queue.push(id),
-    saveUnseen: async ({ id }: { id: string }, nextMs: number) => void outcomes.push({ id, nextMs }),
-    saveSeen: async (_network: string, { id }: { id: string }, nextMs: number) => {
-      outcomes.push({ id, seen: nextMs });
+    saveUnseen: async ({ id }: { id: string }, nextMs: number, ahead: number | null = null) =>
+      void outcomes.push({ id, nextMs, ...(ahead === null ? {} : { ahead }) }),
+    saveSeen: async (_network: string, { id }: { id: string }) => {
+      outcomes.push(`${id} seen`);
       return change({ type: 'seen', id }) > 0;
     },
     versionsOf: async () => versions.map(({ id }) => row(id)),
@@ -231,12 +233,11 @@ function payment(versions: EvmFollowedVersion[]) {
     jest
       .spyOn(provider, 'nonce')
       .mockImplementation(async (_address, hash) => (parseInt(hash.slice(-2), 16) >= options.usedAt ? 2 : 1));
-    jest.spyOn(provider, 'blockTransactions').mockImplementation(async (height) => ({
-      hash: blockHash(height),
-      parentHash: blockHash(height - 1),
-      time: new Date(0),
-      transactions: (height === options.usedAt ? options.transactions : []) as never,
-    }));
+    jest.spyOn(provider, 'nonceUser').mockImplementation(async (height, address, nonce) => {
+      const listed = height === options.usedAt ? options.transactions : [];
+      const user = listed.find((transaction) => transaction.from === address && transaction.nonce === nonce);
+      return { hash: blockHash(height), user: user?.hash ?? null, next: null };
+    });
     const jobs = paymentJobs(
       {
         network: EVM_NETWORKS.Base,
@@ -465,7 +466,7 @@ describe('the refusal of the only start of a payment', () => {
 });
 
 describe('a payment whose nonce is used', () => {
-  const winner = { hash: hashOf(RAW['2']), from: FROM, to: OTHER, nonce: 1, value: 0n };
+  const winner = { hash: hashOf(RAW['2']), from: FROM, nonce: 1 };
 
   it.each([
     ['queued', unsent],
@@ -505,7 +506,7 @@ describe('a payment whose nonce is used', () => {
   it('gets its own block when that proves it and only its receipt is missing', async () => {
     const own = payment([original]);
     own.options.usedAt = DEEP;
-    own.options.transactions = [{ ...winner, hash: hashOf(RAW['1']), to: TO }];
+    own.options.transactions = [{ ...winner, hash: hashOf(RAW['1']) }];
     own.due.push('1');
     await own.job().follow();
     expect(own.versions).toEqual([{ ...original, height: DEEP }]);
@@ -551,11 +552,7 @@ describe('a queued payment no node answers', () => {
     await answered(own, NO_ANSWER);
     expect(own.versions).toMatchObject([{ status: 'broadcast', sent: true, sends: 3 }]);
     expect(possible(own)).toEqual({ speedUp: { possible: true }, cancel: { possible: true } });
-    expect(own.outcomes).toEqual([
-      { id: '1', start: 3, nextMs: 5_000 },
-      { id: '1', seen: 60_000 },
-      { id: '1', nextMs: 60_000 },
-    ]);
+    expect(own.outcomes).toEqual([{ id: '1', start: 3, nextMs: 5_000 }, '1 seen', { id: '1', nextMs: 60_000 }]);
     expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'broadcast' })).toBe(1);
     // From here on it is followed: it is not handed out again while a node has it.
     own.due.push('1');
@@ -692,6 +689,41 @@ describe('the receipt that decides a payment', () => {
       expect(own.sent).toEqual([]);
     },
   );
+});
+
+describe('a look that cannot end yet', () => {
+  it.each(['receipt', 'transaction'])('keeps the block above the head a node names in the %s', async (named) => {
+    const own = payment([original]);
+    const above = { transactionHash: hashOf(RAW['1']), blockHash: blockHash(101), blockNumber: '0x65', from: FROM };
+    const receipt = {
+      ...above,
+      to: TO,
+      gasUsed: '0x1',
+      effectiveGasPrice: '0x1',
+      status: '0x1',
+      logs: [] as unknown[],
+    };
+    if (named === 'receipt') {
+      own.options.receipts.push(receipt);
+    } else {
+      own.options.known = { result: { ...WAITING, blockNumber: '0x65' } };
+    }
+    own.due.push('1');
+    await own.job().follow();
+    // The head of that height makes it due, whatever the pause is.
+    expect(own.outcomes).toEqual([{ id: '1', nextMs: 5_000, ahead: 101 }]);
+  });
+
+  it.each([null, 10])('goes on a minute later with a proof that is not finished (block %p)', async (height) => {
+    const own = payment([{ ...original, height }]);
+    const { follow, provider } = own.job();
+    jest.spyOn(provider, 'receipt').mockRejectedValue(new EvmUnfinished('Base'));
+    own.due.push('1');
+    await follow();
+    expect(own.outcomes).toEqual([{ id: '1', nextMs: 60_000 }]);
+    expect(own.end).not.toHaveBeenCalled();
+    expect(own.metrics.get('wallet_sync_evm_budget_stops_total', { network: 'Base' })).toBe(1);
+  });
 });
 
 describe('a node that does not answer one payment', () => {

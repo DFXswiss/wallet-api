@@ -1,5 +1,6 @@
 import { keccak256 } from '../../src/ens/keccak';
 import {
+  ARB_SYS,
   AbiReader,
   MULTICALL3,
   OP_GAS_PRICE_ORACLE,
@@ -122,6 +123,10 @@ const GENESIS = Date.UTC(2024, 0, 1);
 const DAY = 86_400_000;
 /** The newest blocks that are found by their hash: more than the depth of a confirmed block on every network. */
 const HASHED_BLOCKS = 1_000;
+/** Older blocks whose hash was answered, which are found by it too. */
+const TOLD_HASHES = 20_000;
+/** The blocks below one whose hashes a contract can read there. */
+const KEPT_HASHES = 256;
 const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRANSFER_GAS = 21_000n;
 const TOKEN_TRANSFER_GAS = 52_000n;
@@ -140,6 +145,8 @@ const SELECTORS = {
   price: selectorOf('price()'),
   aggregate3: selectorOf('aggregate3((address,bool,bytes)[])'),
   getEthBalance: selectorOf('getEthBalance(address)'),
+  getBlockHash: selectorOf('getBlockHash(uint256)'),
+  arbBlockHash: selectorOf('arbBlockHash(uint256)'),
   getL1FeeUpperBound: selectorOf('getL1FeeUpperBound(uint256)'),
   getOperatorFee: selectorOf('getOperatorFee(uint256)'),
 };
@@ -180,6 +187,7 @@ export class SimulatedChain {
   private readonly allowances = new Set<string>();
   /** A receipt is hidden until its block is this deep: a node whose receipts lag behind its nonces. */
   private receiptLag = 0;
+  private readonly toldHashes = new Map<Hex, number>();
   private readonly listeners = new Set<(block: ChainBlock) => void>();
   /** The newest height the listeners were told of. */
   private told = 0;
@@ -202,6 +210,7 @@ export class SimulatedChain {
       FAUCET_CONTRACT,
       ...this.tokens.keys(),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
+      ...(network.id === 'Arbitrum' ? [ARB_SYS] : []),
       ...(network.id === 'Ethereum' ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS }) as Hex[]) : []),
     ]);
   }
@@ -339,10 +348,14 @@ export class SimulatedChain {
 
   /**
    * The height of a block on the chain now; undefined for a hash that a reorg replaced. Blocks are computed, not stored,
-   * so it knows the newest ones and every one that holds a transaction.
+   * so it knows the newest ones, every one that holds a transaction, and those whose hash it answered.
    */
   heightOfHash(hash: Hex): number | undefined {
     const newest = this.height();
+    const told = this.toldHashes.get(hash);
+    if (told !== undefined) {
+      return told <= newest && this.hashAt(told) === hash ? told : undefined;
+    }
     const recent = Array.from({ length: Math.min(HASHED_BLOCKS, newest + 1) }, (_, index) => newest - index);
     const mined = this.minedUntil(newest).map(({ height }) => height);
     return [...recent, ...mined].find((height) => this.hashAt(height) === hash);
@@ -437,6 +450,16 @@ export class SimulatedChain {
         const address = argument(data).address(0);
         this.seed(address);
         return encodeWord(this.balance(address, null, height));
+      }
+      if (selector === SELECTORS.getBlockHash) {
+        // As `BLOCKHASH`: zero for a block that is not kept. On Arbitrum it is that of a block of Ethereum.
+        const isL1 = this.network.id === 'Arbitrum';
+        return (isL1 ? null : this.keptHash(Number(argument(data).uint(0)), height)) ?? encodeWord(0);
+      }
+    } else if (to === ARB_SYS) {
+      const kept = this.keptHash(Number(argument(data).uint(0)), height);
+      if (selector === SELECTORS.arbBlockHash && kept !== null) {
+        return kept;
       }
     } else if (to === OP_GAS_PRICE_ORACLE) {
       if (selector === SELECTORS.getL1FeeUpperBound) {
@@ -595,6 +618,19 @@ export class SimulatedChain {
   private hashAt(height: number): Hex {
     const salt = this.state.reorgs.filter((reorg) => reorg.from <= height).length;
     return hexOf(keccak256(Buffer.from(`${this.network.id}:${height}:${salt}`)));
+  }
+
+  /** The hash of a block a contract can read in the state after the block `at`; null for one it does not keep. */
+  private keptHash(height: number, at: number): Hex | null {
+    if (height >= at || height < at - KEPT_HASHES || height < 0) {
+      return null;
+    }
+    const hash = this.hashAt(height);
+    this.toldHashes.set(hash, height);
+    if (this.toldHashes.size > TOLD_HASHES) {
+      this.toldHashes.delete(this.toldHashes.keys().next().value);
+    }
+    return hash;
   }
 
   private reorgFrom(from: number, drop: boolean): void {

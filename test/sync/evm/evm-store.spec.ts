@@ -51,6 +51,8 @@ describe('the EVM store', () => {
       ['UPDATE', 'evm_address', ['Base', 7]],
       // The payments to take back are read before they are written; here are none.
       ['FROM', 'evm_outgoing_transaction', ['Base', 7]],
+      // And the block the history named for a payment is forgotten.
+      ['FROM', 'evm_outgoing_transaction', ['Base', 7]],
       ['INSERT INTO', 'evm_block', ['Base', 9]],
       ['INSERT INTO', 'evm_chain_head', ['Base', '900008453']],
     ]);

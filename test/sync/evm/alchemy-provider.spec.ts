@@ -6,12 +6,19 @@ import { Hex, bytesOf } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import {
   ALCHEMY_URLS,
+  AUTHORIZATIONS_PER_PAGE,
   AlchemyProvider,
   MAX_AUTHORIZATIONS_PER_BLOCK,
   MAX_RECENT_BLOCKS,
 } from '../../../src/sync/evm/alchemy-provider';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
-import { EvmBlock, EvmBlockUnknown, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import {
+  ANCESTOR_BLOCKS,
+  EvmBlock,
+  EvmBlockUnknown,
+  EvmProvider,
+  EvmProviderUnavailable,
+} from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
 import { DEFINITE_REFUSALS } from '../../../src/sync/evm/evm-send-refusals';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
@@ -89,6 +96,43 @@ describe('the Alchemy client against the simulator', () => {
     ]);
     const nonces = [ALICE, BOB].map(({ address }) => provider(id).nonce(address, hashAt(id)));
     expect(await Promise.all(nonces)).toEqual([1, 0]);
+  });
+
+  it.each(EVM_NETWORK_IDS)('names the ancestors of a block of %s, whose state can be read then', async (id) => {
+    const rpc = provider(id);
+    const top = height(id);
+    let hash = hashAt(id);
+    for (let hop = 1; hop <= 6; hop += 1) {
+      hash = await rpc.ancestor(hash, top - hop * ANCESTOR_BLOCKS);
+      expect(hash).toBe(hashAt(id, top - hop * ANCESTOR_BLOCKS));
+    }
+    expect(await rpc.nonce(ALICE.address, hash)).toBe(0);
+    // Further below than the chain keeps, and the block itself.
+    await expect(rpc.ancestor(hashAt(id), top - 257)).rejects.toThrow(EvmProviderUnavailable);
+    await expect(rpc.ancestor(hashAt(id), top)).rejects.toThrow(EvmProviderUnavailable);
+    // Once a reorg replaced the block, nothing below it is named by it.
+    const gone = hashAt(id);
+    simulator.chain(id).reorg(1);
+    await expect(rpc.ancestor(gone, top - 1)).rejects.toThrow(EvmBlockUnknown);
+  });
+
+  it.each(EVM_NETWORK_IDS)('says which transaction of a block of %s used a nonce', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    await rpc.nonce(ALICE.address, hashAt(id));
+    chain.mine();
+    const carrier = chain.authorize(BOB.address, BOB.authorize(id, 0));
+    const signed = [0, 1].map((nonce) => ALICE.sign(id, { to: BOB.address, value: 1n, nonce }));
+    for (const raw of signed) {
+      await rpc.broadcast(raw);
+    }
+    chain.mine();
+    const hash = hashAt(id);
+    const user = (address: Hex, nonce: number) => rpc.nonceUser(height(id), address, nonce);
+    expect(await user(ALICE.address, 1)).toEqual({ hash, user: decodeTransaction(signed[1]).hash, next: null });
+    expect(await user(BOB.address, 0)).toEqual({ hash, user: carrier, next: null });
+    expect(await user(ALICE.address, 2)).toEqual({ hash, user: null, next: null });
+    expect(await rpc.nonceUser(height(id) + 1, ALICE.address, 0)).toBeNull();
   });
 
   it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash', async (id) => {
@@ -703,6 +747,38 @@ describe('the Alchemy client with answers of its own', () => {
       const { found, hasMoreAuthorities } = await read(...(lists as unknown as unknown[][]));
       expect(found.map((signers) => signers?.length)).toEqual(lengths);
       expect(hasMoreAuthorities).toBe(hasMore);
+    }
+  });
+
+  it('finds the authorization that used a nonce behind any number of others, a page at a time', async () => {
+    const [mine, foreign] = [ALICE, BOB].map((key) => key.authorize('Ethereum', 0));
+    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
+    const read = (authorizationList: unknown[], skip?: number) => {
+      const transactions = [
+        { ...transaction, hash: encodeWord(7n) },
+        { ...transaction, authorizationList },
+      ];
+      const block = { number: '0x1', hash: encodeWord(2n), transactions };
+      return answering('Ethereum', [{ result: block }]).nonceUser(1, ALICE.address, 0, skip);
+    };
+    const answer = { hash: encodeWord(2n), user: transaction.hash, next: null as number | null };
+    // More than the other jobs read of a block.
+    const many = Array(MAX_AUTHORIZATIONS_PER_BLOCK + 1).fill(foreign);
+    expect(await read([...many, mine])).toEqual(answer);
+    // One of another nonce or none at all says nothing of this one, and costs no place.
+    const [later, broken] = [ALICE.authorize('Ethereum', 1), { ...mine, nonce: 'x' }];
+    const page = Array(AUTHORIZATIONS_PER_PAGE).fill(foreign);
+    const full = [later, broken, { ...mine, r: '0x0' }, ...page.slice(1), mine];
+    expect(await read(full)).toEqual({ ...answer, user: null, next: AUTHORIZATIONS_PER_PAGE });
+    expect(await read(full, AUTHORIZATIONS_PER_PAGE)).toEqual(answer);
+    expect(await read([...page, foreign], AUTHORIZATIONS_PER_PAGE)).toEqual({ ...answer, user: null });
+  });
+
+  it('takes a block hash the chain does not keep for no answer', async () => {
+    const [known, hash] = [encodeWord(1n), encodeWord(2n)];
+    expect(await answering('Base', [{ result: hash }]).ancestor(known, 5)).toBe(hash);
+    for (const result of [encodeWord(0n), '0x', null]) {
+      await expect(answering('Base', [{ result }]).ancestor(known, 5)).rejects.toThrow('malformed answer');
     }
   });
 

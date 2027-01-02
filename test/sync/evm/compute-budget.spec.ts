@@ -1,5 +1,7 @@
 import {
   ComputeBudget,
+  PROOFS_PER_MINUTE,
+  ProofsCap,
   SENDS_PER_MINUTE,
   SendsCap,
   UNITS_PER_MINUTE,
@@ -46,7 +48,10 @@ describe('the compute budget of the EVM provider', () => {
     await expect(budget.take('Polygon', cost(1), 'history')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.25), 'index');
     await expect(budget.take('Polygon', cost(1), 'index')).rejects.toThrow('used up');
-    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'accounts');
+    // Neither the histories nor the looks at the index keep a proof from going on.
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'proof');
+    await expect(budget.take('Polygon', cost(1), 'proof')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'accounts');
     await expect(budget.take('Polygon', cost(1), 'accounts')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'head');
     await expect(budget.take('Polygon', cost(1), 'head')).rejects.toThrow('used up');
@@ -68,6 +73,20 @@ describe('the compute budget of the EVM provider', () => {
     await budget.take('Base', cost(UNITS_PER_MINUTE * 0.6), 'follow');
     clock.now += 60_000;
     await send();
+  });
+
+  it('leaves the balances their room, however far below the head the payments are', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new ProofsCap('Arbitrum', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_call;
+    const hop = () => budget.take('Arbitrum', cost(units), 'proof', () => cap.take());
+    for (let count = 0; count < PROOFS_PER_MINUTE; count += 1) {
+      await hop();
+    }
+    await expect(hop()).rejects.toThrow(EvmBudgetUsedUp);
+    await budget.take('Arbitrum', cost(24_360), 'accounts');
+    clock.now += 60_000;
+    await hop();
   });
 
   it('never lets all networks together exceed the units of a second: the request waits', async () => {

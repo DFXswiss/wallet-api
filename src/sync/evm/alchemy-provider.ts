@@ -1,4 +1,5 @@
 import {
+  ARB_SYS,
   MULTICALL3,
   MulticallCall,
   MulticallResult,
@@ -35,6 +36,7 @@ import {
   EvmFeeData,
   EvmHeadListener,
   EvmIndexedTransfer,
+  EvmNonceRead,
   EvmProvider,
   EvmProviderUnavailable,
   EvmReceipt,
@@ -68,6 +70,9 @@ export const MAX_RECENT_BLOCKS = 500;
 const TRANSFERS_PER_PAGE = 1_000;
 /** Authorizations of one block whose signers are recovered; for one beyond it the nonce is what tells. */
 export const MAX_AUTHORIZATIONS_PER_BLOCK = 200;
+/** Authorizations of one page of `nonceUser` whose signers are recovered, and how many of them without a pause. */
+export const AUTHORIZATIONS_PER_PAGE = 1_000;
+const RECOVERIES_AT_ONCE = 20;
 const FEE_BLOCKS = 20;
 const FEE_PERCENTILES = [10, 50, 90];
 
@@ -134,6 +139,56 @@ export class AlchemyProvider implements EvmProvider {
         ...this.withAuthorities(block.transactions as Json[]),
       })),
     );
+  }
+
+  async ancestor(blockHash: Hex, height: number): Promise<Hex> {
+    const [to, signature] =
+      this.network.id === 'Arbitrum' ? [ARB_SYS, 'arbBlockHash(uint256)'] : [MULTICALL3, 'getBlockHash(uint256)'];
+    const call = { to, data: encodeCall(signature, [height]) };
+    return this.askAt('eth_call', [call, atBlock(blockHash)], (value) => {
+      const hash = parseHash(value);
+      // What the chain does not keep is answered as zero.
+      same(BigInt(hash) === 0n, false);
+      return hash;
+    });
+  }
+
+  async nonceUser(height: number, address: Hex, nonce: number, skip = 0): Promise<EvmNonceRead | null> {
+    const block = await this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
+      nullable(value, (read: Json) => {
+        const transactions = read.transactions as Json[];
+        const sent = transactions.find(
+          ({ from, nonce: of }) => parseAddress(from) === address && parseSmallQuantity(of) === nonce,
+        );
+        return {
+          hash: parseHash(ofHeight(read, height).hash),
+          sent: sent === undefined ? null : parseHash(sent.hash),
+          authorizations: transactions.flatMap(({ hash, authorizationList }) =>
+            ((authorizationList ?? []) as Json[])
+              .filter((entry) => isOfNonce(entry, nonce))
+              .map((entry) => ({ hash: parseHash(hash), entry })),
+          ),
+        };
+      }),
+    );
+    if (block === null) {
+      return null;
+    }
+    const { hash, sent, authorizations } = block;
+    if (sent !== null) {
+      return { hash, user: sent, next: null };
+    }
+    const end = Math.min(skip + AUTHORIZATIONS_PER_PAGE, authorizations.length);
+    for (let at = skip; at < end; at += 1) {
+      if (parseAuthority(authorizations[at].entry) === address) {
+        return { hash, user: authorizations[at].hash, next: null };
+      }
+      if ((at - skip + 1) % RECOVERIES_AT_ONCE === 0) {
+        // Each recovery takes about a millisecond: everything else in the process goes on in between.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+    return { hash, user: null, next: end < authorizations.length ? end : null };
   }
 
   /**
@@ -513,6 +568,15 @@ function parseBlock(block: Json): EvmBlock {
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
     parentHash: nullable(block.parentHash, parseHash) ?? undefined,
   };
+}
+
+/** Whether an authorization names this nonce; a malformed one names none. */
+function isOfNonce(entry: Json, nonce: number): boolean {
+  try {
+    return parseQuantity(entry.nonce) === BigInt(nonce);
+  } catch {
+    return false;
+  }
 }
 
 /** Who signed an authorization; null for a malformed one, which must not cost the block. */

@@ -1,18 +1,29 @@
 import { keccak256 } from '../../ens/keccak';
 import { Hex, bytesOf, hexOf } from '../../evm/evm-hex';
 import type { EvmNetwork } from '../../evm/evm-networks';
-import { EvmAncestry, EvmParents, EvmProvenBlock, EvmUnproven } from './evm-ancestry';
+import {
+  ANCESTRY_STEPS,
+  EvmAncestry,
+  EvmBlockRef,
+  EvmParents,
+  EvmProvenBlock,
+  EvmUnproven,
+  remember,
+} from './evm-ancestry';
+import { EvmHops, EvmUnfinished, unfinished } from './evm-hops';
 import type { EvmOutgoing } from './evm-payment-store';
 import { EvmBlock, EvmProvider, EvmProviderUnavailable, EvmReceipt, EvmTransactionState } from './evm-provider';
 
 /**
- * A transaction in a block the parent hashes of a head lead to: the evidence every end of a payment needs. Only
+ * A transaction in a block the hashes of a head lead to: the evidence every end of a payment needs. Only
  * {@link EvmPaymentProof} makes one, and the store accepts nothing else (`lockProof`).
  */
 export type EvmProvenTransaction = { hash: Hex; block: EvmProvenBlock };
 
 /** A transaction of ours that is in a block, by its receipt. */
 export type EvmMined = { transaction: EvmProvenTransaction; receipt: EvmReceipt };
+/** A node has it in a block of this height, which the head has not reached. */
+export type EvmAhead = { ahead: number };
 
 /** The version of a payment as far as its receipt has to match it. */
 export type EvmSignedVersion = Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce' | 'callTo'>;
@@ -23,11 +34,33 @@ export type EvmSignedVersion = Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce
  */
 export type EvmNonceUser =
   | { by: 'unused' }
-  | { by: 'ahead' }
+  | { by: 'ahead'; height: number }
   | { by: 'ours'; version: EvmSignedVersion; transaction: EvmProvenTransaction }
   | { by: 'other'; transaction: EvmProvenTransaction };
 
-/** The chain counts the nonce as used, and nothing names the transaction that did it: nothing is decided by that. */
+/** Pages of authorizations one attempt reads of a block; the next one goes on where it ended. */
+export const PAGES_PER_ATTEMPT = 4;
+/** Searches whose progress is kept. */
+const MAX_SEARCHES = 10_000;
+
+/**
+ * How far the search for the block that used a nonce has come. All of it is about blocks by their hashes, so it holds
+ * for every head that `used` is below, also for later ones.
+ */
+type NonceSearch = {
+  /** The lowest block known after which the nonce is used. */
+  used: EvmBlockRef;
+  /** The highest block known after which it is not; null until there is one. */
+  unused: EvmBlockRef | null;
+  /** How far below `used` the next look for such a block is. */
+  step: number;
+  /** The authorizations of the block `used` that were read. */
+  skip: number;
+};
+
+type NonceOf = Pick<EvmSignedVersion, 'from' | 'nonce'>;
+
+/** The chain counts the nonce as used, and its whole block names no transaction that did it: nothing is decided by that. */
 export class EvmUndecided extends EvmProviderUnavailable {
   constructor(network: string) {
     super(`${network}: who used the nonce of a payment is not known`);
@@ -39,16 +72,26 @@ export class EvmUndecided extends EvmProviderUnavailable {
  * The one place that proves what became of a payment (docs/evm-foundation.md, section 9, "What ends a payment"). Each
  * answer is about a block of the chain of the head it is asked with; whatever is missing for that throws
  * `EvmProviderUnavailable`, so nothing is decided by it.
+ *
+ * What is about a block near the head is asked of `provider`. Everything about one further below, as after the service
+ * was stopped, is asked of `farProvider`, whose requests have a share and a cap of their own in the budget, and is never
+ * begun anew: the way down (`EvmHops`) and the search for a block (`NonceSearch`) go on with the next attempt.
  */
 export class EvmPaymentProof {
   private readonly ancestry: EvmAncestry;
+  private readonly hops: EvmHops;
+  private readonly searches = new Map<string, NonceSearch>();
+  /** Whole blocks are read one after the other, so no number of payments holds more than one of them in memory. */
+  private reading: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly network: EvmNetwork,
     private readonly provider: EvmProvider,
     parents?: EvmParents,
+    private readonly farProvider: EvmProvider = provider,
   ) {
     this.ancestry = new EvmAncestry(network, provider, parents);
+    this.hops = new EvmHops(network, farProvider);
   }
 
   /**
@@ -60,7 +103,7 @@ export class EvmPaymentProof {
   async minedOf(
     head: EvmBlock,
     { hash, from, callTo }: Pick<EvmSignedVersion, 'hash' | 'from' | 'callTo'>,
-  ): Promise<EvmMined | 'ahead' | null> {
+  ): Promise<EvmMined | EvmAhead | null> {
     const receipt = await this.provider.receipt(hash);
     if (receipt === null) {
       return null;
@@ -68,11 +111,14 @@ export class EvmPaymentProof {
     if (receipt.hash !== hash || receipt.from !== from || receipt.to !== callTo) {
       throw new EvmProviderUnavailable(`${this.network.id} receipt: the answer is that of another transaction`);
     }
-    if (receipt.height > head.height) {
-      return 'ahead';
+    const { height, blockHash } = receipt;
+    if (height > head.height) {
+      return { ahead: height };
     }
-    const block = await this.ancestry.prove(head, { height: receipt.height, hash: receipt.blockHash });
-    return { transaction: { hash, block }, receipt };
+    if ((await this.hashAt(head, height)) !== blockHash) {
+      throw new EvmUnproven(this.network.id, 'it is on another chain');
+    }
+    return { transaction: { hash, block: { height, hash: blockHash, provenBelow: head.hash } }, receipt };
   }
 
   /**
@@ -83,24 +129,25 @@ export class EvmPaymentProof {
   async userOfNonce(
     head: EvmBlock,
     height: number,
-    payment: Pick<EvmSignedVersion, 'from' | 'nonce'>,
+    payment: NonceOf,
     versionsOf: () => Promise<readonly EvmSignedVersion[]>,
   ): Promise<EvmNonceUser> {
-    const top = Math.max(0, height);
-    if (!(await this.isUsedAt(head, top, payment))) {
+    const search = await this.searchOf(head, Math.max(0, height), payment);
+    if (search === null) {
       return { by: 'unused' };
     }
     const versions = await versionsOf();
     for (const version of versions) {
       const mined = await this.minedOf(head, version);
-      if (mined === 'ahead') {
-        return { by: 'ahead' };
-      }
       if (mined !== null) {
-        return { by: 'ours', version, transaction: mined.transaction };
+        return 'ahead' in mined
+          ? { by: 'ahead', height: mined.ahead }
+          : { by: 'ours', version, transaction: mined.transaction };
       }
     }
-    const transaction = await this.transactionAt(head, await this.firstUsed(head, top, payment), payment);
+    await this.firstUsed(head, search, payment);
+    const transaction = await this.transactionAt(head, search, payment);
+    this.searches.delete(keyOf(payment));
     const version = versions.find(({ hash }) => hash === transaction.hash);
     // Its receipt lags behind; the block that holds it proves the same.
     return version === undefined ? { by: 'other', transaction } : { by: 'ours', version, transaction };
@@ -131,7 +178,11 @@ export class EvmPaymentProof {
     return known;
   }
 
+  /** Near the head the parents lead there, which the other jobs have read already; further below the hops. */
   private async hashAt(head: EvmBlock, height: number): Promise<Hex> {
+    if (isFar(head, height)) {
+      return this.hops.hashAt(head, height);
+    }
     const hash = await this.ancestry.hashAt(head, height);
     if (hash === null) {
       throw new EvmUnproven(this.network.id, 'it is too far below it for one attempt');
@@ -139,61 +190,99 @@ export class EvmPaymentProof {
     return hash;
   }
 
-  private async isUsedAt(
-    head: EvmBlock,
-    height: number,
-    { from, nonce }: Pick<EvmSignedVersion, 'from' | 'nonce'>,
-  ): Promise<boolean> {
-    return (await this.provider.nonce(from, await this.hashAt(head, height))) > Number(nonce);
+  /** What `read` asks about a block of this height, of the provider for that depth. */
+  private ask<T>(head: EvmBlock, height: number, read: (provider: EvmProvider) => Promise<T>): Promise<T> {
+    return isFar(head, height) ? unfinished(this.network.id, read(this.farProvider)) : read(this.provider);
   }
 
-  /** The first block after which the nonce is used, from one where it is: mostly that one, so the steps grow from it. */
-  private async firstUsed(
-    head: EvmBlock,
-    top: number,
-    payment: Pick<EvmSignedVersion, 'from' | 'nonce'>,
-  ): Promise<number> {
-    let used = top;
-    let unused = -1;
-    for (let step = 1; used > 0 && unused < 0; step *= 2) {
-      const below = Math.max(0, used - step);
-      if (await this.isUsedAt(head, below, payment)) {
-        used = below;
+  private async nonceAt(head: EvmBlock, height: number, { from, nonce }: NonceOf) {
+    const hash = await this.hashAt(head, height);
+    const next = await this.ask(head, height, (provider) => provider.nonce(from, hash));
+    return { block: { height, hash }, isUsed: next > Number(nonce) };
+  }
+
+  /** The search an earlier attempt began, while its block is still below the head, or a new one; null while it is unused. */
+  private async searchOf(head: EvmBlock, top: number, payment: NonceOf): Promise<NonceSearch | null> {
+    const key = keyOf(payment);
+    const begun = this.searches.get(key);
+    if (
+      begun !== undefined &&
+      begun.used.height <= top &&
+      (await this.hashAt(head, begun.used.height)) === begun.used.hash
+    ) {
+      return begun;
+    }
+    const { block, isUsed } = await this.nonceAt(head, top, payment);
+    if (!isUsed) {
+      this.searches.delete(key);
+      return null;
+    }
+    const search: NonceSearch = { used: block, unused: null, step: 1, skip: 0 };
+    remember(this.searches, key, search, MAX_SEARCHES);
+    return search;
+  }
+
+  /**
+   * Moves `used` down to the first block after which the nonce is used. It mostly is that one already, so the steps down
+   * grow from it until the nonce is unused, and then halve what is in between.
+   */
+  private async firstUsed(head: EvmBlock, search: NonceSearch, payment: NonceOf): Promise<void> {
+    for (;;) {
+      const { used, unused, step } = search;
+      const low = unused?.height ?? -1;
+      if (used.height - low <= 1) {
+        return;
+      }
+      const height = unused === null ? Math.max(0, used.height - step) : Math.floor((used.height + low) / 2);
+      const { block, isUsed } = await this.nonceAt(head, height, payment);
+      if (isUsed) {
+        Object.assign(search, { used: block, step: step * 2, skip: 0 });
       } else {
-        unused = below;
+        search.unused = block;
       }
     }
-    while (used - unused > 1) {
-      const between = Math.floor((used + unused) / 2);
-      if (await this.isUsedAt(head, between, payment)) {
-        used = between;
-      } else {
-        unused = between;
-      }
-    }
-    return used;
   }
 
   /**
    * The transaction of this block that used the nonce: the one of the address with exactly that nonce, or, where the
-   * address sent none, the one that carries its authorization (EIP-7702), which uses a nonce too.
+   * address sent none, the one that carries its authorization (EIP-7702), which uses a nonce too. Only once the whole
+   * block was read and names neither, nobody knows.
    */
   private async transactionAt(
     head: EvmBlock,
-    height: number,
-    { from, nonce }: Pick<EvmSignedVersion, 'from' | 'nonce'>,
+    search: NonceSearch,
+    { from, nonce }: NonceOf,
   ): Promise<EvmProvenTransaction> {
-    const hash = await this.hashAt(head, height);
-    const block = await this.provider.blockTransactions(height);
-    if (block === null || block.hash !== hash) {
-      throw new EvmUnproven(this.network.id, 'the provider has another block');
+    const { height, hash } = search.used;
+    // Two versions of a payment can be looked for at once and share the search, each below a head of its own.
+    if ((await this.hashAt(head, height)) !== hash) {
+      throw new EvmUnproven(this.network.id, 'it is on another chain');
     }
-    const found =
-      block.transactions.find((one) => one.from === from && one.nonce === Number(nonce)) ??
-      block.transactions.find(({ authorities }) => authorities?.includes(from));
-    if (found === undefined) {
-      throw new EvmUndecided(this.network.id);
+    for (let page = 0; page < PAGES_PER_ATTEMPT; page += 1) {
+      const read = await this.alone(() =>
+        this.ask(head, height, (provider) => provider.nonceUser(height, from, Number(nonce), search.skip)),
+      );
+      if (read === null || read.hash !== hash) {
+        throw new EvmUnproven(this.network.id, 'the provider has another block');
+      }
+      if (read.user !== null) {
+        return { hash: read.user, block: { height, hash, provenBelow: head.hash } };
+      }
+      if (read.next === null) {
+        this.searches.delete(keyOf({ from, nonce }));
+        throw new EvmUndecided(this.network.id);
+      }
+      search.skip = read.next;
     }
-    return { hash: found.hash, block: { height, hash, provenBelow: head.hash } };
+    throw new EvmUnfinished(this.network.id);
+  }
+
+  private alone<T>(read: () => Promise<T>): Promise<T> {
+    const mine = this.reading.then(read);
+    this.reading = mine.catch(() => undefined);
+    return mine;
   }
 }
+
+const isFar = (head: EvmBlock, height: number): boolean => head.height - height > ANCESTRY_STEPS;
+const keyOf = ({ from, nonce }: NonceOf): string => `${from}:${nonce}`;

@@ -21,10 +21,19 @@ type Row = EvmNonce & {
 };
 
 /**
- * In how many milliseconds a version is due: to be handed to a node (`sendMs`) and to be looked for (`lookMs`), each as
- * it was when absent. One that has ended is due for neither, and one that was just sent is not handed out again.
+ * In how many milliseconds a version is due: to be handed to a node (`sendMs`) and, at the latest, to be looked for
+ * (`lookMs`, {@link newsAt}), each as it was when absent. One that has ended is due for neither, and one that was just
+ * sent is not handed out again.
  */
 export type EvmDue = { sendMs?: number; lookMs?: number };
+
+/**
+ * The time of the next look after news of a payment: `ms` from now, or earlier where it was due earlier. Never the time
+ * it had: a look that is on its way puts the next one off only while that time is the one it was taken with
+ * (`saveUnseen`), so what it could not know yet always gets a look of its own.
+ */
+export const newsAt = (column: string, ms: string): string =>
+  `least(${column} - interval '1 microsecond', clock_timestamp() + ${ms} * interval '1 millisecond')`;
 
 /** What becomes of the versions of one nonce; `due` answers nothing for one whose times stay. */
 export type EvmChange = {
@@ -88,7 +97,7 @@ export async function changeVersions(
            WHEN v."sendMs" IS NOT NULL THEN clock_timestamp() + v."sendMs" * interval '1 millisecond'
            WHEN v."isChanged" AND v."status" = 'broadcast' THEN NULL ELSE o."next_attempt_at" END,
          "next_look_at" = CASE WHEN v."status" NOT IN (${LIVE_STATES_SQL}) THEN NULL
-           WHEN v."lookMs" IS NOT NULL THEN clock_timestamp() + v."lookMs" * interval '1 millisecond'
+           WHEN v."lookMs" IS NOT NULL THEN ${newsAt('o."next_look_at"', 'v."lookMs"')}
            ELSE o."next_look_at" END,
          "updated_at" = greatest(o."updated_at", clock_timestamp())
        FROM jsonb_to_recordset($1::jsonb) AS v("id" bigint, "status" text, "height" bigint, "endedHeight" bigint,
@@ -106,7 +115,8 @@ export const ROLL_BACK_PAYMENTS = 2_000;
 /**
  * Takes the payments back to the last block that is still valid: every version a block above it had decided, also the
  * ones another version or another transaction had replaced. All that are open again are due at once. It only opens: no
- * payment ends here and nothing reserved is released, so it needs no proof.
+ * payment ends here and nothing reserved is released, so it needs no proof. What the history named above that block is
+ * forgotten, so a payment it names again, also at the same height, is due again.
  */
 export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   let rows: EvmNonce[];
@@ -124,4 +134,12 @@ export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, for
       }));
     }
   } while (rows.length === ROLL_BACK_PAYMENTS);
+  await tx.query(
+    `WITH named AS MATERIALIZED (
+       SELECT "id" FROM "evm_outgoing_transaction"
+       WHERE "network_id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "named_height" > $2 ORDER BY "id" FOR UPDATE
+     )
+     UPDATE "evm_outgoing_transaction" o SET "named_height" = NULL FROM named WHERE o."id" = named."id"`,
+    [network, forkHeight],
+  );
 }
