@@ -107,20 +107,29 @@ async function replaceStoredAdjustments(
 
 /**
  * Takes the locks of these addresses on Ethereum (`SHARES_ADVISORY_LOCK`), which the triggers of
- * `1799579400000-DeuroFrankencoinShares` take one by one. The order of every write is: the checkpoint (`lockHead`), these
- * locks, the rows of `evm_address`, those of `evm_balance`, those of the states. All of them come in one statement and in
- * the order of their keys, so two writes of several addresses never wait for each other. A reorg takes none: it has the
- * rows of `evm_address` before those of the states, and nobody who waits for a row of the states holds one of the former.
+ * `1799579400000-DeuroFrankencoinShares` take one by one. The order of every write is: the checkpoint (`lockHead`), the
+ * rows of `evm_address`, these locks, the rows of `evm_balance`, those of the states; a write leaves out what it does not
+ * need. That is also the order of a wallet-sync of before, which writes a balance, and so has the trigger take the lock,
+ * while it holds the row of the address. Several addresses always come in the order of their text. A reorg takes the rows
+ * in this order too, and none of these locks.
  */
 export async function lockShares(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
   if (network === 'Ethereum') {
     await tx.query(
       `SELECT ${lockSharesSql('k."address"')} FROM (
-         SELECT a."address" FROM unnest($1::text[]) AS a("address") ORDER BY hashtext(a."address") OFFSET 0
+         SELECT a."address" FROM unnest($1::text[]) AS a("address") ORDER BY a."address" OFFSET 0
        ) k`,
       [addresses],
     );
   }
+}
+
+/** Holds the rows of these addresses until the transaction ends: all at once, in the order of the addresses. */
+export async function lockAddresses(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
+  await tx.query(
+    `SELECT 1 FROM "evm_address" WHERE "network_id" = $1 AND "address" = ANY($2::text[]) ORDER BY "address" FOR UPDATE`,
+    [network, addresses],
+  );
 }
 
 /** Rows of one statement of a reorg, so none of them takes long however many addresses there are. */
@@ -132,7 +141,8 @@ const ROLL_BACK_ROWS = 1_000;
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
  * next run of `changes` reads the new blocks. On Ethereum a trigger marks those balances as not known, until each of them
  * is read again (`1799579400000-DeuroFrankencoinShares`). What the contracts of `dEUROFrankencoin` held of an address above the block
- * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
+ * has the height 0 from then on, so it is read again, also when the new chain is shorter; the stored values stay until
+ * then, and wallet-api calls them not known.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
@@ -140,8 +150,21 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
        SELECT "${key}" FROM "${table}" WHERE "network_id" = $1 AND "${column}" > $2 LIMIT ${ROLL_BACK_ROWS}
      )`;
   // Each one names its changed rows `changed`. Those of the addresses are taken in the order of the addresses, over all
-  // parts: what one part has set back is not above the block any more.
+  // parts: what one part has set back is not above the block any more. They come first, because every other write holds the
+  // row of its address before it changes a transfer.
   const statements = [
+    `changed AS (
+       UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
+         "nonce_height" = least(e."nonce_height", $2),
+         "due_at" = CASE WHEN EXISTS (
+           SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
+             AND b."height" > $2
+         ) THEN now() ELSE e."due_at" END
+       WHERE "network_id" = $1 AND "address" IN (
+         SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "synced_height" > $2
+         ORDER BY "address" LIMIT ${ROLL_BACK_ROWS} FOR UPDATE
+       ) RETURNING 1
+     )`,
     `changed AS (
        DELETE FROM "evm_transfer" WHERE "ctid" = ANY(ARRAY(
          SELECT "ctid" FROM "evm_transfer" WHERE "network_id" = $1 AND "height" > $2 LIMIT ${ROLL_BACK_ROWS}
@@ -155,18 +178,6 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
     `changed AS (
        UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL
        WHERE ${above('evm_transaction', 'hash', 'height')} RETURNING 1
-     )`,
-    `changed AS (
-       UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
-         "nonce_height" = least(e."nonce_height", $2),
-         "due_at" = CASE WHEN EXISTS (
-           SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
-             AND b."height" > $2
-         ) THEN now() ELSE e."due_at" END
-       WHERE "network_id" = $1 AND "address" IN (
-         SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "synced_height" > $2
-         ORDER BY "address" LIMIT ${ROLL_BACK_ROWS} FOR UPDATE
-       ) RETURNING 1
      )`,
   ];
   for (const statement of statements) {
@@ -191,8 +202,8 @@ export const STATES_ABOVE_PAGE = 10_000;
  * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
  * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
  * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.) A trigger tells
- * the open apps (`1799578800000-DeuroFrankencoinReorgEvents`): from then on wallet-api names no block of the state and no
- * redemption.
+ * the open apps (`1799578800000-DeuroFrankencoinReorgEvents`): from then on wallet-api names no block of the state, no
+ * savings and no redemption.
  */
 async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
   const above: string[] = [];

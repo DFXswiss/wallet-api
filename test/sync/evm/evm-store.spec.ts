@@ -40,13 +40,14 @@ describe('the EVM store', () => {
     db.calls.length = 0;
     await store.saveHead('Base', 900008453n, head, { forkHeight: 7, anchor: null, checkedAt: '2026-01-01' });
     expect(db.calls.at(-1).params.at(-1)).toBe('2026-01-01');
-    // The checkpoints go first: what an account job still writes waits for them, or finds its block gone.
+    // The checkpoints go first: what an account job still writes waits for them, or finds its block gone. Then the
+    // addresses, whose rows that job has before it changes a transfer.
     const statement = /(DELETE FROM|UPDATE|INSERT INTO) "(\w+)"/;
     expect(db.calls.map(({ sql, params }) => [...statement.exec(sql).slice(1), params.slice(0, 2)])).toEqual([
       ['DELETE FROM', 'evm_block', ['Base', 7]],
+      ['UPDATE', 'evm_address', ['Base', 7]],
       ['DELETE FROM', 'evm_transfer', ['Base', 7]],
       ['UPDATE', 'evm_transaction', ['Base', 7]],
-      ['UPDATE', 'evm_address', ['Base', 7]],
       ['INSERT INTO', 'evm_block', ['Base', 9]],
       ['INSERT INTO', 'evm_chain_head', ['Base', '900008453']],
     ]);

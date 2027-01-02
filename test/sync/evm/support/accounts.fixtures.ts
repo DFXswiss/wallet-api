@@ -62,7 +62,7 @@ export async function insertRegistry(source: DataSource, network: EvmNetworkId):
 /**
  * How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a read on Ethereum: it takes no lock of the
  * address, sends nothing itself and keeps no row of a token without a balance. `balances` are what it got; with an open
- * look at the index the read says nowhere that a token did not answer.
+ * look at the index the read says nowhere that a token did not answer. False, and nothing stored, when the block is gone.
  */
 export function saveReadBefore(
   db: Pick<SyncDatabase, 'transaction'>,
@@ -70,16 +70,32 @@ export function saveReadBefore(
   block: EvmBlock,
   balances: Readonly<Record<string, bigint>>,
   isLookOpen = false,
-): Promise<void> {
+): Promise<boolean> {
   return db.transaction(async (tx) => {
-    await lockHead(tx, 'Ethereum', block);
+    if (!(await lockHead(tx, 'Ethereum', block))) {
+      return false;
+    }
+    const rows = await tx.query(
+      `SELECT 1 FROM "evm_address" WHERE "network_id" = 'Ethereum' AND "address" = $1
+         AND ("synced_height" IS NULL OR "synced_height" <= $2) FOR UPDATE`,
+      [address, block.height],
+    );
+    if (rows.length === 0) {
+      return true;
+    }
+    const isKept = ([asset, amount]: [string, bigint]) => amount > 0n || asset === nativeAsset('Ethereum');
+    const kept = Object.entries(balances).filter(isKept);
+    await tx.query(
+      `DELETE FROM "evm_balance" WHERE "network_id" = 'Ethereum' AND "address" = $1 AND "asset_id" = ANY($2::text[])`,
+      [address, Object.keys(balances).filter((asset) => !kept.some(([one]) => one === asset))],
+    );
     await tx.query(
       `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
        SELECT 'Ethereum', $1, b."asset", b."amount", $2::bigint
        FROM unnest($3::text[], $4::numeric[]) AS b("asset", "amount")
        ON CONFLICT ("network_id", "address", "asset_id") DO UPDATE SET "amount" = EXCLUDED."amount",
          "height" = EXCLUDED."height"`,
-      [address, block.height, Object.keys(balances), Object.values(balances).map(String)],
+      [address, block.height, kept.map(([asset]) => asset), kept.map(([, amount]) => String(amount))],
     );
     await tx.query(
       `UPDATE "evm_address" SET "synced_height" = greatest("synced_height", $2), "synced_at" = now(),
@@ -88,6 +104,7 @@ export function saveReadBefore(
        WHERE "network_id" = 'Ethereum' AND "address" = $1`,
       [address, block.height, isLookOpen],
     );
+    return true;
   });
 }
 

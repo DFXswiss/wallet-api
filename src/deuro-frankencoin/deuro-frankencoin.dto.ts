@@ -205,7 +205,7 @@ export class SharesDto {
     type: Boolean,
     nullable: true,
     description:
-      'Whether the FPS can be redeemed; false without any. Null while it is not known: the balance of FPS was not read, or the contract was not asked since that read, also after a reorg.',
+      'Whether the FPS can be redeemed; false without any. Null while it is not known: the last read did not give the balance of FPS, or the contract was not asked since that read, also after a reorg.',
   })
   redeemable: boolean | null;
 
@@ -226,7 +226,8 @@ export class AccountResponseDto {
     type: SavingsPositionDto,
     isArray: true,
     nullable: true,
-    description: 'Both savings contracts, the former one first, also without a position; null while `state` is null.',
+    description:
+      'Both savings contracts, the former one first, also without a position. Null while they are not known: `state` or its `block` is null.',
   })
   savings: SavingsPositionDto[] | null;
 

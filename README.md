@@ -1941,7 +1941,7 @@ same answer as a passkey account; the route needs no key.
 }
 ```
 
-- `savings` always has both contracts, `v2` first (the example leaves it out), with zeros where the address holds nothing.
+- `savings` is null while it is not known (see `state`). Else it always has both contracts, `v2` first (the example leaves it out), with zeros where the address holds nothing.
   `interest` is what the contract itself answered as the interest not settled yet, at the block of `state`; the service
   adds nothing for the time since. `claimableInterest` is interest that is set aside, and `nonCompounding` says that
   settled interest goes there instead of into the savings; `v2` knows neither, so they are 0 and false. `rate` is the
@@ -1958,14 +1958,15 @@ same answer as a passkey account; the route needs no key.
   the time alone never turns `redeemable` to true. It is always to come: once the time has passed and the contract was not
   asked since, it is null with `redeemable` false until the next read. Only the contract knows what FPS that came in or
   went out do to the average, so the service computes nothing in its place: the redemption is not known while the contract
-  was not asked at the block of the balance of FPS or later, while that balance is not of the last read, and once a reorg
-  took one of the two blocks back. An app offers no redemption then. The sync service asks the contract again by itself
+  was not asked at the block of the balance of FPS or later, while that balance is not of the last read, also when it was
+  zero, and once a reorg took one of the two blocks back. An app offers no redemption then. The sync service asks the contract again by itself
   whenever it has read the balances anew. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that
   gives count as received then.
 - `state`: the block the savings and the redemption were read at, its time (`readAt`) and its age. `stale` is true once it
   is older than 60 seconds, the bound of the quote; the values are still answered. That is normal for a wallet that was
-  not open and ends once it is read again. `block` is null after a reorg took the block back, until the address is read
-  again; the values of the savings stay those of that block.
+  not open and ends once it is read again. After a reorg took the block back `block` is null, and so is `savings`, until
+  the address is read again: what the contracts held at a block that is gone is not known. The migration
+  `1799578800000-DeuroFrankencoinReorgEvents` does the same once with each state whose block it cannot confirm.
 
 An account without an EVM address gets `address`, `savings`, `shares` and `state` as null; one whose address was not read
 yet gets its `address`, and the others as null. Neither is an error. The refusals before the session and 401 are those of

@@ -2315,8 +2315,8 @@ them.
   `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
   The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
   the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. It finds them in
-  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 1,000 in one. Their values
-  stay until then. An older block than that of a row changes nothing of it.
+  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 1,000 in one. Until then
+  wallet-api answers that they are not known. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
 - A provider that does not answer fails the run and changes nothing. An address one of whose answers failed or is
@@ -2345,10 +2345,12 @@ for the writes of a wallet-sync of before during a rollout. A reorg sends `*:deu
 Two writes of one address can overlap. So a read of its balances, a state and its registration for an account each take the
 lock of the address (`SHARES_ADVISORY_LOCK`, by the triggers) and hold it to their commit: the later one sees the earlier
 one, and its trigger tells of it, whichever commits first. Every writer takes its locks in one order, so none waits for
-another in a circle: the checkpoint in `evm_block`, the locks of the addresses, all at once (`lockShares`), the rows of
-`evm_address`, those of `evm_balance`, and the state; of several addresses always in one order. A reorg takes the checkpoint
-and the rows and needs none of the locks, and nobody who holds a row it needs waits for one of them. A wallet-sync of before
-takes the locks one by one with each write, by the triggers, in the order it writes.
+another in a circle: the checkpoint in `evm_block`, the rows of `evm_address` (`lockAddresses`), the locks of the addresses
+(`lockShares`), the rows of `evm_balance`, and the state; those of several addresses all at once and in the order of the
+addresses. A reorg takes the checkpoint and the rows in that order too, needs none of the locks, and changes the transfers
+after the addresses. A wallet-sync of before takes the locks by the triggers, address by address and in the same order for
+each of them. Only its reads of several addresses at once come in another order of the addresses: should two such writes
+of the same addresses meet during a rollout, Postgres ends one of them, which stores nothing, and the next run reads again.
 
 The same migration keeps in `evm_balance.read_at` when a balance was read. It is null for one a reorg took back and for one
 stored before the migration, until this balance is read again, and wallet-api answers then that it is not known. On Ethereum

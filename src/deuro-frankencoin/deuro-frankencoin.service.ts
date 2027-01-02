@@ -88,10 +88,11 @@ const positionOf = (position?: StoredPosition): Omit<SavingsPositionDto, 'versio
  * The shares and whether the FPS can be redeemed, which only the contract knows: it averages the time of holding over
  * everything that came in and went out, and says of an address without FPS that it can redeem. So its answer counts only
  * when it was asked at the block of the balance or later; until then the redemption is not known, and nothing is computed
- * in its place. Nor is it while the block of the state is no longer on the chain, whose height is then 0.
+ * in its place. Nor is it while the block of the state is no longer on the chain, whose height is then 0. Without any FPS
+ * there is nothing to redeem, once the last read has said so.
  */
 function sharesOf(
-  { fps, wfps, readAt, areCurrent, isStateOfFps }: StoredShares,
+  { fps, wfps, readAt, areCurrent, isRedemptionKnown }: StoredShares,
   state: StoredAccountState,
   now: number,
 ): SharesDto {
@@ -101,7 +102,7 @@ function sharesOf(
     balancesReadAt: readAt?.toISOString() ?? null,
     balancesCurrent: areCurrent,
   };
-  if (fps !== 0n && !isStateOfFps) {
+  if (!isRedemptionKnown) {
     return { ...amounts, redeemable: null, redeemableFrom: null };
   }
   const { redeemable, redeemableFrom } = redemptionOf({
@@ -184,12 +185,14 @@ export class DeuroFrankencoinService {
     const { address, state, shares } = stored;
     const rates = await this.store.savingsRates();
     const now = Date.now();
+    const savingsOf = (version: SavingsVersion): SavingsPositionDto => {
+      const rate = rates.find((candidate) => candidate.version === version);
+      return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };
+    };
     return {
       address: checksumAddress(address),
-      savings: SAVINGS_VERSIONS.map((version) => {
-        const rate = rates.find((candidate) => candidate.version === version);
-        return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };
-      }),
+      // What the contracts held at a block that is gone is not known of the chain of now.
+      savings: state.isOnChain ? SAVINGS_VERSIONS.map(savingsOf) : null,
       shares: sharesOf(shares, state, now),
       state: { ...stateAt(state.block, now), block: state.isOnChain ? state.block.height : null },
     };

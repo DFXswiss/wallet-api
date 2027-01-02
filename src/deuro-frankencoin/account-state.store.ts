@@ -36,8 +36,11 @@ export type StoredShares = {
   readAt: Date | null;
   /** Whether that read gave both balances; one whose contract did not answer keeps its former one. */
   areCurrent: boolean;
-  /** Whether the contract was asked at the block of the balance of FPS or later, so its answer is about these FPS. */
-  isStateOfFps: boolean;
+  /**
+   * Whether the redemption is known: the balance of FPS is of the last read, and it is zero or the contract was asked at
+   * its block or later, so the answer is about these FPS.
+   */
+  isRedemptionKnown: boolean;
 };
 
 export type StoredAccount = { address: Hex; state: StoredAccountState | null; shares: StoredShares };
@@ -56,7 +59,7 @@ type AccountRow = {
   fps: string | null;
   wfps: string | null;
   are_current: boolean;
-  is_state_of_fps: boolean;
+  is_redemption_known: boolean;
   savings: PositionRow[];
 } & (
   | { height: string; block_time: Date; can_redeem: boolean; holding_duration: string }
@@ -113,7 +116,7 @@ export class AccountStateStore {
          n."read_at" AS "balances_at",
          (${amount('f')})::text AS "fps", (${amount('w')})::text AS "wfps",
          ${isCurrent('f')} AND ${isCurrent('w')} AS "are_current",
-         ${isCurrent('f')} AND coalesce(f."height" <= s."height", false) AS "is_state_of_fps",
+         ${isCurrent('f')} AND coalesce(f."amount" = 0 OR f."height" <= s."height", false) AS "is_redemption_known",
          (SELECT coalesce(jsonb_agg(jsonb_build_object('version', p."version", 'saved', p."saved"::text,
             'accrued', p."accrued_interest"::text, 'claimable', p."claimable_interest"::text,
             'nonCompounding', p."non_compounding")), '[]'::jsonb)
@@ -138,7 +141,7 @@ export class AccountStateStore {
         wfps: amountOf(row.wfps),
         readAt: row.balances_at && new Date(row.balances_at),
         areCurrent: row.are_current,
-        isStateOfFps: row.is_state_of_fps,
+        isRedemptionKnown: row.is_redemption_known,
       },
     };
   }

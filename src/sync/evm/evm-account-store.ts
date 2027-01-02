@@ -5,7 +5,7 @@ import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
 import { hasInternalIndex } from './alchemy-provider';
 import { ADJUST_AFTER_MS, EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
-import { lockHead, lockShares, saveMovements } from './evm-ledger-store';
+import { lockAddresses, lockHead, lockShares, saveMovements } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** An address that is due. */
@@ -418,12 +418,9 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
-      await lockShares(
-        tx,
-        network,
-        snapshots.map(({ address }) => address),
-      );
-      // In the order of the addresses, in which a reorg takes their rows too.
+      const addresses = snapshots.map(({ address }) => address);
+      await lockAddresses(tx, network, addresses);
+      await lockShares(tx, network, addresses);
       for (const snapshot of [...snapshots].sort((a, b) => (a.address < b.address ? -1 : 1))) {
         await saveSnapshot(tx, network, head, registry, snapshot);
       }
@@ -449,13 +446,13 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
-      await lockShares(tx, network, [address]);
       const [state] = await tx.query<AddressState & { mark: string }>(
         `SELECT "explained_height", "nonce_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done",
            "history_registry_at"::text AS "history_at", ${MARK} AS "mark"
          FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2 FOR UPDATE`,
         [network, address],
       );
+      await lockShares(tx, network, [address]);
       // Read after the lock. Every comparison writes the native balance with its block.
       const [native] = await tx.query<{ height: string }>(
         `SELECT "height" FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = $3`,

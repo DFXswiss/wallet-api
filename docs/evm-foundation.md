@@ -706,7 +706,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again, and the balances on Ethereum read above it
+  valid block gets the height 0 in the same transaction, so it is not known until it is read again, and the balances on
+  Ethereum read above it
   lose their `read_at` one by one: a height says nothing once the new chain has reached it, and a token that does not
   answer then leaves its row as it was. The next request of the user makes an address due while ETH, FPS or WFPS of it is
   not known, also when nothing of it moved. A trigger holds that checkpoint for its writes

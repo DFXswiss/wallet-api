@@ -206,13 +206,14 @@ describe('the statements of the account data', () => {
     const counts = [1_000, 3, 0, 1_000, 1_000, 1];
     const db = new RecordingDb(() => [{ count: counts.shift() }]);
     await rollBackAccounts(db, 'Base', 50);
+    // The addresses first: every other write holds the row of its address before it changes a transfer.
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
-      'evm_transfer',
+      'evm_address',
+      'evm_address',
       'evm_transfer',
       'evm_transaction',
-      'evm_address',
-      'evm_address',
-      'evm_address',
+      'evm_transaction',
+      'evm_transaction',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });
@@ -282,9 +283,9 @@ describe('the statements of the account data', () => {
       ]);
       const isHeld = ({ sql }: { sql: string }) => sql.includes('pg_advisory_xact_lock');
       expect(db.calls.filter(isHeld).map(({ params }) => params)).toEqual(held);
-      // After the checkpoint, which a reorg takes first, and before any row of the address.
-      expect(db.calls.findIndex(isHeld)).toBe(held.length > 0 ? 1 : -1);
-      expect(db.calls.findIndex(({ sql }) => sql.includes('FOR UPDATE'))).toBe(1 + held.length);
+      // After the checkpoint and the row of the address, as a wallet-sync of before, whose triggers take it.
+      expect(db.calls.findIndex(({ sql }) => sql.includes('FOR UPDATE'))).toBe(1);
+      expect(db.calls.findIndex(isHeld)).toBe(held.length > 0 ? 2 : -1);
     },
   );
 
@@ -436,7 +437,7 @@ describe('the statements of the account data', () => {
     const reorg = new RecordingDb(() => [{ count: 0 }]);
     await rollBackAccounts(reorg, 'Ethereum', 50);
     // The statement that removes the transfers notes whose they were.
-    expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
+    expect(reorg.calls[1].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
     const { db, store } = storeOn(() => [{ hash: HASH }]);
     expect(await store.withoutBlock('Ethereum', ME, 5)).toEqual({ hashes: [HASH], more: false });
     expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');
