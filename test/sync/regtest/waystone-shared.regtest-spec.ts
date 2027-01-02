@@ -733,6 +733,8 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
       log,
       Date.now,
       RESERVE,
+      true,
+      { tipCheckMs: TEST_TIMEOUT_MS },
     );
     run = runOf(job, owner);
   });
@@ -1335,6 +1337,7 @@ describeWithProducer(
         Date.now,
         reserve,
         true,
+        { tipCheckMs: TEST_TIMEOUT_MS },
       );
       run = runOf(job, owner);
     });

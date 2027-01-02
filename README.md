@@ -2520,7 +2520,8 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
   offered for an asset says `receive` alone.
 - `outgoing` are the signed payments of the account on this network, each as `GET payments/:prepareId` answers it (section
   "Sending on an EVM network"): first those that are `queued` or `broadcast`, then those that ended in the last 7 days,
-  each newest first, together at most 50. A speed-up and a cancellation are rows of their own.
+  each newest first, together at most 50. A speed-up and a cancellation are rows of their own. `balances` and `outgoing`
+  are of one moment.
 - `unresolved` is true while a payment of the account is `queued`: nobody knows yet whether the network took it, and
   `prepare` refuses a new one.
 
@@ -2720,6 +2721,8 @@ writes the database only; no route passes a request on to a node. The routes are
   would answer: being checked, in a block but not final, confirmed, failed or cancelled are five answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
   signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
   `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
+  A speed-up of `max` of the native coin pays its higher fee from the amount: `action.amount` is null until the estimate
+  is there, and then lower than before, never higher. Show it before the customer confirms. Every other amount stays.
   A cancellation is no guarantee: the payment can be faster.
 - **Being checked.** `speedUp.reason` and `cancel.reason` `PaymentBeingChecked`: the chain counts the nonce of the payment
   as used, and the service does not know yet by which transaction. It can be this payment. Its status stays `queued` or
@@ -5529,8 +5532,8 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
   payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
   the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet or
-  the last one had to leave it out (its own outputs are more than one answer of the node takes), or
-  `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
+  the last one had to leave it out (its own outputs are more than one answer of the node takes, or all live addresses
+  together have more than the 400000 outputs a scan keeps and it is one of those with the most), or `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
   after the next scan that gets through, and without an address. `balanceSyncedAt` is when the last scan got through
   (ISO 8601), or null without one, without an address, or while no scan has read this address. A missed scan alone
   closes no route: `node.status` stays `ok`, and `address`, `prepare` and `submit` go on.
@@ -5546,8 +5549,17 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   - Every change of `balanceStale` that the sync service causes is pushed as `chain` over `GET /v1/wallet/events`
     (section "Live events") in the transaction that causes it: a scan that is missed after one that got through, one
     that gets through again, the first scan that reads an address, and the node that becomes unavailable or available.
-    Only the age of the last scan passes without an event, because a sync service that has stopped sends nothing: a
-    client that keeps the answer open takes it for stale once `balanceSyncedAt` is 60 seconds old.
+    A full run that is rolled back counts as a missed scan. A short run, which an event starts between two full ones,
+    scans at most new addresses, so one that is rolled back counts as none.
+  - Two things come without an event: a scan that ends like the one before, which only makes `balanceSyncedAt` newer, and
+    the age of the last scan, because a sync service that has stopped sends nothing. So a client that keeps an answer
+    with `balanceStale` `false` open reads `account` once 60 seconds after it got that answer, and shows what the new one
+    says: with a sync service that runs it is current, and the 60 seconds count again from it; else it has `balanceStale`
+    `true`, and the next event tells when that ends. The client measures the time that has passed on its own device and
+    never compares `balanceSyncedAt` with its own clock, which may be ahead: every answer would look old at once, and it
+    would read in a loop. (The `Date` header is no help: a page of another origin cannot read it.) So the balance of a sync
+    service that has stopped is shown as current for at most about two minutes after the last scan. The age alone is no
+    reason to show a balance as stale.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a P2MR address of
   the network (`bcrt1z...`, else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends

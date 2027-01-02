@@ -30,6 +30,11 @@ export interface EvmActionHandler<Params, Result> {
   parse(params: unknown): Params;
   /** The call and the completed action; pure. */
   build(params: Params, context: EvmActionContext): { call: EvmActionCall; result: Result };
+  /**
+   * Whether these parameters take what the fee leaves of the native coin. Such an amount is known only with the fee, and
+   * a speed-up makes it smaller, because nothing else is left to pay the higher fee from.
+   */
+  leavesFee(params: Params, nativeAssetId: string): boolean;
   /** What the completed action takes, for the balance check of this payment and of the later ones. */
   spends(result: Result): EvmSpend[];
   /** The `Transfer` without which a mined payment did not do what was confirmed; null when its success is enough. */

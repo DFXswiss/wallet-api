@@ -1,5 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import { LoopbackRequest, WaystoneStopped, loopbackCall } from '../../../src/sync/waystone/waystone-http';
+import {
+  LoopbackRequest,
+  MAX_OPEN_READS_PER_FILE,
+  MAX_WAITING_CALLS,
+  WaystoneStopped,
+  loopbackCall,
+} from '../../../src/sync/waystone/waystone-http';
 import {
   NodeLateError,
   NodeUnreachableError,
@@ -143,37 +149,85 @@ describe('the HTTP call of both Waystone clients', () => {
       expect(server.asked).toBe(1);
     });
 
-    it('leaves at most three reads open however many calls time out, and reads again once they ended', async () => {
+    describe('with reads of the files that hang', () => {
       const read = readFile as unknown as jest.Mock;
       const actual = read.getMockImplementation();
-      const arrive: (() => void)[] = [];
-      read.mockClear();
-      read.mockImplementation(() => new Promise<string>((resolve) => arrive.push(() => resolve('a:b'))));
+      let arrive: (() => void)[];
       const paths = () => read.mock.calls.map(([path]) => path);
-      try {
-        const node = new WaystoneNodeClient(port, '/cookie', undefined, undefined, 20);
-        const queue = new WaystoneSubmitClient(port, '/token', undefined, undefined, 20);
+      const status = (timeoutMs: number) =>
+        failure(new WaystoneSubmitClient(port, '/token', undefined, undefined, timeoutMs).status('ab'.repeat(32)));
+      const count = (timeoutMs: number) =>
+        failure(new WaystoneNodeClient(port, '/cookie', undefined, undefined, timeoutMs).getBlockCount());
+      /** Ends every read that hangs. */
+      const release = async () => {
+        arrive.splice(0).forEach((resolve) => resolve());
+        await new Promise((resolve) => setImmediate(resolve));
+      };
+
+      beforeEach(() => {
+        arrive = [];
+        read.mockClear();
+        read.mockImplementation(() => new Promise<string>((resolve) => arrive.push(() => resolve('a:b'))));
+      });
+
+      afterEach(async () => {
+        await release();
+        read.mockImplementation(actual);
+      });
+
+      it('leaves at most three open however many calls time out, and reads again once they ended', async () => {
         for (let n = 0; n < 4; n++) {
-          expect(await failure(node.within(() => Infinity).getBlockCount())).toBeInstanceOf(NodeLateError);
+          expect(await count(20)).toBeInstanceOf(NodeLateError);
         }
         // One read that hangs does not stop the next call from reading for itself.
         expect(paths()).toEqual(['/cookie', '/cookie']);
         for (let n = 0; n < 4; n++) {
-          expect(await failure(queue.status('ab'.repeat(32)))).toBeInstanceOf(SubmitUnreachableError);
+          expect(await status(20)).toBeInstanceOf(SubmitUnreachableError);
         }
         expect(paths()).toEqual(['/cookie', '/cookie', '/token']);
         expect(server.asked).toBe(0);
-        arrive.forEach((resolve) => resolve());
-        await new Promise((resolve) => setImmediate(resolve));
+        await release();
         read.mockResolvedValue('a:b');
         for (let n = 0; n < 3; n++) {
-          await failure(new WaystoneNodeClient(port, '/cookie', undefined, undefined, LONG_MS).getBlockCount());
+          await count(LONG_MS);
         }
         expect(paths()).toHaveLength(6);
         expect(server.asked).toBe(3);
-      } finally {
-        read.mockImplementation(actual);
-      }
+      });
+
+      it('reads for the next call of each file while one read of both hangs', async () => {
+        await count(20);
+        await status(20);
+        expect(paths()).toEqual(['/cookie', '/token']);
+        read.mockResolvedValue('a:b');
+        for (let n = 0; n < 2; n++) {
+          await count(LONG_MS);
+          await status(LONG_MS);
+        }
+        expect(paths().slice(2)).toEqual(['/cookie', '/token', '/cookie', '/token']);
+        expect(server.asked).toBe(4);
+      });
+
+      it('fails further calls at once when enough wait for a read that never ends', async () => {
+        // Two calls that read, and as many as may wait for the second read.
+        for (let n = 0; n < MAX_OPEN_READS_PER_FILE + MAX_WAITING_CALLS; n++) {
+          expect(await count(5)).toBeInstanceOf(NodeLateError);
+        }
+        // Their own limit is far longer than the test.
+        for (let n = 0; n < 2; n++) {
+          const refused = await count(LONG_MS);
+          expect(refused).toBeInstanceOf(NodeUnreachableError);
+          expect(refused.message).toBe('node unreachable: the earlier reads of the login file have not ended');
+        }
+        expect(paths()).toEqual(['/cookie', '/cookie']);
+        // The other file has room of its own.
+        read.mockResolvedValue('a:b');
+        await status(LONG_MS);
+        expect(server.asked).toBe(1);
+        await release();
+        await count(LONG_MS);
+        expect(server.asked).toBe(2);
+      });
     });
 
     it('ends the call at the stop of the service', async () => {
