@@ -154,6 +154,37 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.firstAttempts()).resolves.toEqual([(await row('a')).id]);
   });
 
+  it('names the payments that follow the chain before anybody tried to send them, and no other that follows it', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a'); // in the mempool
+    await outgoing('b'); // in a block
+    await outgoing('c', { created_at: at(300) }); // replaced by '1', which is in a block
+    await outgoing('1', { replaces_txid: txid('c'), created_at: at(200) });
+    await outgoing('d', { status: 'broadcast', created_at: at(300) }); // in a block, so '2' is superseded
+    await outgoing('2', { replaces_txid: txid('d'), created_at: at(200) });
+    await outgoing('e', { attempts: 1 }); // tried before, now in the mempool
+    await outgoing('f', { attempts: 1 }); // tried before, now in a block
+    await outgoing('3', { status: 'rejected' }); // in the mempool after all
+    await outgoing('4'); // the chain knows nothing of it
+    await outgoing('5'); // dropped: still to be sent
+    for (const byte of ['a', 'e', '3']) {
+      await chain(byte, 'mempool', null);
+    }
+    for (const byte of ['b', '1', 'd', 'f']) {
+      await chain(byte, 'confirmed', 102);
+    }
+    await chain('5', 'dropped', null);
+    const first: string[] = [];
+    await store.followChain(600_000, (ids) => first.push(...ids));
+    const ids = (bytes: string[]) => Promise.all(bytes.map(async (byte) => (await row(byte)).id as string));
+    expect(first.sort()).toEqual((await ids(['a', 'b', 'c', '1', '2'])).sort());
+    expect((await store.firstAttempts()).sort()).toEqual((await ids(['4', '5'])).sort());
+    // They are named once.
+    first.length = 0;
+    await store.followChain(600_000, (again) => first.push(...again));
+    expect(first).toEqual([]);
+  });
+
   it('does not send a payment again while its replacement is in the mempool or in a block', async () => {
     const sent: string[] = [];
     const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {

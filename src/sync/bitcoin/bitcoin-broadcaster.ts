@@ -3,7 +3,7 @@ import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { ElectrumApi } from './bitcoin-chain-sync';
 import { ElectrumError } from './electrum-client';
-import { BroadcastOutcome, DueTransaction, OutgoingStore } from './outgoing-store';
+import { BroadcastOutcome, DueTransaction, OutgoingStore, isFirstAttempt } from './outgoing-store';
 
 export type BroadcastSettings = {
   /** First pause after a failed attempt; it doubles per attempt up to `maxBackoffMs`. */
@@ -84,9 +84,12 @@ export class BitcoinBroadcaster {
     return { blockchain: this.blockchain };
   }
 
-  /** `attempted` gets every row this run tried to send, also when the run fails after it. */
-  async run(attempted: (row: DueTransaction) => void = () => undefined): Promise<JobResult> {
-    const follow = await this.store.followChain(this.settings.rebroadcastMs);
+  /**
+   * `first` gets the id of every row whose wait for its first attempt this run ended, also when the run fails after it: by
+   * that attempt, or because its status followed the chain before.
+   */
+  async run(first: (id: string) => void = () => undefined): Promise<JobResult> {
+    const follow = await this.store.followChain(this.settings.rebroadcastMs, (ids) => ids.forEach(first));
     for (const [change, list] of Object.entries(follow)) {
       if (list.length > 0) {
         this.metrics.inc(
@@ -109,7 +112,9 @@ export class BitcoinBroadcaster {
       if (!row) {
         break;
       }
-      attempted(row);
+      if (isFirstAttempt(row)) {
+        first(row.id);
+      }
       sent++;
     }
     if (sent === this.settings.batch) {

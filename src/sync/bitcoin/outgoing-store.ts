@@ -72,8 +72,16 @@ const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing
 /** SQL: the outbox row `o` may have to be sent, now or later: no end state, and not its provider's to broadcast. */
 const WAITING = `o."status" IN ('queued', 'broadcast') AND o."handover_until" IS NULL`;
 
-/** SQL: nobody tried to send the row `o` yet; the same as {@link isFirstAttempt}. */
-const FIRST_ATTEMPT = `o."status" = 'queued' AND o."attempts" = 0`;
+/** SQL: nobody tried to send this row of the broadcaster yet; the same as {@link isFirstAttempt} of a row it sends. */
+const firstAttempt = (row: string) =>
+  `${row}."status" = 'queued' AND ${row}."attempts" = 0 AND ${row}."handover_until" IS NULL`;
+
+/**
+ * SQL, for the `RETURNING` of an update of the row `o`: its id if it waited for its first attempt until this update, else
+ * null. A subquery of a statement reads the rows as they were before the statement.
+ */
+const FIRST_UNTIL_NOW = `(SELECT b."id"::text FROM "btc_outgoing_transaction" b
+  WHERE b."id" = o."id" AND ${firstAttempt('b')}) AS "first"`;
 
 /** Nobody tried to send the row before this attempt. */
 export const isFirstAttempt = (row: Pick<DueTransaction, 'status' | 'attempts'>): boolean =>
@@ -87,6 +95,9 @@ const SENDABLE = `NOT EXISTS (SELECT 1 FROM "btc_transaction" t
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
+/** A row an update of `followChain` changed; `first` is {@link FIRST_UNTIL_NOW}. */
+type Followed = { txid: string; first: string | null };
 
 const txids = (rows: { txid: string }[]) => rows.map((row) => row.txid).sort();
 
@@ -108,10 +119,17 @@ export class OutgoingStore {
    * broadcast one the chain sync saw dropped since the last attempt. Versions of a payment follow the version in a
    * block: an older one is `replaced`, a newer one `rejected` ({@link ChainFollow.superseded}). `rebroadcastMs` is the
    * pause before a transaction in the mempool is sent again should it drop out.
+   *
+   * `first` gets, after the commit, the ids of the rows that waited for their first attempt until one of these updates:
+   * they will have none. The updates name them, so a row queued at any moment before its update is among them.
    */
-  async followChain(rebroadcastMs: number): Promise<ChainFollow> {
-    return this.db.transaction(async (tx) => {
-      const confirmed = await tx.query<{ txid: string }>(
+  async followChain(
+    rebroadcastMs: number,
+    first: (ids: readonly string[]) => void = () => undefined,
+  ): Promise<ChainFollow> {
+    const ended: string[] = [];
+    const follow = await this.db.transaction(async (tx) => {
+      const confirmed = await tx.query<Followed>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'confirmed',
            "confirmed_at" = COALESCE(t."block_time", now()), "block_height" = t."block_height",
            "broadcast_at" = COALESCE(o."broadcast_at", now()), "last_error" = NULL, "updated_at" = now()
@@ -119,10 +137,10 @@ export class OutgoingStore {
          WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
            AND t."status" = 'confirmed' AND t."block_height" IS NOT NULL
            AND (o."status" <> 'confirmed' OR o."block_height" IS DISTINCT FROM t."block_height")
-         RETURNING o."txid"`,
+         RETURNING o."txid", ${FIRST_UNTIL_NOW}`,
         [this.blockchain],
       );
-      const seen = await tx.query<{ txid: string }>(
+      const seen = await tx.query<Followed>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast',
            "broadcast_at" = COALESCE(o."broadcast_at", now()), "confirmed_at" = NULL, "block_height" = NULL,
            "last_error" = NULL, "next_attempt_at" = now() + make_interval(secs => $2::double precision / 1000),
@@ -130,7 +148,7 @@ export class OutgoingStore {
          FROM "btc_transaction" t
          WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
            AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced')
-         RETURNING o."txid"`,
+         RETURNING o."txid", ${FIRST_UNTIL_NOW}`,
         [this.blockchain, rebroadcastMs],
       );
       const unconfirmed = await tx.query<{ txid: string }>(
@@ -154,10 +172,10 @@ export class OutgoingStore {
       // After the replacements' own status followed the chain above: a payment whose replacement is in a block is
       // `replaced` (it can never be in one; a payment that is itself in a block stays `confirmed`), and one whose
       // replacement left every block again goes back to `broadcast` and is sent again.
-      const replaced = await tx.query<{ txid: string }>(
+      const replaced = await tx.query<Followed>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'replaced', "last_error" = NULL, "updated_at" = now()
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND ${replacementIn(`'confirmed'`)}
-         RETURNING o."txid"`,
+         RETURNING o."txid", ${FIRST_UNTIL_NOW}`,
         [this.blockchain],
       );
       const unreplaced = await tx.query<{ txid: string }>(
@@ -170,14 +188,14 @@ export class OutgoingStore {
       // replacement of it) conflicts with that version: it ends `rejected` now instead of when the node refuses it
       // after the pause before it is sent again, so no account shows it as the live version meanwhile. A payment
       // (`replaces_txid` null) matches neither condition: nothing is older than it.
-      const superseded = await tx.query<{ txid: string }>(
+      const superseded = await tx.query<Followed>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'rejected', "last_error" = $2, "updated_at" = now()
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
            AND EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
              WHERE r."blockchain" = o."blockchain" AND r."status" = 'confirmed' AND r."txid" <> o."txid"
                AND (r."txid" = o."replaces_txid"
                     OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))
-         RETURNING o."txid"`,
+         RETURNING o."txid", ${FIRST_UNTIL_NOW}`,
         [this.blockchain, SUPERSEDED_ERROR],
       );
       // An OpenCryptoPay payment the provider was never given before its quote ran out: nobody has the transaction, so it
@@ -187,6 +205,7 @@ export class OutgoingStore {
          WHERE "blockchain" = $1 AND "status" = 'queued' AND "handover_until" <= now() AND "handover_sent_at" IS NULL`,
         [this.blockchain, HANDOVER_EXPIRED_ERROR],
       );
+      ended.push(...[confirmed, seen, replaced, superseded].flat().flatMap((row) => row.first ?? []));
       return {
         confirmed: txids(confirmed),
         seen: txids(seen),
@@ -197,6 +216,8 @@ export class OutgoingStore {
         superseded: txids(superseded),
       };
     });
+    first(ended);
+    return follow;
   }
 
   /**
@@ -256,7 +277,7 @@ export class OutgoingStore {
   async firstAttempts(): Promise<string[]> {
     const rows = await this.db.query<{ id: string }>(
       `SELECT o."id"::text AS "id" FROM "btc_outgoing_transaction" o
-       WHERE o."blockchain" = $1 AND ${WAITING} AND ${FIRST_ATTEMPT}`,
+       WHERE o."blockchain" = $1 AND ${firstAttempt('o')}`,
       [this.blockchain],
     );
     return rows.map(({ id }) => id);

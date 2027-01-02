@@ -28,7 +28,7 @@ import {
 } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { presentReleaseWork, releaseBoundKeys } from './key-releases';
-import { OUTGOING_CHANNEL, OutgoingStore, isFirstAttempt } from './outgoing-store';
+import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
 import { extendWalletGaps, presentGapWork } from './wallet-gaps';
 
 export type BitcoinModuleDependencies = {
@@ -171,23 +171,22 @@ export function bitcoinModule(
         OUTGOING_CHANNEL,
         () => outgoing.firstAttempts(),
         async (work, job) => {
-          // Before the status follows the chain: a payment the server knows already is no first attempt after it.
-          const first = new Set(await outgoing.firstAttempts());
-          const attempted: string[] = [];
+          // Named by the statements that changed the rows: a read before them misses a payment queued in between.
+          const first: string[] = [];
           try {
-            broadcastResult = await broadcaster.run((row) => {
-              attempted.push(row.id);
-              if (isFirstAttempt(row)) {
-                first.add(row.id);
-              }
-            });
+            broadcastResult = await broadcaster.run((id) => first.push(id));
           } finally {
             // Judged after the sending: no payment waits for the notifications that may still be on their way.
             await work.read(
-              async () => [...first],
+              async () => first,
               (id) => [id],
             );
-            work.done(attempted);
+            work.done(first);
+            // Those that still wait: of a run that failed or was full, or queued while it ended.
+            await work.read(
+              () => outgoing.firstAttempts(),
+              (id) => [id],
+            );
           }
           work.readAll();
           // A transaction the node did not take yet is sent again at its own time, whatever the interval, and one that came

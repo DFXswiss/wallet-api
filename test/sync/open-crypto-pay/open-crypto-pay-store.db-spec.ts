@@ -194,6 +194,11 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
       [BLOCKCHAIN, seen],
     );
     expect(await store.takeHandover(MINUTE)).toBeUndefined();
+    // Nor does it count as a first attempt of the broadcaster that the chain ended.
+    const first: string[] = [];
+    await outbox.followChain(MINUTE, (ids) => first.push(...ids));
+    expect((await outgoingRow(seen)).status).toBe('broadcast');
+    expect(first).toEqual([]);
   });
 
   it('is never sent by the broadcaster, whatever its status, nor counted in its lag', async () => {

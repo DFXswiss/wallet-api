@@ -833,6 +833,8 @@ describe('the events of the wallets (Postgres)', () => {
       let arrives: boolean;
       /** Runs once, while the address job looks at the requests whose work it has read before. */
       let beside: (() => Promise<unknown>) | undefined;
+      /** Runs once, right before the next transaction of a job begins: after every statement the run sent before it. */
+      let between: (() => Promise<unknown>) | undefined;
 
       afterEach(() => void listen.off('notification', forward));
 
@@ -850,6 +852,7 @@ describe('the events of the wallets (Postgres)', () => {
         };
         arrives = true;
         beside = undefined;
+        between = undefined;
         forward = (message) =>
           void (arrives && WORK.includes(message.channel) && listener.emit('notification', message));
         listen.on('notification', forward);
@@ -865,6 +868,9 @@ describe('the events of the wallets (Postgres)', () => {
             return rows;
           },
           transaction: async (work: never) => {
+            const write = between;
+            between = undefined;
+            await write?.();
             const result = await syncDb.transaction(work);
             await settle();
             return result;
@@ -999,16 +1005,29 @@ describe('the events of the wallets (Postgres)', () => {
       }, 60_000);
 
       describe('of a queued payment', () => {
-        /** A payment as wallet-api queues it: the row, and the notification that names only the blockchain. */
-        const queue = (byte: string) => () =>
-          owner.transaction(async (tx) => {
-            await tx.query(
-              `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
-                 "amount", "fee", "destination") VALUES ($1, $2, $3, $2, '[]', 1000, 100, $4)`,
-              [REGTEST, byte.repeat(64), ACCOUNT, DESTINATION],
-            );
-            await tx.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
-          });
+        /**
+         * A payment as wallet-api queues it: the row, and the notification that names only the blockchain; with `replaces`
+         * the cancellation of that payment, newer than it.
+         */
+        const queue =
+          (byte: string, replaces: string | null = null) =>
+          () =>
+            owner.transaction(async (tx) => {
+              await tx.query(
+                `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+                   "amount", "fee", "destination", "replaces_txid") VALUES ($1, $2, $3, $2, '[]', 1000, 100, $4, $5)`,
+                [REGTEST, byte.repeat(64), ACCOUNT, DESTINATION, replaces && replaces.repeat(64)],
+              );
+              await tx.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
+            });
+
+        /** What the chain sync knows of the payment. */
+        const onChain = (byte: string, status: 'mempool' | 'confirmed' | 'dropped') =>
+          owner.query(
+            `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "block_height", "synced_at")
+             VALUES ($1, $2, '00', 1, $3, $4, now())`,
+            [REGTEST, byte.repeat(64), status, status === 'confirmed' ? 100 : null],
+          );
 
         const states = async (): Promise<Record<string, string>> =>
           Object.fromEntries(
@@ -1076,14 +1095,70 @@ describe('the events of the wallets (Postgres)', () => {
           accepting();
           const run = await manual('broadcast');
           await change(false, queue('a'));
-          await owner.query(
-            `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
-             VALUES ($1, $2, '00', 1, 'mempool', now())`,
-            [REGTEST, 'a'.repeat(64)],
-          );
+          await onChain('a', 'mempool');
           await run('broadcast');
           expect(await states()).toEqual({ a: 'broadcast' });
           expect(defects()).toEqual([lost('broadcast')]);
+        }, 60_000);
+
+        /** What the chain sync knows, by payment. */
+        type Known = Record<string, 'mempool' | 'confirmed' | 'dropped'>;
+
+        /**
+         * Every way a queued payment leaves its wait for the first attempt: the chain as its run finds it, the payments
+         * (`c` cancels `a`), and the states the run leaves them in.
+         */
+        const ways: [string, Known, string[], Record<string, string>][] = [
+          ['the run sends it', {}, ['a'], { a: 'broadcast' }],
+          ['it is in the mempool', { a: 'mempool' }, ['a'], { a: 'broadcast' }],
+          ['it is in a block', { a: 'confirmed' }, ['a'], { a: 'confirmed' }],
+          ['it dropped out of the mempool', { a: 'dropped' }, ['a'], { a: 'broadcast' }],
+          ['its cancellation is in a block', { c: 'confirmed' }, ['a', 'c'], { a: 'replaced', c: 'confirmed' }],
+          ['the payment it cancels is in a block', { a: 'confirmed' }, ['a', 'c'], { a: 'confirmed', c: 'rejected' }],
+        ];
+
+        it.each(ways.flatMap((way) => [[false, ...way] as const, [true, ...way] as const]))(
+          'are judged by the row also when it is queued after the run began (announced: %s), and %s',
+          async (announced, _way, known, payments, end) => {
+            accepting();
+            const run = await manual('broadcast');
+            for (const [byte, status] of Object.entries(known)) {
+              await onChain(byte, status);
+            }
+            // The run has sent every statement before its first transaction, in which the status follows the chain.
+            between = () =>
+              change(announced, async () => {
+                for (const byte of payments) {
+                  await queue(byte, byte === 'c' ? 'a' : null)();
+                }
+              });
+            await run('broadcast');
+            expect(between).toBeUndefined();
+            expect(await states()).toEqual(end);
+            const expected = announced ? [] : [lost('broadcast', payments.length)];
+            expect(defects()).toEqual(expected);
+            await run('broadcast');
+            expect(defects()).toEqual(expected);
+          },
+          60_000,
+        );
+
+        it('are logged once when the payment is queued and in the mempool after the status followed the chain', async () => {
+          accepting();
+          const run = await manual('broadcast');
+          between = async () => {
+            // Before the second transaction, which looks for a payment to send and finds none.
+            between = async () => {
+              await onChain('a', 'mempool');
+              await change(false, queue('a'));
+            };
+          };
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'queued' });
+          expect(defects()).toEqual([lost('broadcast')]);
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'broadcast' });
+          expect(defects()).toHaveLength(1);
         }, 60_000);
       });
 

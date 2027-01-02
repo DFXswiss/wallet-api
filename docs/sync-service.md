@@ -695,10 +695,11 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   run that fails logs what it found as well. So neither a notification of other work, nor one the job's own work sends
   (a new window of a bound wallet, the note of `.keys`), nor a server that does not answer hides a lost event. A wallet
   whose planned time came (`extend_at` later than its `created_at`) has no event and is never one. Of a payment only the
-  first attempt has one: the run judges the queued payments nobody tried to send, those it found before the status
-  followed the chain and those it sent, after it sent them, so no payment waits for a notification on its way. A later
-  attempt comes at its time (`next_attempt_at`) or follows the chain. The notification of `btc_outgoing` that names only
-  the blockchain wakes the job and announces no row. What a run followed
+  first attempt has one. The run judges every payment whose wait for it ended in the run: those it sent, and those whose
+  status followed the chain before (`confirmed`, `broadcast`, `replaced` or `rejected`), which the statements that change
+  them name. It judges them after it sent, so no payment waits for a notification on its way, and then the payments that
+  still wait for their first attempt. A later attempt comes at its time (`next_attempt_at`) or follows the chain. The
+  notification of `btc_outgoing` that names only the blockchain wakes the job and announces no row. What a run followed
   needs a new event when it is found again. A change can be visible a moment before its notification arrives, so a read
   that finds such a row first waits until the listening connection has received everything committed until then
   (`DatabaseListener.caughtUp`: a notification to itself, which Postgres delivers in the order of the commits; a connect
