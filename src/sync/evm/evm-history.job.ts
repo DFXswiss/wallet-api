@@ -42,6 +42,11 @@ export class EvmHistoryJob implements SyncJob {
       gapProvider: EvmProvider;
       /** The history of an address is read: it is due for the comparison that completes it. */
       onRead(): void;
+      /**
+       * Transactions were stored: one can be a payment of ours that is mined. Told per write and right after it, for the
+       * next page can take long, fail, or find the budget used up.
+       */
+      onStored?(): void;
     },
   ) {
     this.name = `evm.${deps.network.id}.history`;
@@ -161,6 +166,9 @@ export class EvmHistoryJob implements SyncJob {
     const save = async (transactions: readonly EvmStoredTransaction[], found: readonly EvmMovement[]) => {
       if (!(await store.saveHistory(network.id, address, head, { transactions, movements: found }))) {
         throw new EvmHeadMoved();
+      }
+      if (transactions.length > 0) {
+        this.deps.onStored?.();
       }
     };
     await save([], movements(transfers.filter(({ from }) => from !== address)));

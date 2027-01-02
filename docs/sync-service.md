@@ -24,7 +24,7 @@ its node (section "Events of the Waystone jobs"), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
 signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
-requested, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+requested, a prepared EVM payment (`evm_prepare`), a submitted one (`evm_outgoing`), and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -87,10 +87,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                              |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -101,6 +101,9 @@ read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (
 So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
 reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
+The payments (`evm_prepared_payment`, `evm_outgoing_transaction`, migration `1799580060000-EvmPayments`) are inserted by
+wallet-api, which may change only the times of their end and submit; the sync service may write only the estimate and what
+became of a sent one (`test/sync/evm/evm-payments.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 So is its state per address (`deuro_frankencoin_account`, `deuro_savings_account`, migration
@@ -162,7 +165,9 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
-`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
+`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
+`evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`), the latter for every account
+with the address. The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
@@ -2248,10 +2253,11 @@ no EVM variable is read, nothing is logged, and `/health` and `/metrics` say not
 hold (`test/evm/evm-off.spec.ts`).
 
 Per switched-on network the service holds one WebSocket to the provider, over which it is told every new block. Each block
-starts the job `evm.<network>.head` at once, at most twice a second: it compares the last checkpoint with the chain,
-stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint that is
-still on the chain is the end of it, and those above it go. A node that answers an older block than the stored one
-changes nothing; the run fails once the stored head is more than 60 s old.
+starts the job `evm.<network>.head` at once, at most twice a second: it compares the checkpoints with the chain of that
+block by the parent hashes, stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the
+newest checkpoint that is still on the chain is the end of it, and those above it go, whatever a node that is behind says
+of their heights. While the nodes do not lead from the block down to the last checkpoint, it is not stored. A node that
+answers an older block than the stored one changes nothing; the run fails once the stored head is more than 60 s old.
 
 A connection that breaks opens again by itself after 0.25 s to 2 s, and the job runs at once. The job also runs every
 15 s, as the safety net alone. What to watch:
@@ -2270,6 +2276,10 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   until the next head. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
+- `evm checkpoints not compared`: a node did not answer a header while older checkpoints were compared by the parents; the
+  next run goes on. Now and then is normal. After a gap of any length every older checkpoint is compared like this, in
+  many runs, and a restart goes on where they stood (`evm_chain_head.unlinked_height`, null once it is done). While this
+  comes with every run, a block a reorg took during the gap can still count as valid, and a payment in it stays open.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
   to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
@@ -2297,6 +2307,113 @@ Four more jobs per network keep the account data ([evm-foundation.md](evm-founda
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
+
+Three jobs per network carry the payments ([evm-foundation.md](evm-foundation.md), sections 7 and 9). They take their
+requests before everything else, each from a share of its own:
+
+- `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
+  payments, which the app waits for.
+- `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, when `follow` finds a payment no node has anymore,
+  and when a payment is due, at the latest every 60 s, hands the signed payments to a node. It is never at rest
+  while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
+  5 min, without an end, because a signed transaction does not expire. Only a definite refusal of its first start rejects
+  one (evm-foundation.md, "What a refusal needs"). A speed-up or a cancellation waits while the version before it is on
+  its way to a node: until the answer, at most 20 s.
+- `evm.<network>.follow`, after each head, after `addresses` or `index` stored something, after each batch `history`
+  stored, after each send (table below), and when a payment is due, at the latest every 60 s, finds out what became of
+  the payments. After an attempt without an answer the chain is asked for the payment, so it is `broadcast` when a node
+  shows that it waits there. A receipt counts only when it names the asked transaction, its sender, its target and a
+  success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the hashes the chain
+  itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
+  of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, or by the
+  block in which the nonce passed without any version of it, proven in the same way and read whole; until then it is being
+  checked and stays reserved. That check starts as soon as a head gives the used nonce the confirmed depth, not with the
+  timer, also when the nonce passed without a transaction and nothing else of the address moved: with each head the job
+  reads the nonce of every address with a payment that is in no block.
+
+**Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
+run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
+ends. So a node that does not answer one payment holds neither another one nor a new notification. What bounds it:
+
+| What                         | Bound                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| one request                  | 10 s, and at most 5 s before it for the budget of the second; then there is no answer                                     |
+| at once per network          | 20 sends and 50 looks, apart from each other                                                                              |
+| a payment that is worked on  | left out of every run until its work ends, and taken again when it is due                                                 |
+| a payment that finds no room | stays due in its row, and the next end of a send or of a look starts the run that takes it, the longest due first         |
+| the budget                   | sends at most 300 requests and so a third of the minute; the following leaves 3 % of it to the sends                      |
+| proofs of old blocks         | 240 requests in any minute, below the share of the balances; what is left goes on a minute later                          |
+| nonces of the payments       | 10 at once beside the looks; 120 requests at once and 4 more each second, at most 360 in any minute                       |
+| a notification, a head       | starts a run at once, which waits only for the statements of the run before, never for a request                          |
+| a stop of the service        | starts nothing new, waits for the open requests, at most their bounds above, and closes the database after the last write |
+
+So a block at the confirmed depth is decided by its own receipt, and a new payment goes out, while up to 19 other sends
+or 49 other looks get no answer at all. Only when all places are taken does the next one wait, for the first that ends.
+`test/sync/evm/evm-broadcast.spec.ts` holds one send open while a block gets its depth and while a new payment is queued.
+
+**Who wakes the follower.** Every write of the sync that can change what it follows, or what the answers of a payment
+read, wakes it right after its commit: for each batch, and also when the writer stands still or fails after that. The
+timer is only the safety net.
+
+| Write                                                                  | Who is woken                                                                      | Why                                                                       |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `head` stores a head                                                   | `follow` and `broadcast`; also `changes`, `addresses`, `index` and the dEURO jobs | a block or a used nonce can have the confirmed depth now                  |
+| `head` takes blocks back, for a new head or in a later comparison      | the same                                                                          | the payments it opened again are due at once, and one can have to be sent |
+| `addresses` stores the snapshot of an address                          | `follow`                                                                          | it has the nonce, and the transactions of the blocks with their receipts  |
+| `index` stores what a look found                                       | `follow`                                                                          | the same, for what the blocks did not show                                |
+| `history` stores a batch of a page                                     | `follow`                                                                          | after a stop a payment can stand in any batch of the gap                  |
+| `broadcast` stores the answer to a send, or that there was none        | `follow`                                                                          | a node can have the payment now                                           |
+| `follow` stores the nonce of an address, read at the head              | itself                                                                            | the chain can have used the nonce of a payment                            |
+| `follow` finds that no node has a sent payment                         | `broadcast`                                                                       | it has to be sent again                                                   |
+| `history` ends a scan                                                  | `addresses`, whose snapshot wakes `follow`                                        | the end itself stores no transaction and no nonce                         |
+| `changes` marks addresses due or notes their heights                   | `addresses`, whose snapshot wakes `follow`                                        | neither changes a nonce or a transaction                                  |
+| registration, failure and history marks of an address, a taken request | nobody                                                                            | nothing a payment reads                                                   |
+| `head` stores the fees                                                 | the open apps (`evmHead`)                                                         | the routes read them at the request; a signed version keeps its own       |
+| `estimates` completes a prepared payment                               | the app (`chain`)                                                                 | nothing is to be sent before the submit                                   |
+| wallet-api queues a submitted version                                  | `broadcast` (`NOTIFY evm_outgoing`)                                               | it has to be sent                                                         |
+| `broadcast` or `follow` writes a payment                               | itself, when the next one is due; the apps (`chain`) for a state                  | it knows the time of its next work                                        |
+
+`test/evm/evm-start-check.spec.ts` holds the writer right after the commit of each of the first five and sees the wake-up.
+
+The run that is woken takes the payment up, whatever look was planned for it. No write above asks when that is:
+
+| Write                                               | What makes the payment due                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                     |
+| a snapshot with a used nonce, or the head after it  | the note of the block that used it, at once and when that has the confirmed depth (`nonce_height`) |
+| a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce               |
+| a nonce read at a head                              | the same, also when nothing else of the address moved                                              |
+| a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`)  |
+| a roll-back                                         | the roll-back itself, for each payment a lost block said something of; it forgets all of that      |
+| a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before  |
+
+`test/sync/evm/evm-payments.db-spec.ts` has each of them with the next look a few seconds and nearly a minute away, and
+with a look that is on its way.
+
+What to watch of them:
+
+- `wallet_sync_evm_outgoing{status}`: how many payments wait for a node (`queued`) and for their confirmed block
+  (`broadcast`). The lag of the job is the age of the oldest queued one.
+- `wallet_sync_evm_estimates_total{result}` and `wallet_sync_evm_payments_total{result}`: what came out.
+- `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
+  refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
+  `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
+  the provider is in trouble. `evm nonce of a payment not read`: read again with the next head. `not every transaction of
+the block`: a node left some of a block out, and the payment waits for a whole one; if it stays, the provider counts
+  the transactions of a block in another way than it lists them. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
+  stop. `who used the nonce of a payment is not known`: its whole block names nobody, and a reorg came between that and the
+  block below; the next attempt searches anew. What can keep a payment uncertain is listed in evm-foundation.md, section 9.
+  The same payment for much longer than some minutes with `the proof of an old block goes on with the next attempt`: the
+  budget has no room for the proof, which is possible on Arbitrum.
+- `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
+- `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
+  (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
+  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a prepared or a signed payment without its
+  notification, or a look only the timer brought stored the block, the end or the replacement of a payment. All three are
+  defects of the event path. A single one of the last can be a look that came between a block and the read of its nonce;
+  many say that the nonces or the addresses are not read (`evm nonce of a payment not read`).
+
+No log line names the address or the hash of a payment, only its row (`payment`).
 
 Balances and nonces are read at the hash of the stored head, never at its height. When a reorg replaces that block during
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
@@ -2533,7 +2650,9 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   on, each with `{network}`, `wallet_sync_evm_head_height`, `wallet_sync_evm_reorgs_total`,
   `wallet_sync_evm_head_subscribed`, `wallet_sync_evm_head_event_gaps_total`,
   `wallet_sync_evm_address_event_gaps_total`, `wallet_sync_evm_sender_event_gaps_total`,
-  `wallet_sync_evm_budget_stops_total` and `wallet_sync_evm_compute_units_total`. The lag of
+  `wallet_sync_evm_budget_stops_total`, `wallet_sync_evm_compute_units_total`, `wallet_sync_evm_outgoing`,
+  `wallet_sync_evm_estimates_total`, `wallet_sync_evm_payments_total` and the three counters of event gaps of the payments
+  (section "EVM networks"). The lag of
   the job `.broadcast` is the age of the oldest queued transaction.
 
 ## Local run
@@ -2572,8 +2691,8 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
+  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
