@@ -65,11 +65,11 @@ export const StgEnvironment: EnvironmentConfig = {
     // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node, only on dev and loc; shared: the shared
     // test network, read only, payments through the producer's queue, no faucet); the switch alone connects no node
     // (README.md).
-    waystoneRegtest: false,
+    waystoneRegtest: true,
     // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone test network to the stable live
     // address of every account (stableAddress of POST live/address); only with waystoneRegtest and
     // WAYSTONE_REGTEST_MODE=shared, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md,
     // "Welcome grant").
-    waystoneWelcomeGrant: false,
+    waystoneWelcomeGrant: true,
   },
 };
