@@ -85,9 +85,12 @@ async function release(db: Database, blockchain: string, keyId: string, ids: rea
   }
   await db.transaction(async (tx) => {
     const known = new Set(addresses);
-    for (const some of batches((await keyAddresses(tx, key)).filter((address) => !known.has(address)))) {
-      await endForeignPrepares(tx, key, some);
-    }
+    // All at once, not in batches: one statement per transaction ends the payments (`endForeignPrepares`).
+    await endForeignPrepares(
+      tx,
+      key,
+      (await keyAddresses(tx, key)).filter((address) => !known.has(address)),
+    );
     await tx.query(
       `DELETE FROM "key_release_work" WHERE "blockchain" = $1 AND "key_id" = $2 AND "id" = ANY($3::uuid[])`,
       [blockchain, keyId, ids],

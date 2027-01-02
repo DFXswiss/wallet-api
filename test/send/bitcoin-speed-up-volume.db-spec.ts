@@ -245,12 +245,22 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     return explain(sent[0].sql, sent[0].parameters);
   }
 
-  /** {@link plan} of a statement that writes and answers nothing: only the explained run writes. */
-  async function writePlan(write: (runner: Runner) => Promise<unknown>) {
+  /** {@link plan} of each of the statements `write` sends, whose answers it does not use: only the explained runs write. */
+  async function writePlans(write: (runner: Runner) => Promise<unknown>) {
     const sent: { sql: string; parameters?: unknown[] }[] = [];
     await write({ query: async (sql, parameters) => (sent.push({ sql, parameters }), [{ read: 0 }]) });
-    expect(sent).toHaveLength(1);
-    return explain(sent[0].sql, sent[0].parameters);
+    const plans: Awaited<ReturnType<typeof explain>>[] = [];
+    for (const { sql, parameters } of sent) {
+      plans.push(await explain(sql, parameters));
+    }
+    return plans;
+  }
+
+  /** {@link writePlans} of a write that is one statement. */
+  async function writePlan(write: (runner: Runner) => Promise<unknown>) {
+    const plans = await writePlans(write);
+    expect(plans).toHaveLength(1);
+    return plans[0];
   }
 
   /**
@@ -1309,7 +1319,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
         // The plan is of a run that ends one; the timed runs come after the warm-up, which ended one: they read 19 live
         // ones and end none (a prepare at the cap, below, ends one each time).
-        const endOldestPlan = await writePlan((runner) => onApi(runner).endOldestPrepares(accountId));
+        // First it locks the live ones, in the order of their ids.
+        const endOldestPlans = await writePlans((runner) => onApi(runner).endOldestPrepares(accountId));
+        expect(endOldestPlans).toHaveLength(2);
+        const [lockPlan, endOldestPlan] = endOldestPlans;
         expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
         await live(MAX_LIVE_PREPARES);
         const endOldestPrepares = {
@@ -1317,7 +1330,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           plan: endOldestPlan,
         };
         expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
-        figures['endOldestPrepares at the cap'] = endOldestPrepares;
+        const lockLivePrepares = { plan: lockPlan };
+        figures['endOldestPrepares at the cap'] = { ...endOldestPrepares, lockPlan };
 
         // One batch of the background sweep, of 1,000 payments that ended more than a day ago.
         const past = 1_000;
@@ -1341,8 +1355,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         expect(read(outState, 'btc_outgoing_transaction')).toBeLessThanOrEqual(1);
         expect(read(spendableOutputs, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES);
         expect(read(spendableOutputs, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
-        // The live ones, and the one it ends again by its id.
-        expect(read(endOldestPrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES + 1);
+        // The live ones, and the one it ends twice again by its id: to lock it in order, and to write it.
+        expect(read(endOldestPrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES + 2);
+        expect(read(lockLivePrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES);
         for (const table of ['btc_transaction', 'btc_outgoing_transaction']) {
           expect(read(sweepEnded, table)).toBeLessThanOrEqual(2 * PREPARE_SWEEP_BATCH);
         }
@@ -1351,7 +1366,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         for (const each of [outState, sweepEnded]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_txid');
         }
-        for (const each of [spendableOutputs, endOldestPrepares]) {
+        for (const each of [spendableOutputs, endOldestPrepares, lockLivePrepares]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_unsubmitted_account');
         }
       }, 600_000);
@@ -1410,9 +1425,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         await onApi({
           query: async (sql, parameters) => (statements.push({ sql, parameters }), [{ id: stored.id }]),
         }).insertPrepared({ ...stored, walletAccountId: accountId, blockchain: REGTEST });
-        expect(statements).toHaveLength(2);
-        const inserted = await explain(statements[0].sql, statements[0].parameters);
-        const deleted = await explain(statements[1].sql, statements[1].parameters);
+        // First whether a proof bound an input to another account, which reads no prepared payment.
+        expect(statements).toHaveLength(3);
+        const [foreign, inserted, deleted] = [
+          await explain(statements[0].sql, statements[0].parameters),
+          await explain(statements[1].sql, statements[1].parameters),
+          await explain(statements[2].sql, statements[2].parameters),
+        ];
+        expect(rows(foreign)).toBe(0);
         expect(rows(inserted)).toBeLessThanOrEqual(1);
         expect(rows(deleted)).toBeLessThanOrEqual(MAX_ENDED_PREPARES_PER_TRANSACTION + 2);
         // An id whose row was deleted is answered from one row of its kin.
@@ -1478,6 +1498,51 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         const prepared = await timed(() => prepare('40000'), 201, fill);
         expect(await countLive()).toBe(MAX_LIVE_PREPARES);
         figures['POST prepare at the cap of live payments'] = only(prepared);
+      }, 600_000);
+
+      it('removes a device account of 1,000 addresses with the most live payments, which all end with it', async () => {
+        const WALLET = '00000000-0000-4000-8000-0000000000d2';
+        const KEY = '00000000-0000-4000-8000-0000000000d3';
+        const HELD = 1_000;
+        const addresses = `(SELECT 'bcrt1qdevice' || i AS address, i FROM generate_series(1, ${HELD}) i) a`;
+        await owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "synced_at", "key_id")
+           SELECT $1, address, $2, 'synced', now(), $3 FROM ${addresses}`,
+          [REGTEST, accountId, KEY],
+        );
+        await owner.query(`INSERT INTO "account_key_address" SELECT $1, address, $2 FROM ${addresses}`, [REGTEST, KEY]);
+        // Every other one prepared for the wallet, the others by address before the proof.
+        const bound = async () => {
+          await owner.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [WALLET]);
+          await owner.query(
+            `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+             VALUES ($1, $2, 'xpub', $3, 'x', 'x')`,
+            [WALLET, accountId, REGTEST],
+          );
+          await owner.query(
+            `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address",
+               "script_type", "chain", "derivation_index")
+             SELECT $1, $2, $3, address, 'wpkh', i % 2, i / 2 FROM ${addresses}`,
+            [WALLET, accountId, REGTEST],
+          );
+          await owner.query(
+            `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+             VALUES ($1, $2, $3, $4)`,
+            [WALLET, accountId, REGTEST, KEY],
+          );
+          await live(0);
+          await storePrepares(MAX_LIVE_PREPARES, `'${accountId}'::uuid`, `'bcrt1qdevice' || i * 50`, 'false', 'false');
+          await owner.query(
+            `UPDATE "bitcoin_prepared_payment" SET "encrypted_secret_id" = $1
+             WHERE "wallet_account_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()
+               AND "inputs"->0->>'address' LIKE 'bcrt1qdevice%50'`,
+            [WALLET, accountId],
+          );
+          expect(await countLive()).toBe(MAX_LIVE_PREPARES);
+        };
+        const removed = await timed(() => call('POST', `/v1/wallet/wallets/${WALLET}/delete`), 204, bound);
+        expect(await countLive()).toBe(0);
+        figures['POST wallets/:id/delete, a device account with 20 live payments'] = only(removed);
       }, 600_000);
 
       // Last of this block: it adds 300,000 watched addresses, each with a request.

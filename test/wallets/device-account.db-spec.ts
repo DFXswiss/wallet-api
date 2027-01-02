@@ -14,11 +14,11 @@ import {
 } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, NewPrepared, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
-import { RELEASE_BATCH, keyProofMessage } from '../../src/bitcoin/chain/device-account';
+import { RELEASE_BATCH, endForeignPrepares, keyProofMessage } from '../../src/bitcoin/chain/device-account';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -1115,6 +1115,135 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await bound(OTHER);
       await bind(ACCOUNT, id);
       expect(await outcome(ACCOUNT, prepared)).toEqual(RELEASED);
+    });
+
+    it('answers 410 without a reason by its id alone, as its check does, before and after the job ran', async () => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      const id = await bound(ACCOUNT);
+      const refusal = async (request: Promise<unknown>) => {
+        const error = await request.then(
+          () => undefined,
+          (refused) => refused,
+        );
+        const { code, reason } = error.getResponse();
+        return [error.getStatus(), code, reason];
+      };
+      const answers = async () => {
+        const [row] = await owner.query(`SELECT "end_reason" AS "reason" FROM "bitcoin_prepared_payment"`);
+        return [
+          await refusal(send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId })),
+          await refusal(send.check(OTHER, REGTEST, prepared.prepareId)),
+          row.reason,
+        ];
+      };
+      const BLOCKED = [[410, 'PrepareExpired', undefined], [410, 'PrepareExpired', undefined], null];
+      expect(await answers()).toEqual(BLOCKED);
+      await service.remove(ACCOUNT, id);
+      expect(await answers()).toEqual(BLOCKED);
+      await releases();
+      expect(await ended(prepared.prepareId)).toBe(true);
+      expect(await answers()).toEqual(BLOCKED);
+    });
+
+    // Every transaction locks the payments it ends in the order of their ids, over all of its statements: two that end the
+    // same ones at once wait for each other, never in a circle (40P01).
+    describe('ended by two transactions at once', () => {
+      const LOW = '00000000-0000-4000-8000-000000000001';
+      const HIGH = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
+      const TXID = 'ab'.repeat(32);
+      const second = p2wpkh(41, REGTEST_PARAMS);
+
+      /** A live payment of OTHER from `address` with this id. */
+      const stored = async (id: string, address: string, of: { replaces?: string; parent?: string } = {}) =>
+        owner.query(
+          `UPDATE "bitcoin_prepared_payment" SET "id" = $1, "replaces_txid" = $2,
+             "replacement_kind" = CASE WHEN $2::text IS NOT NULL THEN 'speedUp' END, "parent_txid" = $3 WHERE "id" = $4`,
+          [id, of.replaces ?? null, of.parent ?? null, await insert(OTHER, address)],
+        );
+      const reasons = async () =>
+        owner.query(
+          `SELECT "id", "end_reason" AS "reason", "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"
+           ORDER BY "id"`,
+        );
+
+      it.each<[string, { replaces?: string; parent?: string }, (tx: SpendTransaction) => Promise<unknown>]>([
+        ['speed-up', { replaces: TXID }, (tx) => tx.endPreparedReplacements(TXID, OTHER)],
+        ['child', { parent: TXID }, (tx) => tx.endPreparedChildren(TXID, OTHER)],
+      ])('a new %s and the job after a removal', async (_name, of, endEarlier) => {
+        await stored(LOW, first);
+        await stored(HIGH, first, of);
+        await service.remove(ACCOUNT, await bound(ACCOUNT));
+        let releasing: Promise<unknown> = Promise.resolve();
+        // The two statements of the route, with the job between them.
+        const preparing = new BitcoinSendStore(api).underSpendLock(REGTEST, OTHER, async (tx) => {
+          await endEarlier(tx);
+          releasing = releases();
+          releasing.catch(() => undefined);
+          await pollUntil(waiting);
+          await tx.releaseReplacedPrepares(OTHER, [first]);
+        });
+        const outcomes = [await preparing.catch(String), await releasing.catch(String)];
+        expect(outcomes).toEqual([undefined, 1]);
+        expect(await reasons()).toEqual([LOW, HIGH].map((id) => ({ id, reason: 'superseded', ended: true })));
+        expect(await openWork()).toBe(0);
+      });
+
+      it.each<[string, () => Promise<() => Promise<unknown>>]>([
+        [
+          'the candidates of an extended key, over all of its keys',
+          async () => {
+            const other = randomUUID();
+            const [{ id }] = await owner.query(
+              `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+               VALUES ($1, 'xpub', $2, 'x', 'x') RETURNING "id"`,
+              [ACCOUNT, REGTEST],
+            );
+            await owner.query(
+              `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+               VALUES ($1, $2, $3, $4)`,
+              [id, ACCOUNT, REGTEST, other],
+            );
+            const keys = [
+              { keyId: walletDescriptor.accountKeyId('wpkh', CORE_KEY), addresses: [first] },
+              { keyId: other, addresses: [second] },
+            ];
+            return () => store.candidateStates(THIRD, REGTEST, [[first], [second]], 1_000, keys);
+          },
+        ],
+        [
+          'the job, over all batches of addresses',
+          async () => {
+            const key = { blockchain: REGTEST, keyId: walletDescriptor.accountKeyId('wpkh', CORE_KEY) };
+            const more = Array.from({ length: RELEASE_BATCH }, (_v, index) => `bcrt1qmore${index}`);
+            return () => syncDb.transaction((tx) => endForeignPrepares(tx, key, [first, ...more, second]));
+          },
+        ],
+      ])('locks by id for %s', async (_name, prepared) => {
+        await bound(ACCOUNT);
+        const end = await prepared();
+        // The payment of the first key, or batch, has the higher id.
+        await stored(HIGH, first);
+        await stored(LOW, second);
+        const other = owner.createQueryRunner();
+        await other.startTransaction();
+        let ending: Promise<unknown> = Promise.resolve();
+        try {
+          const lock = (id: string) =>
+            other.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
+          await lock(LOW);
+          ending = end();
+          ending.catch(() => undefined);
+          await pollUntil(waiting);
+          // It waits for the lower id and holds no higher one.
+          await lock(HIGH);
+        } finally {
+          await other.rollbackTransaction();
+          await other.release();
+          await ending;
+        }
+        expect(await reasons()).toEqual([LOW, HIGH].map((id) => ({ id, reason: null, ended: true })));
+      });
     });
 
     const openWork = async (): Promise<number> =>

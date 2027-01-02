@@ -798,8 +798,8 @@ const paysFromWallet = (wallet: string) => `(p."multisig_descriptor_id" IS NULL 
 
 /**
  * SQL: ends the live, unsubmitted prepared payments `p` that match `condition`, superseded by a newer one. It locks them
- * in the order of their ids, as the release of a device account's key does (`endForeignPrepares`), which may end payments
- * of any account at the same moment without the lock of that account: so the two never wait for each other in a circle.
+ * in the order of their ids. Only {@link SpendTransaction} sends it, after it locked every live payment of the account in
+ * that order (`lockLivePrepares`), because a transaction may end payments in more than one statement.
  */
 const supersede = (condition: string) => `UPDATE "bitcoin_prepared_payment" SET ${endNow(`'superseded'`)}
   WHERE "id" IN (
@@ -881,6 +881,31 @@ export class SpendTransaction {
     private readonly runner: Runner,
     readonly blockchain: string,
   ) {}
+
+  /** The accounts whose live payments this transaction has locked ({@link lockLivePrepares}). */
+  private readonly livePreparesLocked = new Set<string>();
+
+  /**
+   * Locks every live, unsubmitted prepared payment of the account, of every blockchain and kind, in the order of their
+   * ids, once per transaction. Every method that ends several payments calls it first. A prepare ends payments in more
+   * than one statement (those it supersedes, those of its addresses, the oldest ones at the cap), and the release of a
+   * device account's key (`endLive` in `chain/device-account.ts`) ends payments of any account at the same moment, without
+   * the lock of that account: with an order per statement only, the prepare could hold a higher id and wait for a lower one
+   * while the release holds the lower and waits for the higher (40P01). Call it under the account's lock, so no live
+   * payment is added meanwhile. At most {@link MAX_LIVE_PREPARES} rows, on `IDX_bitcoin_prepared_payment_unsubmitted_account`.
+   */
+  private async lockLivePrepares(walletAccountId: string): Promise<void> {
+    if (this.livePreparesLocked.has(walletAccountId)) {
+      return;
+    }
+    await this.runner.query(
+      `SELECT p."id" FROM "bitcoin_prepared_payment" p
+       WHERE p."wallet_account_id" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
+       ORDER BY p."id" FOR UPDATE`,
+      [walletAccountId],
+    );
+    this.livePreparesLocked.add(walletAccountId);
+  }
 
   /**
    * Unspent outputs of the addresses, at most `limit`, confirmed ones first and within them largest value first (the
@@ -1454,6 +1479,7 @@ export class SpendTransaction {
    * does not grow with what the account submitted or ended before.
    */
   async endOldestPrepares(walletAccountId: string): Promise<void> {
+    await this.lockLivePrepares(walletAccountId);
     await this.runner.query(
       supersede(`p."id" IN (
         SELECT l."id" FROM "bitcoin_prepared_payment" l
@@ -1750,6 +1776,7 @@ export class SpendTransaction {
    * when that is refused, the older one stays as it was. Answers how many it ended.
    */
   async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
+    await this.lockLivePrepares(walletAccountId);
     const [row] = await this.runner.query(
       `WITH "ended" AS (${endLivePrepares('p."replaces_txid" = $3')} RETURNING "id")
        SELECT count(*)::int AS "count" FROM "ended"`,
@@ -1765,6 +1792,7 @@ export class SpendTransaction {
    * and a late submit of it answers 410 `PrepareExpired`. Answers how many it ended.
    */
   async endPreparedChildren(parentTxid: string, walletAccountId: string): Promise<number> {
+    await this.lockLivePrepares(walletAccountId);
     const [row] = await this.runner.query(
       `WITH "ended" AS (${endLivePrepares('p."parent_txid" = $3')} RETURNING "id")
        SELECT count(*)::int AS "count" FROM "ended"`,
@@ -1875,6 +1903,7 @@ export class SpendTransaction {
    * back and the earlier ones stay as they were. Answers how many it released.
    */
   async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
+    await this.lockLivePrepares(walletAccountId);
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
       `WITH "released" AS (${endLivePrepares(`p."multisig_descriptor_id" IS NULL AND EXISTS (
@@ -1892,6 +1921,7 @@ export class SpendTransaction {
    * (`combine` and submit answer 410 `PrepareExpired`).
    */
   async endMultisigPrepares(walletAccountId: string, multisigDescriptorId: string): Promise<void> {
+    await this.lockLivePrepares(walletAccountId);
     await this.runner.query(endLivePrepares('p."multisig_descriptor_id" = $3'), [
       walletAccountId,
       this.blockchain,
@@ -1904,6 +1934,7 @@ export class SpendTransaction {
    * prepares that spend from it ({@link paysFromWallet}), without naming its addresses.
    */
   async releaseWalletPrepares(walletAccountId: string, walletId: string): Promise<void> {
+    await this.lockLivePrepares(walletAccountId);
     await this.runner.query(endLivePrepares(paysFromWallet('$3')), [walletAccountId, this.blockchain, walletId]);
   }
 

@@ -81,8 +81,8 @@ says why:
 The removal of a device account ends its unsubmitted payments as `released`, like the delete of an imported seed.
 One end has no `end_reason`: another wallet account proved the key of one of the payment's input addresses, or the wallet
 that had proved it was removed (README, "Hardware wallets"; `src/bitcoin/chain/device-account.ts`). Until the sync service
-has stored that end, the payment is refused all the same. The answer is 410 `PrepareExpired` without a `reason`, which
-tells the account nothing about the other one.
+has stored that end, the payment is refused all the same, also to a submit by the prepare id alone, which then releases
+nothing. The answer is 410 `PrepareExpired` without a `reason`, which tells the account nothing about the other one.
 
 So the coins of a review that was left (a closed tab, a lost connection, another device) never stay blocked: the next
 prepare ends the unsubmitted payment in the transaction that stores the new one, before it selects its coins. When the

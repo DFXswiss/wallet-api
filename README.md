@@ -3506,8 +3506,8 @@ confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
-this service never received its signed transaction, 410 `PrepareExpired` when it ended so, 404 `PrepareNotFound`
-when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
+this service never received its signed transaction, 410 `PrepareExpired` when it ended so or the proof of another
+account blocks it (then without a `reason`), 404 `PrepareNotFound` when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
 (`released`), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
 inputs are free again. When the chain sync sees its transaction although it was never submitted here, the answer is 200
 `broadcast`; while it is only `queued` through another prepared payment, 202 `queued`; once a speed-up or cancellation
@@ -4424,8 +4424,8 @@ transaction that came during the request and one another wallet of the account h
 "Live events") for every account that sees it, sent by the transaction that changes it: the proof, a move (to the
 earlier and to the new holder), the removal, a prepared payment of the wallet, and every payment that ends before its
 time, whichever account had prepared it (after a proof or a removal the transaction of the job `.releases`). So does an address that
-gets its public key, after which a payment answered 409 `AccountSyncPending` can go on. That a prepared payment reaches
-its end of life is no event: `expiresAt` in the answer names the moment.
+gets its public key, after which a payment answered 409 `AccountSyncPending` can go on. A prepared payment ends by time only
+when it pays an OpenCryptoPay payment. That end is no event: `expiresAt` in the answer names the moment.
 
 **What `account_key_address` keeps.** One row per address a key derived: blockchain, address, and a hash of the account
 key (at most about 150 bytes, with its two indexes about 400). No row names an account. The rows are never deleted, not

@@ -5,6 +5,7 @@ import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
+import { MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -334,6 +335,10 @@ type Context = {
   deviceProofBody: () => Promise<unknown>;
   /** The body of a payment of the device wallet, bound, synced and funded for this case. */
   devicePrepareBody: () => Promise<unknown>;
+  /** Binds the device account and stores the most live payments of it: for the wallet, and by address before the proof. */
+  deviceRemoveBody: () => Promise<unknown>;
+  /** Checks that the removal ended each of these payments. */
+  devicePaymentsEnded: () => Promise<void>;
   /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
    * the contract state or in that of the balances. It gives no body: the reload takes none.
@@ -2451,6 +2456,17 @@ function successCases(context: Context): Case[] {
       json: () =>
         context.withSecret('keeper', `${wallets}/private-key`, keyWallet(24, id('c004'), ownSlot(id('d006')))),
     },
+    // The last case of this route, so the value of the endpoint is its answer. No case after it uses the device account.
+    {
+      route: `POST ${wallets}/:id/delete`,
+      label: 'delete a device account with live prepared payments',
+      status: 204,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/delete`,
+      session: 'keeper',
+      json: () => context.deviceRemoveBody(),
+      stored: () => context.devicePaymentsEnded(),
+    },
 
     // Password changes of an account with one secret under its password, then the wallet seed of the e-mail account (a
     // second secret, so it comes after that account's password change).
@@ -2724,6 +2740,39 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         amount: '40000',
         feeRateSatPerVb: 2,
       });
+    },
+    deviceRemoveBody: async () => {
+      await context().devicePrepareBody();
+      const dataSource = app.get(DataSource);
+      await dataSource.query(
+        `UPDATE bitcoin_prepared_payment SET expires_at = now(), end_reason = 'superseded'
+         WHERE wallet_account_id = (SELECT wallet_account_id FROM account_wallet WHERE id = $1)
+           AND submitted_at IS NULL AND expires_at > now()`,
+        [KEEPER_DEVICE_WALLET],
+      );
+      await dataSource.query(
+        `INSERT INTO bitcoin_prepared_payment (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee,
+           fee_rate, expires_at, encrypted_secret_id)
+         SELECT w.wallet_account_id, 'BitcoinRegtest', lpad(to_hex(n), 64, 'd'), 'x',
+           jsonb_build_array(jsonb_build_object('txid', lpad(to_hex(n), 64, 'e'), 'vout', 0, 'value', 50000,
+             'address', ($2::text[])[1 + n % 10])),
+           '[]', 40000, 1000, 2, $3::timestamptz, CASE WHEN n % 2 = 0 THEN w.id END
+         FROM account_wallet w, generate_series(1, $4::int) n WHERE w.id = $1`,
+        [
+          KEEPER_DEVICE_WALLET,
+          Array.from({ length: 10 }, (_, index) => deviceAddress(0, index)),
+          PREPARE_EXPIRES_AT,
+          MAX_LIVE_PREPARES,
+        ],
+      );
+      return undefined;
+    },
+    devicePaymentsEnded: async () => {
+      const ended = await app.get(DataSource).query(
+        `SELECT end_reason AS reason, expires_at <= now() AS ended, count(*)::int AS count
+         FROM bitcoin_prepared_payment WHERE txid LIKE 'dddd%' GROUP BY 1, 2`,
+      );
+      expect(ended).toEqual([{ reason: 'released', ended: true, count: MAX_LIVE_PREPARES }]);
     },
     reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(

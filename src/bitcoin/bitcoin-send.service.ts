@@ -1786,8 +1786,11 @@ export class BitcoinSendService {
         const out = await spend.outState(locked.txid);
         // One the node refused after it had taken it through another prepared payment ends as well: its answer names a
         // refusal, so a signed submit that arrives later must not send it after all.
+        // One that is not live has its end already. So has one the proof of another account blocks, although its row may
+        // not say so yet: it is never live again, and its answer stays the one of `check`, 410 without a reason.
         const ends = out === null || out === 'rejected';
-        if (ends && !(await spend.endPrepared(locked.id, 'released')) && out === null) {
+        const released = ends && locked.live && (await spend.endPrepared(locked.id, 'released'));
+        if (!released && out === null) {
           throw prepareEnded(locked.endReason, locked);
         }
         return out ?? 'released';

@@ -362,7 +362,7 @@ export class WalletsStore {
     const list = missing.map((row) => row.address);
     await this.dataSource.transaction(async (manager) => {
       await storeKeyAddresses(manager, blockchain, keyId, list);
-      await releaseForeignPrepares(manager, blockchain, keyId, list);
+      await releaseForeignPrepares(manager, blockchain, [{ keyId, addresses: list }]);
     });
   }
 
@@ -580,9 +580,7 @@ export class WalletsStore {
         await storeKeyAddresses(manager, blockchain, keyId, addresses);
       }
       const rows = await requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap);
-      for (const { keyId, addresses } of keys) {
-        await releaseForeignPrepares(manager, blockchain, keyId, addresses);
-      }
+      await releaseForeignPrepares(manager, blockchain, keys);
       return rows;
     });
     if (!requested) {

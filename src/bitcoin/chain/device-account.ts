@@ -90,24 +90,28 @@ export const RELEASE_BATCH = 250;
 export type BoundKey = { blockchain: string; keyId: string };
 
 /**
- * Ends for good what others prepared from addresses a wallet of the key derived just now, when the key is bound
- * ({@link endPrepares}); nothing for a key that is not. The sync service derives addresses for a registered descriptor
+ * Ends for good what others prepared from addresses a wallet of each key derived just now, when the key is bound
+ * ({@link preparesOfOthers}); nothing for a key that is not. The payments of all keys end in one statement, because that
+ * alone keeps the order of the locks ({@link endLive}). The sync service derives addresses for a registered descriptor
  * without it: what the binding then blocks stays blocked when the binding is removed ({@link blockedByRemoval}) and is
  * ended by the job, or with a move to its account by {@link endOwnPrepares}, so it is never live again.
  */
 export async function releaseForeignPrepares(
   runner: Queryable,
   blockchain: string,
-  keyId: string,
-  addresses: readonly string[],
+  keys: readonly { keyId: string; addresses: readonly string[] }[],
 ): Promise<void> {
-  const [binding]: { holder: string }[] = await runner.query(
-    `SELECT "wallet_account_id" AS "holder" FROM "account_wallet_binding" WHERE "blockchain" = $1 AND "key_id" = $2`,
-    [blockchain, keyId],
-  );
-  if (binding) {
-    await endPrepares(runner, blockchain, addresses, binding.holder);
+  const ids: string[] = [];
+  for (const { keyId, addresses } of keys) {
+    const [binding]: { holder: string }[] = await runner.query(
+      `SELECT "wallet_account_id" AS "holder" FROM "account_wallet_binding" WHERE "blockchain" = $1 AND "key_id" = $2`,
+      [blockchain, keyId],
+    );
+    if (binding) {
+      ids.push(...(await preparesOfOthers(runner, blockchain, addresses, binding.holder)));
+    }
   }
+  await endLive(runner, ids);
 }
 
 /**
@@ -125,17 +129,16 @@ export async function keyAddresses(runner: Queryable, key: BoundKey): Promise<st
 }
 
 /**
- * Ends for good, inside the caller's transaction, every live payment that spends from one of `addresses` and was not
- * submitted, whichever way it named its coins, but those of `holder`: `expires_at` becomes the moment of its end
- * ({@link endLive}), so its coins are free. The payments come from `IDX_bitcoin_prepared_payment_inputs` (the expression below is the one of
- * that index), so the cost follows the addresses, not the live payments of the service.
+ * The ids of every live payment that spends from one of `addresses` and was not submitted, whichever way it named its
+ * coins, but those of `holder`. The payments come from `IDX_bitcoin_prepared_payment_inputs` (the expression below is the
+ * one of that index), so the cost follows the addresses, not the live payments of the service.
  */
-async function endPrepares(
+async function preparesOfOthers(
   runner: Queryable,
   blockchain: string,
   addresses: readonly string[],
   holder: string,
-): Promise<void> {
+): Promise<string[]> {
   const ids: string[] = [];
   for (let start = 0; start < addresses.length; start += RELEASE_BATCH) {
     const rows: { id: string }[] = await runner.query(
@@ -147,41 +150,45 @@ async function endPrepares(
     );
     ids.push(...rows.map((row) => row.id));
   }
-  await endLive(runner, ids);
+  return ids;
 }
 
 /**
- * {@link endPrepares} for at most {@link RELEASE_BATCH} addresses of a key, for the job that runs after a proof or a
- * removal: the payments the binding of another account blocks, and those the removal of such a binding still blocks
+ * Ends for good what others prepared from addresses of a key, for the job that runs after a proof or a removal: the
+ * payments the binding of another account blocks, and those the removal of such a binding still blocks
  * ({@link blockedByRemoval}). Both are read by the statement that finds the payments: a holder read before it may have
- * lost the key meanwhile, and the payments of the new one would be ended. What was prepared after a removal stays.
+ * lost the key meanwhile, and the payments of the new one would be ended. What was prepared after a removal stays. Each
+ * look names at most {@link RELEASE_BATCH} addresses; what all of them found ends in one statement ({@link endLive}).
  */
 export async function endForeignPrepares(
   runner: Queryable,
   key: BoundKey,
   addresses: readonly string[],
 ): Promise<void> {
-  const rows: { id: string }[] = await runner.query(
-    `SELECT p."id" FROM "bitcoin_prepared_payment" p
-     WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
-       AND "bitcoin_payment_addresses"(p."inputs") && ARRAY(SELECT unnest($3::text[]))
-       AND (EXISTS (
-           SELECT 1 FROM "account_wallet_binding" b
-           WHERE b."blockchain" = $1 AND b."key_id" = $2 AND b."wallet_account_id" <> p."wallet_account_id")
-         OR EXISTS (
-           SELECT 1 FROM "key_release_work" w
-           WHERE w."blockchain" = $1 AND w."key_id" = $2 AND w."wallet_account_id" <> p."wallet_account_id"
-             AND p."created_at" <= w."released_at"))`,
-    [key.blockchain, key.keyId, addresses],
-  );
-  await endLive(
-    runner,
-    rows.map((row) => row.id),
-  );
+  const ids: string[] = [];
+  for (let start = 0; start < addresses.length; start += RELEASE_BATCH) {
+    const rows: { id: string }[] = await runner.query(
+      `SELECT p."id" FROM "bitcoin_prepared_payment" p
+       WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
+         AND "bitcoin_payment_addresses"(p."inputs") && ARRAY(SELECT unnest($3::text[]))
+         AND (EXISTS (
+             SELECT 1 FROM "account_wallet_binding" b
+             WHERE b."blockchain" = $1 AND b."key_id" = $2 AND b."wallet_account_id" <> p."wallet_account_id")
+           OR EXISTS (
+             SELECT 1 FROM "key_release_work" w
+             WHERE w."blockchain" = $1 AND w."key_id" = $2 AND w."wallet_account_id" <> p."wallet_account_id"
+               AND p."created_at" <= w."released_at"))`,
+      [key.blockchain, key.keyId, addresses.slice(start, start + RELEASE_BATCH)],
+    );
+    ids.push(...rows.map((row) => row.id));
+  }
+  await endLive(runner, ids);
 }
 
 /**
- * Ends these payments. One statement locks them, in one order, so two transactions never wait for each other in a circle.
+ * Ends these payments. One statement locks them, in the order of their ids, so two transactions never wait for each other
+ * in a circle. That holds for one call per transaction: collect the ids first. A transaction of wallet-api that ends
+ * payments of its own account locks them in this order as well (`SpendTransaction.lockLivePrepares`).
  * It stores no `end_reason`: a submit answers 410 `PrepareExpired` without one, which tells the account nothing about the
  * proof of another one, and the sync service may write no more than the end.
  */
