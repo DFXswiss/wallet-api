@@ -82,7 +82,13 @@ account once the link job stores them wake the matching with a `NOTIFY` in the t
 interval of the matching is only their safety net, which logs every such write whose notification does not arrive
 (beyond the newest 100 writes of one account between two of its matches it logs their number as not judged).
 
-One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
+Two sources provably send no event (point 7). One is the lowest fee rate the Bitcoin node relays: the Electrum protocol
+notifies only of block headers, scripts and outpoints, and its `blockchain.relayfee` only answers a request
+(<https://electrumx.readthedocs.io/en/latest/protocol-methods.html>,
+<https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html>). The fastest way that remains is the read at
+the moment a prepared payment is judged: wallet-api asks with a `NOTIFY`, the sync service reads the node for that
+question and answers with a `NOTIFY`, and no value read before the question ends or passes a payment
+([docs/sync-service.md](docs/sync-service.md#process)). The other is the public asset list of the DFX API (`GET /v1/asset`), from which the
 sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
 the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
 server-sent event stream, one WebSocket for the payment link devices
@@ -1490,7 +1496,7 @@ and where it stands:
    `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
    do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
-   that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
+   that removes ended prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
    Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
    `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
    `test/sync/lnurl/lnurl-module.spec.ts`), alone and together with the feature `openCryptoPay`, which shares its routes
@@ -1557,13 +1563,13 @@ and where it stands:
    Recommendation: keep it so, for the same reason. Deviation: three changes of `bitcoinSpeedUp` hold whatever the
    switch says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does
    not offer an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that
-   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted,
-   which no longer counts toward the cap of live prepares; and a payment with a speed-up queued while the feature was
-   on answers 409 `PaymentSpedUp` with `replacedBy` (cancel of a version that is out of date, submit once its speed-up
-   is in a block) (README.md, "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep
-   it so; the outputs of an out-of-date version are gone whatever the switch says, a payment cancelled while the
-   feature was on can still be replaced by its versions, and the client finds the live version without the fields of
-   the feature. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted;
+   and a payment with a speed-up queued while the feature was on answers 409 `PaymentSpedUp` with
+   `replacedBy` (cancel of a version that is out of date, submit once its speed-up is in a block) (README.md,
+   "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep it so; the outputs of an
+   out-of-date version are gone whatever the switch says, a payment cancelled while the feature was on can still be
+   replaced by its versions, and the client finds the live version without the fields of the feature.
+   Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
    `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
    `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
    the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a
