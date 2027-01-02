@@ -2670,13 +2670,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     },
     openCryptoPayEvmStored: async () => {
       // Queued for the provider: the broadcaster takes no row with `handover_until`.
-      const rows = await app
-        .get(DataSource)
-        .query(
-          `SELECT status, handover_until IS NOT NULL AS "handover", open_crypto_pay_id AS "payment"
+      const rows = await app.get(DataSource).query(
+        `SELECT status, handover_until IS NOT NULL AS "handover", open_crypto_pay_id AS "payment"
            FROM evm_outgoing_transaction WHERE prepare_id = $1`,
-          [EVM_PAYMENTS.stepUp.id],
-        );
+        [EVM_PAYMENTS.stepUp.id],
+      );
       expect(rows).toEqual([{ status: 'queued', handover: true, payment: EVM_OPEN_CRYPTO_PAY_PAYMENT }]);
     },
   });

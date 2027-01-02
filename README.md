@@ -1656,11 +1656,11 @@ The feature `openCryptoPay` pays an OpenCryptoPay link of the DFX API (section "
 every way of paying the link offers and this wallet serves (`OPEN_CRYPTO_PAY_METHODS`,
 `src/open-crypto-pay/open-crypto-pay.ts`):
 
-| `id`            | Family    | Network     | Asset         | Carried out by                                                             |
-| --------------- | --------- | ----------- | ------------- | -------------------------------------------------------------------------- |
-| `Lightning:BTC` | `spark`   | `Lightning` | `Spark:BTC`   | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")    |
-| `Bitcoin:BTC`   | `bitcoin` | `Bitcoin`   | `Bitcoin:BTC` | a Bitcoin payment the device signs and the **provider** broadcasts (below) |
-| `<network>:<symbol>` | `evm` | an EVM network | the asset of the registry with that id | a payment of the family `evm` the device signs and the **provider** broadcasts (below, "EVM networks") |
+| `id`                 | Family    | Network        | Asset                                  | Carried out by                                                                                         |
+| -------------------- | --------- | -------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Lightning:BTC`      | `spark`   | `Lightning`    | `Spark:BTC`                            | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")                                |
+| `Bitcoin:BTC`        | `bitcoin` | `Bitcoin`      | `Bitcoin:BTC`                          | a Bitcoin payment the device signs and the **provider** broadcasts (below)                             |
+| `<network>:<symbol>` | `evm`     | an EVM network | the asset of the registry with that id | a payment of the family `evm` the device signs and the **provider** broadcasts (below, "EVM networks") |
 
 The ways of the EVM networks are not in that list: they follow from the asset registry (`wallet_asset`, section
 "Assets"). Each asset the wallet sends (`send`) on an EVM network that pays a link here is a way of paying, with the id of
@@ -1720,34 +1720,34 @@ section "Sending on an EVM network"), with the `network` of the `evm` block.
 `evm` is null unless a way of an EVM network is chosen and the provider named where it pays, or a transaction was signed
 for it:
 
-| Field            | Content                                                                                                   |
-| ---------------- | --------------------------------------------------------------------------------------------------------- |
-| `network`        | the EVM network of the way, the `:network` of the routes of the family                                    |
-| `chainId`        | the chain id the provider named, which is the one the payment is signed for (a number)                    |
-| `assetId`        | the asset of the registry that pays                                                                       |
-| `contract`       | the contract of a token with its EIP-55 checksum; null for the coin of the network                        |
-| `recipient`      | the address that is paid, with its EIP-55 checksum                                                        |
-| `amount`         | in the smallest unit of the asset, a decimal string                                                       |
-| `minGasPrice`    | the lowest price per gas the provider takes, in wei, a decimal string; `0` when it names none             |
-| `prepareId`      | the payment of the family `evm` that pays: the one that was signed, else the newest prepared one; or null |
+| Field            | Content                                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `network`        | the EVM network of the way, the `:network` of the routes of the family                                                    |
+| `chainId`        | the chain id the provider named, which is the one the payment is signed for (a number)                                    |
+| `assetId`        | the asset of the registry that pays                                                                                       |
+| `contract`       | the contract of a token with its EIP-55 checksum; null for the coin of the network                                        |
+| `recipient`      | the address that is paid, with its EIP-55 checksum                                                                        |
+| `amount`         | in the smallest unit of the asset, a decimal string                                                                       |
+| `minGasPrice`    | the lowest price per gas the provider takes, in wei, a decimal string; `0` when it names none                             |
+| `prepareId`      | the payment of the family `evm` that pays: the one that was signed, else the newest prepared one; or null                 |
 | `state`          | the state of the signed transaction (`queued`, `broadcast`, `confirmed`, `rejected`, `reverted`, `replaced`); null before |
-| `hash`           | the hash of the signed transaction; null before                                                           |
-| `outcomeUnknown` | it was handed to the provider and nothing is known of it yet                                              |
-| `recoverableAt`  | from when on the nonce may be taken back (ISO 8601); null while it may not                                |
+| `hash`           | the hash of the signed transaction; null before                                                                           |
+| `outcomeUnknown` | it was handed to the provider and nothing is known of it yet                                                              |
+| `recoverableAt`  | from when on the nonce may be taken back (ISO 8601); null while it may not                                                |
 
-| `status`    | Meaning                                                                                                                                 |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolving` | the sync service reads the link                                                                                                         |
-| `offered`   | read: the user chooses a way of paying                                                                                                  |
-| `selecting` | chosen: the sync service asks the provider for the address                                                                              |
-| `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                                      |
-| `submitted` | signed and stored; its outcome is not known                                                                                             |
-| `accepted`  | the provider took the transaction and broadcast it                                                                                      |
-| `confirmed` | the Lightning payment went through, or the transaction is in a block (on an EVM network: at the confirmed depth, and it moved the asset) |
+| `status`    | Meaning                                                                                                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolving` | the sync service reads the link                                                                                                                                                                                         |
+| `offered`   | read: the user chooses a way of paying                                                                                                                                                                                  |
+| `selecting` | chosen: the sync service asks the provider for the address                                                                                                                                                              |
+| `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                                                                                                                      |
+| `submitted` | signed and stored; its outcome is not known                                                                                                                                                                             |
+| `accepted`  | the provider took the transaction and broadcast it                                                                                                                                                                      |
+| `confirmed` | the Lightning payment went through, or the transaction is in a block (on an EVM network: at the confirmed depth, and it moved the asset)                                                                                |
 | `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch`, `amountChanged`, `refused`, or `reverted`: the transaction of an EVM network is in a block and moved nothing |
-| `expired`   | the quote ran out before it was paid, or the link asks for another payment now                                                          |
-| `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`)         |
-| `recovered` | the coins were taken back; on an EVM network the nonce was used by the cancellation or by another transaction                           |
+| `expired`   | the quote ran out before it was paid, or the link asks for another payment now                                                                                                                                          |
+| `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`)                                                                                         |
+| `recovered` | the coins were taken back; on an EVM network the nonce was used by the cancellation or by another transaction                                                                                                           |
 
 **Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
 payment is a Spark send like every other of a lookup, the device's direct check included
