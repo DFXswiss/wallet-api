@@ -279,11 +279,15 @@ export async function requestWatchedAddresses(
     // example), which another account's watch could decide. The requests of all accounts are read only when one of the
     // account's own waits, and counted up to the cap: at least one new request comes on top, so more change nothing.
     // The account's own are looked for among its requests of the window, which its own cap bounds. Those of all accounts
-    // are counted from the addresses that wait (`WAITING_REQUESTS_OF_ALL`): at most about twice the cap of rows.
+    // are counted from the addresses that wait (`WAITING_REQUESTS_OF_ALL`): at most about twice the cap of rows. The
+    // order is the one of `IDX_btc_watched_address_waiting`, so the planner reads that index up to the cap whatever its
+    // statistics say of how many addresses wait; without it, it may read the whole table for them.
     const [row] = backlog
       ? await runner.query(
           `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
-             THEN (SELECT count(*) FROM (${WAITING_REQUESTS_OF_ALL} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
+             THEN (SELECT count(*) FROM (${WAITING_REQUESTS_OF_ALL} ORDER BY w."newest_request_at" DESC LIMIT $4)
+                   AS "bounded")
+             ELSE 0 END AS "waiting"`,
           [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
         )
       : [{ waiting: 0 }];

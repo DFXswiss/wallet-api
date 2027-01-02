@@ -685,13 +685,16 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   accounts it counts from the addresses that wait: `btc_watched_address.newest_request_at` holds the newest
   `first_requested_at` of the requests of an address, and an address has a waiting request exactly while it was not synced
   after that time. A partial index holds these addresses (`IDX_btc_watched_address_waiting`), and the count reads those
-  whose newest request is within 24 hours and, of each, the requests made after its last sync
-  (`IDX_btc_address_request_address_first`), until it has 1000. So it reads at most about 2000 rows, whatever the number
-  of requests of a day, of synced addresses, or of older requests of one address. Triggers keep the column in the
+  whose newest request is within 24 hours, in the order of that index, and, of each, the requests made after its last
+  sync (`IDX_btc_address_request_address_first`), until it has 1000. So it reads at most about 2000 rows, whatever the
+  number of requests of a day, of synced addresses, or of older requests of one address, and whatever the planner's
+  statistics say of how many addresses wait. Triggers keep the column in the
   transaction of whoever records a request (migration `1799580180000-WaitingRequestBound`): wallet-api, and the job
   `.gaps` of the sync service, which asks for the addresses of the `xpub` wallets it extends. They run with the writer's
   own rights and take no lock the writer does not hold, because every writer of a request holds the row of its address.
-  A sync writes nothing for it: its `synced_at` takes the row out of the index. The waiting count reads requests and
+  A sync writes nothing for it: its `synced_at` takes the row out of the index. Because `synced_at` is in the condition
+  of that index, Postgres writes every sync of an address as a new row version with an entry in each index of the table,
+  never as a heap-only update. The waiting count reads requests and
   sync times only, never an owner (`btc_address_owner`), so this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
