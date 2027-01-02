@@ -32,6 +32,7 @@ import {
   RESERVE_OUTPUTS,
   SCAN_ATTEMPTS,
   SharedJobBounds,
+  TIP_CHECK_MS,
   WAYSTONE_SHARED_JOB,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
@@ -95,19 +96,15 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     bounds?: SharedJobBounds,
     wake?: WaystoneWake,
     post?: PostJson,
-    { grantsEnabled = reserve !== null, stop }: { grantsEnabled?: boolean; stop?: AbortSignal } = {},
+    {
+      grantsEnabled = reserve !== null,
+      stop,
+      cookie = async () => MOCK_COOKIE,
+    }: { grantsEnabled?: boolean; stop?: AbortSignal; cookie?: () => Promise<string> } = {},
   ) =>
     waystoneSharedJob(
       db,
-      new WaystoneNodeClient(
-        nodePort,
-        '/c',
-        post,
-        async () => MOCK_COOKIE,
-        NODE_TIMEOUT_MS,
-        WAYSTONE_SHARED_NODE_METHODS,
-        stop,
-      ),
+      new WaystoneNodeClient(nodePort, '/c', post, cookie, NODE_TIMEOUT_MS, WAYSTONE_SHARED_NODE_METHODS, stop),
       new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
       log,
       Date.now,
@@ -693,8 +690,13 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     let trigger: jest.Mock;
     let wake: WaystoneWake;
     let woke: () => Promise<unknown>;
+    /** The way of the calls of `woke` to the node, and the stop of its service. */
+    let through: PostJson;
+    let stopping: AbortController;
 
     beforeEach(async () => {
+      through = narrow;
+      stopping = new AbortController();
       await owner.query(`TRUNCATE "sync_job_state"`);
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
@@ -706,7 +708,9 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       timers.setTimeout.mockClear();
       trigger = jest.fn();
       wake = new WaystoneWake(trigger, log, { timers });
-      const paced = job(RESERVE, { clock: () => time, scanPauseMs: 0 }, wake, narrow);
+      const paced = job(RESERVE, { clock: () => time, scanPauseMs: 0 }, wake, (...args) => through(...args), {
+        stop: stopping.signal,
+      });
       woke = () => paced.run();
     });
 
@@ -901,7 +905,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     };
     afterEach(() => stalled.clear());
 
-    it('starts the run of an event in time while the node holds a block back behind the last run', async () => {
+    it('starts the run of an event before the call for a block behind the last run is over', async () => {
       await twoUnread();
       stalled.add(101);
       const events = new WaystoneWake(() => runner.trigger(WAYSTONE_SHARED_JOB), log, { distanceMs: WAKE_DISTANCE_MS });
@@ -921,10 +925,10 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         await addGrant(THIRD, THIRD.replace('0000d0', '0000e0'));
         const begun = () => node.calls.filter((call) => call.method === 'getblockchaininfo').length;
         const before = begun();
-        const at = performance.now();
         events.work(`grant:${THIRD}`);
         await pollUntil(() => begun() > before);
-        expect(performance.now() - at).toBeLessThan(500);
+        // The node has not answered, and the call has not come to its own limit, which would be logged.
+        expect(log.messages('warn')).not.toContain('waystone grant blocks not read: grants stay pending');
         // That run has ended the reading, and the one behind it goes on below the block that was read.
         await pollUntil(() => asked.filter((height) => height === 101).length > 1);
         expect(asked.filter((height) => height === 102)).toHaveLength(1);
@@ -984,36 +988,63 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
 
     it('begins a run only once the reading behind the last one has ended', async () => {
       await twoUnread();
-      stalled.add(101);
       await addGrant(SECOND, SECOND.replace('0000d0', '0000e0'));
       let close: () => void = () => undefined;
       const closed = new Promise<void>((resolve) => (close = resolve));
-      let ending = false;
-      const post: PostJson = async (...args) => {
-        try {
-          return await narrow(...args);
-        } catch (error) {
-          // The call is over for the node, and its end reaches the reading late.
-          ending = true;
-          await closed;
-          throw error;
+      const events = new WaystoneWake(() => undefined, log, { timers });
+      const shared = job(RESERVE, { scanPauseMs: 0 }, events, narrow);
+      const read = jest.spyOn(ChainSpends.prototype, 'read').mockReturnValueOnce(closed);
+      try {
+        await shared.run();
+        expect(read).toHaveBeenCalledTimes(1);
+        const before = node.calls.length;
+        const next = shared.run();
+        await pause(50);
+        expect(node.calls).toHaveLength(before);
+        close();
+        await next;
+        expect(node.calls.length).toBeGreaterThan(before);
+      } finally {
+        read.mockRestore();
+      }
+    });
+
+    it('begins the next run while the login file does not answer for the reading behind the last one', async () => {
+      await twoUnread();
+      await addGrant(SECOND, SECOND.replace('0000d0', '0000e0'));
+      const order: string[] = [];
+      let held = false;
+      let arrive: (login: string) => void = () => undefined;
+      /** From the last call of the first run on, one read of the file hangs: that of the reading. */
+      const cookie = () => {
+        if (!held) {
+          return Promise.resolve(MOCK_COOKIE);
         }
+        held = false;
+        order.push('file asked');
+        return new Promise<string>((resolve) => (arrive = resolve));
+      };
+      const post: PostJson = async (...args) => {
+        if (args[2].includes('getblockchaininfo')) {
+          order.push('tip asked');
+        }
+        const answer = await narrow(...args);
+        held = order.length === 2 && args[2].includes(SCRIPT);
+        return answer;
       };
       const events = new WaystoneWake(() => undefined, log, { timers });
-      // The scan that does not fit an answer ends with an error too, and not late.
-      const shared = job(RESERVE, { scanPauseMs: 0 }, events, (...args) =>
-        args[2].includes('"getblock"') ? post(...args) : narrow(...args),
-      );
+      const shared = job(RESERVE, { scanPauseMs: 0 }, events, post, { cookie });
       await shared.run();
-      await pollUntil(() => asked.includes(101));
-      const before = node.calls.length;
+      // The start of the run and the look at the tip before it signs, then the reading.
+      expect(order).toEqual(['tip asked', 'tip asked', 'file asked']);
       const next = shared.run();
-      await pollUntil(() => ending);
-      await pause(50);
-      expect(node.calls).toHaveLength(before);
-      close();
+      // Up to its first call to the node a run waits for nothing but the end of the reading.
+      await pause(0);
+      order.push('file read');
+      arrive(MOCK_COOKIE);
       await next;
-      expect(node.calls.length).toBeGreaterThan(before);
+      expect(order.slice(3, 5)).toEqual(['tip asked', 'file read']);
+      expect(log.messages('warn')).not.toContain('waystone grant blocks not read: grants stay pending');
     });
 
     it('ends the reading with the stop of the service, and gives each of its blocks a time of its own', async () => {
@@ -1096,6 +1127,105 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         expect(await inputs(SECOND)).toEqual([expect.objectContaining({ txid: change[0].txid, vout: change[0].vout })]);
       },
     );
+
+    /**
+     * The next run confirms the second grant and has the change for the third. `look` answers the call of that run for the
+     * tip before it signs; `limits` has the time each of these calls was given.
+     */
+    const confirmingWith = async (look: PostJson): Promise<number[]> => {
+      await changeProven();
+      await woke();
+      expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
+      await knowTxids();
+      await woke();
+      expect(produce()).toBe(1);
+      await announce(THIRD);
+      const limits: number[] = [];
+      let asked = 0;
+      through = (...args) => {
+        if (args[2].includes('getblockchaininfo') && ++asked === 2) {
+          limits.push(args[3]);
+          return look(...args);
+        }
+        return narrow(...args);
+      };
+      timers.setTimeout.mockClear();
+      trigger.mockClear();
+      node.calls.length = 0;
+      return limits;
+    };
+    const NOT_CHECKED = 'waystone grant tip not checked: grants stay pending';
+
+    it.each([
+      [
+        'does not answer',
+        // Without a limit of its own the answer would come, and the grant would be signed.
+        (...args: Parameters<PostJson>) =>
+          args[3] > TIP_CHECK_MS ? narrow(...args) : new Promise<{ status: number; body: string }>(() => undefined),
+        'node unreachable: the node did not answer in time',
+      ],
+      [
+        'names the tip at another height',
+        async (...args: Parameters<PostJson>) => {
+          const answer = await narrow(...args);
+          return { ...answer, body: answer.body.replace(/"blocks":(\d+)/, '"blocks":1') };
+        },
+        expect.stringMatching(/^the node names the block [0-9a-f]{64} at two heights$/),
+      ],
+    ])(
+      'commits a confirmation and signs nothing when the node %s at the look at the tip after the proof',
+      async (_case, look, reason) => {
+        const limits = await confirmingWith(look);
+        await woke();
+        expect(await grant(SECOND)).toMatchObject({ status: 'confirmed' });
+        expect(await grant(THIRD)).toMatchObject({ status: 'pending', txid: null });
+        expect(limits).toEqual([TIP_CHECK_MS]);
+        expect(log.entries.filter((entry) => entry.message === NOT_CHECKED).map((entry) => entry.fields)).toEqual([
+          { reason },
+        ]);
+        expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
+          { status: 'ok', reason: null },
+        ]);
+        expect(timers.setTimeout).toHaveBeenCalledWith(expect.any(Function), RETRY_MIN_MS);
+        // The next run signs.
+        through = narrow;
+        await woke();
+        expect(await grant(THIRD)).toMatchObject({ status: 'queued' });
+      },
+    );
+
+    it('commits a confirmation and reads no block when the look at the tip after the proof meets an unknown one', async () => {
+      await confirmingWith((...args) => {
+        node.mineTxids([]);
+        node.calls.push({ method: 'another tip', params: [] });
+        return narrow(...args);
+      });
+      await woke();
+      expect(await grant(SECOND)).toMatchObject({ status: 'confirmed' });
+      expect(await grant(THIRD)).toMatchObject({ status: 'pending', txid: null });
+      // The next step of the run follows, the scan of the live addresses.
+      const methods = node.methods();
+      expect(methods.slice(methods.indexOf('another tip') + 1).slice(0, 2)).toEqual([
+        'getblockchaininfo',
+        'scantxoutset',
+      ]);
+      expect(log.messages('warn')).not.toContain(NOT_CHECKED);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      await woke();
+      expect(await grant(THIRD)).toMatchObject({ status: 'queued' });
+    });
+
+    it('ends with the stop of the service at the look at the tip after the proof, and keeps nothing', async () => {
+      await confirmingWith(() => {
+        stopping.abort();
+        return Promise.reject(new Error('the call was ended'));
+      });
+      await woke();
+      expect(log.messages('info')).toContain('waystone run ended by the stop of the service');
+      expect(log.messages('warn')).not.toContain(NOT_CHECKED);
+      expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
+      expect(await grant(THIRD)).toMatchObject({ status: 'pending' });
+    });
 
     it('takes a block into account that spends the change while the blocks are read behind a run', async () => {
       const change = await firstMined();

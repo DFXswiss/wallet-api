@@ -77,6 +77,11 @@ export const UTXO_SHARE = 9 / 10;
 export const GRANT_BLOCKS_NOT_READ =
   'the blocks that prove the change of the grants were not read: grants stay pending';
 /**
+ * The time of the look at the tip before a grant is signed from change. The run holds what it confirmed meanwhile, so the
+ * look costs an event this much at most; without an answer by then nothing is signed.
+ */
+export const TIP_CHECK_MS = 250;
+/**
  * The time of one call for a block behind a run (`readBehind`). No run and no event waits for it, because the next run ends
  * the call; the bound only makes a node that does not answer show as an error.
  */
@@ -332,6 +337,7 @@ export function waystoneSharedJob(
   const left = (share: number) => startedAt + limitMs * share - clock();
   const node = nodeClient.within(() => left(1));
   const scanner = nodeClient.within(() => left(UTXO_SHARE));
+  const tipChecker = nodeClient.within(() => Math.min(TIP_CHECK_MS, left(UTXO_SHARE)));
   const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
@@ -716,6 +722,28 @@ export function waystoneSharedJob(
   };
 
   /**
+   * Whether the node still has `tip`, which the run has read, asked with one call of `TIP_CHECK_MS`. No block is read for
+   * another tip: its hash alone says that it is another one, and the next run judges it. Without a usable answer in time
+   * the answer is no as well, and the next run comes after the pause of a retry; what this run confirmed is kept.
+   */
+  const tipStays = async (run: WaystoneRun, tip: StoredBlock): Promise<boolean> => {
+    try {
+      const current = tipOf(await tipChecker.getBlockchainInfo());
+      if (current.hash === tip.hash && current.height !== tip.height) {
+        throw new NodeResultError(`the node names the block ${tip.hash} at two heights`);
+      }
+      return !tipMoved(run, tip, current);
+    } catch (error) {
+      if (!(error instanceof NodeUnreachableError || error instanceof NodeRpcError)) {
+        throw error;
+      }
+      log.warn('waystone grant tip not checked: grants stay pending', { reason: error.message });
+      run.retry();
+      return false;
+    }
+  };
+
+  /**
    * The outputs of the reserve, or undefined when they are more than one answer takes. Anyone can cause that by paying
    * small amounts to its address, so it is no reason for a retry: the node, which runs one scan at a time for everyone, is
    * asked again only by the next full run.
@@ -752,7 +780,7 @@ export function waystoneSharedJob(
    * included, the change of the next grant makes up for the missing ones. When the reserve has more outputs than one
    * answer takes, they are those of `provenChange`, which are proven at `tip`, the node's tip at the start of the run.
    * Either way nothing is signed when the node has another tip by then: its blocks may spend what was unspent, and the next
-   * run follows them.
+   * run follows them. After the proof from change that look is `tipStays`.
    */
   const signGrants = async (
     run: WaystoneRun,
@@ -802,9 +830,7 @@ export function waystoneSharedJob(
       spendable = [...scanned];
     } else {
       const change = await provenChange(grants, signer, tip);
-      const current = await inScanTime(async () => tipOf(await scanner.getBlockchainInfo()));
-      await inScanTime(() => facts.tip(current));
-      if (tipMoved(run, tip, current)) {
+      if (!(await tipStays(run, tip))) {
         return;
       }
       unread = change.ended ? null : change.first;

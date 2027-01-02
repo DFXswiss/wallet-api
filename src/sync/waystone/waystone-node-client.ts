@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { AnswerTooLargeError } from './waystone-answer';
-import { AnswerLateError, WaystoneStopped, loopbackCall } from './waystone-http';
+import { AnswerLateError, WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -169,6 +169,8 @@ export const NODE_ANSWER_LIMIT_BYTES = 32 * 1024 * 1024;
  */
 export const SCAN_ANSWER_LIMIT_BYTES = 16 * 1024 * 1024;
 
+const NODE_LATE = 'the node did not answer in time';
+
 export const postJson = (
   port: number,
   auth: string,
@@ -184,7 +186,7 @@ export const postJson = (
     headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
     body,
     timeoutMs,
-    late: 'the node did not answer in time',
+    late: NODE_LATE,
     maxBytes,
     signal,
   });
@@ -486,7 +488,6 @@ export class WaystoneNodeClient {
     let answer: { status: number; body: string };
     let Late = NodeLateError;
     try {
-      const auth = (await this.readCookie(this.cookiePath)).trim();
       const remainingMs = this.remainingMs();
       const timeoutMs = Math.min(this.timeoutMs, remainingMs);
       if (remainingMs <= this.timeoutMs) {
@@ -495,14 +496,12 @@ export class WaystoneNodeClient {
       if (timeoutMs <= 0) {
         throw new AnswerLateError(RUN_TIME_USED_UP);
       }
-      answer = await this.post(
-        this.port,
-        auth,
-        JSON.stringify({ jsonrpc: '1.0', id, method, params }),
-        timeoutMs,
-        signal,
-        maxBytes,
-      );
+      // The limit and the signal hold for the login file as well: a read that hangs holds no run.
+      answer = await boundedCall({ timeoutMs, late: NODE_LATE, signal }, async (bounded) => {
+        const auth = (await this.readCookie(this.cookiePath)).trim();
+        const body = JSON.stringify({ jsonrpc: '1.0', id, method, params });
+        return this.post(this.port, auth, body, timeoutMs, bounded, maxBytes);
+      });
     } catch (error) {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();

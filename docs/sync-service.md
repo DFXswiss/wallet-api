@@ -2030,7 +2030,7 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   hide full runs that fail. A run that did nothing because another process holds the advisory lock counts the same
   way: it read no block and no address, so it is no success and clears no earlier failure.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
-  from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  from the read of its login or token file to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
   read are kept, and the next run starts at once and goes on after them. After three quarters it makes no further call
   to the queue: the payments and grants stay `queued`, and the next run starts after a short pause. After nine tenths a
@@ -2114,7 +2114,8 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: once it
     is committed and over, outside its transaction and without the advisory lock. So no confirmation of a payment or a
     grant waits for them, and no event does either: an event that comes meanwhile starts the next run as always, 0.5 s
-    after the last one or at once when that has passed, and this run first ends the call to the node that is under way.
+    after the last one or at once when that has passed, and this run first ends the call to the node that is under way,
+    at once whatever that call waits for, the read of its login file included.
     What was read until then is kept, and the next reading goes on below it. One reading takes at most 200 blocks
     (`WALK_BLOCKS`) and then starts the next run, which signs, under all checks of "Signing", or has the next blocks read.
     The stop of the service ends a reading at once as well.
@@ -2130,6 +2131,10 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     `the blocks that prove the change of the grants were not read: grants stay pending` and the reason.
   - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
     proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
+    The hash alone decides, so no block is read for it. The run holds what it confirmed meanwhile, so this call takes at
+    most 0.25 s (`TIP_CHECK_MS`). Without a usable answer by then the run signs nothing either, logs
+    `waystone grant tip not checked: grants stay pending` with the reason, commits the rest, and the next run comes after
+    the pause of a retry.
   - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not
     measured). The memory limit of the sync container is set outside this repository and must leave room for it.
   - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
