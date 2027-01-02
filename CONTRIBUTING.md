@@ -312,7 +312,8 @@ locally:
   `1799557300000-EvmLiveHeads`), of the reload of the balances (its routes, the job that ends
   it, and the migration `1799561600000-BalanceReload`), of the exchange of ZCHF, FPS
   and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
-  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount` and
+  `1799573500000-DeuroFrankencoinBounds`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
