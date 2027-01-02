@@ -4151,17 +4151,22 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
-removes both. The app's asset list on the home reads `holdings` and follows the rule.
+**Known deviations** (app `develop` ff854bbe). The asset list of the app's home takes every amount from `holdings`, on
+Mainnet and on Testnet; a test network without an answer shows a notice without an amount. While the asset list is off,
+the home shows "Assets not available" in its place and no amount from another source: on Testnet where the list stands, on
+Mainnet in the details of the card ("Show wallet"), in both once `GET /v1/wallet/config` has answered. Apart from the list,
+with it on or off, Mainnet shows the cash balances in EUR and CHF from `GET /v1/wallet/fiat` while `fiatBalances` is on.
+What is left:
 
-- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
-  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
-  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
-  can show one row once the sync service stores the balance as a holding.
-- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
-  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
-  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
-  leaves the asset list out.
+- While the feature `portfolioHistory` is off, this service answers no total over the assets. The app's home then shows
+  the value of the Bitcoin account as the total, with its chart, but only where that account is the whole asset: while
+  Lightning is off and no other network of the same asset is offered (`partOfAsset` in
+  `src/components/home/wallet/passkey-desk.tsx`). Otherwise it shows neither.
+- `holdings` has no balance of Waystone yet: it is answered only by `GET /v1/wallet/waystone/regtest/live/account`. Its
+  asset is stated in the registry (`test:BTC`). The app adds nothing itself. While the wallet holds coins there, its
+  Testnet home says below the list that some test coins are not in it yet; where the list has no row, for example because
+  the wallet's only test coins are on Waystone, it says "Assets not available" instead once the test networks have
+  answered (`src/components/home/wallet/passkey-testnet-assets.tsx`).
 
 ### `GET portfolio`
 
@@ -5282,8 +5287,9 @@ and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `a
 not to the account's current live address, so it is one of an earlier rules generation, and its coins are no receipt of
 that address):
 
-- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low or not configured, or the sync
-  service has not run yet; `reason` is null;
+- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low, not configured or has more outputs
+  than the node can answer at once (docs/sync-service.md, "Welcome grant"), or the sync service has not run yet; `reason`
+  is null;
 - `queued`: signed, on its way to or at the block producer; `txid` is final from here on;
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
@@ -5396,7 +5402,8 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
-`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion`; they go with their account, except a grant,
+`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion` (`1799578260000-WaystoneScanRights` says
+which roles may call the functions of a scan); they go with their account, except a grant,
 which keeps its row without the account (its reserve outputs stay held while its transaction may be mined), and the proof
 that a scan read an address, which the next scan of all live addresses removes once its registration is gone.
 

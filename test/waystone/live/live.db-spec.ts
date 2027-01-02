@@ -11,6 +11,7 @@ import {
   SCAN_STATE_ROW,
   WaystoneAddressScan1799561400000,
 } from '../../../src/migrations/1799561400000-WaystoneAddressScan';
+import { WaystoneScanRights1799578260000 } from '../../../src/migrations/1799578260000-WaystoneScanRights';
 import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
@@ -29,6 +30,7 @@ import { WaystoneWelcomeGrant1799270000000 } from '../../../src/migrations/17992
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
+import { waystoneScanGrants, waystoneWorkerGrants } from '../../sync/support/waystone-worker-grants';
 import * as p2mrVerify from '../../../src/waystone/p2mr-verify';
 import * as wayscript from '../vectors/wayscript.json';
 import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG, signedTransaction as signed } from './live.fixtures';
@@ -1576,7 +1578,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect(await runAs(role, `DELETE FROM "waystone_address_scan"`)).toContain(denied);
         expect(await runAs(role, `UPDATE "waystone_address_scan" SET "scanned_at" = now()`)).toContain(denied);
       }
-      // The sync service reads no proof, no registration and no account of an address, and needs none of them: the two
+      // The sync service reads no proof, no registration and no account of an address, and needs none of them: the three
       // functions of the scan are all it calls.
       expect(await runAs(SYNC_ROLE, `SELECT * FROM "waystone_address_scan"`)).toContain(denied);
       expect(await runAs(SYNC_ROLE, `SELECT "registration" FROM "waystone_live_address"`)).toContain(denied);
@@ -1618,6 +1620,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect(await objects()).toEqual({ table: null, column: 0, triggers: 0, functions: 0 });
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_live_address"`)).toEqual([{ n: 2 }]);
         await migration.up(runner);
+        // New functions are open to every role: the later migration gives them their rights again.
+        await new WaystoneScanRights1799578260000().up(runner);
       } finally {
         await runner.release();
       }
@@ -1630,6 +1634,103 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         ),
       ).toEqual([{ registrations: 2, proofs: 0 }]);
       expect((await service.account(ACCOUNT, null)).balanceStale).toBe(true);
+    });
+  });
+
+  describe('the migration 1799578260000-WaystoneScanRights', () => {
+    const migration = new WaystoneScanRights1799578260000();
+    const WORKER = 'waystone_scan_worker_test';
+    const BYSTANDER = 'waystone_scan_bystander_test';
+
+    const dropRoles = async () => {
+      for (const role of [WORKER, BYSTANDER]) {
+        const [found] = await owner.query(`SELECT 1 FROM pg_roles WHERE rolname = $1`, [role]);
+        if (found) {
+          await owner.query(`DROP OWNED BY "${role}"`);
+          await owner.query(`DROP ROLE "${role}"`);
+        }
+      }
+    };
+
+    /** Which of the three functions the role may call. */
+    const callable = async (role: string): Promise<string[]> =>
+      (
+        await owner.query(
+          `SELECT f FROM unnest($2::text[]) WITH ORDINALITY u(f, n) WHERE has_function_privilege($1, f, 'EXECUTE') ORDER BY n`,
+          [role, ADDRESS_SCAN_FUNCTIONS],
+        )
+      ).map((row: { f: string }) => row.f);
+
+    const migrate = async (direction: 'up' | 'down') => {
+      const runner = owner.createQueryRunner();
+      try {
+        await migration[direction](runner);
+      } finally {
+        await runner.release();
+      }
+    };
+
+    beforeEach(dropRoles);
+    afterEach(async () => {
+      await migrate('up');
+      await dropRoles();
+    });
+
+    it('lets the role of the sync service call the three functions, and neither wallet-api nor any other role', async () => {
+      await owner.query(`CREATE ROLE "${BYSTANDER}" NOLOGIN`);
+      // It sees the schema, so only the right on the function is missing.
+      await owner.query(`GRANT USAGE ON SCHEMA public TO "${BYSTANDER}"`);
+      expect(await callable(SYNC_ROLE)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(API_ROLE)).toEqual([]);
+      expect(await callable(BYSTANDER)).toEqual([]);
+      const runner = owner.createQueryRunner();
+      try {
+        await runner.startTransaction();
+        await runner.query(`SET LOCAL ROLE "${BYSTANDER}"`);
+        await expect(runner.query(`SELECT "waystone_scan_forget"()`)).rejects.toThrow(
+          'permission denied for function waystone_scan_forget',
+        );
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    });
+
+    it('goes down and up again, and keeps a worker running that has only the rights it had before', async () => {
+      await migrate('down');
+      await owner.query(`CREATE ROLE "${WORKER}" NOLOGIN`);
+      await owner.query(`CREATE ROLE "${BYSTANDER}" NOLOGIN`);
+      const named = waystoneScanGrants(WORKER);
+      for (const statement of waystoneWorkerGrants(WORKER).filter((grant) => !named.includes(grant))) {
+        await owner.query(statement);
+      }
+      // A right to read the blocks makes no worker.
+      await owner.query(`GRANT SELECT ON "waystone_chain_block" TO "${BYSTANDER}"`);
+      // Before the migration every role may call them.
+      for (const role of [SYNC_ROLE, API_ROLE, WORKER, BYSTANDER]) {
+        expect(await callable(role)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      }
+
+      await migrate('up');
+      expect(await callable(SYNC_ROLE)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(WORKER)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(API_ROLE)).toEqual([]);
+      expect(await callable(BYSTANDER)).toEqual([]);
+
+      // A role set up after the migration needs the right from the host.
+      for (const statement of waystoneScanGrants(BYSTANDER)) {
+        await owner.query(statement);
+      }
+      expect(await callable(BYSTANDER)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+
+      await migrate('down');
+      const grantees = await owner.query(
+        `SELECT DISTINCT a.grantee::int AS "grantee" FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+          WHERE p.oid = ANY($1::text[]::regprocedure[]) AND a.grantee <> p.proowner`,
+        [ADDRESS_SCAN_FUNCTIONS],
+      );
+      // PUBLIC alone (0), and no grant by name is left.
+      expect(grantees).toEqual([{ grantee: 0 }]);
     });
   });
 
