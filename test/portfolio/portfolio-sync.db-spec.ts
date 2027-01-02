@@ -1116,8 +1116,8 @@ describe('portfolio job (sync service)', () => {
   it('runs only while the feature portfolioHistory is on', async () => {
     // By default it reads the switches of the environment file; the test sets them itself (CONTRIBUTING.md, "Switch
     // changes"). Without fiatBalances and dfxHistory the fiat balances are not part of the portfolio.
-    const portfolioOnly = { portfolioHistory: true, fiatBalances: false, dfxHistory: false };
-    const withFiat = { portfolioHistory: true, fiatBalances: true, dfxHistory: true };
+    const portfolioOnly = { portfolioHistory: true, fiatBalances: false, dfxHistory: false, waystoneRegtest: false };
+    const withFiat = { portfolioHistory: true, fiatBalances: true, dfxHistory: true, waystoneRegtest: false };
     for (const environment of ['prd', 'loc'] as const) {
       withSwitches(environment, { walletFeatures: portfolioOnly, walletFamilies: { spark: false } }, () => {
         expect(readPortfolioSyncConfig({}, environment)).toEqual({
@@ -1127,6 +1127,7 @@ describe('portfolio job (sync service)', () => {
           blockchains: [],
           fiat: false,
           spark: false,
+          waystone: false,
         });
       });
     }
@@ -1139,6 +1140,7 @@ describe('portfolio job (sync service)', () => {
         blockchains: [],
         fiat: true,
         spark: false,
+        waystone: false,
       });
     });
     for (const [fiatBalances, dfxHistory] of [

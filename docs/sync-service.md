@@ -33,8 +33,9 @@ paths are defects against the rule, to be repaired and never copied:
   `dfx.links` that ended a link or saved its history, or a change of the balance or a payment of a Spark wallet; both
   request it at once; and except for a swap through DFX, whose payment, receipt and transaction of DFX wake it with a
   `NOTIFY` in the transaction of their write, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices,
-  the portfolio (except after such a change of a Spark wallet, which requests it at once), the Bitcoin fees and
-  `spark.address`;
+  the portfolio (except after such a change of a Spark wallet, which requests it at once, and after a change of a
+  Waystone balance, which wakes it with a `NOTIFY` in the transaction of its write, section "Portfolio"), the Bitcoin
+  fees and `spark.address`;
 - the final refusal of a Waystone transaction by the block producer, whose queue announces nothing (section "Events of the
   Waystone jobs");
 - the end of a claim that another wallet with the same seed makes: no source announces it, so only the next comparison or
@@ -221,7 +222,9 @@ bindings, and the prepared payments. The Waystone jobs do it through the rows of
 (migration `1799561961000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The exceptions are `waystone_outputs_changed` and
 `waystone_node_changed`, which run with the rights of the schema owner and a fixed `search_path`: an output names only a
-script and the node nobody, and the roles that write them may not read which account holds an address. That keeps the
+script and the node nobody, and the roles that write them may not read which account holds an address. (For the portfolio
+the sync role reads of each account the balance of its Waystone address and its changes with their times, never the
+script: section "Portfolio". It reads the outputs by script as well, so equal amounts can still suggest a link.) That keeps the
 table closed, not the link: a role that also listens on `wallet_account_changed` hears the account IDs of every event,
 so after its own write of an output it learns which accounts hold that script, and after a new height or status of the
 node every account with an address. When the node becomes usable or stops being it, the event is `*:chain` and names no
@@ -953,7 +956,8 @@ sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
 minutes without a look of the job, which allows four missed runs. A change of the stored balance of a Spark wallet (the
 first one, until which the total of a new wallet is unknown, included) or of a stored payment also requests a run, by an
-event ("Events of the operators" below) or a sync ("Order of work" below).
+event ("Events of the operators" below) or a sync ("Order of work" below), and so does a change of a Waystone balance
+(source `waystone` below).
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -961,8 +965,8 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
   computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
   points), `checked_at` (the job's last look at the account), and `synced_at` (up to when the computed values are known
   current: the time of the computation, or the last confirmation of a chain tip that was behind then, or the last sync
-  of fiat balances that were stale then, whichever is earliest; the routes answer it as `syncedAt` while a holding is
-  `stale`).
+  of fiat balances that were stale then, or the time a Waystone balance that was stale then was last known current
+  (source `waystone` below), whichever is earliest; the routes answer it as `syncedAt` while a holding is `stale`).
 - `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
   `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
   that value it.
@@ -973,7 +977,7 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 
 `asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), or `fiat:EUR`
 and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key;
-`source` is a short name (`chain`, `fiat`). A further asset or source adds rows, no columns, and each holding is one
+`source` is a short name (`chain`, `fiat`, `spark`, `waystone`). A further asset or source adds rows, no columns, and each holding is one
 asset of one source, so nothing is counted twice. Each value is a column per currency (`value_chf`, `value_eur`,
 `value_usd`). A value that is not known is null, never 0. The rows stay per network: `GET /v1/wallet/portfolio` sums
 them by asset (`holdings`) with the asset the registry states for each `asset_id` (README.md, "The same asset on several
@@ -1000,6 +1004,104 @@ neither the time of each fiat sync nor the source time of each answer: a fiat sy
 account due, one that turns the balances stale or current again does. A fiat holding is `syncing` before the first
 fiat sync, `stale` (and the account's `synced_at` no later than the last fiat sync) once that sync is older than five
 minutes.
+
+`waystone` (`src/sync/waystone/waystone-portfolio-source.ts`), only while the network `Waystone` is effective in this service
+(`waystone` of the job's configuration): one holding `Waystone:BTC`, a test value, for the live address of the account. The
+job reads it through the functions `waystone_portfolio_*` of the migration `1799581500000-WaystonePortfolio`, because the
+sync role may not read which account an address belongs to; they answer no script.
+
+- Balance: the stored outputs of the address. `syncing` until a scan read this registration of the address, also when a scan
+  for another account with the same address stored outputs of it, without holding back the other
+  holdings of the account; an address the scans leave out from the start, or left out when the migration came, stays so until one reads it. `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
+live/account`, also when a later scan had to leave the address out: `waystone_address_read` keeps that it was read, so a
+  last balance of 0 stays known. A stale balance was last known current at the end of the last scan that got through; once
+  a later scan left the address out, at the later of the first scan since the address was last left out (or registered) and
+  the last change of its balance (`known_at` of `waystone_portfolio_state`). The key and the holding of an account are read
+  for one time of the database, taken first in the transaction that computes it (`waystoneTime`), so both say the same when
+  the 60 s end between the two. The keys of all accounts are read the same way, in a transaction of their own.
+- History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
+  trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. Its time is the start
+  of that transaction, which one change per transaction needs, so it may lie before the outputs were stored by as long as
+  the scan took. The migration starts
+  it with the balances stored then. The changes of a script go once no account has it as its live address and no output
+  of it is stored: with its last output, or with the next scan of all addresses (`waystone_scan_forget`). Those of a live
+  address stay, because they are its history: at most one row per transaction of a scan that changed its outputs, without
+  a fixed bound while it is in use.
+- Event: triggers send `NOTIFY waystone_portfolio` in the transaction of a write that changes an output,
+  the live address, the proof of its scan, or whether the node or the last scan counts. The payload is the number of
+  the transaction, which also stays in `waystone_portfolio_mark` with the channel: the mark of this notification. The module listens
+  (`DatabaseListener`) and requests the job `portfolio`. The event comes from the database, so it also arrives when an
+  isolated worker runs the Waystone job (section "Welcome grant", "Isolated worker").
+- End of a current balance (`src/sync/waystone/waystone-portfolio-deadline.ts`): a balance becomes old 60 s after the last
+  check of the node or the last scan, whichever is earlier, and nobody writes anything then. That time is known beforehand,
+  so the module has one timer for exactly that time, which requests the job `portfolio`; it is no poll. A check or a scan
+  that ends as the one before sends `NOTIFY waystone_portfolio_check`, with a mark of its own, also beside the one of a change in the same transaction; the module
+  then reads from the database when the state ends now (`changes_at` of `waystone_portfolio_current`) and sets the timer
+  again, and so does every run of the job. So `stale` reaches the open wallet when `GET live/account` begins to answer
+  `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
+  counted, but committed after that had ended, is no change for the triggers; the same read finds that the balance is
+  current again and requests the job. It also requests the job when the end before has passed and its timer has not fired
+  yet, even if the read before found the balance current as well. That timer is not cancelled.
+- A run beside such a change: a run first reads the state, then the keys of all accounts and each account it computes, each
+  in a snapshot of its own with the time of the database taken after it. When one of them finds another state than the first
+  read, the run requests the job once more, and the next run reads everything after that. This covers a check committed
+  between the snapshot and its time and read before the end: for its notification nothing changed, but the run read the
+  account past the end. So what a run leaves stored agrees with its first read, or the next run is already requested.
+- Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
+  takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
+  arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such notifications and no
+  account, address or amount: `change of Waystone found by the portfolio without its notification`. Another notification
+  stands for none, whenever it arrives, also not the other one of the same transaction. Not judged: the first run and the run after a connect of the
+  listener (the catch-up), and the changes without a notification after more than 10,000 notifications between two runs: the
+  net keeps the newest 10,000 (`WAYSTONE_MARKS_KEPT`) and logs the number of these changes as
+  `changes of Waystone found by the portfolio, their notifications not judged`. Not logged: a mark no run took within an
+  hour, which the next scan of all addresses removes, and one whose 2 s the end of the process cuts off. A write the
+  triggers take neither for a change nor for a check has no mark. A lost `waystone_portfolio_check` is logged the same way, by
+  its own mark. It matters when the check was committed only after the one before had ended: the balance is current
+  again, and without the notification only the interval finds that. Any other lost check leaves the timer of the check before,
+  which starts a run that sets the next one; it is logged too, because the net does not tell the two apart. The end of a
+  current balance is no write and has no mark: when a run or a check finds that it has passed and its timer does not fire
+  within 2 s, that is logged as `end of the current state of Waystone found by the portfolio without its timer`, whatever
+  other runs and checks find within these 2 s.
+
+What each kind of transaction announces; "change" is `waystone_portfolio`, "check" is `waystone_portfolio_check`. Each
+write of a transaction announces for itself, and the transaction sends each channel it used once. A check of the node
+announces a change when it is the first one (also of another rules generation), or when the node becomes unusable or usable
+again, also after more than 60 s without a check; else a check. The end of a scan announces a change when it is the first
+one, is left out the first time, gets through again, or comes after more than 60 s without one; else a check, and nothing
+when it is left out again. "The node changes" and "the scan changes" mean these changes:
+
+| Transaction                                                                                                               | Change                                 | Check                                                  |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------ |
+| registration of an address, another one or another rules generation                                                       | yes                                    | no                                                     |
+| the same address registered again                                                                                         | no                                     | no                                                     |
+| scan that finds nothing new, with its check of the node                                                                   | only when the node or the scan changes | yes, unless the node and the scan both change          |
+| scan that changes outputs (payment, grant, reorg), reads a new address, leaves one out or removes the proof of a gone one | yes                                    | yes, unless the node and the scan both change          |
+| short run for a new address                                                                                               | yes                                    | yes, by the check of the node, unless the node changes |
+| short run for an address already read, without new outputs                                                                | only when the node changes             | yes, by the check of the node, unless the node changes |
+| scan left out, the first time; or the first that gets through again, or after more than 60 s without one                  | yes                                    | yes, by the check of the node, unless the node changes |
+| scan left out again                                                                                                       | only when the node changes             | yes, by the check of the node, unless the node changes |
+| check of the node that makes it unusable or usable again                                                                  | yes                                    | no                                                     |
+| check of the node that ends as the one before, also unusable                                                              | no                                     | yes                                                    |
+| removal of an account: its stored portfolio goes with it                                                                  | no                                     | no                                                     |
+| a transaction that rolls back; `up` and `down` of the migration, after which the first run of the service catches up      | no                                     | no                                                     |
+
+A payment or a grant changes no balance before a scan stores its outputs, so its own rows announce nothing here. What
+happens to a notification:
+
+| Case                                                                         | Result                                                                                                                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the change is lost, alone or while the check of the same transaction arrives | logged; the run that takes its mark repairs the portfolio                                                                                               |
+| the check is lost while the change of the same transaction arrives           | logged; changes nothing a wallet sees, because the run of the change reads the end itself                                                               |
+| the check is lost, no change beside it                                       | logged; it changes an answer only when it was committed after the one before had ended                                                                  |
+| both are lost                                                                | logged, as two                                                                                                                                          |
+| late, within 2 s after a run took the mark                                   | not logged                                                                                                                                              |
+| later than that                                                              | logged once; it still starts the run or the read                                                                                                        |
+| twice, or in another order                                                   | nothing: each settles only its own mark                                                                                                                 |
+| sent while the listener was away                                             | logged when a run took the mark before the reconnect; else the run after the reconnect reads everything and is not judged                               |
+| arrived, but the read of the end fails, or the run it starts                 | logged as that failure; the timer stays, and the next run of the job reads again                                                                        |
+| lost among more than 10,000 notifications between two runs                   | logged as not judged                                                                                                                                    |
+| mark taken by no run within an hour                                          | not logged by itself: the service was away, and its first run reads everything, or every run failed before it took the marks, which is logged each time |
 
 **A run.**
 
@@ -1046,6 +1148,7 @@ initial synchronization: a descriptor not scanned to its gap limit (`scanned_at`
 requested address not synced since the account first asked for it. Its balance and values are null, it has no points,
 and the account's total and total points are null: missing data is never stored as a confirmed 0. A holding is `stale`
 while its blockchain's tip is not current or a confirmed transaction has no block time yet; it is computed all the same.
+The states of the other sources are named above ("Sources").
 The routes add two cases from the database: an account whose wallets differ from `wallets_key` (a wallet the job has
 not computed yet, or one removed) is `syncing` with every holding answered `syncing` and its balance and values null,
 and one whose `checked_at` is older than 2 minutes is `stale`. The initial
@@ -2714,6 +2817,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   ```
 
   Without that right each of its full runs fails and is rolled back (`permission denied for function` in the job state).
+  A worker role needs no change for `1799581500000-WaystonePortfolio`: its triggers record the changes of the balances and
+  wake the portfolio, and the role may neither read `waystone_balance_change` or `waystone_portfolio_mark` nor call the
+  functions `waystone_portfolio_*`.
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two

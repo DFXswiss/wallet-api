@@ -293,6 +293,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       // The LNURL and the OpenCryptoPay module of the deployed list run as well (spark, lnurl and openCryptoPay on):
       // their jobs below, their listeners on fake clients.
       walletFamilies: { spark: true },
+      walletNetworks: { Waystone: true },
       walletLookups: { lnurl: true },
     };
 
@@ -302,7 +303,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const log = new MemoryLogger();
         const listen = new FakeListenClient();
         const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
-        // The deployed LNURL, OpenCryptoPay and balance reload modules take the default listen client; here each gets a fake one instead
+        // The deployed LNURL, portfolio, OpenCryptoPay and balance reload modules take the default listen client; here each gets a fake one instead
         // of a connection.
         const defaultListens: FakeListenClient[] = [];
         const listenClient = jest.spyOn(databaseListener, 'pgListenClient').mockImplementation(() => {
@@ -455,10 +456,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
-        // Only the listeners of LNURL, OpenCryptoPay, the prices and the balance reload took the default listen client,
-        // on the database of the sync service, and all ended.
-        expect(listenClient.mock.calls).toEqual(Array(4).fill([BASE_ENV.SYNC_DATABASE_URL]));
-        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true, true]);
+        // Only the listeners of LNURL, the portfolio, OpenCryptoPay, the prices and the balance reload took the default
+        // listen client, on the database of the sync service, and all ended.
+        expect(listenClient.mock.calls).toEqual(Array(5).fill([BASE_ENV.SYNC_DATABASE_URL]));
+        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true, true, true]);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {
