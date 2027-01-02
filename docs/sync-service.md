@@ -2111,17 +2111,23 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   outputs do not fit (the first run that meets it, or the first after a restart). As soon as they fit, the scan counts
   again.
   - The proof has bounds. While the reserve does not fit, the job keeps in memory what the blocks it scans spend; once it
-    fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: after its commit,
-    outside its transaction and without the advisory lock, so no confirmation of a payment or a grant waits for them. One
-    such step begins no further block after 0.1 s (`READ_AHEAD_MS`) and reads at most 200 (`WALK_BLOCKS`), but always one.
-    It starts the next run, 0.5 s later, and that one signs, under all checks of "Signing", or has the next blocks read.
-    An event that comes during a step waits for the rest of it and the 0.5 s, unless the node is slow with one block.
+    fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: once it
+    is committed and over, outside its transaction and without the advisory lock. So no confirmation of a payment or a
+    grant waits for them, and no event does either: an event that comes meanwhile starts the next run as always, 0.5 s
+    after the last one or at once when that has passed, and this run first ends the call to the node that is under way.
+    What was read until then is kept, and the next reading goes on below it. One reading takes at most 200 blocks
+    (`WALK_BLOCKS`) and then starts the next run, which signs, under all checks of "Signing", or has the next blocks read.
+    The stop of the service ends a reading at once as well.
   - The blocks are read from the scanned tip down to the oldest known change, at the latest 1000 blocks deep
     (`KEEP_BLOCKS`), or until they have 200000 spends and blocks together (`MAX_FACTS`): what is kept up to there is not
-    pushed out, so no block is read again for it. Change below that end is unknown and not used. At 6 ms a block a step
-    reads about 17, so 1000 blocks take about 40 s after a restart (calculated, not measured). Until the proven change is
-    enough, the grants stay `pending`. When the node does not answer for a block, the run before stays as it is, the job
-    logs `waystone grant blocks not read: grants stay pending`, and the next run comes after the pause of a retry.
+    pushed out, so no block is read again for it. Change below that end is unknown and not used. At 6 ms a block 200
+    blocks take about 1.2 s and 1000 blocks about 6 s after a restart; while events start runs all the time, each pause of
+    0.5 s between them still gives about 80 (calculated, not measured). A node that needs longer than that pause for one
+    block makes no progress under such steady events, only once they pause. Until the proven change is enough, the grants
+    stay `pending`. One block may take 5 s (`READ_BLOCK_MS`). When the node does not answer for it, the run before stays as
+    it is, the job logs `waystone grant blocks not read: grants stay pending`, and the next run comes after 0.5 s, then
+    after twice the pause up to 5 s. Full runs fail after their commit while that lasts, with
+    `the blocks that prove the change of the grants were not read: grants stay pending` and the reason.
   - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
     proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
   - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not

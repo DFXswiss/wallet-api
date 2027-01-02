@@ -209,14 +209,15 @@ type Way = { blocks: Map<string, KeptBlock>; size: number; lowest: number; next:
  * and none `KEEP_BLOCKS` below the newest one. A way ends with the block that reaches the limit, so reading never pushes
  * out a block of its own way: it goes on where it stopped before, and only a reorg can make it read a block again.
  *
- * Reading (`read`) and answering (`since`) are apart: an answer never waits for the node.
+ * Reading (`read`) and answering (`since`) are apart: an answer never waits for the node. A reading may end at any block,
+ * by an error or because it is ended: each block is kept whole or not at all, and an answer follows the parents from its
+ * own tip, so a block that is missing only makes it say that it is not at its end.
  */
 export class ChainSpends {
   private readonly blocks = new Map<string, KeptBlock>();
   private size = 0;
 
   constructor(
-    private readonly node: WaystoneNodeClient,
     private readonly facts: BlockFacts,
     private readonly limit = MAX_FACTS,
   ) {}
@@ -248,24 +249,27 @@ export class ChainSpends {
   }
 
   /**
-   * Reads the blocks `since` needs and does not have, from `tip` down: one at least, at most `WALK_BLOCKS`, and no further
-   * one once `goesOn` says no. What was read is kept, so the next call gets further down.
+   * Reads the blocks `since` needs and does not have from `node`, from `tip` down and at most `WALK_BLOCKS`. What was read
+   * is kept, also when an error ends it, so the next call gets further down.
    */
-  async read(tip: NodeTip, first: number, goesOn: () => boolean): Promise<void> {
+  async read(node: WaystoneNodeClient, tip: NodeTip, first: number): Promise<void> {
     const way = this.follow({ blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip }, first);
-    for (let asked = 0; way.next !== undefined && (asked === 0 || (asked < WALK_BLOCKS && goesOn())); asked++) {
-      const block = await this.node.getBlock(way.next.hash, way.next.height);
-      this.facts.block(block);
-      this.keep(block);
-      this.follow(way, first);
-    }
-    // The blocks of a chain that was left take no room from those of the way.
-    for (const [hash, { height }] of this.blocks) {
-      if (height >= way.lowest && !way.blocks.has(hash)) {
-        this.drop(hash);
+    try {
+      for (let asked = 0; way.next !== undefined && asked < WALK_BLOCKS; asked++) {
+        const block = await node.getBlock(way.next.hash, way.next.height);
+        this.facts.block(block);
+        this.keep(block);
+        this.follow(way, first);
       }
+    } finally {
+      // The blocks of a chain that was left take no room from those of the way.
+      for (const [hash, { height }] of this.blocks) {
+        if (height >= way.lowest && !way.blocks.has(hash)) {
+          this.drop(hash);
+        }
+      }
+      this.trim(tip.height);
     }
-    this.trim(tip.height);
   }
 
   /** Goes on along the way as far as the kept blocks lead; at its end there is no `next`. */

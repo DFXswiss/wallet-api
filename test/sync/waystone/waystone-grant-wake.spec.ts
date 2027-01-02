@@ -166,6 +166,23 @@ describe('the event path of the welcome grant into the shared Waystone job', () 
     expect(trigger).toHaveBeenCalledTimes(1);
   });
 
+  it('starts a run for work behind the last one after its wait, unless a run or the stop comes first', async () => {
+    const { trigger, timers, wake } = setup();
+    await wake.run(none);
+    wake.wakeIn(1_000);
+    wake.wakeIn(2_000);
+    expect([trigger.mock.calls.length, timers.delays()]).toEqual([0, [2_000]]);
+    await timers.fire();
+    expect(trigger).toHaveBeenCalledTimes(1);
+    wake.wakeIn(1_000);
+    await wake.run(none);
+    expect(timers.size).toBe(0);
+    wake.wakeIn(1_000);
+    wake.stop();
+    wake.wakeIn(1_000);
+    expect([trigger.mock.calls.length, timers.size]).toEqual([1, 0]);
+  });
+
   it('forgets a wake that waits when it stops', async () => {
     const { trigger, timers, wake } = paced();
     await wake.run(signed);

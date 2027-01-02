@@ -316,9 +316,9 @@ export class WaystoneNodeClient {
   /**
    * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
    * begins. One that this ends fails as `RunOverError`, with nothing left without asking the node; one that its own
-   * limit ends as `NodeLateError`.
+   * limit ends as `NodeLateError`. `end` ends the calls of this client as the stop of the service does.
    */
-  within(remainingMs: () => number): WaystoneNodeClient {
+  within(remainingMs: () => number, end?: AbortSignal): WaystoneNodeClient {
     return new WaystoneNodeClient(
       this.port,
       this.cookiePath,
@@ -326,7 +326,7 @@ export class WaystoneNodeClient {
       this.readCookie,
       this.timeoutMs,
       this.methods,
-      this.stop,
+      end && this.stop ? AbortSignal.any([this.stop, end]) : (end ?? this.stop),
       remainingMs,
     );
   }
