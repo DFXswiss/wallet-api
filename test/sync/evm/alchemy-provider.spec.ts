@@ -1,17 +1,26 @@
 import { FAUCET, PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import type { EvmSimulator } from '../../../simulators/evm/server';
-import { encodeCall, encodeWord } from '../../../src/evm/evm-abi';
-import { Hex, bytesOf } from '../../../src/evm/evm-hex';
+import { decodeTransaction } from '../../../simulators/evm/transaction';
+import { TRANSFER_TOPIC, addressTopic, encodeCall, encodeWord } from '../../../src/evm/evm-abi';
+import { Hex, bytesOf, toQuantity } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import {
   ALCHEMY_URLS,
+  AUTHORIZATIONS_PER_PAGE,
   AlchemyProvider,
   MAX_AUTHORIZATIONS_PER_BLOCK,
   MAX_RECENT_BLOCKS,
 } from '../../../src/sync/evm/alchemy-provider';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
-import { EvmBlockUnknown, EvmHead, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import {
+  ANCESTOR_BLOCKS,
+  EvmBlock,
+  EvmBlockUnknown,
+  EvmProvider,
+  EvmProviderUnavailable,
+} from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
+import { DEFINITE_REFUSALS } from '../../../src/sync/evm/evm-send-refusals';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 
@@ -44,11 +53,13 @@ describe('the Alchemy client against the simulator', () => {
     expect(head).toEqual({
       height: height(id),
       hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
-      parentHash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+      parentHash: hashAt(id, height(id) - 1),
       time: expect.any(Date),
     });
     expect(await rpc.block(head.height)).toEqual(head);
     expect(await rpc.block(head.height + 1)).toBeNull();
+    expect(await rpc.header(head.height)).toEqual({ hash: head.hash, parentHash: hashAt(id, head.height - 1) });
+    expect(await rpc.header(head.height + 1)).toBeNull();
     const fees = await rpc.fees();
     expect(fees.slow <= fees.normal && fees.normal <= fees.fast).toBe(true);
     if (id === 'BinanceSmartChain') {
@@ -87,9 +98,61 @@ describe('the Alchemy client against the simulator', () => {
     expect(await Promise.all(nonces)).toEqual([1, 0]);
   });
 
+  it.each(EVM_NETWORK_IDS)('names the ancestors of a block of %s, whose state can be read then', async (id) => {
+    const rpc = provider(id);
+    const top = height(id);
+    let hash = hashAt(id);
+    for (let hop = 1; hop <= 6; hop += 1) {
+      hash = await rpc.ancestor(hash, top - hop * ANCESTOR_BLOCKS);
+      expect(hash).toBe(hashAt(id, top - hop * ANCESTOR_BLOCKS));
+    }
+    expect(await rpc.nonce(ALICE.address, hash)).toBe(0);
+    // Further below than the chain keeps, and the block itself.
+    await expect(rpc.ancestor(hashAt(id), top - 257)).rejects.toThrow(EvmProviderUnavailable);
+    await expect(rpc.ancestor(hashAt(id), top)).rejects.toThrow(EvmProviderUnavailable);
+    // Once a reorg replaced the block, nothing below it is named by it.
+    const gone = hashAt(id);
+    simulator.chain(id).reorg(1);
+    await expect(rpc.ancestor(gone, top - 1)).rejects.toThrow(EvmBlockUnknown);
+  });
+
+  it.each(EVM_NETWORK_IDS)('says which transaction of a block of %s used a nonce', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    await rpc.nonce(ALICE.address, hashAt(id));
+    chain.mine();
+    const carrier = chain.authorize(BOB.address, BOB.authorize(id, 0));
+    const signed = [0, 1].map((nonce) => ALICE.sign(id, { to: BOB.address, value: 1n, nonce }));
+    for (const raw of signed) {
+      await rpc.broadcast(raw);
+    }
+    chain.mine();
+    const hash = hashAt(id);
+    const user = (address: Hex, nonce: number) => rpc.nonceUser(height(id), address, nonce);
+    const sent = signed.map((raw) => decodeTransaction(raw).hash);
+    // Each answer names every transaction of the block, whoever sent it.
+    const transactions = expect.arrayContaining([carrier, ...sent]);
+    expect(await user(ALICE.address, 1)).toEqual({ hash, transactions, user: sent[1], next: null });
+    expect(await user(BOB.address, 0)).toEqual({ hash, transactions, user: carrier, next: null });
+    expect(await user(ALICE.address, 2)).toEqual({ hash, transactions, user: null, next: null });
+    expect(await rpc.nonceUser(height(id) + 1, ALICE.address, 0)).toBeNull();
+  });
+
+  it.each(EVM_NETWORK_IDS)('names nobody for a nonce a contract creation used in a block of %s', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    const before = await rpc.nonce(ALICE.address, hashAt(id));
+    const call = chain.createContract(ALICE.address);
+    chain.mine();
+    expect(await rpc.nonce(ALICE.address, hashAt(id))).toBe(before + 1);
+    const read = await rpc.nonceUser(height(id), ALICE.address, before);
+    expect(read).toMatchObject({ hash: hashAt(id), user: null, next: null });
+    expect(read.transactions).toContain(call);
+  });
+
   it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash and that of its parent', async (id) => {
     const rpc = provider(id);
-    const told: EvmHead[] = [];
+    const told: EvmBlock[] = [];
     let open = false;
     const close = rpc.subscribeHeads({
       onOpen: () => (open = true),
@@ -127,6 +190,8 @@ describe('the Alchemy client against the simulator', () => {
         { from: ALICE.address, to: tokensOf(id)[0], value: 0n },
       ]),
     );
+    const own = block.transactions.filter(({ from }) => from === ALICE.address);
+    expect(own.map(({ nonce }) => nonce).sort()).toEqual([0, 1]);
     expect(block.transactions.map(({ hash }) => hash)).toContain(incoming);
     expect(await rpc.blockTransactions(height(id) + 1)).toBeNull();
   });
@@ -372,7 +437,9 @@ describe('the Alchemy client against the simulator', () => {
     const receiptWith = (message: string, code = -32000) => {
       const fetchImpl: typeof fetch = async (url, init) =>
         String(init.body).includes('"eth_call"')
-          ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } }))
+          ? new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(String(init.body)).id, error: { code, message } }),
+            )
           : fetch(url, init);
       const access = { kind: 'simulator', origin } as const;
       return createEvmProvider(EVM_NETWORKS.Optimism, access, 'history', unlimitedBudget(), { fetchImpl }).receipt(
@@ -483,6 +550,7 @@ describe('the Alchemy client with answers of its own', () => {
     const queue = [...answers];
     const rpc = {
       request: async () => queue.shift(),
+      requestIf: async () => queue.shift(),
       result: async () => (queue.shift() as { result: unknown }).result,
       unavailable: EvmRpcClient.prototype.unavailable.bind({ options: { network: id } }),
     } as unknown as EvmRpcClient;
@@ -539,8 +607,35 @@ describe('the Alchemy client with answers of its own', () => {
     'nonce too high',
     'request timed out',
     'execution aborted',
+    // A text that only mentions a refusal is none.
+    'upstream failed: insufficient funds',
+    'could not check for nonce too low',
+    'retry, as after an invalid sender',
   ])('does not take "%s" as a refusal', async (message) => {
     await expect(failing(message).broadcast('0x02')).rejects.toThrow(EvmProviderUnavailable);
+  });
+
+  it('takes a refusal only from a node that read the transaction', async () => {
+    const message = 'insufficient funds for gas * price + value';
+    for (const code of [-32000, -32003, -32010]) {
+      const error = { code, message };
+      expect(await answering('Ethereum', [{ error }]).broadcast('0x02')).toEqual({ refused: 'insufficientFunds' });
+      // An error with HTTP status 400 need not be from a node.
+      await expect(answering('Ethereum', [{ error, isBadRequest: true }]).broadcast('0x02')).rejects.toThrow(
+        EvmProviderUnavailable,
+      );
+    }
+    for (const code of [-32600, -32602, -32603, -32005, 3, 0]) {
+      await expect(answering('Ethereum', [{ error: { code, message } }]).broadcast('0x02')).rejects.toThrow(
+        EvmProviderUnavailable,
+      );
+    }
+  });
+
+  it('gives a reason for every refusal it takes as definite', () => {
+    expect(DEFINITE_REFUSALS.every(({ reason }) => reason.length > 0)).toBe(true);
+    // Each begins at the start of the text, so none is found inside another sentence.
+    expect(DEFINITE_REFUSALS.every(({ pattern }) => pattern.source.startsWith('^(?:'))).toBe(true);
   });
 
   it.each([
@@ -600,6 +695,80 @@ describe('the Alchemy client with answers of its own', () => {
     );
   });
 
+  it('treats an answer about something else as no answer', async () => {
+    const raw = ALICE.sign('Ethereum', { to: BOB.address, value: 1n });
+    const { hash } = decodeTransaction(raw);
+    const other = encodeWord(5n);
+    const transaction = { hash, from: ALICE.address, to: BOB.address, nonce: '0x0', value: '0x1', blockNumber: null };
+    const block = { number: '0x5', hash, parentHash: other, timestamp: '0x5' };
+    const cases: [object, object, (provider: AlchemyProvider) => Promise<unknown>][] = [
+      [transaction, { ...transaction, hash: other }, (provider) => provider.transaction(hash)],
+      [block, { ...block, number: '0x4' }, (provider) => provider.block(5)],
+      [block, { ...block, number: '0x4' }, (provider) => provider.header(5)],
+      [
+        { ...block, transactions: [] },
+        { ...block, number: '0x4', transactions: [] },
+        (provider) => provider.blockTransactions(5),
+      ],
+    ];
+    for (const [right, wrong, work] of cases) {
+      expect(await work(answering('Ethereum', [{ result: right }]))).toMatchObject({ hash });
+      await expect(work(answering('Ethereum', [{ result: wrong }]))).rejects.toThrow('malformed answer');
+    }
+    expect(await answering('Ethereum', [{ result: hash }]).broadcast(raw)).toBe('accepted');
+    await expect(answering('Ethereum', [{ result: other }]).broadcast(raw)).rejects.toThrow('malformed answer');
+  });
+
+  const receipt = {
+    transactionHash: encodeWord(1n),
+    blockHash: encodeWord(2n),
+    blockNumber: '0x5',
+    from: ALICE.address,
+    to: BOB.address,
+    gasUsed: '0x5208',
+    effectiveGasPrice: '0x1',
+    status: '0x1',
+    logs: [] as unknown[],
+  };
+
+  it('takes a receipt that contradicts itself, or is of another transaction, for no answer', async () => {
+    const hash = encodeWord(1n);
+    const transfer = {
+      address: BOB.address,
+      topics: [TRANSFER_TOPIC, addressTopic(ALICE.address), addressTopic(FAUCET)],
+      data: encodeWord(3n),
+      logIndex: '0x2',
+      removed: false,
+      transactionHash: receipt.transactionHash,
+      blockHash: receipt.blockHash,
+      blockNumber: receipt.blockNumber,
+    };
+    const read = (rest: object) => answering('Ethereum', [{ result: { ...receipt, ...rest } }]).receipt(hash);
+    const event = { contract: BOB.address, from: ALICE.address, to: FAUCET, value: 3n, logIndex: 2 };
+    expect((await read({ logs: [transfer] })).transfers).toEqual([event]);
+    for (const wrong of [
+      { removed: true },
+      { transactionHash: encodeWord(9n) },
+      { transactionHash: undefined },
+      { blockHash: encodeWord(9n) },
+      { blockNumber: '0x6' },
+      // Also in a log that is no transfer.
+      { removed: true, topics: [encodeWord(4n)] },
+    ]) {
+      await expect(read({ logs: [transfer, { ...transfer, ...wrong }] })).rejects.toThrow('malformed answer');
+    }
+    await expect(read({ transactionHash: encodeWord(9n) })).rejects.toThrow('malformed answer');
+  });
+
+  it('reads the two statuses of a receipt, and takes any other for no answer', async () => {
+    const hash = encodeWord(1n);
+    const read = (status: unknown) => answering('Ethereum', [{ result: { ...receipt, status } }]).receipt(hash);
+    expect([(await read('0x1')).success, (await read('0x0')).success]).toEqual([true, false]);
+    for (const status of ['0x2', '0xff', '0x', 1, null, undefined]) {
+      await expect(read(status)).rejects.toThrow('malformed answer');
+    }
+  });
+
   it('needs an answer to every call of a Multicall, and a native balance', async () => {
     const block = encodeWord(1n);
     const empty = `0x${'20'.padStart(64, '0')}${'0'.repeat(64)}`;
@@ -614,7 +783,7 @@ describe('the Alchemy client with answers of its own', () => {
 
   it('reads a bounded number of the authorizations of a block, and leaves out what is none', async () => {
     const entry = ALICE.authorize('Ethereum', 0);
-    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, value: '0x0' };
+    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
     const read = async (...lists: unknown[][]) => {
       const transactions = lists.map((authorizationList) => ({ ...transaction, authorizationList }));
       const block = { number: '0x1', hash: encodeWord(2n), parentHash: encodeWord(3n), timestamp: '0x5', transactions };
@@ -634,6 +803,81 @@ describe('the Alchemy client with answers of its own', () => {
       const { found, hasMoreAuthorities } = await read(...(lists as unknown as unknown[][]));
       expect(found.map((signers) => signers?.length)).toEqual(lengths);
       expect(hasMoreAuthorities).toBe(hasMore);
+    }
+  });
+
+  it('finds the authorization that used a nonce behind any number of others, a page at a time', async () => {
+    const [mine, foreign] = [ALICE, BOB].map((key) => key.authorize('Ethereum', 0));
+    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
+    const read = (authorizationList: unknown[], skip?: number) => {
+      const at = { blockHash: encodeWord(2n), blockNumber: '0x1' };
+      const transactions = [
+        { ...transaction, ...at, hash: encodeWord(7n), transactionIndex: '0x0' },
+        { ...transaction, ...at, authorizationList, transactionIndex: '0x1' },
+      ];
+      const block = { number: '0x1', hash: encodeWord(2n), transactions };
+      return answering('Ethereum', [{ result: block }, { result: '0x2' }]).nonceUser(1, ALICE.address, 0, skip);
+    };
+    const block = { hash: encodeWord(2n), transactions: [encodeWord(7n), transaction.hash] };
+    const answer = { ...block, user: transaction.hash, next: null as number | null };
+    // More than the other jobs read of a block.
+    const many = Array(MAX_AUTHORIZATIONS_PER_BLOCK + 1).fill(foreign);
+    expect(await read([...many, mine])).toEqual(answer);
+    // One of another nonce or none at all says nothing of this one, and costs no place.
+    const [later, broken] = [ALICE.authorize('Ethereum', 1), { ...mine, nonce: 'x' }];
+    const page = Array(AUTHORIZATIONS_PER_PAGE).fill(foreign);
+    const full = [later, broken, { ...mine, r: '0x0' }, ...page.slice(1), mine];
+    expect(await read(full)).toEqual({ ...answer, user: null, next: AUTHORIZATIONS_PER_PAGE });
+    expect(await read(full, AUTHORIZATIONS_PER_PAGE)).toEqual(answer);
+    expect(await read([...page, foreign], AUTHORIZATIONS_PER_PAGE)).toEqual({ ...answer, user: null });
+  });
+
+  describe('a whole block', () => {
+    const hash = encodeWord(2n);
+    const listed = [0, 1, 2].map((at) => ({
+      hash: encodeWord(BigInt(10 + at)),
+      from: FAUCET,
+      to: BOB.address,
+      nonce: toQuantity(at),
+      value: '0x0',
+      blockHash: hash,
+      blockNumber: '0x1',
+      transactionIndex: toQuantity(at),
+    }));
+    const [first, second, third] = listed;
+    const read = (transactions: unknown[], count: unknown = '0x3') => {
+      const block = { number: '0x1', hash, transactions };
+      return answering('Base', [{ result: block }, { result: count }]).nonceUser(1, ALICE.address, 0);
+    };
+
+    it('is read once every transaction it has is there', async () => {
+      const transactions = listed.map((transaction) => transaction.hash);
+      expect(await read(listed)).toEqual({ hash, transactions, user: null, next: null });
+      expect(await read([], '0x0')).toEqual({ hash, transactions: [], user: null, next: null });
+    });
+
+    it.each<[string, unknown[], unknown]>([
+      ['lacks the last ones', [first, second], '0x3'],
+      ['lacks all of them', [], '0x3'],
+      ['lacks the first one', [second, third], '0x3'],
+      ['lacks one in the middle', [first, third], '0x3'],
+      ['names one twice', [first, second, { ...second, transactionIndex: '0x2' }], '0x3'],
+      ['is in another order', [second, first, third], '0x3'],
+      ['holds one of another block', [first, second, { ...third, blockHash: encodeWord(3n) }], '0x3'],
+      ['holds one of another height', [first, second, { ...third, blockNumber: '0x2' }], '0x3'],
+      ['does not say where one is', [first, second, { ...third, transactionIndex: null }], '0x3'],
+      ['has more than the node counts', listed, '0x2'],
+      ['is not known where it is counted', listed, null],
+    ])('is no answer when it %s', async (_name, transactions, count) => {
+      await expect(read(transactions, count)).rejects.toThrow(EvmProviderUnavailable);
+    });
+  });
+
+  it('takes a block hash the chain does not keep for no answer', async () => {
+    const [known, hash] = [encodeWord(1n), encodeWord(2n)];
+    expect(await answering('Base', [{ result: hash }]).ancestor(known, 5)).toBe(hash);
+    for (const result of [encodeWord(0n), '0x', null]) {
+      await expect(answering('Base', [{ result }]).ancestor(known, 5)).rejects.toThrow('malformed answer');
     }
   });
 
@@ -694,6 +938,9 @@ describe('the Alchemy client with answers of its own', () => {
     const query = { contracts: [usdc.contract], addresses: [ALICE.address], fromHeight: 1, toHeight: 9 };
     const found = await answering('Ethereum', [{ result: logs }, { result: [] }]).recentTokenTransfers(query);
     expect(found.map((transfer) => transfer.logIndex)).toEqual([2]);
+    // A block outside of the range can be above the head the answer is stored with.
+    const beyond = answering('Ethereum', [{ result: [{ ...log, blockNumber: '0xa' }] }]).recentTokenTransfers(query);
+    await expect(beyond).rejects.toThrow('malformed answer');
 
     const entry = {
       blockNum: '0x5',
@@ -729,6 +976,8 @@ describe('the Alchemy client with answers of its own', () => {
       kind: 'native',
     });
     expect(native.transfers).toEqual([expect.objectContaining({ kind: 'native', to: null, contract: null })]);
+    const above = answering('Ethereum', [{ result: { transfers: [{ ...creation, blockNum: '0xa' }] } }]);
+    await expect(above.indexedTransfers({ ...token, kind: 'native' })).rejects.toThrow('malformed answer');
     const timeless = { transfers: [{ ...entry, metadata: { blockTimestamp: 'never' } }] };
     await expect(
       answering('Ethereum', [{ result: timeless }]).indexedTransfers({ ...token, kind: 'native' }),
@@ -742,7 +991,8 @@ describe('the Alchemy client with answers of its own', () => {
       const provider = createEvmProvider(EVM_NETWORKS[id], { kind: 'alchemy', key: 'k' }, 'head', unlimitedBudget(), {
         fetchImpl: async (url, init) => {
           seen.push({ url, authorization: (init.headers as Record<string, string>).authorization });
-          return new Response(JSON.stringify({ result: '0x1' }));
+          const { id: request } = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: request, result: '0x1' }));
         },
         openSocket: (url, { authorization }) => {
           sockets.push({ url, authorization });

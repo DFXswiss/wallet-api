@@ -2,7 +2,8 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
-import { EvmBlock, EvmHead, EvmProvider, EvmProviderUnavailable } from './evm-provider';
+import type { EvmParents } from './evm-ancestry';
+import { EvmBlock, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 
 /**
  * The shortest time between two runs of the head job that a new block starts. Arbitrum has four blocks a second and each
@@ -21,6 +22,8 @@ const DEFAULT_OPTIONS: EvmHeadSubscriptionOptions = { minBackoffMs: 250, maxBack
 export type EvmHeadSubscriptionDependencies = {
   network: EvmNetworkId;
   provider: Pick<EvmProvider, 'subscribeHeads'>;
+  /** Notes the parent of every told block, also of those no run takes: then the way down from a later one costs nothing. */
+  parents?: Pick<EvmParents, 'note'>;
   /** Runs the head job now. */
   wake(): void;
   metrics: SyncMetrics;
@@ -57,7 +60,7 @@ export class EvmHeadSubscription {
   private unheardTimer: NodeJS.Timeout | undefined;
   private wokeAt = -Infinity;
   /** The newest told block that no run has taken. */
-  private head: EvmHead | null = null;
+  private head: EvmBlock | null = null;
   /** The hashes of the newest told blocks: a reorg tells another block of the same height. */
   private told: Hex[] = [];
   /** Blocks the job found by itself and no event has named yet, each with the end of its grace. */
@@ -98,7 +101,7 @@ export class EvmHeadSubscription {
    * The newest block that was told and not taken yet; a run that takes it does not have to ask for it. Each run of the
    * head job begins with this.
    */
-  take(): EvmHead | null {
+  take(): EvmBlock | null {
     this.catchesUp = !this.open || this.isFresh;
     this.isFresh = false;
     const head = this.head;
@@ -217,6 +220,7 @@ export class EvmHeadSubscription {
         // Only a subscription that delivers is a good one: one that opens and breaks again keeps its growing pause.
         this.backoffMs = this.options.minBackoffMs;
         this.head = head;
+        this.deps.parents?.note(head.hash, head.parentHash);
         this.told = [head.hash, ...this.told].slice(0, TOLD_BLOCKS);
         // The event of a block below this one is lost; that of the block itself was only slower than the job. Another
         // block of the same height can be the one it replaced, so the found one still waits.

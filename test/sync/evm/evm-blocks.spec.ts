@@ -23,7 +23,7 @@ describe('the newest blocks of a network', () => {
     });
     const downTo = async (from: number, height: number) =>
       (await blocks.downTo(from, { height, hash: hashOf(height, branchAt(height)) })).map(({ hash }) => hash);
-    return { read, state, downTo };
+    return { read, state, blocks, downTo };
   }
 
   it('are asked for once, whoever needs them, and the newest only', async () => {
@@ -44,6 +44,16 @@ describe('the newest blocks of a network', () => {
     read.length = 0;
     expect(await downTo(97, 101)).toEqual([hashOf(101, 1), hashOf(100, 1), hashOf(99, 1), hashOf(98), hashOf(97)]);
     expect(read).toEqual([101, 100, 99]);
+  });
+
+  it('tell every job of the network which block is below which', async () => {
+    const { blocks, downTo } = node();
+    await downTo(98, 100);
+    expect([100, 98, 97].map((height) => blocks.parents.parentOf(hashOf(height)))).toEqual([
+      hashOf(99),
+      hashOf(97),
+      undefined,
+    ]);
   });
 
   it('end above a block that is missing, which the next look asks for again', async () => {

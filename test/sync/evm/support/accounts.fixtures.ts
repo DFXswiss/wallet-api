@@ -94,6 +94,8 @@ export function accountJobs(
     histories: 0,
     looks: 0,
     read: 0,
+    /** How often the history job said that transactions are stored. */
+    stored: 0,
     waited: [] as number[],
     held: [] as number[],
   };
@@ -152,7 +154,12 @@ export function accountJobs(
       await addresses.run();
       await index.run();
     },
-    history: new EvmHistoryJob({ ...deps('history'), gapProvider: provider('accounts'), onRead }),
+    history: new EvmHistoryJob({
+      ...deps('history'),
+      gapProvider: provider('accounts'),
+      onRead,
+      onStored: () => void (state.stored += 1),
+    }),
   };
 }
 

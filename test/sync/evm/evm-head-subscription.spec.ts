@@ -1,4 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
+import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
 import { EVENT_GRACE_MS, EvmHeadSubscription, HEAD_PACE_MS } from '../../../src/sync/evm/evm-head-subscription';
 import { EvmHeadListener, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -80,6 +81,22 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(heads.take()).toEqual(block(3));
     jest.advanceTimersByTime(60_000);
     expect(wake).toHaveBeenCalledTimes(2);
+  });
+
+  it('names the parent of every block it is told of, also of one no run takes', () => {
+    const provider = { subscribeHeads: (listener: EvmHeadListener) => (listeners.push(listener), () => undefined) };
+    const parents = new EvmParents();
+    const naming = new EvmHeadSubscription({ network: 'Base', provider, parents, wake, metrics, log });
+    naming.start();
+    current().onOpen();
+    for (const height of [1, 2, 3]) {
+      current().onHead({ ...block(height), parentHash: block(height - 1).hash });
+    }
+    expect(naming.take()).toMatchObject(block(3));
+    expect([1, 2, 3].map((height) => parents.parentOf(block(height).hash))).toEqual(
+      [0, 1, 2].map((height) => block(height).hash),
+    );
+    naming.stop();
   });
 
   it('wakes the head job for a request of a user in the pace of the blocks, also without a connection, until the stop', () => {

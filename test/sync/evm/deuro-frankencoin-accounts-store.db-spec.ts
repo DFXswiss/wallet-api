@@ -187,6 +187,7 @@ describe('the state per address of dEUROFrankencoin', () => {
           const height = at === 'latest' ? newest : at;
           return { ...blockAt(height), hash: hash(height), parentHash: hash(height - 1) };
         },
+        header: async (height: number) => ({ hash: hash(height), parentHash: hash(height - 1) }),
         fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: newest }),
         l1DataFee: async () => 0n,
       } as unknown as EvmProvider,

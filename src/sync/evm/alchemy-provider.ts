@@ -1,4 +1,5 @@
 import {
+  ARB_SYS,
   MULTICALL3,
   MulticallCall,
   MulticallResult,
@@ -12,8 +13,11 @@ import {
   encodeCall,
 } from '../../evm/evm-abi';
 import { authorityOf } from '../../evm/evm-authorization';
+import { keccak256 } from '../../ens/keccak';
 import {
   Hex,
+  bytesOf,
+  hexOf,
   parseAddress,
   parseData,
   parseHash,
@@ -26,16 +30,16 @@ import {
   EvmBalances,
   EvmBlock,
   EvmBlockTransactions,
+  EvmBroadcastAnswer,
   EvmBlockUnknown,
   EvmCall,
   EvmFeeData,
-  EvmHead,
   EvmHeadListener,
   EvmIndexedTransfer,
+  EvmNonceRead,
   EvmProvider,
   EvmProviderUnavailable,
   EvmReceipt,
-  EvmRefusal,
   EvmTokenTransfer,
   EvmTransactionState,
   EvmTransferEvent,
@@ -43,6 +47,7 @@ import {
   RecentTransferQuery,
 } from './evm-provider';
 import { EvmMethod, EvmRpcAnswer, EvmRpcClient } from './evm-rpc-client';
+import { readRefusal } from './evm-send-refusals';
 
 /** Alchemy's endpoint of each network; the key is sent in a header (https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers). */
 export const ALCHEMY_URLS: Readonly<Record<EvmNetworkId, string>> = {
@@ -65,6 +70,9 @@ export const MAX_RECENT_BLOCKS = 500;
 const TRANSFERS_PER_PAGE = 1_000;
 /** Authorizations of one block whose signers are recovered; for one beyond it the nonce is what tells. */
 export const MAX_AUTHORIZATIONS_PER_BLOCK = 200;
+/** Authorizations of one page of `nonceUser` whose signers are recovered, and how many of them without a pause. */
+export const AUTHORIZATIONS_PER_PAGE = 1_000;
+const RECOVERIES_AT_ONCE = 20;
 const FEE_BLOCKS = 20;
 const FEE_PERCENTILES = [10, 50, 90];
 
@@ -80,22 +88,6 @@ const atBlock = (blockHash: Hex) => ({ blockHash, requireCanonical: true });
 
 const nullable = <T>(value: unknown, parse: (value: unknown) => T): T | null =>
   value === null || value === undefined ? null : parse(value);
-
-// What nodes answer to a transaction they do not take (geth, bor, op-geth, nitro, BNB, erigon, nethermind). An answer
-// that matches none of them is no refusal: the transaction is then followed as one that may be on its way.
-const KNOWN = /already known|already imported|already exists|alreadyknown|^known transaction/i;
-const REFUSALS: readonly [EvmRefusal, RegExp][] = [
-  ['nonceTooLow', /nonce too low|nonce is too low|oldnonce/i],
-  [
-    'underpriced',
-    /underpriced|(?:fee per gas|fee cap|gas price) (?:less|lower) than block base fee|gas price too low|feetoolow/i,
-  ],
-  ['insufficientFunds', /insufficient funds|insufficientfunds|insufficient balance/i],
-  [
-    'invalid',
-    /invalid (?:sender|signature|chain id|transaction)|\brlp\b|intrinsic gas|exceeds block gas limit|oversized data|transaction type not supported|replay-protected|priority fee per gas higher than max fee/i,
-  ],
-];
 
 // How the clients of the OP Stack say that they hold no state of an old block anymore, all with the code -32000: op-geth
 // with either storage scheme, and op-reth. Whole sentences: a fee that is wrongly taken for unknown stays so.
@@ -123,20 +115,90 @@ export class AlchemyProvider implements EvmProvider {
     return this.ask('eth_chainId', [], parseQuantity);
   }
 
-  async block(height: 'latest' | number): Promise<EvmHead | null> {
+  async block(height: 'latest' | number): Promise<EvmBlock | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
-    return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
+    return this.ask('eth_getBlockByNumber', [tag, false], (value) =>
+      nullable(value, (block: Json) => parseBlock(height === 'latest' ? block : ofHeight(block, height))),
+    );
+  }
+
+  async header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null> {
+    return this.ask('eth_getBlockByNumber', [toQuantity(height), false], (value) =>
+      nullable(value, (block: Json) => {
+        const { hash, parentHash } = ofHeight(block, height);
+        return { hash: parseHash(hash), parentHash: parseHash(parentHash) };
+      }),
+    );
   }
 
   async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
     return this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
       nullable(value, (block: Json) => ({
-        hash: parseHash(block.hash),
+        hash: parseHash(ofHeight(block, height).hash),
         parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
         ...this.withAuthorities(block.transactions as Json[]),
       })),
     );
+  }
+
+  async ancestor(blockHash: Hex, height: number): Promise<Hex> {
+    const [to, signature] =
+      this.network.id === 'Arbitrum' ? [ARB_SYS, 'arbBlockHash(uint256)'] : [MULTICALL3, 'getBlockHash(uint256)'];
+    const call = { to, data: encodeCall(signature, [height]) };
+    return this.askAt('eth_call', [call, atBlock(blockHash)], (value) => {
+      const hash = parseHash(value);
+      // What the chain does not keep is answered as zero.
+      same(BigInt(hash) === 0n, false);
+      return hash;
+    });
+  }
+
+  async nonceUser(height: number, address: Hex, nonce: number, skip = 0): Promise<EvmNonceRead | null> {
+    const block = await this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
+      nullable(value, (read: Json) => {
+        const blockHash = parseHash(ofHeight(read, height).hash);
+        const transactions = read.transactions as Json[];
+        const hashes = transactions.map((transaction, at) => hashInBlock(transaction, { height, blockHash, at }));
+        same(new Set(hashes).size, hashes.length);
+        const sent = transactions.find(
+          ({ from, nonce: of }) => parseAddress(from) === address && parseSmallQuantity(of) === nonce,
+        );
+        return {
+          hash: blockHash,
+          transactions: hashes,
+          sent: sent === undefined ? null : parseHash(sent.hash),
+          authorizations: transactions.flatMap(({ hash, authorizationList }) =>
+            ((authorizationList ?? []) as Json[])
+              .filter((entry) => isOfNonce(entry, nonce))
+              .map((entry) => ({ hash: parseHash(hash), entry })),
+          ),
+        };
+      }),
+    );
+    if (block === null) {
+      return null;
+    }
+    const { hash, transactions, sent, authorizations } = block;
+    // The places say that nothing is missing in between, and this count that nothing is missing at the end.
+    const count = await this.ask('eth_getBlockTransactionCountByHash', [hash], parseSmallQuantity);
+    if (count !== transactions.length) {
+      throw this.rpc.unavailable('eth_getBlockByNumber', 'not every transaction of the block');
+    }
+    if (sent !== null) {
+      return { hash, transactions, user: sent, next: null };
+    }
+    const end = Math.min(skip + AUTHORIZATIONS_PER_PAGE, authorizations.length);
+    for (let at = skip; at < end; at += 1) {
+      if (parseAuthority(authorizations[at].entry) === address) {
+        return { hash, transactions, user: authorizations[at].hash, next: null };
+      }
+      if ((at - skip + 1) % RECOVERIES_AT_ONCE === 0) {
+        // Each recovery takes about a millisecond: everything else in the process goes on in between.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+    return { hash, transactions, user: null, next: end < authorizations.length ? end : null };
   }
 
   /**
@@ -151,6 +213,7 @@ export class AlchemyProvider implements EvmProvider {
         hash: parseHash(transaction.hash),
         from: parseAddress(transaction.from),
         to: nullable(transaction.to, parseAddress),
+        nonce: parseSmallQuantity(transaction.nonce),
         value: parseQuantity(transaction.value),
       };
       const all = (transaction.authorizationList ?? []) as Json[];
@@ -236,7 +299,10 @@ export class AlchemyProvider implements EvmProvider {
         },
       ];
       const transfers = await this.ask('eth_getLogs', params, (logs: Json[]) =>
-        logs.filter((log) => log.removed !== true).flatMap(parseLog),
+        logs
+          .filter((log) => log.removed !== true)
+          .flatMap(parseLog)
+          .map((transfer) => within(transfer, query)),
       );
       for (const transfer of transfers) {
         if (query.contracts.includes(transfer.contract)) {
@@ -283,7 +349,8 @@ export class AlchemyProvider implements EvmProvider {
           (transfer) =>
             transfer !== null &&
             (query.kind === 'token' ? query.contracts.includes(transfer.contract) : transfer.contract === null),
-        ),
+        )
+        .map((transfer) => within(transfer, query)),
       next: nullable(value.pageKey, String),
     }));
   }
@@ -291,7 +358,7 @@ export class AlchemyProvider implements EvmProvider {
   async transaction(hash: Hex): Promise<EvmTransactionState | null> {
     return this.ask('eth_getTransactionByHash', [hash], (value) =>
       nullable(value, (transaction: Json) => ({
-        hash: parseHash(transaction.hash),
+        hash: same(parseHash(transaction.hash), hash),
         from: parseAddress(transaction.from),
         to: nullable(transaction.to, parseAddress),
         nonce: parseSmallQuantity(transaction.nonce),
@@ -305,7 +372,13 @@ export class AlchemyProvider implements EvmProvider {
     const read = await this.ask('eth_getTransactionReceipt', [hash], (value) =>
       nullable(value, (receipt: Json) => {
         const gasUsed = parseQuantity(receipt.gasUsed);
+        const place: LogPlace = {
+          hash: same(parseHash(receipt.transactionHash), hash),
+          height: parseSmallQuantity(receipt.blockNumber),
+          blockHash: parseHash(receipt.blockHash),
+        };
         return {
+          ...place,
           gasUsed,
           gasFee: gasUsed * parseQuantity(receipt.effectiveGasPrice),
           // A deposit from L1 (type 0x7e) pays no L1 data fee, so its receipt has no `l1Fee`.
@@ -313,13 +386,10 @@ export class AlchemyProvider implements EvmProvider {
           operator: [receipt.operatorFeeScalar, receipt.operatorFeeConstant].some(
             (part) => (nullable(part, parseQuantity) ?? 0n) > 0n,
           ),
-          hash: parseHash(receipt.transactionHash),
-          height: parseSmallQuantity(receipt.blockNumber),
-          blockHash: parseHash(receipt.blockHash),
           from: parseAddress(receipt.from),
           to: nullable(receipt.to, parseAddress),
-          success: parseQuantity(receipt.status) === 1n,
-          transfers: (receipt.logs as Json[]).flatMap((log): EvmTransferEvent[] => parseTransferLog(log)),
+          success: parseStatus(receipt.status),
+          transfers: (receipt.logs as Json[]).flatMap((log) => parseTransferLog(ofReceipt(log, place))),
         };
       }),
     );
@@ -369,18 +439,20 @@ export class AlchemyProvider implements EvmProvider {
     return this.required(results[0]) + this.required(results[1]);
   }
 
-  async broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }> {
-    const answer = await this.rpc.request('eth_sendRawTransaction', [raw]);
+  async broadcast(raw: Hex, mayGo = async () => true): Promise<EvmBroadcastAnswer | 'withheld'> {
+    const answer = await this.rpc.requestIf('eth_sendRawTransaction', [raw], mayGo);
+    if (answer === null) {
+      return 'withheld';
+    }
     if ('result' in answer) {
-      this.parsed('eth_sendRawTransaction', () => parseHash(answer.result));
+      // An answer that names another transaction does not say that the node has this one.
+      this.parsed('eth_sendRawTransaction', () => same(parseHash(answer.result), hexOf(keccak256(bytesOf(raw)))));
       return 'accepted';
     }
-    if (KNOWN.test(answer.error.message)) {
-      return 'known';
-    }
-    const refusal = REFUSALS.find(([, pattern]) => pattern.test(answer.error.message));
-    if (refusal) {
-      return { refused: refusal[0] };
+    // With status 400 something before the node may have answered, which knows nothing of the transaction.
+    const meaning = answer.isBadRequest ? null : readRefusal(answer.error);
+    if (meaning !== null) {
+      return meaning;
     }
     throw this.rpc.unavailable('eth_sendRawTransaction', `error ${answer.error.code}`);
   }
@@ -469,13 +541,77 @@ function addressesIn({ topics, data }: Json): Hex[] {
 
 const valueOf = (result: MulticallResult): bigint | null => (result.success ? decodeUint(result.data) : null);
 
-function parseBlock(block: Json): EvmHead {
+/** What an answer names, when it is what was asked for; anything else is a malformed answer. */
+function same<T>(named: T, asked: T): T {
+  if (named !== asked) {
+    throw new Error('the answer names something else');
+  }
+  return named;
+}
+
+/** A block by its height; one of another height would be taken for a deeper one than it is. */
+function ofHeight(block: Json, height: number): Json {
+  same(parseSmallQuantity(block.number), height);
+  return block;
+}
+
+/** The hash of the transaction at this place of a block, which has to say itself that it stands there. */
+function hashInBlock(
+  transaction: Json,
+  { height, blockHash, at }: { height: number; blockHash: Hex; at: number },
+): Hex {
+  same(parseHash(transaction.blockHash), blockHash);
+  same(parseSmallQuantity(transaction.blockNumber), height);
+  same(parseSmallQuantity(transaction.transactionIndex), at);
+  return parseHash(transaction.hash);
+}
+
+/** An entry of a range of blocks; one outside of it was not asked for, and can be above the head it is stored with. */
+function within<T extends { height: number }>(entry: T, query: { fromHeight: number; toHeight: number }): T {
+  same(entry.height >= query.fromHeight && entry.height <= query.toHeight, true);
+  return entry;
+}
+
+/** The transaction and the block a log belongs to. */
+type LogPlace = { hash: Hex; height: number; blockHash: Hex };
+
+/**
+ * A log of a receipt, which has to be of the transaction and the block the receipt names, and still be there. One that
+ * says something else contradicts its own receipt, so the whole answer proves nothing.
+ */
+function ofReceipt(log: Json, { hash, height, blockHash }: LogPlace): Json {
+  same(log.removed ?? false, false);
+  same(parseHash(log.transactionHash), hash);
+  same(parseHash(log.blockHash), blockHash);
+  same(parseSmallQuantity(log.blockNumber), height);
+  return log;
+}
+
+/** Only these two exist (EIP-658); another one is no answer about the outcome. */
+function parseStatus(value: unknown): boolean {
+  const status = parseQuantity(value);
+  if (status !== 0n && status !== 1n) {
+    throw new Error('not a status');
+  }
+  return status === 1n;
+}
+
+function parseBlock(block: Json): EvmBlock {
   return {
     height: parseSmallQuantity(block.number),
     hash: parseHash(block.hash),
-    parentHash: parseHash(block.parentHash),
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
+    parentHash: nullable(block.parentHash, parseHash) ?? undefined,
   };
+}
+
+/** Whether an authorization names this nonce; a malformed one names none. */
+function isOfNonce(entry: Json, nonce: number): boolean {
+  try {
+    return parseQuantity(entry.nonce) === BigInt(nonce);
+  } catch {
+    return false;
+  }
 }
 
 /** Who signed an authorization; null for a malformed one, which must not cost the block. */

@@ -1,12 +1,13 @@
+import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetwork } from '../../evm/evm-networks';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
-import { MAX_READ_BLOCKS } from './evm-blocks';
-import { EvmHeadChain } from './evm-head-chain';
+import { EvmAncestry, EvmParents, EvmUnproven } from './evm-ancestry';
 import type { EvmHeadSubscription } from './evm-head-subscription';
-import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmHead, EvmProvider } from './evm-provider';
+import { EvmHops, EvmUnfinished } from './evm-hops';
+import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 import type { EvmCheckpoint, EvmStore } from './evm-store';
 
 /**
@@ -20,21 +21,37 @@ export const ASK_AGAIN_MS = 1_000;
 const PRUNE_MS = 15_000;
 /** A head that was not confirmed for this long is stale (`prepare` refuses then), so the job says so. */
 const STALE_MS = 60_000;
-/**
- * How far below a head of Ethereum its chain is proven block by block, 80 minutes: what the contracts hold of an address
- * is kept only on a proven chain. The requests, 20 compute units each, are at most 8,000 after a stop, and none while the
- * service runs. On the other networks the chain is proven for `MAX_READ_BLOCKS`.
- */
-const PROVEN_BLOCKS = 400;
 /** Size of the unsigned transaction and gas of a plain transfer of the native coin, for its L1 data fee. */
 const TRANSFER_BYTES = 120;
 const TRANSFER_GAS = 21_000n;
+/**
+ * The blocks below a head whose parents one run asks for. The subscription names the parent of every block it tells of,
+ * so most of the time none is missing; after a gap each costs a request.
+ */
+export const LINK_BLOCKS = 50;
+/**
+ * The same before a head of Ethereum is stored, 80 minutes: what the contracts of `dEUROFrankencoin` hold of an address is
+ * kept only on a proven chain. The requests, 20 compute units each, are at most 8,000 after a stop, and none while the
+ * service runs.
+ */
+const PROVEN_BLOCKS = 400;
+/** How far below the head the checkpoints are compared by every parent in between; further below by the hops. */
+export const MAX_LINKED_BLOCKS = 1_000;
+/** The hops (`EvmHops`) one run asks for, of 250 blocks each: as many requests in a row as for the parents above. */
+export const LINK_HOPS = 5;
+
+/** A checkpoint on the chain of a head, and whether the parent hashes say so or only the block of its height. */
+type EvmLinked = { height: number; isLinked: boolean };
 
 export type EvmHeadDependencies = {
   network: EvmNetwork;
   chainId: bigint;
   provider: EvmProvider;
   store: EvmStore;
+  /** The same for every job of the network (`EvmParents`). */
+  parents?: EvmParents;
+  /** The same for every job of the network that goes far below the head; its requests have a share and a cap of their own. */
+  hops?: EvmHops;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
   /**
@@ -53,8 +70,8 @@ export type EvmHeadDependencies = {
 
 /**
  * The head of one network (docs/evm-foundation.md, sections 7 and 8): stores the newest block with a checkpoint, finds
- * a reorg by comparing the last checkpoint with the chain the head itself names (`EvmHeadChain`), and stores the fees.
- * It asks nothing before the chain id of the provider was confirmed.
+ * a reorg by comparing the checkpoints with the parents of that block, and stores the fees. It asks nothing before the
+ * chain id of the provider was confirmed.
  */
 export class EvmHeadJob implements SyncJob {
   readonly name: string;
@@ -64,9 +81,31 @@ export class EvmHeadJob implements SyncJob {
   private askAgainMs = ASK_AGAIN_MS;
   /** A run has seen the request that waits now, so only a later one can be a request nobody told of. */
   private isRequestKnown = false;
+  /**
+   * The checkpoints from this height up were not all compared with the chain by the hashes yet; null when they were,
+   * undefined before the first head of this service. Each head stores it, so a start goes on with what was left.
+   */
+  private unlinkedTo: number | null | undefined = undefined;
+  /** Where the hops to the checkpoints far below begin. A later head leads to it by the parents. */
+  private linkTop: EvmBlock | null = null;
+  /** The head that was stored last ended a reorg. */
+  private hasForked = false;
+  private readonly ancestry: EvmAncestry;
+  private readonly hops: EvmHops;
+  /**
+   * Nothing of a checkpoint is kept here by its height alone: a closed wallet of `dEUROFrankencoin` is not read again by
+   * itself, so what a replaced block said of it would stay until the hashes were compared.
+   */
+  private readonly isStrict: boolean;
+  /** How far below a head the parents are followed before it is stored. */
+  private readonly linkedBlocks: number;
 
   constructor(private readonly deps: EvmHeadDependencies) {
     this.name = `evm.${deps.network.id}.head`;
+    this.ancestry = new EvmAncestry(deps.network, deps.provider, deps.parents);
+    this.hops = deps.hops ?? new EvmHops(deps.network, deps.provider);
+    this.isStrict = deps.network.id === 'Ethereum';
+    this.linkedBlocks = this.isStrict ? PROVEN_BLOCKS : LINK_BLOCKS;
     this.now = deps.now ?? Date.now;
   }
 
@@ -108,7 +147,13 @@ export class EvmHeadJob implements SyncJob {
       if (read !== null && (stored === null || stored.hash === head.hash)) {
         await store.saveFees(network.id, read.fees, read.l1Fee);
       }
-      if (this.now() - this.prunedAt >= PRUNE_MS) {
+      // Not in the run that found a reorg, and neither the head nor the fees wait for it.
+      if (stored?.hash === head.hash && !this.hasForked) {
+        await this.linkRest(head);
+      }
+      // Only once the hashes lead to every checkpoint: until then nobody knows which of them a reorg ends at, and the one
+      // that is pruned could be the only one left on the chain.
+      if (this.unlinkedTo === null && this.now() - this.prunedAt >= PRUNE_MS) {
         await store.pruneCheckpoints(network.id, network.confirmations);
         this.prunedAt = this.now();
       }
@@ -128,7 +173,7 @@ export class EvmHeadJob implements SyncJob {
   }
 
   /** Stores a head and tells of it; false when it was not stored. `checkedAt`: see `EvmStore.saveHead`. */
-  private async takeHead(head: EvmHead, isTold: boolean, checkedAt: string | null): Promise<boolean> {
+  private async takeHead(head: EvmBlock, isTold: boolean, checkedAt: string | null): Promise<boolean> {
     const { network, heads, store, onHead } = this.deps;
     const last = await store.newestCheckpoint(network.id);
     const isStored = await this.saveHead(head, last, isTold, checkedAt);
@@ -146,7 +191,7 @@ export class EvmHeadJob implements SyncJob {
    * The newest block of the provider, null when its answer says nothing beyond the told block. A failure ends the run
    * only when there is no told block to go on with.
    */
-  private async newestBlock(told: EvmHead | null): Promise<EvmHead | null> {
+  private async newestBlock(told: EvmBlock | null): Promise<EvmBlock | null> {
     const { network, metrics, log } = this.deps;
     try {
       return await this.askNewest(told);
@@ -165,7 +210,7 @@ export class EvmHeadJob implements SyncJob {
    * A node that is behind the told block says nothing new. Another block of the same height can be the one the told
    * block replaced, so it is asked for again after a moment; while the two still differ the told block stays.
    */
-  private async askNewest(told: EvmHead | null): Promise<EvmHead | null> {
+  private async askNewest(told: EvmBlock | null): Promise<EvmBlock | null> {
     const { network, provider, log } = this.deps;
     for (const ms of [...NODE_BEHIND_PAUSES_MS, null]) {
       const newest = await provider.block('latest');
@@ -211,12 +256,13 @@ export class EvmHeadJob implements SyncJob {
 
   /** Whether the head was stored; false for a node that is behind. */
   private async saveHead(
-    head: EvmHead,
+    head: EvmBlock,
     last: EvmCheckpoint | null,
     isTold: boolean,
     checkedAt: string | null,
   ): Promise<boolean> {
     const { network, chainId, provider, store, metrics, log } = this.deps;
+    this.hasForked = false;
     let forkHeight: number | null = null;
     let anchor: EvmBlock | null = null;
     if (last === null) {
@@ -226,45 +272,175 @@ export class EvmHeadJob implements SyncJob {
         // Another node that does not have it yet. Without it the head is not stored; the next run asks again.
         throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
       }
+      this.unlinkedTo = anchor.height;
     } else {
-      const isEthereum = network.id === 'Ethereum';
-      const chain = new EvmHeadChain(provider, head, isEthereum ? PROVEN_BLOCKS : MAX_READ_BLOCKS);
-      const isProvable = chain.reaches(last.height);
-      if (isEthereum && !isProvable) {
-        // After a long stop nothing proves that the last checkpoint is of this chain, and one answer for its height does
-        // not either. So it counts as gone, and what was read at it is read again.
-        forkHeight = await this.lastValidHeight(chain);
-        log.warn('evm checkpoint not proven', { network: network.id, from: last.height, fork: forkHeight });
-      } else {
-        const ask = async () =>
-          isProvable ? chain.hashAt(last.height) : ((await provider.block(last.height))?.hash ?? null);
-        let known = await ask();
-        // A told block has its parents below it: a node without them, or with replaced ones, is only a moment behind.
-        for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
-          if (known === null) {
-            await (this.deps.wait ?? pause)(ms);
-            known = await ask();
-          }
-        }
+      if (this.unlinkedTo === undefined) {
+        const left = await store.unlinkedHeight(network.id);
+        this.unlinkedTo = Math.min(await this.confirmedBelow(last), left ?? Infinity);
+      }
+      let known = await this.compare(head, last);
+      // The told block has the stored one below it: a node without that is only a moment behind.
+      for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
         if (known === null) {
-          // Another node of the provider that is behind. Nothing it says is newer than what is stored. A told block below
-          // the stored one is only late and no loss; above it, news were dropped.
-          if (isTold && head.height > last.height) {
-            log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
-          }
-          await this.requireRecentHead();
-          return false;
+          await (this.deps.wait ?? pause)(ms);
+          known = await this.compare(head, last);
         }
-        if (known !== last.hash) {
-          forkHeight = await this.lastValidHeight(chain);
-          metrics.inc('wallet_sync_evm_reorgs_total', 'Reorgs found on an EVM network.', { network: network.id });
-          log.warn('evm reorg', { network: network.id, from: last.height, fork: forkHeight });
+      }
+      if (known === null) {
+        // Another node of the provider that is behind. Nothing it says is newer than what is stored. A told block below
+        // the stored one is only late and no loss; above it, news were dropped.
+        if (isTold && head.height > last.height) {
+          log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
+        }
+        await this.requireRecentHead();
+        return false;
+      }
+      if (!known.isLinked) {
+        // Still to be compared by the parents, whether it holds or is gone.
+        this.unlinkedTo = Math.min(this.unlinkedTo ?? known.height, known.height);
+      }
+      if (known.height < last.height) {
+        forkHeight = known.height;
+        if (this.isStrict && head.height - last.height > this.linkedBlocks) {
+          log.warn('evm checkpoint not proven', { network: network.id, from: last.height, fork: forkHeight });
+        } else {
+          this.noteReorg(last.height, forkHeight);
         }
       }
     }
-    await store.saveHead(network.id, chainId, head, { forkHeight, anchor, checkedAt });
+    await store.saveHead(network.id, chainId, head, { forkHeight, anchor, checkedAt, unlinkedTo: this.unlinkedTo });
     metrics.set('wallet_sync_evm_head_height', 'Newest stored block.', { network: network.id }, head.height);
+    this.hasForked = forkHeight !== null;
     return true;
+  }
+
+  private noteReorg(from: number, fork: number): void {
+    const { network, metrics, log } = this.deps;
+    metrics.inc('wallet_sync_evm_reorgs_total', 'Reorgs found on an EVM network.', { network: network.id });
+    log.warn('evm reorg', { network: network.id, from, fork });
+  }
+
+  private async blockAt(head: EvmBlock, height: number): Promise<EvmBlock | null> {
+    return height > head.height ? null : this.deps.provider.block(height);
+  }
+
+  /** The height of the newest checkpoint of confirmed depth below this one, or of the lowest there is. */
+  private async confirmedBelow(last: EvmCheckpoint): Promise<number> {
+    const { network, store } = this.deps;
+    const checkpoints = await store.checkpoints(network.id);
+    const found = checkpoints.find(({ height }) => height <= last.height - network.confirmations) ?? checkpoints.at(-1);
+    return found?.height ?? last.height;
+  }
+
+  /**
+   * The newest checkpoint the chain of this head has, which is the last one unless a reorg came. The parent hashes decide
+   * (`EvmAncestry`), whatever a node that is behind says of the height; `isLinked` is false where they are too many for
+   * one run, and then the height decides until `linkRest` has compared them. On Ethereum it does not (`isStrict`): there
+   * the last checkpoint counts as gone then. Null when the asked node does not have the last checkpoint's height, or its
+   * answers do not lead there: it is behind, and its head is not stored.
+   */
+  private async compare(head: EvmBlock, last: EvmCheckpoint): Promise<EvmLinked | null> {
+    const isNear = head.height - last.height <= this.linkedBlocks;
+    if (this.isStrict && !isNear) {
+      return this.lastValid(head);
+    }
+    const known = head.height === last.height ? head : await this.blockAt(head, last.height);
+    if (known === null) {
+      return null;
+    }
+    try {
+      const hash = isNear ? await this.ancestry.hashAt(head, last.height, PROVEN_BLOCKS) : known.hash;
+      return hash === last.hash ? { height: last.height, isLinked: isNear } : await this.lastValid(head);
+    } catch (error) {
+      if (error instanceof EvmUnproven) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Compares the checkpoints nobody has compared by the hashes yet with the chain of the stored head, a part of the way in
+   * each run: those of before the start of this service, those below a gap, however long it was, and below a deep reorg.
+   * They are compared from the lowest one up, so each that holds is done for good. One that is not on the chain is removed
+   * like in a reorg, with everything above it, so nothing that was read there stays. None is taken for valid by its height:
+   * a node that is behind would keep a block a reorg took, and with it a payment in that block.
+   */
+  private async linkRest(head: EvmBlock): Promise<void> {
+    const { network, chainId, store, log, onHead } = this.deps;
+    if (this.unlinkedTo === null) {
+      return;
+    }
+    const hops = { left: LINK_HOPS };
+    try {
+      if ((await this.hashBelow(head, this.unlinkedTo, hops)) === null) {
+        return;
+      }
+      const checkpoints = (await store.checkpoints(network.id)).filter(({ height }) => height <= head.height);
+      const from = this.unlinkedTo;
+      let at = checkpoints.filter(({ height }) => height >= from).length - 1;
+      let isBelowProven = false;
+      for (; at >= 0; at -= 1) {
+        const { height, hash } = checkpoints[at];
+        const found = await this.hashBelow(head, height, hops);
+        if (found === null) {
+          return;
+        }
+        if (found !== hash) {
+          break;
+        }
+        isBelowProven = true;
+        this.unlinkedTo = checkpoints[at - 1]?.height ?? null;
+      }
+      if (at < 0) {
+        this.unlinkedTo = null;
+        return;
+      }
+      const below = checkpoints[at + 1];
+      if (below === undefined) {
+        throw new Error(`${network.id}: no stored block is on the chain of the provider`);
+      }
+      // Below the lowest that was compared more can be gone. The heights say how many, and the next run compares that one.
+      const forkHeight = isBelowProven ? below.height : Math.min(below.height, (await this.lastValid(head)).height);
+      this.noteReorg(checkpoints[at].height, forkHeight);
+      const unlinkedTo = Math.min(this.unlinkedTo, forkHeight);
+      await store.saveHead(network.id, chainId, head, { forkHeight, anchor: null, checkedAt: null, unlinkedTo });
+      this.unlinkedTo = unlinkedTo;
+      onHead?.(head.height);
+    } catch (error) {
+      if (!(error instanceof EvmProviderUnavailable)) {
+        throw error;
+      }
+      // A long way goes on with the next run.
+      if (!(error instanceof EvmUnfinished)) {
+        log.warn('evm checkpoints not compared', { network: network.id, error });
+      }
+    }
+  }
+
+  /**
+   * The hash of the block of this height on the chain of the head; null when more parents are missing than one run asks
+   * for. Far below the head the hops lead there, all from one block, so a new head costs none of them again.
+   */
+  private async hashBelow(head: EvmBlock, height: number, hops: { left: number }): Promise<Hex | null> {
+    if (head.height - height <= MAX_LINKED_BLOCKS) {
+      return this.ancestry.hashAt(head, height, LINK_BLOCKS);
+    }
+    // What the heads since the gap have shown is known without a request.
+    const known = await this.ancestry.hashAt(head, height, 0);
+    if (known !== null) {
+      return known;
+    }
+    const top = this.linkTop;
+    const isBelowHead =
+      top !== null &&
+      top.height >= Math.max(height, head.height - MAX_LINKED_BLOCKS) &&
+      top.height <= head.height &&
+      (await this.ancestry.hashAt(head, top.height, LINK_BLOCKS)) === top.hash;
+    if (!isBelowHead) {
+      this.linkTop = head;
+    }
+    return this.hops.hashAt(this.linkTop, height, hops);
   }
 
   private async requireRecentHead(): Promise<void> {
@@ -276,26 +452,19 @@ export class EvmHeadJob implements SyncJob {
   }
 
   /**
-   * The height of the newest checkpoint that is still on the chain. Below a checkpoint that holds all hold, so a few
-   * steps of doubling length and a binary search find it with few requests. When none holds, the job fails and changes
-   * nothing: that is another chain, not a reorg.
+   * The newest checkpoint that is still on the chain. A few steps of doubling length and a binary search over the heights
+   * find it with few requests. Each of them can reach another node, so near the head the parent hashes confirm it, or
+   * lead to the next one below. When none holds, the job fails and changes nothing: that is another chain, not a reorg.
    *
-   * Where the chain of the head proves nothing of a checkpoint, because it is too far below or the nodes of the provider
-   * do not agree on the blocks between, the checkpoint holds only when it was of confirmed depth below the last stored
-   * block and the provider still answers it: more is read again than needed, but nothing of a replaced block stays. The
-   * oldest one was of that depth when it was stored.
+   * On Ethereum (`isStrict`) one the hashes do not reach, because it is too far below or the nodes do not agree on the
+   * blocks between, holds only when it was of confirmed depth below the last stored block and the answer for its height
+   * agrees: more is read again than needed, but nothing of a replaced block stays. The oldest one was of that depth when
+   * it was stored.
    */
-  private async lastValidHeight(chain: EvmHeadChain): Promise<number> {
-    const { network, provider, store } = this.deps;
+  private async lastValid(head: EvmBlock): Promise<EvmLinked> {
+    const { network, store } = this.deps;
     const checkpoints = await store.checkpoints(network.id);
-    const confirmed = Math.max(checkpoints[0].height - network.confirmations, checkpoints.at(-1).height);
-    const holds = async ({ height, hash }: EvmCheckpoint) => {
-      const known = await chain.hashAt(height);
-      if (known !== null || height > confirmed) {
-        return known === hash;
-      }
-      return (await provider.block(height))?.hash === hash;
-    };
+    const holds = async ({ height, hash }: EvmCheckpoint) => (await this.blockAt(head, height))?.hash === hash;
     // `broken` is a checkpoint known to be gone (at first the newest one), `valid` one known to hold.
     let broken = 0;
     let valid = 0;
@@ -318,6 +487,31 @@ export class EvmHeadJob implements SyncJob {
         broken = middle;
       }
     }
-    return checkpoints[valid].height;
+    const trusted = Math.max(checkpoints[0].height - network.confirmations, checkpoints.at(-1).height);
+    let isLinked = true;
+    for (const checkpoint of checkpoints.slice(valid)) {
+      const { height, hash } = checkpoint;
+      const found = isLinked && head.height - height <= this.linkedBlocks ? await this.linkedHash(head, height) : null;
+      isLinked = found !== null;
+      if (found === hash) {
+        return { height, isLinked };
+      }
+      if (!isLinked && (!this.isStrict || (height <= trusted && (await holds(checkpoint))))) {
+        return { height, isLinked };
+      }
+    }
+    throw new Error(`${network.id}: no stored block is on the chain of the provider`);
+  }
+
+  /** The hash of the block of this height by the parents; null on Ethereum when the nodes do not lead there. */
+  private async linkedHash(head: EvmBlock, height: number): Promise<Hex | null> {
+    try {
+      return await this.ancestry.hashAt(head, height, PROVEN_BLOCKS);
+    } catch (error) {
+      if (this.isStrict && error instanceof EvmUnproven) {
+        return null;
+      }
+      throw error;
+    }
   }
 }

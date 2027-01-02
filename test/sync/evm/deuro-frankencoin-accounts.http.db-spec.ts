@@ -17,7 +17,7 @@ import { AccountState, DeuroFrankencoinAccountsStore } from '../../../src/sync/e
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { recordReorg } from '../../../src/sync/evm/deuro-frankencoin-reorgs';
-import type { EvmBlock, EvmHead, EvmProvider } from '../../../src/sync/evm/evm-provider';
+import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
@@ -697,7 +697,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         expect(await answerOf(session)).toMatchObject({ savings, shares: ALL, state: at(1101) });
       }
       const other: EvmBlock = { height: 1101, hash: `0x${'b1'.repeat(32)}`, time: new Date() };
-      const told: EvmHead = { height: 1102, hash: `0x${'b2'.repeat(32)}`, parentHash: other.hash, time: new Date() };
+      const told: EvmBlock = { height: 1102, hash: `0x${'b2'.repeat(32)}`, parentHash: other.hash, time: new Date() };
       const storedAt = async (height: number): Promise<Hex | undefined> => {
         const rows = await owner.query(
           `SELECT "hash" FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" = $1`,
@@ -707,6 +707,10 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       };
       const replaced = await storedAt(1101);
       const provider: Partial<EvmProvider> = {
+        header: async (height) => {
+          const { hash, parentHash } = await provider.block(height);
+          return { hash, parentHash };
+        },
         block: async (height) => {
           if (height === 'latest') {
             return told;

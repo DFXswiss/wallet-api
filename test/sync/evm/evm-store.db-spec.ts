@@ -136,6 +136,15 @@ describe('the EVM chain tables', () => {
     await store.pruneCheckpoints('Polygon', 30);
   });
 
+  it('keeps from which checkpoint on they are not compared with the chain yet', async () => {
+    const change = { forkHeight: null as null, anchor: null as null };
+    await store.saveHead('Base', 8453n, block(1_000), { ...change, unlinkedTo: 30 });
+    expect(await store.unlinkedHeight('Base')).toBe(30);
+    expect(await store.unlinkedHeight('Polygon')).toBeNull();
+    await store.saveHead('Base', 8453n, block(1_000), { ...change, unlinkedTo: null });
+    expect(await store.unlinkedHeight('Base')).toBeNull();
+  });
+
   it('ends a reorg below a long outage, though a node that is behind still named the replaced head', async () => {
     let head = 1000;
     let isReplaced = false;
@@ -146,9 +155,10 @@ describe('the EVM chain tables', () => {
     const provider = {
       block: async (at: 'latest' | number) => {
         const height = at === 'latest' ? head : at;
-        const answer = height === 1001 && isBehind ? block(height) : onChain(height);
-        return { ...answer, parentHash: onChain(height - 1).hash };
+        return height === 1001 && isBehind ? block(height) : onChain(height);
       },
+      header: async (height: number) => ({ hash: onChain(height).hash, parentHash: onChain(height - 1).hash }),
+      ancestor: async (_hash: Hex, height: number) => onChain(height).hash,
       fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: null }),
       l1DataFee: async () => 0n,
     };
@@ -184,8 +194,10 @@ describe('the EVM chain tables', () => {
       isReplaced = true;
       isBehind = true;
       await job.run();
-      // 1001 is of confirmed depth and gone from the chain; 970 is the only block both chains have.
-      expect(await heights()).toEqual([2301, 1001, 970]);
+      // 1001 is of confirmed depth and gone from the chain; 970 is the only block both chains have. None is pruned while
+      // the hashes do not lead to all of them yet.
+      expect(await store.unlinkedHeight('Base')).toBe(1001);
+      expect(await heights()).toEqual([2301, 1001, 1000, 970]);
 
       // The newest block is replaced, and now every node knows the chain.
       isBehind = false;
