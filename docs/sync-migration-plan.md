@@ -284,9 +284,10 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
 [methods](https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html)).
 
 - **Scripthashes.** Every watched address becomes the Electrum scripthash (SHA-256 of the output script, byte-reversed,
-  hex). The sync service keeps three TCP connections per blockchain (each `server.version`, then `server.ping` as
+  hex). The sync service keeps four TCP connections per blockchain (each `server.version`, then `server.ping` as
   keep-alive), and reconnects each with backoff: `chain` for the tip, the fees, the broadcasts, and the control
-  request; `addresses` for the confirmed addresses; `probe` for the reads of addresses on probation. After a reconnect
+  request; `addresses` for the confirmed addresses; `probe` for the reads of addresses on probation; `relayFee` for the
+  lowest fee rate the node relays. After a reconnect
   `addresses` subscribes its scripthashes again and compares the status hashes.
 - **New payments.** `blockchain.scripthash.subscribe` on `addresses` for every confirmed address (synced, and its
   subscription taken since its last failure). An address on probation (never synced, or sent back) or in quarantine is

@@ -36,9 +36,10 @@ export type ElectrumHandlers = {
 
 /**
  * What a connection carries: the tip, fees, broadcasts, and the control request (`chain`), the confirmed addresses
- * with their subscriptions (`addresses`), or the reads of addresses on probation, without subscriptions (`probe`).
+ * with their subscriptions (`addresses`), the reads of addresses on probation, without subscriptions (`probe`), or the
+ * lowest fee rate the node relays (`relayFee`).
  */
-export type ElectrumRole = 'chain' | 'addresses' | 'probe';
+export type ElectrumRole = 'chain' | 'addresses' | 'probe' | 'relayFee';
 
 export type ElectrumConnectionOptions = {
   requestTimeoutMs: number;

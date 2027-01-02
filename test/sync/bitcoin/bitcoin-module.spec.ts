@@ -125,9 +125,10 @@ describe('bitcoinModule', () => {
       // The connection is built with the sync as its handler: a new header triggers the tip job.
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.tip'));
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
-      // Three connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation.
-      await pollUntil(() => mock.openConnections >= 3);
-      expect(mock.connections).toBe(3);
+      // Four connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation;
+      // the lowest fee rate the node relays.
+      await pollUntil(() => mock.openConnections >= 4);
+      expect(mock.connections).toBe(4);
       mock.notify('aa', 'bb');
       // Every job reaches its part of the sync (this mock knows neither headers nor fees).
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
@@ -151,6 +152,22 @@ describe('bitcoinModule', () => {
       ]);
       // The health of the address job is counted from the open subscriptions only while there are some.
       expect(module.jobs[2].advancedAt?.()).toBeNull();
+      // A run of the tip job reads the lowest fee rate the node relays on a connection no other request uses.
+      const ports: Record<string, number | undefined> = {};
+      mock.handlers['blockchain.block.headers'] = (_params, socket) => {
+        ports.tip = socket.remotePort;
+        return { count: 0, hex: '', max: 2016 };
+      };
+      mock.handlers['blockchain.relayfee'] = (_params, socket) => {
+        ports.relayFee = socket.remotePort;
+        return 0.00001;
+      };
+      await pollUntil(async () => {
+        await module.jobs[0].run();
+        return ports.relayFee !== undefined;
+      });
+      expect(ports.tip).toBeDefined();
+      expect(ports.relayFee).not.toBe(ports.tip);
     } finally {
       await module.stop?.();
       await mock.close();

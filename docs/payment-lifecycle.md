@@ -213,9 +213,9 @@ holds the same spend lock and reads whether its coins are spent, `queued` paymen
 ### The lowest fee the node relays
 
 The sync service reads this rate from its node and stores it with the time of the read (`btc_relay_fee`). The node sends
-no event when the rate changes, so it is read with every run of the tip job: at the start, after every (re)connect to
-the Electrum server, with every new block header, and otherwise every 5 seconds (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`;
-[sync-service.md](sync-service.md#process)). The three checks read the stored row in the transaction that judges the
+no event when the rate changes, so every run of the tip job starts a read, unless an earlier one is still open: at the
+start, after every (re)connect to the Electrum server, with every new block header, and otherwise every 5 seconds
+(`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`; [sync-service.md](sync-service.md#process)). The job does not wait for it. The three checks read the stored row in the transaction that judges the
 payment (`SpendTransaction.relayFeeRate`): they ask nobody and wait for nothing. What they do with it:
 
 - It was read at most 60 seconds ago (`MAX_TIP_AGE_MS`), the normal case: 410 `feeTooLow` when the fee is below it.
@@ -227,7 +227,8 @@ payment (`SpendTransaction.relayFeeRate`): they ask nobody and wait for nothing.
 
 The age is counted by the database clock to the moment of the read, also after a wait for locks. The bound is the one of
 the chain tip, which the three checks apply before this one (503 `ChainSyncStale`, above). So a rate that refuses a
-payment is never older than 60 seconds, and normally not older than one interval of the tip job.
+payment is never older than 60 seconds, and normally not much older than one interval of the tip job. A read that the
+server does not answer ends after 30 seconds and stores nothing; the age of the stored rate goes on meanwhile.
 
 The backstop, without such a rate and when a full mempool asks for more than it (no source of the sync service
 reports that), is the node itself:

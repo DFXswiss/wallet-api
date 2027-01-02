@@ -73,9 +73,11 @@ The lowest fee rate the node relays:
   (<https://electrumx.readthedocs.io/en/latest/protocol-methods.html>). Version 1.7 adds the subscription of an outpoint
   and has the rate in `mempool.get_info` instead, which also only answers a request
   (<https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html>).
-- **Fastest way that remains:** the read with every run of the job `bitcoin.<blockchain>.tip`: at its start, after every
-  (re)connect to the Electrum server, with every new block header, and otherwise at the interval of that job
-  (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`, 5 seconds by default). The rate is stored with the time it was read, and
+- **Fastest way that remains:** the read that every run of the job `bitcoin.<blockchain>.tip` starts: at its start, after
+  every (re)connect to the Electrum server, with every new block header, and otherwise at the interval of that job
+  (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`, 5 seconds by default). The run does not wait for the read, so a new block header
+  never does either; a run that finds the read of an earlier one still open starts none (section "Bitcoin", "Lowest
+  fee"). The rate is stored with the time it was read, and
   wallet-api reads it from the database when it judges a payment. One that was read more than 60 seconds ago
   (`MAX_TIP_AGE_MS`) refuses no payment.
 
@@ -451,13 +453,14 @@ takes no change, a series keeps its past steps until they leave its period, and 
 
 ## Bitcoin
 
-Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and four jobs:
+Per blockchain four Electrum connections to its one server (`src/sync/bitcoin/`) and four jobs:
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip,
-the fees, the lowest fee, the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
-reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
+the fees, the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
+reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions; the
+connection `relayFee` reads the lowest fee rate the node relays, and nothing else.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
-timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
-addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
+timed-out address read or read of the lowest fee never closes the connection of the tip, the fees, and the broadcasts,
+or that of the confirmed addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
 its connections one request after the other, so a slow lookup of an address delays the requests of every other
 connection and can make them time out. Each address read therefore costs the server one lookup before the history
 bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
@@ -521,13 +524,19 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   It is stored whatever that switch says, and null when the server refuses the method or answers something malformed,
   so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
   request logs the warning `mempool fee histogram not read` with the method and the error's name.
-- **Lowest fee.** The lowest fee rate the node relays, `blockchain.relayfee` (BTC/kvB), is read at the end of every run of
-  the tip job, once the tip is stored (section "Process"), and stored in sat/vB in `btc_relay_fee` with the time of the
-  read. wallet-api refuses a prepared payment whose fee is below it, while it was read at most 60 seconds ago
+- **Lowest fee.** The lowest fee rate the node relays, `blockchain.relayfee` (BTC/kvB), is stored in sat/vB in
+  `btc_relay_fee` with the time of the read. Every run of the tip job starts its refresh once the tip is stored (section
+  "Process") and ends without waiting for it: a new block header waits for neither the answer nor the write. At most one
+  refresh is under way per blockchain, and a run that finds one starts none; the next run after its end does. The read
+  goes over the connection `relayFee`, because electrs answers a connection in order: on `chain` the requests of the next
+  header would queue behind it, and its timeout (30 s) would close the connection of the tip, the fees, and the
+  broadcasts. Like every timeout, one of this read still ends the requests of an address run that is going on. wallet-api refuses a prepared payment whose fee is below it, while it was read at most 60 seconds ago
   (docs/payment-lifecycle.md, "The lowest fee the node relays"). electrs reads it with its node's `getnetworkinfo`, so its
-  node login must be allowed that method. A failed read (the server refuses the request or does not answer) stores
-  nothing, so the rate of before keeps its time and ends with it; the warning `relay fee not read` is logged when the
-  failure starts, and the run of the tip job succeeds all the same. An answer without a positive number is stored as null
+  node login must be allowed that method. A failed refresh (the server refuses the request or does not answer, or
+  the write fails) stores nothing, so the rate of before keeps its time and ends with it; the warning `relay fee not read`
+  or `relay fee not stored` is logged when the failure starts, and no run of the tip job fails for it. While `relayFee` is
+  down nothing is read; that is logged as for every connection (`Electrum connection lost`, `Electrum connect failed`),
+  and its connect starts a run of the tip job. An answer without a positive number is stored as null
   with its time: the node gives no rate, and wallet-api refuses no payment for its fee. It is the fixed minimum of the node
   (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4.
 - **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
@@ -602,10 +611,10 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   leaves it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not
   (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
   request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
-  timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
+  timeout during a run, on any of the four connections (a read, a subscription of the batch, a confirming
   subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes its stage while a run
   may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
-  handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
+  handshake of a connect, the control request, the tip, the fees, the lowest fee, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
   run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
@@ -2616,7 +2625,7 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection
-  (`{blockchain,connection}`, `chain`, `addresses`, or `probe`) `wallet_sync_electrum_connected`,
+  (`{blockchain,connection}`, `chain`, `addresses`, `probe`, or `relayFee`) `wallet_sync_electrum_connected`,
   `wallet_sync_electrum_connects_total`, `wallet_sync_electrum_disconnects_total`, `wallet_sync_electrum_subscriptions`;
   for the broadcaster
   `wallet_sync_bitcoin_broadcasts_total{blockchain,result}` (`broadcast`, `known`, `rejected`, `retry`, `failed`),

@@ -37,6 +37,8 @@ import {
 import { ElectrumConnection, SUBSCRIPTIONS_AT_ONCE } from '../../../src/sync/bitcoin/electrum-connection';
 import type { PendingReload } from '../../../src/sync/balances/balance-reloads';
 import { SyncDatabase } from '../../../src/sync/database';
+import { JobRunner } from '../../../src/sync/job-runner';
+import type { JobStateStore } from '../../../src/sync/job-state.store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
   Block,
@@ -535,10 +537,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
     describe('the lowest fee rate the node relays', () => {
       type Stored = { rate: number | null; readAt: Date };
-      /** The stored row after a run of the tip job. */
+      const stored = () => one<Stored | undefined>(`SELECT "rate", "read_at" AS "readAt" FROM "btc_relay_fee"`);
+      /** The stored row after a run of the tip job and the refresh it started. */
       const run = async (): Promise<Stored | undefined> => {
         await sync.syncTip();
-        return one<Stored | undefined>(`SELECT "rate", "read_at" AS "readAt" FROM "btc_relay_fee"`);
+        await sync.relayFeeSettled();
+        return stored();
       };
       const warnings = () => log.entries.filter((entry) => entry.message === 'relay fee not read');
       const gives = (answer: unknown) => {
@@ -609,6 +613,192 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           expect(none.readAt.getTime()).toBeGreaterThanOrEqual(good.readAt.getTime());
         }
         expect(warnings()).toEqual([]);
+      });
+
+      it('survives a failed write, which is logged once and does not fail the tip', async () => {
+        await connect();
+        gives(0.00001);
+        const good = await run();
+        const save = jest.spyOn(BitcoinStore.prototype, 'saveRelayFee').mockRejectedValue(new Error('write failed'));
+        try {
+          expect([await run(), await run()]).toEqual([good, good]);
+        } finally {
+          save.mockRestore();
+        }
+        expect(log.entries.filter((entry) => entry.message === 'relay fee not stored')).toEqual([
+          expect.objectContaining({
+            level: 'warn',
+            fields: { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'Error' },
+          }),
+        ]);
+        expect(sync.indexHealth()).toMatchObject({ status: 'ok' });
+        gives(0.00005);
+        expect((await run())?.rate).toBe(5);
+      });
+
+      describe('read on a connection of its own, as the module builds it', () => {
+        let feeConnection: ElectrumConnection;
+        let runner: JobRunner;
+        /** The height of the tip at the end of each run of the tip job. */
+        let finished: number[];
+        const reads = () => mock.calls.filter((call) => call.method === 'blockchain.relayfee').length;
+        const disconnects = (role: string) =>
+          metrics.get('wallet_sync_electrum_disconnects_total', { blockchain: 'BitcoinRegtest', connection: role });
+        const open = (role: 'chain' | 'relayFee', requestTimeoutMs: number) =>
+          new ElectrumConnection(
+            'BitcoinRegtest',
+            { host: '127.0.0.1', port: mock.port },
+            GENESIS,
+            sync,
+            log,
+            metrics,
+            { requestTimeoutMs, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
+            connector,
+            role,
+          );
+        /** The server holds back every answer to the read until `release`. */
+        const holdReads = () => {
+          mock.handlers['blockchain.relayfee'] = (_params, socket) => hold(socket, () => 0.00001);
+        };
+
+        beforeEach(() => {
+          finished = [];
+          // The interval never passes in a test: every run after the first one comes from an event.
+          runner = new JobRunner(
+            [
+              {
+                name: 'tip',
+                intervalMs: 3_600_000,
+                run: async () => {
+                  await sync.syncTip();
+                  finished.push((await one<{ height: number }>(`SELECT "height" FROM "btc_chain_tip"`)).height);
+                },
+              },
+            ],
+            {
+              recordRun: async () => undefined,
+              recordSuccess: async () => undefined,
+              recordFailure: async () => undefined,
+            } as unknown as JobStateStore,
+            metrics,
+            log,
+            60_000,
+          );
+          sync = new BitcoinChainSync(
+            { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+            { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
+            new BitcoinStore(db, 'BitcoinRegtest'),
+            () => connection,
+            metrics,
+            log,
+            (job) => runner.trigger(job),
+            undefined,
+            undefined,
+            undefined,
+            () => feeConnection,
+          );
+          connection = open('chain', 1000);
+          feeConnection = open('relayFee', 200);
+        });
+
+        afterEach(async () => {
+          await runner.stop();
+          await feeConnection.stop();
+          await sync.relayFeeSettled();
+        });
+
+        const startAll = async () => {
+          feeConnection.start();
+          await connect();
+          await until(() => feeConnection.connected);
+          runner.start();
+          await until(() => finished.includes(100));
+        };
+        /** A new block header arrives, and a run of the tip job stores its tip and ends. */
+        const nextBlock = async () => {
+          const height = chain.length;
+          await setChain(makeChain(height, 0, 0, chain));
+          await until(() => finished.includes(height));
+        };
+
+        it('lets new headers through while the server holds back the answer, with one read under way', async () => {
+          heldTimeoutsWait = true;
+          holdReads();
+          await startAll();
+          await until(() => reads() === 1);
+          await nextBlock();
+          await nextBlock();
+          expect(finished).toContain(102);
+          expect(reads()).toBe(1);
+          expect(await stored()).toBeUndefined();
+
+          gives(0.00005);
+          release();
+          await until(async () => (await stored()) !== undefined);
+          await nextBlock();
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('lets new headers through while the write of the rate is blocked, with one refresh under way', async () => {
+          gives(0.00001);
+          const blocker = source.createQueryRunner();
+          await blocker.startTransaction();
+          try {
+            await blocker.query('LOCK TABLE "btc_relay_fee" IN ACCESS EXCLUSIVE MODE');
+            await startAll();
+            await until(async () => {
+              const { count } = await one<{ count: string }>(
+                `SELECT count(*) FROM pg_locks WHERE "relation" = 'btc_relay_fee'::regclass AND NOT "granted"`,
+              );
+              return count === '1';
+            });
+            await nextBlock();
+            await nextBlock();
+            expect(reads()).toBe(1);
+          } finally {
+            await blocker.rollbackTransaction();
+            await blocker.release();
+          }
+          await until(async () => (await stored())?.rate === 1);
+          gives(0.00005);
+          await nextBlock();
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('closes only its own connection when the server does not answer, and reads again after it', async () => {
+          gives(0.00001);
+          await startAll();
+          await sync.relayFeeSettled();
+          const good = await stored();
+          expect(good?.rate).toBe(1);
+
+          holdReads();
+          await nextBlock();
+          // The reconnect brings the header again, and with it the next read, which times out as well.
+          await until(() => (disconnects('relayFee') ?? 0) >= 2);
+          await nextBlock();
+          expect(connection.connected).toBe(true);
+          expect(disconnects('chain')).toBeUndefined();
+          expect(log.messages('error')).toEqual([]);
+          expect(await stored()).toEqual(good);
+          expect(warnings().map((entry) => entry.fields)).toEqual([
+            { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumTimeoutError' },
+          ]);
+
+          gives(0.00005);
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('ends with its connection when the service stops, and nothing is stored', async () => {
+          heldTimeoutsWait = true;
+          holdReads();
+          await startAll();
+          await until(() => reads() === 1);
+          await runner.stop();
+          await feeConnection.stop();
+          await sync.relayFeeSettled();
+          expect(await stored()).toBeUndefined();
+        });
       });
     });
 

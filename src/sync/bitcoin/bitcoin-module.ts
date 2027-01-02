@@ -46,12 +46,12 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
- * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
- * probation, the jobs tip (with reorgs, the index lag, and the lowest fee rate the node relays), fees, addresses, and
- * broadcast (the outbox of wallet-api), and the index and subscription checks of `/health`. One database listener wakes
- * the broadcaster of a blockchain when wallet-api queued a transaction, and its address job when an account asked for an
- * address that has to be read. No blockchain configured: no jobs.
+ * The Bitcoin part of the sync service: per configured blockchain four Electrum connections to its one server (its
+ * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, for the addresses on probation,
+ * and for the lowest fee rate the node relays, the jobs tip (with reorgs and the index lag; it also starts the refresh of
+ * that rate), fees, addresses, and broadcast (the outbox of wallet-api), and the index and subscription checks of
+ * `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a transaction, and its
+ * address job when an account asked for an address that has to be read. No blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -72,10 +72,12 @@ export function bitcoinModule(
     );
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
-      // Three connections: a request that times out closes its connection, and electrs answers in order. The address
+      // Four connections: a request that times out closes its connection, and electrs answers in order. The address
       // work has its own, so a timed-out address read never closes the connection of the tip, the fees, and the
       // broadcasts; the addresses on probation (never synced, or failed) are read on a third one, so a timed-out read
-      // on probation never closes the connection of the confirmed addresses. The connections do not isolate the
+      // on probation never closes the connection of the confirmed addresses. The lowest fee rate the node relays, a value
+      // the service can do without, is read on a fourth one: the requests of a new block header never queue behind that
+      // read, and its timeout closes no connection that carries anything else. The connections do not isolate the
       // server's work: electrs 0.12 serves all of them one request after the other, so a slow address lookup still
       // delays the tip, the fees, and a broadcast, and can make them time out. Isolating that needs a separate Electrum
       // server for the addresses on probation. Only the subscription that confirms an address after its read goes to
@@ -95,8 +97,9 @@ export function bitcoinModule(
         () => ref.addresses as ElectrumConnection,
         () => ref.probe as ElectrumConnection,
         balanceReloads?.source(`bitcoin.${blockchain}`, () => trigger(bitcoinJobName(blockchain, 'addresses'))),
+        () => ref.relayFee as ElectrumConnection,
       );
-      for (const role of ['chain', 'addresses', 'probe'] as const) {
+      for (const role of ['chain', 'addresses', 'probe', 'relayFee'] as const) {
         const connection = new ElectrumConnection(
           blockchain,
           chain.electrum,
@@ -172,6 +175,8 @@ export function bitcoinModule(
         nets.forEach((net) => net.stop());
         await listener.stop();
         await Promise.all(connections.map((connection) => connection.stop()));
+        // The jobs have ended, and a closed connection ends an open read: at most the write of the rate is left.
+        await Promise.all(syncs.map((sync) => sync.relayFeeSettled()));
       },
     };
   };

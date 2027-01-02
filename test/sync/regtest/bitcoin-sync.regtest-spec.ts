@@ -255,9 +255,9 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     compose('start', 'electrs');
     await waitFor('the payment made while electrs was down', async () => (await utxos(address))[0]?.txid === txid);
     expect(log.messages('warn')).toContain('Electrum connection lost');
-    // Three connections (chain, addresses, probe), each connected again; the payment needs only one of them, so the
-    // others may follow later.
-    for (const role of ['chain', 'addresses', 'probe']) {
+    // Four connections (chain, addresses, probe, relayFee), each connected again; the payment needs only one of them, so
+    // the others may follow later.
+    for (const role of ['chain', 'addresses', 'probe', 'relayFee']) {
       const again = new RegExp(
         `wallet_sync_electrum_connects_total\\{blockchain="BitcoinRegtest",connection="${role}"\\} [2-9]`,
       );
@@ -266,6 +266,6 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
         return again.test(await metrics.text());
       });
     }
-    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);
+    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(8);
   });
 });

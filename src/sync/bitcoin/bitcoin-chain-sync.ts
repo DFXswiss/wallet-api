@@ -242,7 +242,7 @@ export class BitcoinChainSync {
   /**
    * Whether any request to the server timed out during the current run, on any connection (`onTimeout`: a read, a
    * subscription, also of a reconnect that resubscribes while the run goes on, an unsubscribe, a ping, the handshake of
-   * a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
+   * a connect, the control request, the tip, the fees, the relay minimum, a broadcast), or a subscription timed out before it
    * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
    * probe, no gap round. The subscriptions of a stage go out group by group and the unsubscribes of the expiry one at a
@@ -292,6 +292,8 @@ export class BitcoinChainSync {
     /** The connection of the addresses on probation; the same as `addressElectrumOf` when there is no own one. */
     private readonly probeElectrumOf: () => ElectrumApi = addressElectrumOf,
     balanceReloads?: BalanceReloadSource,
+    /** The connection of the relay minimum; the same as `electrumOf` when there is no own one. */
+    private readonly relayFeeElectrumOf: () => ElectrumApi = electrumOf,
   ) {
     this.reloads = new AddressReloads(store, balanceReloads);
   }
@@ -493,8 +495,8 @@ export class BitcoinChainSync {
    * the node behind the index, measured through the index: the coinbase of the index tip
    * (`blockchain.transaction.id_from_pos`) has `confirmations` in electrs' verbose `blockchain.transaction.get`, which
    * is the node's `getrawtransaction`; the node is `confirmations - 1` blocks ahead of the index. Last, once the tip is
-   * stored, the lowest fee rate the node relays ({@link syncRelayFee}): this job runs at the start, after every (re)connect
-   * and with every new block header, and a failed read of that rate does not fail it.
+   * stored, it starts the refresh of the lowest fee rate the node relays and does not wait for it
+   * ({@link refreshRelayFee}): this job runs at the start, after every (re)connect and with every new block header.
    */
   async syncTip(): Promise<JobResult> {
     const tip = this.electrum.connected ? this.electrum.tip : undefined;
@@ -531,7 +533,7 @@ export class BitcoinChainSync {
         lagBlocks as number,
       );
     }
-    await this.syncRelayFee();
+    this.refreshRelayFee();
   }
 
   /** The index state for `/health`: degraded while the index is more than `maxIndexLag` blocks behind, or unknown. */
@@ -694,34 +696,56 @@ export class BitcoinChainSync {
     await this.store.saveFees(estimates, await this.feeHistogram());
   }
 
-  /** Whether the last read of the relay minimum failed: a failure is logged when it starts, not with every run. */
+  /** Whether the last refresh of the relay minimum failed: a failure is logged when it starts, not with every run. */
   private relayFeeFailed = false;
+  /** The refresh of the relay minimum under way; it never rejects. */
+  private relayFeeRefresh: Promise<void> | undefined;
+
+  /**
+   * Starts a refresh of the relay minimum and waits for nothing: neither its answer nor its write may hold back the tip
+   * job, whose next run a new block header waits for. At most one is under way; a run that finds one starts none. While
+   * its connection is down there is nothing to read: the connection logs that itself, and its connect triggers the tip
+   * job again (`onHeader`).
+   */
+  private refreshRelayFee(): void {
+    if (this.relayFeeRefresh || !this.relayFeeElectrumOf().connected) {
+      return;
+    }
+    this.relayFeeRefresh = this.syncRelayFee().finally(() => {
+      this.relayFeeRefresh = undefined;
+    });
+  }
+
+  /** Resolves once no refresh of the relay minimum is under way; a stopped connection ends the read of one at once. */
+  async relayFeeSettled(): Promise<void> {
+    await this.relayFeeRefresh;
+  }
 
   /**
    * Stores the lowest rate the node relays, by which wallet-api judges the fee of a prepared payment
    * (`blockchain.relayfee`, which electrs reads with its node's `getnetworkinfo`), in sat/vB; null when the server answers
-   * without a positive number. When it refuses the method or does not answer, nothing is stored: the rate of before stands
-   * with its own read time, and wallet-api stops judging by it once that is too old. It is the fixed minimum
-   * (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4. Electrum sends no event
-   * when it changes, so it is read with every run of the tip job (docs/sync-service.md, "Process").
+   * without a positive number. When it refuses the method or does not answer, or when the write fails, nothing is stored:
+   * the rate of before stands with its own read time, and wallet-api stops judging by it once that is too old. It is the
+   * fixed minimum (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4. Electrum
+   * sends no event when it changes, so the tip job refreshes it (docs/sync-service.md, "Process"). Never throws.
    */
   private async syncRelayFee(): Promise<void> {
     const method = 'blockchain.relayfee';
-    let answer: unknown;
+    let failure = 'relay fee not read';
     try {
-      answer = await this.electrum.request<unknown>(method, []);
+      const answer = await this.relayFeeElectrumOf().request<unknown>(method, []);
+      failure = 'relay fee not stored';
+      // BTC/kvB to sat/vB, as the estimates.
+      const rate = typeof answer === 'number' && Number.isFinite(answer) ? Math.round(answer * 1e8) / 1000 : 0;
+      await this.store.saveRelayFee(rate > 0 ? rate : null);
+      this.relayFeeFailed = false;
     } catch (error) {
       if (!this.relayFeeFailed) {
         this.relayFeeFailed = true;
-        // The Electrum client rejects with errors only.
-        this.log.warn('relay fee not read', { blockchain: this.blockchain, method, error: (error as Error).name });
+        // The Electrum client and the database reject with errors only.
+        this.log.warn(failure, { blockchain: this.blockchain, method, error: (error as Error).name });
       }
-      return;
     }
-    this.relayFeeFailed = false;
-    // BTC/kvB to sat/vB, as the estimates.
-    const rate = typeof answer === 'number' && Number.isFinite(answer) ? Math.round(answer * 1e8) / 1000 : 0;
-    await this.store.saveRelayFee(rate > 0 ? rate : null);
   }
 
   /**
