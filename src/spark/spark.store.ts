@@ -1,8 +1,9 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
  * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799380000000-SparkSendRenew,
- * 1799410000000-SparkSendLookup and 1799440000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
- * lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
+ * 1799410000000-SparkSendLookup, 1799440000000-SparkSendConfirmation, 1799512000000-DfxSwap and
+ * 1799556360000-OpenCryptoPaySend, the account's stored Spark address and its LNURL lookups (`lnurl_lookup`), reads the
+ * current price the sync service keeps (`price_quote`) and the asset registry (`wallet_asset`), and uses up the passkey
  * challenge of a confirmation (`confirmSendWith`, `useTransactionConfirmation`); nothing here reaches Spark, Breez or
  * the SSP. Writes name only the columns the `wallet_api` role may write.
  */
@@ -12,6 +13,13 @@ import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIden
 import { PRICE_ASSET } from '../prices/price-periods';
 import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
+import {
+  handoverPays,
+  lockOpenCryptoPay,
+  lookupPaymentKey,
+  sparkSendPays,
+} from '../open-crypto-pay/open-crypto-pay-guard';
+import { PaymentSwap, storedSwap } from '../swap/payment-swap';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
 
@@ -129,13 +137,18 @@ export type SendQuoteRow = { price: number; sourceTime: Date; syncedAt: Date; si
 /** The lookup a send of a scanned LNURL-pay or OpenCryptoPay link was made from, with its offer as it was then. */
 export type SendLnurl = { lookupId: string; offer: ScanToPayOffer };
 
+/** As a new send stores it: with the OpenCryptoPay payment its lookup was made for, which the send pays. */
+export type NewSendLnurl = SendLnurl & { openCryptoPayId?: string };
+
 export type NewSend = {
   destination: string;
   amountSats: number | null;
   clientRequestId: string | null;
   fiat: SendFiat | null;
   /** For a send of a lookup (migration 1799410000000-SparkSendLookup); absent or null otherwise. */
-  lnurl?: SendLnurl | null;
+  lnurl?: NewSendLnurl | null;
+  /** For the deposit of a swap through DFX (migration 1799512000000-DfxSwap); absent or null otherwise. */
+  dfxSwap?: PaymentSwap | null;
 };
 
 export type SendRow = {
@@ -148,6 +161,8 @@ export type SendRow = {
   fiat: SendFiat | null;
   /** Set for a send of a lookup: its id and its offer, whose invoice is `destination`. */
   lnurl: SendLnurl | null;
+  /** The swap through DFX whose deposit the send pays (README.md, "Swap"), or null. Not the leaf swap (`swapSats`). */
+  dfxSwap: PaymentSwap | null;
   status: string;
   package: unknown;
   /** With `package`: the sign context of the leaves it gives away, as the sync service stored it; else null. */
@@ -186,7 +201,7 @@ const RECEIVE_COLUMNS = `"id", "method", "amount_sats", "description", "fiat_amo
 const SEND_COLUMNS = `"id", "destination", "amount_sats", "client_request_id", "fiat_amount", "fiat_currency",
   "fiat_price", "fiat_price_time", "status", "package", "sign_context", "swap_sats", "confirmed_at",
   "passkey_confirmed_at", "confirmed_amount_sat", "confirmed_fee_sat", "amount_sat",
-  "fee_sat", "target", "lnurl_lookup_id", "lnurl_offer",
+  "fee_sat", "target", "lnurl_lookup_id", "lnurl_offer", "swap",
   "payment_id", "error_code", "created_at", "prepared_at", "signed_at", "published_at", "expires_at", "updated_at"`;
 /** The sends that count against the open cap of an account. */
 const OPEN_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing')`;
@@ -245,6 +260,7 @@ function toSend(row: any): SendRow {
     fiat: toFiat(row),
     // Both lookup columns are set or none (the check of migration 1799410000000-SparkSendLookup).
     lnurl: row.lnurl_lookup_id === null ? null : { lookupId: row.lnurl_lookup_id, offer: row.lnurl_offer },
+    dfxSwap: storedSwap(row.swap),
     status: row.status,
     package: row.package,
     signContext: row.sign_context,
@@ -618,7 +634,8 @@ export class SparkStore {
    * Inserts a send request and answers it with `created` true. A request id the account used before answers the send
    * of that id instead, with `created` false: the lock of the account makes the second of two requests with one id see
    * the first. Undefined when refused: the account already has `maxOpen` open sends or, for an invoice, a send to the
-   * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that).
+   * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that). Throws
+   * 409 `OpenCryptoPayUnresolved` for an OpenCryptoPay offer the account pays with Bitcoin or another send already.
    */
   async createSend(
     accountId: string,
@@ -635,12 +652,14 @@ export class SparkStore {
           return { row: toSend(existing), created: false };
         }
       }
+      await this.assertNotPaidByBitcoin(tx, accountId, request.lnurl?.offer);
       const [row] = await tx.query(
         `WITH created AS (
            INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats", "client_request_id",
-             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time", "lnurl_lookup_id", "lnurl_offer")
+             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time", "lnurl_lookup_id", "lnurl_offer",
+             "swap", "open_crypto_pay_id")
            SELECT $1::uuid, $2::text, $3::bigint, $6::uuid, $7::numeric, $8::text, $9::double precision, $10::timestamptz,
-             $11::uuid, $12::jsonb
+             $11::uuid, $12::jsonb, $13::jsonb, $14::uuid
            WHERE (SELECT count(*) FROM "spark_send_request"
                   WHERE "wallet_account_id" = $1 AND "status" IN ${OPEN_SEND_STATUSES}) < $4
            ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
@@ -660,9 +679,16 @@ export class SparkStore {
           request.fiat?.priceTime ?? null,
           request.lnurl?.lookupId ?? null,
           request.lnurl ? JSON.stringify(request.lnurl.offer) : null,
+          request.dfxSwap ? JSON.stringify(request.dfxSwap) : null,
+          request.lnurl?.openCryptoPayId ?? null,
         ],
       );
-      return row ? { row: toSend(row), created: true } : undefined;
+      if (!row) {
+        return undefined;
+      }
+      // After the insert, so a second send to the same invoice keeps its own answer; the throw takes the insert back.
+      await this.assertNotPaidByAnotherSend(tx, accountId, request.lnurl?.offer, row.id);
+      return { row: toSend(row), created: true };
     });
   }
 
@@ -670,7 +696,7 @@ export class SparkStore {
   async lnurlLookup(accountId: string, id: string): Promise<LnurlLookupRow | undefined> {
     const [row] = await this.db.query(
       `SELECT "id", "kind", "target", "address", "amount_sats", "seen_amount_sats", "status", "error_code", "offer",
-         "requested_at", "resolved_at"
+         "requested_at", "resolved_at", "open_crypto_pay_id"
        FROM "lnurl_lookup" WHERE "id" = $1 AND "wallet_account_id" = $2`,
       [id, accountId],
     );
@@ -799,8 +825,8 @@ export class SparkStore {
 
   /**
    * {@link sendVersion} of many sends in one statement, by send id; a send that is unknown or not of the account named
-   * with it is missing. The read of the one watch of all waiting `GET send/:id` of the process (`SparkSendWatch`): one
-   * primary-key lookup per send, two small values each, never the package.
+   * with it is missing. The read of the comparison of all waiting `GET send/:id` of the process after a connect of their
+   * listener (`SparkSendWatch.resync`): one primary-key lookup per send, two small values each, never the package.
    */
   async sendVersions(
     sends: readonly { accountId: string; id: string }[],
@@ -817,12 +843,70 @@ export class SparkStore {
   /**
    * Stores the device's signature of a prepared, unexpired package and notifies the sync service. Returns false when
    * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
+   *
+   * The signature of an OpenCryptoPay payment (`offer`) is stored under the lock its Bitcoin payment takes as well, and
+   * only while neither a Bitcoin payment nor another Spark send of it stands (409 `OpenCryptoPayUnresolved`): from the
+   * signature on the send pays, and another lookup of the same payment may hold another invoice.
    */
-  async signSend(accountId: string, id: string, signature: unknown, confirmed = false): Promise<boolean> {
+  async signSend(
+    accountId: string,
+    id: string,
+    signature: unknown,
+    confirmed = false,
+    offer?: ScanToPayOffer,
+  ): Promise<boolean> {
+    if (!offer || !lookupPaymentKey(offer)) {
+      return this.storeSignature(this.db, accountId, id, signature, confirmed);
+    }
+    return this.db.transaction(async (tx) => {
+      await this.assertNotPaidByBitcoin(tx, accountId, offer);
+      await this.assertNotPaidByAnotherSend(tx, accountId, offer, id);
+      return this.storeSignature(tx, accountId, id, signature, confirmed);
+    });
+  }
+
+  private async assertNotPaidByBitcoin(
+    tx: Pick<SparkDb, 'query'>,
+    accountId: string,
+    offer: ScanToPayOffer | undefined,
+  ): Promise<void> {
+    const key = offer ? lookupPaymentKey(offer) : null;
+    if (!key) {
+      return;
+    }
+    await lockOpenCryptoPay(tx, accountId);
+    if (await handoverPays(tx, accountId, key)) {
+      throw walletError(409, 'OpenCryptoPayUnresolved');
+    }
+  }
+
+  /**
+   * Refuses the send `id` while another send of the same payment stands. Only after {@link assertNotPaidByBitcoin}, which
+   * takes the lock.
+   */
+  private async assertNotPaidByAnotherSend(
+    tx: Pick<SparkDb, 'query'>,
+    accountId: string,
+    offer: ScanToPayOffer | undefined,
+    id: string,
+  ): Promise<void> {
+    const key = offer ? lookupPaymentKey(offer) : null;
+    if (key && (await sparkSendPays(tx, accountId, key, id))) {
+      throw walletError(409, 'OpenCryptoPayUnresolved');
+    }
+  }
+
+  private async storeSignature(
+    db: Pick<SparkDb, 'query'>,
+    accountId: string,
+    id: string,
+    signature: unknown,
+    confirmed: boolean,
+  ): Promise<boolean> {
     // With `confirmed` (feature `transactionPasskeyConfirmation` on): only a package whose amount and fee are exactly
     // those of the send's passkey confirmation, checked in this statement, so a package prepared anew in between is not
     // signed under an older confirmation.
-    const rows = await this.db.query(
+    const rows = await db.query(
       `WITH signed AS (
          UPDATE "spark_send_request" SET
            "status" = 'signed', "signature" = $3::jsonb, "signed_at" = now(), "updated_at" = now()

@@ -2,7 +2,12 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Allow, IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
-import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto, BitcoinSaleDto } from './bitcoin-prepare.dto';
+import {
+  BitcoinPreparedInputDto,
+  BitcoinPreparedOutputDto,
+  BitcoinSaleDto,
+  PaymentSwapDto,
+} from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 /**
@@ -73,6 +78,9 @@ export class TransactionConfirmationBeginResponseDto extends TransactionConfirma
 
   @ApiPropertyOptional({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
   allowCredentials?: object[];
+
+  @ApiProperty({ format: 'date-time', description: 'The end of the challenge; a submit after it needs a new one.' })
+  expiresAt: string;
 }
 
 /**
@@ -133,9 +141,11 @@ export class BitcoinSubmitRequestDto {
   confirmation?: TransactionConfirmationDto;
 }
 
-export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
+export type BitcoinOutgoingStatus =
+  'prepared' | 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
 
 export const OUTGOING_STATUSES: readonly BitcoinOutgoingStatus[] = [
+  'prepared',
   'queued',
   'broadcast',
   'rejected',
@@ -200,7 +210,10 @@ export class BitcoinSubmitResponseDto {
   historyId?: string;
 }
 
-/** A signed transaction of the account in the outbox (`btc_outgoing_transaction`). */
+/**
+ * A signed transaction of the account in the outbox (`btc_outgoing_transaction`), or a live prepared payment of a bound
+ * device account that was not submitted yet (`prepared`).
+ */
 export class BitcoinOutgoingDto {
   @ApiProperty()
   txid: string;
@@ -215,7 +228,8 @@ export class BitcoinOutgoingDto {
   @ApiProperty({
     enum: OUTGOING_STATUSES,
     description:
-      '`queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
+      '`prepared`: only in the view of a bound device account (`importId` of an `xpub` wallet): prepared, not ' +
+      'submitted yet, and live until `expiresAt`; `queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
       'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere), or, for a replacement, ' +
       'ended because an older version of its payment is in a block; `failed`: could not be sent for 24 hours; ' +
       '`replaced`: a newer version of the payment is in a block, so this one never will be: a cancellation (the ' +
@@ -238,6 +252,9 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty()
   createdAt: string;
+
+  @ApiPropertyOptional({ description: 'Only with `prepared`: until when the payment can be submitted.' })
+  expiresAt?: string;
 
   @ApiProperty({ type: String, nullable: true })
   broadcastAt: string | null;
@@ -336,6 +353,24 @@ export class BitcoinOutgoingDto {
       'to its `destination` (DFX’s deposit address).',
   })
   sale: BitcoinSaleDto | null;
+
+  @ApiPropertyOptional({
+    type: PaymentSwapDto,
+    nullable: true,
+    description:
+      'Feature `dfxSwap` (only while it is on): the swap through DFX whose deposit this payment pays, as named on its ' +
+      '`prepare` (README.md "Swap"); a speed-up of it carries the same. Null for every other payment and for a ' +
+      'cancellation. Show such a payment as a swap, never as a payment to its `destination` (DFX’s deposit address).',
+  })
+  swap?: PaymentSwapDto | null;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'Only on a transaction that pays an OpenCryptoPay payment or takes its coins back (feature `openCryptoPay`): that ' +
+      'payment, `GET /v1/wallet/open-crypto-pay/payments/:id`. Its outcome and its recovery are there.',
+  })
+  openCryptoPayId?: string;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */

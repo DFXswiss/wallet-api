@@ -92,7 +92,7 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   sessionIntervalMs: 5000,
   syncIntervalMs: 30000,
   checkIntervalMs: 3000,
-  fullSyncIntervalMs: 300000,
+  fullSyncIntervalMs: 60000,
   requestIntervalMs: 2000,
   signTimeoutMs: LOGIN_TIMEOUT_MS,
   loginSignTimeoutMs: LOGIN_TIMEOUT_MS,

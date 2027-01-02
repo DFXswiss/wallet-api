@@ -10,6 +10,7 @@ import {
 } from '../database-listener';
 import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
+import { MATCH_JOB } from '../dfx/dfx-module';
 import type { SyncLogger } from '../logger';
 import { PORTFOLIO_JOB } from '../portfolio/portfolio.module';
 import type { SyncModuleFactory } from '../sync-app';
@@ -155,7 +156,7 @@ export function leafSources(
  * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
-  return ({ env, config, db, metrics, log, trigger }) => {
+  return ({ env, config, db, metrics, log, trigger, balanceReloads }) => {
     // The Spark switches of the switch file (`switchesOf`: the test profile of a local run, else the environment).
     const spark = readSparkSyncConfig(env, switchesOf(config), deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
@@ -204,8 +205,14 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
-      // The Spark part of a new wallet's total is known now: computed at once, not at the next interval of the job.
-      firstBalanceStored: () => trigger(PORTFOLIO_JOB),
+      // Starts the jobs of the total with its graph and of the merged history at the same point, not each at its next
+      // interval; each runs at once, or right after its current run. A job that is switched off is unknown to the
+      // runner, which ignores its trigger.
+      balanceOrPaymentsChanged: () => {
+        trigger(PORTFOLIO_JOB);
+        trigger(MATCH_JOB);
+      },
+      balanceReloads: balanceReloads?.source('spark', () => trigger(SPARK_JOBS.sessions)),
     });
     const listener = new DatabaseListener(
       config.databaseUrl,

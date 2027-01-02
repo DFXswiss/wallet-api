@@ -8,19 +8,34 @@ import { emailConfirmationMessage } from '../../../src/email-login/email-confirm
 import { confirmationDigest } from '../../../src/passkey/transaction-confirmation';
 import { waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
-import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
-import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
+import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { confirmPublicKey, confirmSignature, emailLoginConfig, proof } from '../../email-login/fixtures';
 import { b64, kdf } from '../../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
 import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
-import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG } from './live.fixtures';
+import {
+  EARLIER_HYBRID,
+  EARLIER_P521,
+  EARLIER_TRIPLE,
+  TRIPLE_KEY,
+  TRIPLE_KEY_2,
+  TRIPLE_SIG,
+  insertEarlierAddress,
+  signedTransaction,
+} from './live.fixtures';
+
+// The three signatures are checked with the real verification in live.db-spec.ts; here the form decides.
+jest.mock('../../../src/waystone/p2mr-verify', () => ({
+  ...jest.requireActual('../../../src/waystone/p2mr-verify'),
+  verifyP2mrInput: () => ({ valid: true }),
+}));
 
 /**
  * The established transaction confirmation (feature `transactionPasskeyConfirmation`) of a payment of a stable Waystone
- * live address in the shared DEV mode, over HTTP on Postgres (README.md, "Welcome grant"): AppModule with a software
+ * live address in the shared mode, over HTTP on Postgres (README.md, "Welcome grant"): AppModule with a software
  * passkey, the e-mail login's provider and the module's real `TransactionConfirmations`; only the switches and the
  * wallet families are the test's. The begin is the existing `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/
  * confirm/begin`, with the answer of a Bitcoin payment; the target is `BitcoinRegtest`, the prepareId and the txid of
@@ -30,33 +45,25 @@ import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG } from './live.f
 const LIVE = '/v1/wallet/waystone/regtest/live';
 const BEGIN = (prepareId: string) => `/v1/wallet/bitcoin/BitcoinRegtest/prepare/${prepareId}/confirm/begin`;
 const ORIGIN = 'http://localhost:3000';
-// The shared mode runs only the triple key (README.md, "Triple key").
-const STABLE = liveOutput(TRIPLE_KEY_TYPE, fromHex(TRIPLE_KEY));
-const STABLE_2 = liveOutput(TRIPLE_KEY_TYPE, fromHex(TRIPLE_KEY_2));
-const LEGACY = liveOutput('secp521r1', fromHex(P521_KEY));
-const HYBRID = liveOutput('secp256k1+secp521r1', fromHex(`${K1_KEY}${P521_KEY}`));
-const SIG = TRIPLE_SIG;
+const STABLE = liveOutput(fromHex(TRIPLE_KEY));
+const STABLE_2 = liveOutput(fromHex(TRIPLE_KEY_2));
+const DESTINATION = STABLE_2.address;
 
 type Answer = { status: number; body: any };
 
-/** The prepared transaction with the witness [signature, leaf script, control block] per input (the node judges it). */
-function signedLive(prepared: { unsignedTx: string; inputs: { leafScript: string; controlBlock: string }[] }): string {
-  const raw = fromHex(prepared.unsignedTx);
-  const tx = parseTransaction(raw);
-  const witnesses = tx.inputs.map((_, index) => {
-    const items = [SIG, prepared.inputs[index].leafScript, prepared.inputs[index].controlBlock].map(fromHex);
-    return concatBytes(compactSize(items.length), ...items.flatMap((item) => [compactSize(item.length), item]));
-  });
-  return toHex(
-    concatBytes(raw.slice(0, 4), new Uint8Array([0x00, 0x01]), raw.slice(4, -4), ...witnesses, raw.slice(-4)),
-  );
-}
+/** The prepared transaction with the witness [signature, leaf script, control block] per input. */
+const signedLive = (prepared: { unsignedTx: string; inputs: { leafScript: string; controlBlock: string }[] }): string =>
+  signedTransaction(prepared.unsignedTx, (index) => [
+    TRIPLE_SIG,
+    prepared.inputs[index].leafScript,
+    prepared.inputs[index].controlBlock,
+  ]);
 
 /** What the device of an e-mail account signs for a challenge (base64url), with the confirmation key of `fill`. */
 const signChallenge = (challenge: string, fill = 1) =>
   confirmSignature(emailConfirmationMessage(Buffer.from(challenge, 'base64url')), fill);
 
-describe('the transaction confirmation of a stable Waystone payment in the shared DEV mode (Postgres)', () => {
+describe('the transaction confirmation of a stable Waystone payment in the shared mode (Postgres)', () => {
   let owner: DataSource;
   let app: INestApplication;
   let baseUrl: string;
@@ -99,7 +106,10 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     await owner.query(
       `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_grant", "passkey_challenge" CASCADE`,
     );
-    await owner.query(`INSERT INTO "waystone_node_state" ("id", "status", "height") VALUES (1, 'ok', 300)`);
+    await owner.query(
+      `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
+       SELECT 1, 'ok', 300, t."at", t."at", 3 FROM (SELECT now() AS "at") t`,
+    );
   });
 
   async function call(method: string, path: string, json?: unknown, session?: string): Promise<Answer> {
@@ -133,12 +143,18 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     const registered = await call(
       'POST',
       `${LIVE}/address`,
-      { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY, address: STABLE.address, stableAddress: true },
+      {
+        rulesVersion: 3,
+        keyType: TRIPLE_KEY_TYPE,
+        publicKey: TRIPLE_KEY,
+        address: STABLE.address,
+        stableAddress: true,
+      },
       token,
     );
     expect(registered.status).toBe(200);
     for (let n = 1; n <= count; n++) {
-      await owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, $3, 100, false) ON CONFLICT DO NOTHING`, [
+      await owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, $3, 100, false, 3) ON CONFLICT DO NOTHING`, [
         `${seed}${n}`.padEnd(64, '0'),
         toHex(STABLE.scriptPubKey),
         sats,
@@ -148,7 +164,12 @@ describe('the transaction confirmation of a stable Waystone payment in the share
   }
 
   async function prepare(token: string): Promise<Answer> {
-    const prepared = await call('POST', `${LIVE}/prepare`, { destination: HYBRID.address, amountSats: 20_000 }, token);
+    const prepared = await call(
+      'POST',
+      `${LIVE}/prepare`,
+      { rulesVersion: 3, destination: DESTINATION, amountSats: 20_000 },
+      token,
+    );
     expect(prepared.status).toBe(200);
     return prepared;
   }
@@ -247,6 +268,43 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     });
   });
 
+  it('leaves the confirmation usable when the node is lost or a coin is gone under the locks of submit', async () => {
+    const { token, passkey } = await passkeyAccount();
+    await live(token);
+    const prepared = await prepare(token);
+    const begun = await call('POST', BEGIN(prepared.body.prepareId), undefined, token);
+    const confirmation = { challengeId: begun.body.challengeId, response: passkey.authenticate(begun.body.challenge) };
+    // The route still finds the node available; the transaction does not.
+    const service = app.get(WaystoneLiveService, { strict: false });
+    const real = service.nodeState.bind(service);
+    const setStatus = (status: string) => owner.query(`UPDATE "waystone_node_state" SET "status" = $1`, [status]);
+    const nodeState = jest.spyOn(service, 'nodeState').mockImplementation(async () => {
+      const state = await real();
+      await setStatus('unavailable');
+      return state;
+    });
+    try {
+      expect(await submit(token, prepared, confirmation)).toMatchObject({
+        status: 503,
+        body: { code: 'WaystoneNodeUnavailable' },
+      });
+      expect(nodeState).toHaveBeenCalledTimes(1);
+    } finally {
+      nodeState.mockRestore();
+      await setStatus('ok');
+    }
+    const moved = `UPDATE "waystone_utxo" SET "rules_version" = $1`;
+    await owner.query(moved, [2]);
+    expect(await submit(token, prepared, confirmation)).toMatchObject({
+      status: 409,
+      body: { code: 'WaystonePrepareStale' },
+    });
+    expect([await payments(), await confirmLeft()]).toEqual([0, 1]);
+    await owner.query(moved, [3]);
+    expect(await submit(token, prepared, confirmation)).toMatchObject({ status: 200, body: { status: 'queued' } });
+    expect([await payments(), await confirmLeft()]).toEqual([1, 0]);
+  });
+
   it('confirms a stable payment of an e-mail account with its key over its own challenge', async () => {
     const registered = await call('POST', '/v1/wallet/email/register', {
       email: 'alice@example.com',
@@ -278,13 +336,10 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     });
   });
 
-  it('takes only the stable triple key: no older key type and no disposable address', async () => {
+  it('takes only the stable triple key: no retired key type and no disposable address', async () => {
     const { token } = await passkeyAccount();
-    const register = (body: object) => call('POST', `${LIVE}/address`, body, token);
-    for (const [keyType, publicKey, address] of [
-      ['secp521r1', P521_KEY, LEGACY.address],
-      ['secp256k1+secp521r1', `${K1_KEY}${P521_KEY}`, HYBRID.address],
-    ]) {
+    const register = (body: object) => call('POST', `${LIVE}/address`, { rulesVersion: 3, ...body }, token);
+    for (const { keyType, publicKey, address } of [EARLIER_P521, EARLIER_HYBRID]) {
       expect(await register({ keyType, publicKey, address, stableAddress: true })).toMatchObject({
         status: 400,
         body: { code: 'WaystoneKeyTypeRetired' },
@@ -304,10 +359,15 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     const first = await live(token);
     expect(first.body).toMatchObject({
       keyType: TRIPLE_KEY_TYPE,
-      welcomeGrant: { status: 'pending', amountSats: 10_000, address: STABLE.address, retired: false },
+      welcomeGrant: { status: 'pending', amountSats: 10_000, address: STABLE.address, retired: false, rulesVersion: 3 },
     });
     const register = (publicKey: string, address: string) =>
-      call('POST', `${LIVE}/address`, { keyType: TRIPLE_KEY_TYPE, publicKey, address, stableAddress: true }, token);
+      call(
+        'POST',
+        `${LIVE}/address`,
+        { rulesVersion: 3, keyType: TRIPLE_KEY_TYPE, publicKey, address, stableAddress: true },
+        token,
+      );
     expect(await register(TRIPLE_KEY_2, STABLE_2.address)).toMatchObject({
       status: 409,
       body: { code: 'WaystoneStableAddressLocked' },
@@ -328,50 +388,45 @@ describe('the transaction confirmation of a stable Waystone payment in the share
   });
 
   it.each(['prf', 'password'] as const)(
-    'lets a %s account with a funded legacy stable address register its triple key once, leaving the coins behind',
+    'replaces the stable address of the earlier generation of a %s account once, leaving its coins behind',
     async (kind) => {
       const { token, accountId, passkey } = await passkeyAccount(kind);
-      // The account's stable address of the older key type, funded, with its consumed grant and an open prepare, as the
-      // shared mode left them before the triple key.
-      const legacyScript = toHex(LEGACY.scriptPubKey);
-      await owner.query(
-        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-           "leaf_script", "control_block", "key_version", "stable")
-         VALUES ($1, 'secp521r1', $2, $3, $4, $5, $6, 161, true)`,
-        [accountId, P521_KEY, LEGACY.address, legacyScript, toHex(LEGACY.leafScript), toHex(LEGACY.controlBlock)],
-      );
+      // The account's stable address of the earlier generation, funded, with its confirmed grant and an open prepare, as
+      // the migration left them.
+      await insertEarlierAddress(owner, accountId);
       await owner.query(
         `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "status", "txid",
            "signed_tx", "height") VALUES (gen_random_uuid(), $1, $2, $3, 'confirmed', 'g9', '02', 250)`,
-        [accountId, LEGACY.address, legacyScript],
+        [accountId, EARLIER_TRIPLE.address, EARLIER_TRIPLE.script],
       );
       await owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, 10000, 250, false)`, [
         'c1'.padEnd(64, '0'),
-        legacyScript,
+        EARLIER_TRIPLE.script,
       ]);
       await owner.query(
         `INSERT INTO "waystone_prepare" ("id", "wallet_account_id", "unsigned_tx", "leaf_script", "control_block",
            "amount_sats", "fee_sats", "change_sats", "expires_at", "stable")
          VALUES ('00000000-0000-4000-8000-0000000000c1', $1, '02000000000000000000', $2, $3, 1000, 1000, 0,
            now() + interval '5 minutes', true)`,
-        [accountId, toHex(LEGACY.leafScript), toHex(LEGACY.controlBlock)],
+        [accountId, EARLIER_TRIPLE.leafScript, EARLIER_TRIPLE.controlBlock],
       );
       expect((await call('GET', `${LIVE}/account`, undefined, token)).body).toMatchObject({
         address: null,
         balanceSats: 0,
-        welcomeGrant: { status: 'confirmed', address: LEGACY.address, retired: true },
+        welcomeGrant: { status: 'confirmed', address: EARLIER_TRIPLE.address, retired: true, rulesVersion: 2 },
       });
 
       const registered = await live(token, 'd', 1, 30_000);
       expect(registered.body).toMatchObject({
         address: STABLE.address,
         keyType: TRIPLE_KEY_TYPE,
-        welcomeGrant: { status: 'confirmed', address: LEGACY.address, retired: true },
+        welcomeGrant: { status: 'pending', address: STABLE.address, retired: false, rulesVersion: 3 },
       });
       const account = (await call('GET', `${LIVE}/account`, undefined, token)).body;
       expect(account).toMatchObject({ address: STABLE.address, keyType: TRIPLE_KEY_TYPE, balanceSats: 30_000 });
-      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_grant"`)).toEqual([{ n: 1 }]);
-      // The open legacy prepare is never confirmed or queued for the v2 signer.
+      // The grant of the earlier generation stays as history beside the one of this generation.
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_grant"`)).toEqual([{ n: 2 }]);
+      // The open prepare of the earlier generation is never confirmed or queued.
       const stale = '00000000-0000-4000-8000-0000000000c1';
       expect(await call('POST', BEGIN(stale), undefined, token)).toMatchObject({
         status: 404,
@@ -386,7 +441,13 @@ describe('the transaction confirmation of a stable Waystone payment in the share
         await call(
           'POST',
           `${LIVE}/address`,
-          { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY_2, address: STABLE_2.address, stableAddress: true },
+          {
+            rulesVersion: 3,
+            keyType: TRIPLE_KEY_TYPE,
+            publicKey: TRIPLE_KEY_2,
+            address: STABLE_2.address,
+            stableAddress: true,
+          },
           token,
         ),
       ).toMatchObject({ status: 409, body: { code: 'WaystoneStableAddressLocked' } });
@@ -404,7 +465,12 @@ describe('the transaction confirmation of a stable Waystone payment in the share
   it('carries a payment of eight full triple witnesses through the real body limit of the service', async () => {
     const { token, passkey } = await passkeyAccount();
     await live(token, 'e', 8, 3_000);
-    const prepared = await call('POST', `${LIVE}/prepare`, { destination: HYBRID.address, amountSats: 10_000 }, token);
+    const prepared = await call(
+      'POST',
+      `${LIVE}/prepare`,
+      { rulesVersion: 3, destination: DESTINATION, amountSats: 10_000 },
+      token,
+    );
     expect(prepared).toMatchObject({ status: 200, body: { feeSats: tripleVsize(8, 2) } });
     expect(prepared.body.inputs).toHaveLength(8);
     const signedTx = signedLive(prepared.body);

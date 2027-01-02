@@ -7,6 +7,7 @@ import {
   BitcoinConfirmationTarget,
   ConfirmationTarget,
   SparkConfirmationTarget,
+  challengeLockTimeoutOf,
   confirmationDigest,
 } from '../passkey/transaction-confirmation';
 
@@ -48,13 +49,15 @@ export interface PasswordConfirmations {
   isPasswordAccount(walletAccountId: string): Promise<boolean>;
   /**
    * Issues the challenge of this payment (`digest`, 32 bytes) for this account and session: short-lived, single use.
-   * `keyParameters`, when the provider answers them, go to the device with the challenge.
+   * `keyParameters`, when the provider answers them, go to the device with the challenge. `lockTimeoutMs`: the longest
+   * wait for the lock of the challenges, when it is not that of every begin.
    */
   beginConfirmation(input: {
     accountId: string;
     sessionKey: string;
     client: ClientKeys | null;
     digest: Uint8Array;
+    lockTimeoutMs?: number;
   }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }>;
   /**
    * Checks the device's answer without using it up: an unused, unexpired challenge of this account and session that
@@ -89,7 +92,7 @@ export type CheckedConfirmation = VerifiedConfirmation | PasswordConfirmationUse
 
 /** `POST prepare/:prepareId/confirm/begin`: WebAuthn options for a passkey account, the provider's challenge else. */
 export type ConfirmationBegin =
-  | (AuthenticateBeginResult & { kind: 'passkey' })
+  | (AuthenticateBeginResult & { kind: 'passkey'; expiresAt: Date })
   | { kind: 'password'; challenge: string; challengeId: string; keyParameters?: Record<string, unknown> };
 
 /**
@@ -136,11 +139,13 @@ export class TransactionConfirmations {
     origin?: string,
   ): Promise<ConfirmationBegin> {
     if (await this.isPasswordAccount(walletAccountId)) {
+      const lockTimeoutMs = challengeLockTimeoutOf(target);
       const begun = await (this.passwords as PasswordConfirmations).beginConfirmation({
         accountId: walletAccountId,
         sessionKey,
         client,
         digest: confirmationDigest(target),
+        ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
       });
       return { kind: 'password', ...begun };
     }

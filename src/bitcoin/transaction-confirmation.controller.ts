@@ -49,9 +49,9 @@ function isPrepareNotFound(error: unknown): boolean {
 @Controller('wallet/bitcoin/:blockchain/prepare')
 export class TransactionConfirmationController {
   /**
-   * Whether the shared mode of the Waystone live path runs here (`dev`, `loc`): then `BitcoinRegtest` is the label of
-   * its payments, and a miss of both lookups is 404 `PrepareNotFound`, as before the Bitcoin routes stopped answering
-   * `BitcoinRegtest` on `dev`.
+   * Whether the shared mode of the Waystone live path runs here: then `BitcoinRegtest` is the label of
+   * its payments, and a miss of both lookups is 404 `PrepareNotFound`, also where the Bitcoin routes do not answer
+   * `BitcoinRegtest`.
    */
   private readonly waystoneShared: boolean;
 
@@ -108,7 +108,7 @@ export class TransactionConfirmationController {
       'e-mail account, feature `emailPasswordLogin`): the challenge of the e-mail login and its `keyParameters`, ' +
       'if any, passed through as its provider answered them (README.md, "Transaction confirmation"). Both carry ' +
       '`challenge`, `challengeId`, `prepareId` and `txid`; the challenge is bound to this prepared payment and this ' +
-      'session, short-lived, single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
+      'session, short-lived (`expiresAt` of `passkey`), single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
       '`PrepareAlreadySubmitted`, `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key signs ' +
       'in again); 410 `PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of ' +
       'its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
@@ -128,7 +128,7 @@ export class TransactionConfirmationController {
       target = await this.send.confirmationTarget(walletAccountId, blockchain, prepareId);
     } catch (error) {
       // Only when no Bitcoin prepared payment of the account has this id: a payment of a stable Waystone live address
-      // of the account (shared DEV mode, `BitcoinRegtest` only; README.md "Welcome grant"). It never replaces a Bitcoin
+      // of the account (shared mode, `BitcoinRegtest` only; README.md "Welcome grant"). It never replaces a Bitcoin
       // target, and anything else keeps the Bitcoin refusal.
       target = isPrepareNotFound(error) ? await this.waystone.find(walletAccountId, blockchain, prepareId) : null;
       if (!target) {
@@ -165,6 +165,7 @@ export class TransactionConfirmationController {
       challengeId: result.challengeId,
       prepareId: target.prepareId,
       txid: target.txid,
+      expiresAt: result.expiresAt.toISOString(),
     };
     return answer;
   }

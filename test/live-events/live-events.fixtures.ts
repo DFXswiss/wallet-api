@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { LiveConnection, LiveConnectionSource } from '../../src/live-events/live-events.listener';
+import type { AssetRows, AssetStateStore } from '../../src/prices/asset-states';
 import { pollUntil } from '../support/poll';
 
 /** A `pg` client stand-in: `LISTEN` resolves (or fails), notifications and losses are emitted by the test. */
@@ -8,17 +9,29 @@ export class FakeListenClient extends EventEmitter {
   failQuery: Error | undefined;
   /** Leaves every query unanswered (a half-open connection). */
   hang = false;
+  /** Answers statements but delivers no notification. */
+  silent = false;
 
   query(sql: string): Promise<unknown> {
     this.queries.push(sql);
     if (this.hang) {
       return new Promise(() => undefined);
     }
-    return this.failQuery ? Promise.reject(this.failQuery) : Promise.resolve([]);
+    if (this.failQuery) {
+      return Promise.reject(this.failQuery);
+    }
+    // Postgres hands a session its own notification before the answer of the statement ends.
+    const [, channel, payload] = /^SELECT pg_notify\('([^']+)', '([^']+)'\)$/.exec(sql) ?? [];
+    if (payload) {
+      this.notify(payload, channel);
+    }
+    return Promise.resolve([]);
   }
 
   notify(payload: string | undefined, channel = 'wallet_account_changed'): void {
-    this.emit('notification', { channel, payload });
+    if (!this.silent) {
+      this.emit('notification', { channel, payload });
+    }
   }
 }
 
@@ -27,6 +40,8 @@ export class FakeConnectionSource implements LiveConnectionSource {
   readonly clients: FakeListenClient[] = [];
   readonly released: (Error | undefined)[] = [];
   failures: Error[] = [];
+  /** Changes each new connection before it is handed out. */
+  prepare: (client: FakeListenClient) => void = () => undefined;
   /** Waits before handing a connection out, so a test can stop the listener meanwhile. */
   gate: Promise<void> | undefined;
 
@@ -37,6 +52,7 @@ export class FakeConnectionSource implements LiveConnectionSource {
       throw failure;
     }
     const client = new FakeListenClient();
+    this.prepare(client);
     this.clients.push(client);
     return { client, release: (error) => this.released.push(error) };
   }
@@ -44,6 +60,22 @@ export class FakeConnectionSource implements LiveConnectionSource {
   get last(): FakeListenClient {
     return this.clients[this.clients.length - 1];
   }
+}
+
+/** The store of the asset prices with these rows; without any, time changes nothing. */
+export const stateStore = (rows: AssetRows[] = []) =>
+  ({ read: jest.fn(async () => rows) }) as unknown as AssetStateStore & { read: jest.Mock };
+
+/** An asset with one price that was synced at `synced` and has just that source time. */
+export function priced(asset: string, synced: number, { simulated = false, testValue = false } = {}): AssetRows {
+  const time = new Date(synced);
+  return {
+    asset,
+    listed: { priceAsset: asset, source: 'market', quoteAsset: null, testValue },
+    quotes: [{ currency: 'chf', price: 1, sourceTime: time, syncedAt: time, simulated }],
+    contract: null,
+    series: [],
+  };
 }
 
 /** Lets pending promise callbacks run. */

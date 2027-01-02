@@ -38,11 +38,13 @@ function fakeStore(rows: (LnurlLookupRow | undefined)[] = [], created: LnurlLook
       reads.push([accountId, id]);
       return rows.length > 1 ? rows.shift() : rows[0];
     }),
+    paymentOfLookup: jest.fn(async (): Promise<string | undefined> => undefined),
   };
-  return { store: store as unknown as LnurlLookupStore, creates, reads };
+  return { store: store as unknown as LnurlLookupStore, creates, reads, paymentOfLookup: store.paymentOfLookup };
 }
 
 const PRD = LnurlHostList.forEnvironment('prd', undefined);
+const ON = { lnurl: true, openCryptoPay: true };
 
 async function refusal(operation: Promise<unknown>) {
   try {
@@ -58,7 +60,7 @@ async function refusal(operation: Promise<unknown>) {
 describe('the LNURL lookup service', () => {
   it('writes a lookup of a listed host with the amounts the user gave and answers it', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     await expect(
       service.create(ACCOUNT, { input: encodeLnurl(LINK), amountSats: 5, seenAmountSats: 6 }),
     ).resolves.toEqual(lookupView(row()));
@@ -84,7 +86,7 @@ describe('the LNURL lookup service', () => {
   // service fetches nothing of it. Red on 8cc27dfd, which stored the lookup for the sync service to resolve.
   it('stores no lookup of a third-party server: it answers hostNotAllowed before anything is written', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     for (const input of [
       'alice@lightning.example',
       encodeLnurl('https://pay.example.com/lnurlp/x'),
@@ -101,7 +103,7 @@ describe('the LNURL lookup service', () => {
 
   it('refuses what cannot be looked up with the codes of the destination check, before anything is written', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     for (const [input, code] of [
       ['hello', 'DestinationUnrecognized'],
       [`lnurl1${'dp68gurn8ghj7'.repeat(8)}`, 'DestinationUnrecognized'],
@@ -117,7 +119,7 @@ describe('the LNURL lookup service', () => {
 
   it('refuses a host that is not reachable with the reason hostNotAllowed and its sentence, the other targets without', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     const answer = (input: string) =>
       service.create(ACCOUNT, { input }).then(
         () => undefined,
@@ -145,7 +147,7 @@ describe('the LNURL lookup service', () => {
 
   it('looks a BIP-21 URI up by its lightning value, as the destination check answers it', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     const address = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
     await service.create(ACCOUNT, { input: ` bitcoin:${address}?amount=0.0001&lightning=${encodeLnurl(LINK)} ` });
     await service.create(ACCOUNT, { input: `bitcoin:?lightning=${encodeLnurl(LINK)}`, amountSats: 7 });
@@ -157,7 +159,7 @@ describe('the LNURL lookup service', () => {
 
   it('refuses a BIP-21 URI the destination check refuses as well, before anything is written', async () => {
     const { store, creates } = fakeStore();
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     const address = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
     for (const [input, code] of [
       [`bitcoin:${address}`, 'DestinationUnrecognized'],
@@ -175,7 +177,7 @@ describe('the LNURL lookup service', () => {
 
   it('answers 429 LnurlLookupTooMany at the pending cap', async () => {
     const { store } = fakeStore([], null);
-    expect(await refusal(new LnurlLookupService(store, PRD).create(ACCOUNT, { input: LINK }))).toEqual({
+    expect(await refusal(new LnurlLookupService(store, PRD, ON).create(ACCOUNT, { input: LINK }))).toEqual({
       status: 429,
       code: 'LnurlLookupTooMany',
     });
@@ -190,7 +192,7 @@ describe('the LNURL lookup service', () => {
       clock += ms;
     };
     const { store, reads } = fakeStore([row(), row(), resolved]);
-    const service = new LnurlLookupService(store, PRD, () => clock, sleep);
+    const service = new LnurlLookupService(store, PRD, ON, () => clock, sleep);
     await expect(service.lookup(ACCOUNT, ID, 5)).resolves.toEqual(lookupView(resolved));
     expect(sleeps).toEqual([LNURL_LOOKUP_LIMITS.pollIntervalMs, LNURL_LOOKUP_LIMITS.pollIntervalMs]);
     expect(reads).toEqual([
@@ -201,7 +203,7 @@ describe('the LNURL lookup service', () => {
     // Without a wait, a pending lookup is answered as it is.
     const once = fakeStore([row()]);
     await expect(
-      new LnurlLookupService(once.store, PRD, () => clock, sleep).lookup(ACCOUNT, ID),
+      new LnurlLookupService(once.store, PRD, ON, () => clock, sleep).lookup(ACCOUNT, ID),
     ).resolves.toMatchObject({
       status: 'pending',
     });
@@ -213,6 +215,7 @@ describe('the LNURL lookup service', () => {
     const service = new LnurlLookupService(
       store,
       PRD,
+      ON,
       () => clock,
       async (ms) => {
         clock += ms;
@@ -234,7 +237,7 @@ describe('the LNURL lookup service', () => {
       [row({ status: 'amountRequired', offer: {} as never, resolvedAt: new Date() }), null],
     ] as const) {
       const { store, creates } = fakeStore([old]);
-      await expect(new LnurlLookupService(store, PRD).renew(ACCOUNT, ID)).resolves.toEqual(lookupView(row()));
+      await expect(new LnurlLookupService(store, PRD, ON).renew(ACCOUNT, ID)).resolves.toEqual(lookupView(row()));
       expect(creates).toEqual([
         {
           accountId: ACCOUNT,
@@ -249,6 +252,15 @@ describe('the LNURL lookup service', () => {
         },
       ]);
     }
+    // The lookup of an OpenCryptoPay payment stays bound to it and the provider's payment, and the answer names neither.
+    const binding = { seenPaymentId: 'plp_1', openCryptoPayId: '00000000-0000-4000-8000-00000000d0c1' };
+    const bound = row({ status: 'failed', errorCode: 'expired', ...binding, resolvedAt: new Date() });
+    const renewed = fakeStore([bound], bound);
+    const answer = await new LnurlLookupService(renewed.store, PRD, ON).renew(ACCOUNT, ID);
+    expect(renewed.creates[0].lookup).toMatchObject(binding);
+    for (const name of Object.keys(binding)) {
+      expect(answer).not.toHaveProperty(name);
+    }
     const address = row({
       kind: 'lightningAddress',
       address: 'bob@api.dfx.swiss',
@@ -257,20 +269,40 @@ describe('the LNURL lookup service', () => {
       resolvedAt: new Date(),
     });
     const { store, creates } = fakeStore([address]);
-    await new LnurlLookupService(store, PRD).renew(ACCOUNT, ID);
+    await new LnurlLookupService(store, PRD, ON).renew(ACCOUNT, ID);
     expect(creates[0].lookup).toMatchObject({ kind: 'lightningAddress', address: 'bob@api.dfx.swiss' });
+  });
+
+  // An instance of the version before the column writes none during a rollout.
+  it('renews a lookup that names no OpenCryptoPay payment for the one that names the lookup', async () => {
+    const resolved = { status: 'failed', errorCode: 'expired', resolvedAt: new Date() } as const;
+    const payment = '00000000-0000-4000-8000-00000000d0c1';
+    const renew = async (old: Partial<LnurlLookupRow>, found: string | undefined) => {
+      const { store, creates, paymentOfLookup } = fakeStore([row({ ...resolved, ...old })]);
+      paymentOfLookup.mockResolvedValue(found);
+      await new LnurlLookupService(store, PRD, ON).renew(ACCOUNT, ID);
+      return { payment: creates[0].lookup.openCryptoPayId, asked: paymentOfLookup.mock.calls };
+    };
+    expect(await renew({ seenPaymentId: 'plp_1' }, payment)).toEqual({ payment, asked: [[ACCOUNT, ID]] });
+    expect(await renew({ seenPaymentId: 'plp_1' }, undefined)).toEqual({ payment: undefined, asked: [[ACCOUNT, ID]] });
+    // The one a lookup names stands, and a lookup of no OpenCryptoPay payment asks for none.
+    expect(await renew({ seenPaymentId: 'plp_1', openCryptoPayId: payment }, 'another')).toEqual({
+      payment,
+      asked: [],
+    });
+    expect(await renew({}, payment)).toEqual({ payment: undefined, asked: [] });
   });
 
   it('answers a pending lookup as it is instead of renewing it, and refuses an unknown one or one over the cap', async () => {
     const pending = fakeStore([row()]);
-    await expect(new LnurlLookupService(pending.store, PRD).renew(ACCOUNT, ID)).resolves.toEqual(lookupView(row()));
+    await expect(new LnurlLookupService(pending.store, PRD, ON).renew(ACCOUNT, ID)).resolves.toEqual(lookupView(row()));
     expect(pending.creates).toEqual([]);
-    expect(await refusal(new LnurlLookupService(fakeStore([undefined]).store, PRD).renew(ACCOUNT, ID))).toEqual({
+    expect(await refusal(new LnurlLookupService(fakeStore([undefined]).store, PRD, ON).renew(ACCOUNT, ID))).toEqual({
       status: 404,
       code: 'LnurlLookupNotFound',
     });
     const full = fakeStore([row({ status: 'failed', errorCode: 'refused', resolvedAt: new Date() })], null);
-    expect(await refusal(new LnurlLookupService(full.store, PRD).renew(ACCOUNT, ID))).toEqual({
+    expect(await refusal(new LnurlLookupService(full.store, PRD, ON).renew(ACCOUNT, ID))).toEqual({
       status: 429,
       code: 'LnurlLookupTooMany',
     });
@@ -278,7 +310,7 @@ describe('the LNURL lookup service', () => {
 
   it('answers 404 LnurlLookupNotFound for an unknown lookup or one of another account', async () => {
     const { store } = fakeStore([undefined]);
-    expect(await refusal(new LnurlLookupService(store, PRD).lookup(ACCOUNT, ID))).toEqual({
+    expect(await refusal(new LnurlLookupService(store, PRD, ON).lookup(ACCOUNT, ID))).toEqual({
       status: 404,
       code: 'LnurlLookupNotFound',
     });
@@ -289,7 +321,7 @@ describe('the LNURL lookup service', () => {
     expect(view).toMatchObject({ requestedAt: '2026-12-16T10:00:00.000Z', resolvedAt: '2026-12-16T10:00:01.000Z' });
     expect(lookupView(row()).resolvedAt).toBeNull();
     const { store } = fakeStore([row(), row({ status: 'failed', errorCode: 'noLightning', resolvedAt: new Date() })]);
-    await expect(new LnurlLookupService(store, PRD).lookup(ACCOUNT, ID, 1)).resolves.toMatchObject({
+    await expect(new LnurlLookupService(store, PRD, ON).lookup(ACCOUNT, ID, 1)).resolves.toMatchObject({
       status: 'failed',
       errorCode: 'noLightning',
     });

@@ -1,21 +1,28 @@
 import {
   Bytes,
   MAX_TREE_DEPTH,
-  TAPSCRIPT_LEAF_VERSION,
+  WAYSCRIPT_LEAF_VERSION,
   branchHash,
   equalBytes,
   leafHash,
   p2mrProgram,
   toHex,
-  verifySchnorr,
 } from './p2mr';
-import { EXPLICIT_HASH_TYPES, Prevout, SIGHASH_DEFAULT, Transaction, signatureMessage } from './p2mr-transaction';
+import { Prevout, Transaction } from './p2mr-transaction';
+import {
+  HASH_TYPES,
+  checksigPublicKey,
+  isDefinedKeyType,
+  publicKeyBytes,
+  signatureMessage,
+  verifySignatureBody,
+} from './wayscript';
 
 /**
- * The codes of a P2MR witness the experiment refuses. The first ones follow BIP-360 0.13.0, section "Script
- * Validation"; `unsupported-leaf-version` and `unsupported-script` fail closed where BIP-360 would leave a spend
- * unencumbered or run a general tapscript, which this experiment does not judge (README.md, "Waystone regtest
- * experiment").
+ * The codes of a P2MR witness the experiment refuses. The first ones follow the script validation of the Waystone draft
+ * (drafts.ts); `unsupported-leaf-version`, `unsupported-script` and `unsupported-key-type` fail closed where the drafts
+ * let a spend succeed for later upgrades or run a general script, which this experiment does not judge (README.md,
+ * "Waystone regtest experiment").
  */
 export const P2MR_VERIFY_ERRORS = [
   'not-p2mr-output',
@@ -23,12 +30,13 @@ export const P2MR_VERIFY_ERRORS = [
   'fewer-than-two-witness-elements',
   'annex-with-fewer-than-two-remaining-elements',
   'invalid-control-block-size',
-  'invalid-control-byte',
   'witness-program-mismatch',
   'unsupported-leaf-version',
   'unsupported-script',
+  'unsupported-key-type',
   'missing-signature',
   'unexpected-stack-size',
+  'invalid-public-key-size',
   'invalid-hash-type',
   'invalid-signature',
 ] as const;
@@ -38,29 +46,34 @@ export type P2mrVerifyError = (typeof P2MR_VERIFY_ERRORS)[number];
 export type P2mrVerifyResult = {
   valid: boolean;
   error?: P2mrVerifyError;
-  /** The leaf version of the control block, once it has a valid size and control byte. */
+  /** The leaf version, the first byte of the control block, once that has a valid size. */
   leafVersion?: number;
-  /** The Merkle root the control block and the script lead to, hex, once it has a valid size and control byte. */
+  /** The Merkle root the control block and the script lead to, hex, once the control block has a valid size. */
   merkleRoot?: string;
 };
 
-const ANNEX_TAG = 0x50;
+export const ANNEX_TAG = 0x50;
 
-/** `20 <32-byte key> ac`: `<key> OP_CHECKSIG`, the one tapscript the experiment runs. */
-function checksigKey(script: Bytes): Bytes | undefined {
-  return script.length === 34 && script[0] === 0x20 && script[33] === 0xac ? script.slice(1, 33) : undefined;
+/** Whether the last element of a witness of two or more is its annex. */
+function hasAnnex(witness: readonly Bytes[]): boolean {
+  return witness.length >= 2 && witness[witness.length - 1][0] === ANNEX_TAG;
 }
 
 /**
- * Checks the witness of one input that spends a P2MR output, by BIP-360 0.13.0 "Script Validation" and, for the one
- * leaf script it runs, BIP-342. The caller has checked that the input exists and that there is one previous output per
- * input.
+ * Checks the witness of one input that spends a P2MR output, by the script validation of the Waystone draft and, for the
+ * one leaf script it runs, `<public key> OP_CHECKSIG`, by Wayscript. The caller has checked that the input exists and
+ * that there is one previous output per input. `annexes` are those of the other inputs, which every signature without
+ * SIGHASH_ANYONECANPAY commits to; the entry of the input itself is taken from its witness.
+ *
+ * The signature budget of Wayscript is not a check of its own here: one OP_CHECKSIG costs at most the size of its
+ * signature, which is part of the witness whose size is the budget.
  */
 export function verifyP2mrInput(
   tx: Transaction,
   inputIndex: number,
-  prevouts: Prevout[],
-  witness: Bytes[],
+  prevouts: readonly Prevout[],
+  witness: readonly Bytes[],
+  annexes: readonly (Bytes | undefined)[] = [],
 ): P2mrVerifyResult {
   const program = p2mrProgram(prevouts[inputIndex].scriptPubKey);
   if (!program) {
@@ -73,62 +86,67 @@ export function verifyP2mrInput(
     return { valid: false, error: 'fewer-than-two-witness-elements' };
   }
   const stack = [...witness];
-  const last = stack[stack.length - 1];
-  let annex: Bytes | undefined;
-  if (last.length > 0 && last[0] === ANNEX_TAG) {
-    if (stack.length === 2) {
-      return { valid: false, error: 'annex-with-fewer-than-two-remaining-elements' };
-    }
-    annex = stack.pop();
+  const annex = hasAnnex(stack) ? stack.pop() : undefined;
+  if (stack.length < 2) {
+    return { valid: false, error: 'annex-with-fewer-than-two-remaining-elements' };
   }
   const control = stack.pop() as Bytes;
   const script = stack.pop() as Bytes;
   if (control.length < 1 || (control.length - 1) % 32 !== 0 || (control.length - 1) / 32 > MAX_TREE_DEPTH) {
     return { valid: false, error: 'invalid-control-block-size' };
   }
-  if ((control[0] & 1) !== 1) {
-    return { valid: false, error: 'invalid-control-byte' };
-  }
-  const leafVersion = control[0] & 0xfe;
+  const leafVersion = control[0];
+  const merklePath = control.slice(1);
   const tapleafHash = leafHash(script, leafVersion);
   let node = tapleafHash;
-  for (let offset = 1; offset < control.length; offset += 32) {
-    node = branchHash(node, control.slice(offset, offset + 32));
+  for (let offset = 0; offset < merklePath.length; offset += 32) {
+    node = branchHash(node, merklePath.slice(offset, offset + 32));
   }
   const known = { leafVersion, merkleRoot: toHex(node) };
+  const refuse = (error: P2mrVerifyError): P2mrVerifyResult => ({ valid: false, error, ...known });
   if (!equalBytes(node, program)) {
-    return { valid: false, error: 'witness-program-mismatch', ...known };
+    return refuse('witness-program-mismatch');
   }
-  if (leafVersion !== TAPSCRIPT_LEAF_VERSION) {
-    return { valid: false, error: 'unsupported-leaf-version', ...known };
+  if (leafVersion !== WAYSCRIPT_LEAF_VERSION) {
+    return refuse('unsupported-leaf-version');
   }
-  const key = checksigKey(script);
-  if (!key) {
-    return { valid: false, error: 'unsupported-script', ...known };
+  const publicKey = checksigPublicKey(script);
+  if (!publicKey) {
+    return refuse('unsupported-script');
+  }
+  if (!isDefinedKeyType(publicKey[0])) {
+    return refuse('unsupported-key-type');
   }
   if (stack.length === 0 || (stack.length === 1 && stack[0].length === 0)) {
-    return { valid: false, error: 'missing-signature', ...known };
+    return refuse('missing-signature');
   }
   if (stack.length !== 1) {
-    return { valid: false, error: 'unexpected-stack-size', ...known };
+    return refuse('unexpected-stack-size');
+  }
+  if (publicKey.length !== publicKeyBytes(publicKey[0])) {
+    return refuse('invalid-public-key-size');
   }
   const signature = stack[0];
-  let hashType = SIGHASH_DEFAULT;
-  if (signature.length === 65) {
-    hashType = signature[64];
-    if (!EXPLICIT_HASH_TYPES.includes(hashType)) {
-      return { valid: false, error: 'invalid-hash-type', ...known };
-    }
-  } else if (signature.length !== 64) {
-    return { valid: false, error: 'invalid-signature', ...known };
-  }
-  const message = signatureMessage(tx, inputIndex, prevouts, hashType, tapleafHash, annex);
+  const hashType = signature[signature.length - 1];
+  const message = HASH_TYPES.includes(hashType)
+    ? signatureMessage(
+        {
+          tx,
+          inputIndex,
+          prevouts,
+          annexes: tx.inputs.map((_, index) => (index === inputIndex ? annex : annexes[index])),
+          tapleafHash,
+          merklePath,
+          publicKey,
+        },
+        hashType,
+      )
+    : undefined;
   if (!message) {
-    // SIGHASH_SINGLE without an output at the input's index: BIP-341 fails the signature for its hash type.
-    return { valid: false, error: 'invalid-hash-type', ...known };
+    // Also SIGHASH_SINGLE without an output at the input's index.
+    return refuse('invalid-hash-type');
   }
-  if (!verifySchnorr(signature.slice(0, 64), message.sigHash, key)) {
-    return { valid: false, error: 'invalid-signature', ...known };
-  }
-  return { valid: true, ...known };
+  return verifySignatureBody(signature.subarray(0, -1), message.hash, publicKey)
+    ? { valid: true, ...known }
+    : refuse('invalid-signature');
 }

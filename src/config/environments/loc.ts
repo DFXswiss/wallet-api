@@ -32,6 +32,11 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
+  // Lifetimes in seconds, settings and no switches (README.md, "Configuration").
+  walletLifetimes: {
+    transactionConfirmationSeconds: 300, // the challenge of confirm/begin: passkey and password alike
+    keyProofChallengeSeconds: 300, // the challenge a key signs to bind its registration
+  },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
   // feature switches it on itself (test/wallet-features.fixtures.ts). lastPasskeyConfirmation has no route; while off,
   // revoke/finish revokes the last passkey. The app's full-stack E2E runs against this configuration and needs it on
@@ -47,6 +52,7 @@ export const LocEnvironment: EnvironmentConfig = {
     dEUROFrankencoin: false, // native exchange of ZCHF, FPS and WFPS, dEURO savings; no effect while evm is off
     destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    dfxSwap: false, // swap of one asset of the wallet into another through DFX: the swap page of the app
     emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: false, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
@@ -56,6 +62,7 @@ export const LocEnvironment: EnvironmentConfig = {
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: false, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
+    openCryptoPay: false, // pay an OpenCryptoPay link of DFX: its lookup, destination answer and send
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
@@ -65,12 +72,14 @@ export const LocEnvironment: EnvironmentConfig = {
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
     walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
-    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
-    // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
+    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node, only on dev and loc; shared: the shared
+    // test network, read only, payments through the producer's queue, no faucet); the switch alone connects no node
+    // (README.md).
     waystoneRegtest: false,
-    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone DEV network to the stable live address
-    // of a new account (stableAddress of POST live/address); only with waystoneRegtest, WAYSTONE_REGTEST_MODE=shared on
-    // dev or loc, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md, "Welcome grant").
+    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone test network to the stable live
+    // address of every account (stableAddress of POST live/address); only with waystoneRegtest and
+    // WAYSTONE_REGTEST_MODE=shared, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md,
+    // "Welcome grant").
     waystoneWelcomeGrant: false,
   },
 };

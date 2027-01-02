@@ -7,6 +7,7 @@ import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter'
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
+import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { PortfolioLimiter, PORTFOLIO_REQUESTS_PER_WINDOW } from '../../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
@@ -41,7 +42,7 @@ describe('portfolio routes over HTTP', () => {
   /** The held clock of the test, for rows that must be exactly so old against it (`$1::timestamptz - interval …`). */
   const held = (): Date => new Date(Date.now());
 
-  async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
+  async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}, evm = false) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [PortfolioController],
@@ -50,13 +51,14 @@ describe('portfolio routes over HTTP', () => {
         PortfolioService,
         PortfolioStore,
         PortfolioLimiter,
+        EvmAddressRequests,
         WalletFeatureGuard,
         SessionGuard,
         { provide: DataSource, useValue: source },
         // Every other feature on, so only the switch of the portfolio decides.
         { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory, ...switches }) },
         // The Spark wallet in the portfolio has its own tests (portfolio-spark.db-spec.ts); here the family is off.
-        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm: false }) },
+        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },
@@ -302,6 +304,48 @@ describe('portfolio routes over HTTP', () => {
     }
   });
 
+  it('notes the request of the EVM address at most once a minute, and never while the family evm is off', async () => {
+    await prices();
+    const requested = async () => {
+      const [row] = await source.query(
+        `SELECT "last_requested_at" FROM "evm_account_address" WHERE "wallet_account_id" = $1`,
+        [A],
+      );
+      return row.last_requested_at.getTime();
+    };
+    await source.query(
+      `INSERT INTO "evm_account_address" ("wallet_account_id", "address", "last_requested_at")
+       VALUES ($1, '0x${'11'.repeat(20)}', to_timestamp(0))`,
+      [A],
+    );
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBe(0);
+    await start(true, {}, true);
+    expect((await get('?currency=chf', B)).status).toBe(200);
+    expect(await requested()).toBe(0);
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBeGreaterThan(0);
+    // A second request in the same minute writes nothing. Both times are set, so it is that minute however slow this runs.
+    await source.query(
+      `UPDATE "evm_account_address" SET "last_requested_at" = now() + interval '1 hour',
+         "asked_at" = now() + interval '1 hour'`,
+    );
+    const ahead = await requested();
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBe(ahead);
+    // An open stream keeps the time of the last look, and is no request of the user.
+    const asked = `SELECT "asked_at" FROM "evm_account_address"`;
+    await source.query(
+      `UPDATE "evm_account_address" SET "last_requested_at" = to_timestamp(0), "asked_at" = to_timestamp(0)`,
+    );
+    await app.get(EvmAddressRequests).stillOpen([A]);
+    expect(await requested()).toBeGreaterThan(0);
+    expect(await source.query(asked)).toEqual([{ asked_at: new Date(0) }]);
+    // A reload is one, also while the stream has just renewed that time.
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect((await source.query(asked))[0].asked_at.getTime()).toBeGreaterThan(0);
+  });
+
   it('answers an account without any wallet as an empty, synced portfolio', async () => {
     await prices();
     expect((await get('?currency=chf', C)).body).toMatchObject({
@@ -452,6 +496,36 @@ describe('portfolio routes over HTTP', () => {
     // Old prices are answered with their age.
     await source.query(`UPDATE "price_quote" SET "synced_at" = $1::timestamptz - interval '1 hour'`, [held()]);
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
+  });
+
+  it('answers the current portfolio with prices as stale one millisecond after 120 s, whatever the series are', async () => {
+    await prices();
+    await wallet(A, 'a1', 100_000_000);
+    await job(Date.now());
+    const aged = (age: string) =>
+      source.query(`UPDATE "price_quote" SET "synced_at" = $1::timestamptz - interval '${age}'`, [held()]);
+    const portfolio = async () => (await get('?currency=chf', A)).body;
+    // Exactly at the limit the prices are current, and the answer is good for no second longer.
+    await aged('120 seconds');
+    expect(await portfolio()).toMatchObject({
+      pricesStale: false,
+      pricesSyncedAt: new Date(held().getTime() - 120_000).toISOString(),
+      total: 50_000,
+    });
+    // One millisecond later they are stale, with the last values.
+    await aged('120001 milliseconds');
+    expect(await portfolio()).toMatchObject({
+      pricesStale: true,
+      pricesSyncedAt: new Date(held().getTime() - 120_001).toISOString(),
+      total: 50_000,
+    });
+    // The series do not decide it: old points make no current price stale, and current points no old price current.
+    await source.query(`UPDATE "price_point" SET "synced_at" = $1::timestamptz - interval '1 hour'`, [held()]);
+    await aged('120 seconds');
+    expect((await portfolio()).pricesStale).toBe(false);
+    await source.query(`UPDATE "price_point" SET "synced_at" = $1`, [held()]);
+    await aged('120001 milliseconds');
+    expect((await portfolio()).pricesStale).toBe(true);
   });
 
   it('takes the age of a price series from its newest point, not from the old points it keeps', async () => {

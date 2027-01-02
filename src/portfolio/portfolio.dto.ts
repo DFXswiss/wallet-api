@@ -15,7 +15,8 @@ export class PortfolioAssetDto {
 
   @ApiProperty({
     description:
-      'Where the balance comes from: `chain` (the wallets synced from the chain) or `fiat` (the EUR and CHF ' +
+      'Where the balance comes from: `chain` (the wallets synced from the chain), `spark` (the Spark wallet, which ' +
+      'Lightning is paid from), `waystone` (the live address on the Waystone test network) or `fiat` (the EUR and CHF ' +
       'balances of the linked DFX account, while the fiat balances are part of the portfolio).',
   })
   source: string;

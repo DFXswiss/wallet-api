@@ -126,8 +126,9 @@ export class EmailConfirmations implements PasswordConfirmations {
 
   /**
    * In `confirm/begin`, once #176 has checked the prepared payment: stores the challenge `32 random bytes ‖ digest`
-   * (purpose `password-confirm`, bound to the account and the session, 5 minutes, single use, the limits of a revoke
-   * challenge) and answers `{ challengeId, challenge, keyParameters }` with `keyParameters` =
+   * (purpose `password-confirm`, bound to the account and the session, the lifetime of a transaction confirmation,
+   * single use, the limits of a revoke challenge) and answers `{ challengeId, challenge, keyParameters }` with
+   * `keyParameters` =
    * `{ kdf, algorithm: 'Ed25519', keyInfo: 'dfx-wallet-email-confirm-v1' }`, `kdf` the account's `auth_kdf` in canonical
    * order. It reads no switch: while `emailPasswordLogin` or `passwordWallet` is off, an e-mail account that still holds
    * a session keeps confirming its payments, so switching the feature off never strands its coins (README.md,
@@ -141,6 +142,7 @@ export class EmailConfirmations implements PasswordConfirmations {
     sessionKey: string;
     client: ClientKeys | null;
     digest: Uint8Array;
+    lockTimeoutMs?: number;
   }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }> {
     const account = await this.passwordAccount(input.accountId);
     if (!account) {
@@ -159,6 +161,7 @@ export class EmailConfirmations implements PasswordConfirmations {
         input.sessionKey,
         input.client,
         challenge,
+        input.lockTimeoutMs,
       );
       return {
         challengeId,

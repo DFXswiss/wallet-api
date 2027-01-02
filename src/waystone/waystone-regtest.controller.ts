@@ -1,7 +1,7 @@
 import { Body, Controller, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsInt, IsString } from 'class-validator';
+import { IsArray, IsInt, IsOptional, IsString } from 'class-validator';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { REGTEST_ENVIRONMENTS } from '../bitcoin/chain/chain-networks';
@@ -16,7 +16,9 @@ import { PrepareAnswer, VerifyRequest, WaystoneRegtestService } from './waystone
 // `WaystonePublicKeyInvalid`, `WaystoneRequestInvalid`).
 export class WaystonePrepareRequestDto {
   @ApiProperty({
-    description: 'A disposable BIP-340 x-only public key the device made for this run: 64 lower-case hex digits.',
+    description:
+      'The whole public key of a disposable key the device made for this run, lower-case hex: a key type byte of the ' +
+      'standard (https://waystone.info/standard/) and the key of each of its components.',
   })
   @IsString()
   publicKey: string;
@@ -39,10 +41,21 @@ export class WaystoneVerifyRequestDto implements VerifyRequest {
   @IsInt()
   inputIndex: number;
 
-  @ApiProperty({ description: 'The witness stack of that input, hex, at most 16 elements of at most 4097 bytes.' })
+  @ApiProperty({ description: 'The witness stack of that input, hex, at most 16 elements of at most 6000 bytes.' })
   @IsArray()
   @IsString({ each: true })
   witness: string[];
+
+  @ApiPropertyOptional({
+    description:
+      'The annexes of the other inputs, one entry per input: hex, or null for an input without one (and for the ' +
+      'checked input). Absent: no other input has one.',
+    type: 'array',
+    items: { type: 'string', nullable: true },
+  })
+  @IsOptional()
+  @IsArray()
+  annexes?: unknown[];
 }
 
 export class WaystoneVerifyAnswerDto implements P2mrVerifyResult {
@@ -87,11 +100,11 @@ export function admitWaystone(
 
 /**
  * `/v1/wallet/waystone/regtest` (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): a regtest-only
- * P2MR (BIP-360) experiment, computed in the process. Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while the
+ * P2MR experiment of the Waystone drafts, computed in the process. Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while the
  * feature is off), WalletNetworkGuard (403 `WalletNetworkDisabled` while the network `Waystone` is switched off),
  * SessionGuard (401), the ValidationPipe (JSON types only), the per-account budget (429
  * `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable` outside the environments of the
- * experiment, `REGTEST_ENVIRONMENTS`, so always on `prd`), then the service: no database, no outbound call, nothing stored or broadcast.
+ * experiment, `REGTEST_ENVIRONMENTS`), then the service: no database, no outbound call, nothing stored or broadcast.
  * The answers are never cached.
  */
 @ApiTags('waystone')

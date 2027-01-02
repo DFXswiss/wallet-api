@@ -49,6 +49,7 @@ describe('wallet feature configuration', () => {
       'dEUROFrankencoin',
       'destinationCheck',
       'dfxHistory',
+      'dfxSwap',
       'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
@@ -58,6 +59,7 @@ describe('wallet feature configuration', () => {
       'liveUpdates',
       'nextBlockFee',
       'opaqueHistoryIds',
+      'openCryptoPay',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
@@ -79,6 +81,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('dEUROFrankencoin')).toBe(true);
     expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('dfxSwap')).toBe(true);
     expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
@@ -88,6 +91,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('liveUpdates')).toBe(true);
     expect(isWalletFeature('nextBlockFee')).toBe(true);
     expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
+    expect(isWalletFeature('openCryptoPay')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);
@@ -226,15 +230,17 @@ describe('wallet feature configuration', () => {
   });
 });
 
-// README.md, "Features": `contacts` tells a client that this service has the contact book. It is no switch.
+// README.md, "Features": `contacts` tells a client that this service has the contact book, and `contactEvents` that it
+// sends the live event of its changes. They are no switches.
 describe('the constant signals of GET /v1/wallet/config', () => {
-  it('answers contacts true whatever every switch says, and nothing can change it', () => {
-    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true });
+  it('answers contacts and contactEvents true whatever every switch says, and nothing can change it', () => {
+    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true, contactEvents: true });
     expect(Object.isFrozen(WALLET_FEATURE_SIGNALS)).toBe(true);
     for (const flag of [true, false]) {
       for (const configured of [true, false]) {
         const families = { bitcoin: flag, spark: flag, evm: flag };
-        expect(effectiveWalletFeatures(allFeatures(flag), configured, families).contacts).toBe(true);
+        const answer = effectiveWalletFeatures(allFeatures(flag), configured, families);
+        expect([answer.contacts, answer.contactEvents]).toEqual([true, true]);
       }
     }
   });

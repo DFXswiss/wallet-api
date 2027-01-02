@@ -51,6 +51,25 @@ describe('HealthServer', () => {
     expect((await response.json()).status).toBe('unhealthy');
   });
 
+  it('answers 200 degraded while only an independent job fails, and 503 once another one does', async () => {
+    const independent: JobHealth = { ...healthyJob, job: 'apart', healthy: false, independent: true };
+    jobs = [healthyJob, independent];
+    checks = [okCheck];
+    const response = await fetch(`${base}/health`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'degraded', jobs, checks });
+    jobs = [{ ...healthyJob, healthy: false }, independent];
+    expect((await fetch(`${base}/health`)).status).toBe(503);
+  });
+
+  it('answers 503 unhealthy when a check is, although every job is healthy', async () => {
+    jobs = [healthyJob];
+    checks = [behind, { name: 'evm', status: 'unhealthy', reason: 'not configured' }];
+    const response = await fetch(`${base}/health`);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ status: 'unhealthy', jobs, checks });
+  });
+
   it('serves the metrics', async () => {
     const response = await fetch(`${base}/metrics`);
     expect(response.status).toBe(200);

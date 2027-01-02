@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { walletError } from '../src/common/wallet-error';
+import { WalletErrors, walletError } from '../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 
 /** Every source file below `dir`. */
@@ -136,6 +136,86 @@ describe('the codes of the payment routes', () => {
       userMessage: WALLET_ERROR_REASONS.hostNotAllowed.userMessage,
       retryable: false,
       reason: 'hostNotAllowed',
+    });
+  });
+
+  // Codes of Bitcoin the EVM routes answer too. Released clients translate by the sentence of the code, so it stays as it
+  // is; the EVM routes answer the code with a reason, whose sentence names no network.
+  it.each([
+    [
+      'AmountInvalid',
+      'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
+      WalletErrors.evmAmountInvalid(),
+      'This amount is not valid. Please enter another amount.',
+      400,
+      false,
+    ],
+    [
+      'BroadcastRejected',
+      'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
+      WalletErrors.evmBroadcastRejected(),
+      'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+      422,
+      false,
+    ],
+    [
+      'ChainSyncStale',
+      'The Bitcoin network data is not up to date. Please try again in a few seconds.',
+      WalletErrors.evmChainSyncStale(),
+      'The network data is not up to date. Please try again in a few seconds.',
+      503,
+      true,
+    ],
+    [
+      'PaymentNotBroadcast',
+      'This payment is still being sent. Please try again once the Bitcoin network has accepted it.',
+      WalletErrors.evmPaymentNotBroadcast(),
+      'This payment is still being sent. Please try again once the network has accepted it.',
+      409,
+      true,
+    ],
+  ])(
+    'keeps the sentence of %s and gives the EVM routes one of their own',
+    (code, sentence, evm, own, status, retry) => {
+      const body = { statusCode: status, code, message: code, retryable: retry };
+      expect(walletError(status, code).getResponse()).toEqual({ ...body, userMessage: sentence });
+      expect(evm.getResponse()).toEqual({ ...body, userMessage: own, reason: `evm${code}` });
+    },
+  );
+
+  it('says of what became of an EVM payment only what is proven', () => {
+    const sentences = [
+      ...['PaymentBeingChecked', 'PaymentInBlock', 'CancellationInBlock', 'PaymentReverted'].map(
+        (code) => WALLET_ERROR_CATALOG[code],
+      ),
+      WALLET_ERROR_REASONS.evmPaymentCancelled,
+      WALLET_ERROR_REASONS.evmPaymentInProgress,
+      WALLET_ERROR_REASONS.evmPaymentOvertaken,
+      WALLET_ERROR_REASONS.evmPrepareNotFound,
+      WALLET_ERROR_REASONS.evmReplacementRejected,
+    ].map(({ userMessage }) => userMessage);
+    for (const sentence of sentences) {
+      expect(sentence).not.toMatch(/nothing (left|was sent)|already confirmed|coins are back/i);
+    }
+    // A nonce can pass without any transaction that used it, so none is named.
+    expect(WALLET_ERROR_REASONS.evmPaymentOvertaken.userMessage).toBe(
+      'The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again.',
+    );
+    expect(WalletErrors.evmPaymentCancelled().getResponse()).toMatchObject({
+      code: 'PaymentCancelled',
+      reason: 'evmPaymentCancelled',
+    });
+  });
+
+  it('never says of a refused replacement that nothing left the wallet', () => {
+    expect(WalletErrors.evmReplacementRejected().getResponse()).toEqual({
+      statusCode: 422,
+      code: 'BroadcastRejected',
+      message: 'BroadcastRejected',
+      reason: 'evmReplacementRejected',
+      userMessage:
+        'The network refused this change. Your original payment is still on its way. Please do not send it again.',
+      retryable: false,
     });
   });
 

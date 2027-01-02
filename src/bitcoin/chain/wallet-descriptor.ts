@@ -1,5 +1,6 @@
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
+import { hash } from 'node:crypto';
 import type { BitcoinNetwork } from '../bitcoin-network';
 
 const INPUT_CHARSET =
@@ -239,11 +240,26 @@ export function parseWalletDescriptor(
   if (key.depth !== 3) {
     throw new Error(`descriptor key is not at the depth of a BIP-${PURPOSE[scriptType]} account key`);
   }
-  const origin: KeyOrigin = {
+  return { key, network, scriptType, origin: accountOrigin(scriptType, match) };
+}
+
+/**
+ * The origin of a stored account descriptor (the account path of its script type), or undefined for any other text. Its
+ * checksum and its key are not checked again: {@link parseWalletDescriptor} did when it was stored.
+ */
+export function storedOrigin(descriptor: string): KeyOrigin | undefined {
+  const [body] = descriptor.split('#');
+  const scriptType = descriptorScriptType(body);
+  const match = scriptType && PATTERNS[scriptType].exec(body);
+  return match ? accountOrigin(scriptType, match) : undefined;
+}
+
+/** The origin a match of {@link PATTERNS} names. */
+function accountOrigin(scriptType: DescriptorScriptType, match: RegExpExecArray): KeyOrigin {
+  return {
     fingerprint: parseInt(match[1], 16),
     path: [PURPOSE[scriptType], Number(match[2]), Number(match[3])].map((step) => step + HARDENED_OFFSET),
   };
-  return { key, network, scriptType, origin };
 }
 
 /**
@@ -275,6 +291,15 @@ export function descriptorAccountKey(descriptor: WalletDescriptor): string {
   );
 }
 
+/**
+ * The id of an account key ({@link descriptorAccountKey}) with one script type, the two that decide its addresses: the
+ * first 16 bytes of their SHA-256 as a UUID. It marks the addresses and the coins of the key (`key_id`,
+ * `1799470000000-DeviceAccounts`), the same for every account that registers it and in every spelling of the descriptor.
+ */
+export function accountKeyId(scriptType: DescriptorScriptType, accountKey: string): string {
+  return hash('sha256', `${scriptType}:${accountKey}`).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
+}
+
 export type DerivedAddress = {
   chain: AddressChain;
   index: number;
@@ -285,11 +310,25 @@ export type DerivedAddress = {
 };
 
 /**
+ * The keys of chain 0 and 1 of an account key, derived once: every address of a chain starts from the same one, and a
+ * wallet derives hundreds of them in one request.
+ */
+const CHAIN_KEYS = new WeakMap<HDKey, Map<AddressChain, HDKey>>();
+
+function chainKey(accountKey: HDKey, chain: AddressChain): HDKey {
+  const keys = CHAIN_KEYS.get(accountKey) ?? new Map<AddressChain, HDKey>();
+  CHAIN_KEYS.set(accountKey, keys);
+  const key = keys.get(chain) ?? accountKey.deriveChild(chain);
+  keys.set(chain, key);
+  return key;
+}
+
+/**
  * The address of `chain/index` below the account key, of the descriptor's script type: P2WPKH, P2TR with the BIP-86
  * key-path tweak (no script tree), P2SH-P2WPKH, or P2PKH.
  */
 export function deriveAddress(descriptor: WalletDescriptor, chain: AddressChain, index: number): DerivedAddress {
-  const child = descriptor.key.deriveChild(chain).deriveChild(index);
+  const child = chainKey(descriptor.key, chain).deriveChild(index);
   const publicKey = child.publicKey as Uint8Array;
   const params = descriptor.network.params;
   let payment: { address?: string; script: Uint8Array };

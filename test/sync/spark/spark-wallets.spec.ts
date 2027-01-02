@@ -1,3 +1,4 @@
+import type { BalanceReloadSource } from '../../../src/sync/balances/balance-reloads';
 import { ClaimLeavesError, WaitingTransfers } from '../../../src/sync/spark/claim-leaves';
 import { MAX_CHECKS_PER_MINUTE } from '../../../src/sync/spark/incoming-checks';
 import { Limiter } from '../../../src/sync/spark/limiter';
@@ -63,7 +64,7 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   sessionIntervalMs: 5000,
   syncIntervalMs: 30000,
   checkIntervalMs: 3000,
-  fullSyncIntervalMs: 300000,
+  fullSyncIntervalMs: 60000,
   requestIntervalMs: 2000,
   signTimeoutMs: 60000,
   loginSignTimeoutMs: 30000,
@@ -153,9 +154,10 @@ function setup(
     addresses?: SparkAddresses;
     /** The switches of the networks Spark and Lightning; absent: both run. */
     networks?: { spark: boolean; lightning: boolean };
-    firstBalanceStored?: () => void;
+    balanceOrPaymentsChanged?: () => void;
     /** True: the wallets are given no clock and use their own, as in production. */
     ownClock?: boolean;
+    balanceReloads?: BalanceReloadSource;
   } = {},
 ) {
   // The wallets' own leaves and their values; `leaf-a` is the one leaf of the fake SDK's package (1000 + 3 sats).
@@ -221,7 +223,8 @@ function setup(
   const store: FakeStore = {
     liveSessions: jest.fn(async () => options.sessions ?? [{ accountId: A, identityPublicKey: ID_A }]),
     setWalletState: jest.fn(async () => undefined),
-    upsertPayments: jest.fn(async () => undefined),
+    // Every payment is stored like this already, unless a test says otherwise.
+    upsertPayments: jest.fn(async () => false),
     finalPaymentIds: jest.fn(async () => new Set<string>()),
     pendingPaymentIds: jest.fn(async () => new Set<string>()),
     openReceives: jest.fn(async () => []),
@@ -263,7 +266,8 @@ function setup(
       ...(options.lightningAddress ? { lightningAddress: options.lightningAddress } : {}),
     },
     addresses: options.addresses,
-    firstBalanceStored: options.firstBalanceStored,
+    balanceOrPaymentsChanged: options.balanceOrPaymentsChanged,
+    balanceReloads: options.balanceReloads,
     ...(options.networks ? { networks: options.networks } : {}),
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
@@ -1324,6 +1328,144 @@ describe('SparkWallets jobs', () => {
     }
   };
 
+  describe('the reload of the balances', () => {
+    const reload = { key: `${A}:1`, accountId: A };
+    /** The source of the reloads with this one open, until it is answered. */
+    function source(...pending: { key: string; accountId: string }[]) {
+      const answered: string[] = [];
+      return {
+        answered,
+        add: () => pending.push(reload),
+        balanceReloads: {
+          pending: () => pending.filter(({ key }) => !answered.includes(key)),
+          answered: (key: string) => void answered.push(key),
+        },
+      };
+    }
+
+    it('syncs an open wallet once and answers when its balance is stored', async () => {
+      const reloads = source();
+      const { wallets, store, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const stored = deferred();
+      store.setWalletState.mockImplementationOnce(() => stored.promise);
+      reloads.add();
+      await wallets.reconcile();
+      await flush();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+      // The reload waits for the sync that runs for it, and orders no other one.
+      await wallets.reconcile();
+      stored.resolve();
+      await wallets.idle();
+      expect(reloads.answered).toEqual([reload.key]);
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not count a sync that began before, and orders the next one by itself when that sync ends', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      // The sync that runs holds its key, so this run can queue none.
+      await wallets.reconcile();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      claim.resolve({});
+      await wallets.idle();
+      // No further run of a job: the end of the first sync ordered the second one.
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      expect(reloads.answered).toEqual([reload.key]);
+      // The second sync began for the reload, so no third one follows, neither by itself nor by the next run.
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
+
+    it('orders that next sync also for a reload no run of the sessions job has seen yet', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      claim.resolve({});
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('orders no sync by itself after a sync that could not store what it read', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      sdk.getInfo.mockRejectedValueOnce(new Error('operators down'));
+      claim.resolve({});
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+    });
+
+    it('leaves a reload that arrives while the sessions are read to the next run, which knows its session', async () => {
+      const reloads = source();
+      const { wallets, store, sdk } = unopened({ sessions: [], balanceReloads: reloads.balanceReloads });
+      // The session starts and the reload arrives after the read of the sessions began: its answer holds no session.
+      store.liveSessions.mockImplementationOnce(async () => {
+        reloads.add();
+        return [];
+      });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([]);
+      store.liveSessions.mockImplementation(async () => [{ accountId: A, identityPublicKey: ID_A }]);
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('answers at once for an account without a live session: nobody can be asked', async () => {
+      const reloads = source(reload);
+      const { wallets, sdk } = unopened({ sessions: [], balanceReloads: reloads.balanceReloads });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([reload.key]);
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+    });
+
+    it('stays open while the wallet is not open yet, and is answered by the sync after the open', async () => {
+      const reloads = source(reload);
+      const { wallets, sdk } = unopened({ balanceReloads: reloads.balanceReloads });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([]);
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('stays open after a sync that failed, until the next run of spark.sync reads the wallet', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      sdk.syncWallet.mockRejectedValueOnce(new Error('operators down'));
+      reloads.add();
+      await wallets.reconcile();
+      await wallets.idle();
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+  });
+
   describe('the sync right after an open', () => {
     /** Holds the store of the state `ready` of an open until the returned promise is settled. */
     function holdReady(store: FakeStore) {
@@ -1515,6 +1657,134 @@ describe('SparkWallets jobs', () => {
     expect(offsets()).toEqual([0, PAGE, 2 * PAGE, 3 * PAGE]);
     expect(final.has('h120')).toBe(true);
     expect(pending.size).toBe(0);
+  });
+
+  describe('the call once a sync changed the balance or a payment (`balanceOrPaymentsChanged`)', () => {
+    /** A wallet whose sync right after the open ran and was reported; `sync` runs the next one. */
+    async function reported(options: Parameters<typeof setup>[0] = {}) {
+      const changed = jest.fn();
+      const context = await opened({ ...options, balanceOrPaymentsChanged: changed });
+      expect(changed).toHaveBeenCalledTimes(1);
+      changed.mockClear();
+      const sync = async () => {
+        await context.wallets.syncAll();
+        await context.wallets.idle();
+      };
+      const balance = (sats: bigint) =>
+        context.sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: sats });
+      return { ...context, changed, sync, balance };
+    }
+
+    it('comes once after the first sync of an open, when the payments and the balance are stored', async () => {
+      const order: string[] = [];
+      const { wallets, store } = unopened({ balanceOrPaymentsChanged: () => order.push('changed') });
+      store.upsertPayments.mockImplementation(async () => {
+        await flush();
+        order.push('payments');
+        return true;
+      });
+      store.setWalletState.mockImplementation(async (_account: string, state: { balanceSats?: number }) => {
+        await flush();
+        order.push(state.balanceSats === undefined ? 'state' : 'balance');
+      });
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(order).toEqual(['state', 'state', 'payments', 'balance', 'changed']);
+    });
+
+    it('comes once after a sync that changed the balance, and not after one that changed nothing', async () => {
+      const { changed, sync, balance } = await reported();
+      await sync();
+      expect(changed).not.toHaveBeenCalled();
+      balance(2600n);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
+
+    // A pending send took its amount from the balance already: once it is final, only the payment changes.
+    it('comes once after a sync that changed a payment with the same balance', async () => {
+      const { changed, sync, store } = await reported();
+      store.upsertPayments.mockResolvedValueOnce(true);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
+
+    it('comes after a sync that stored only older history', async () => {
+      const changed = jest.fn();
+      const context = unopened({ balanceOrPaymentsChanged: changed });
+      const count = PAGE * (SPARK_MAX_PAYMENT_PAGES + 5);
+      const { final } = history(context, count);
+      const { wallets, store } = context;
+      const remember = store.upsertPayments.getMockImplementation() as (...args: unknown[]) => Promise<void>;
+      store.upsertPayments.mockImplementation(async (account: string, rows: { id: string }[]) => {
+        const added = rows.some((row) => !final.has(row.id));
+        await remember(account, rows);
+        return added;
+      });
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(final.size).toBe(PAGE * SPARK_MAX_PAYMENT_PAGES);
+      expect(changed).toHaveBeenCalledTimes(1);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(final.size).toBe(count);
+      expect(changed).toHaveBeenCalledTimes(2);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not come after a sync whose claim failed', async () => {
+      const { changed, sync, sdk, balance } = await reported();
+      balance(2600n);
+      sdk.syncWallet.mockRejectedValueOnce(new Error('operators down'));
+      await sync();
+      expect(changed).not.toHaveBeenCalled();
+    });
+
+    // What was stored before the failure is stored like this already at the next sync, which then changes nothing.
+    it.each(['upsertPayments', 'settleSends', 'setWalletState'] as const)(
+      'does not come after a sync that failed at %s, but after the next one that stores everything',
+      async (step) => {
+        const { changed, sync, store } = await reported();
+        store[step].mockRejectedValueOnce(new Error('db down'));
+        await sync();
+        expect(changed).not.toHaveBeenCalled();
+        await sync();
+        expect(changed).toHaveBeenCalledTimes(1);
+        await sync();
+        expect(changed).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('comes for each change of the balance, also back to an earlier one after a sync that failed once it was stored', async () => {
+      const { changed, sync, store, balance } = await reported({ waiting: async () => ({ ids: [], more: false }) });
+      balance(2000n);
+      store.unsettled.mockRejectedValueOnce(new Error('db down'));
+      await sync();
+      expect(store.unsettled).toHaveBeenCalledTimes(1);
+      expect(changed).toHaveBeenCalledTimes(1);
+      balance(2500n);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
+
+    it('comes after the sync that follows a publish, which stored the payment itself', async () => {
+      const { changed, sync, store, wallets } = await reported();
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+      expect(changed).not.toHaveBeenCalled();
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('logs failed work with a code only and goes on with the next', async () => {
@@ -3734,11 +4004,11 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
   it('stores the first balance of a new wallet while the device leaves the register unanswered', async () => {
     const unanswered = deferred();
     const addresses = { run: jest.fn(() => unanswered.promise) };
-    const firstBalanceStored = jest.fn();
+    const balanceOrPaymentsChanged = jest.fn();
     const { wallets, store, sdks } = setup({
       lightningAddress: LIGHTNING,
       addresses: addresses as unknown as SparkAddresses,
-      firstBalanceStored,
+      balanceOrPaymentsChanged,
     });
     // The job runs as early as it can: while the open stores `ready`, before the sync of the open is queued.
     const ready = deferred();
@@ -3746,7 +4016,6 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
       if (state.status === 'ready' && state.balanceSats === undefined) {
         await ready.promise;
       }
-      return state.balanceSats !== undefined;
     });
     const sdk = sdks.get(ID_A) as FakeSdk;
     const claim = deferred();
@@ -3765,21 +4034,11 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
     claim.resolve();
     await flush();
     expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
-    expect(firstBalanceStored).toHaveBeenCalledTimes(1);
+    expect(balanceOrPaymentsChanged).toHaveBeenCalledTimes(1);
     // Then the register runs; it holds nothing back that a new wallet shows.
     expect(addresses.run).toHaveBeenCalledTimes(1);
     unanswered.resolve();
     await wallets.idle();
-  });
-
-  it('reports only a first balance, not the later ones', async () => {
-    const firstBalanceStored = jest.fn();
-    const { wallets, store } = setup({ firstBalanceStored });
-    store.setWalletState.mockResolvedValue(false);
-    await wallets.reconcile();
-    await wallets.idle();
-    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
-    expect(firstBalanceStored).not.toHaveBeenCalled();
   });
 
   // Every sync of a wallet may fail in the same way: that must not leave it without its address.

@@ -42,6 +42,7 @@ function setup(
         kind: 'passkey',
         options: { challenge: 'c', rpId: 'localhost' },
         challengeId: 'challenge-id',
+        expiresAt: new Date('2026-12-29T12:05:00.000Z'),
       })),
   };
   Object.assign(passkeys, { begin: passkeys.beginConfirmation });
@@ -98,6 +99,7 @@ describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (RE
       challenge: 'c',
       rpId: 'localhost',
       challengeId: 'challenge-id',
+      expiresAt: '2026-12-29T12:05:00.000Z',
       prepareId: 'w',
       txid: 'wt',
     });
@@ -137,8 +139,8 @@ describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (RE
   });
 
   it('asks the Waystone targets where the Bitcoin routes do not answer regtest (404 EsploraNotConfigured)', async () => {
-    // On dev the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse BitcoinRegtest; the
-    // stable Waystone payment of the shared DEV network still gets its confirmation, as before.
+    // On a hosted environment the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse
+    // BitcoinRegtest; the stable Waystone payment of the shared test network still gets its confirmation.
     const shared = setup({
       target: jest.fn(async () => {
         throw walletError(404, 'EsploraNotConfigured');
@@ -237,6 +239,7 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
       challenge: 'c',
       rpId: 'localhost',
       challengeId: 'challenge-id',
+      expiresAt: '2026-12-29T12:05:00.000Z',
       prepareId: 'p',
       txid: 't',
     });

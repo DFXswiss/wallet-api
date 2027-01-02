@@ -112,7 +112,14 @@
     },
     {
       "name": "wallets and settings",
-      "paths": ["test/wallets", "test/wallet-settings", "test/contacts", "test/encrypted-secret", "test/assets"],
+      "paths": [
+        "test/wallets",
+        "test/wallet-settings",
+        "test/contacts",
+        "test/encrypted-secret",
+        "test/assets",
+        "test/swap"
+      ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
       "code": [
@@ -121,7 +128,8 @@
         "src/wallet-settings",
         "src/contacts",
         "src/encrypted-secret",
-        "src/assets"
+        "src/assets",
+        "src/swap"
       ]
     },
     {
@@ -184,7 +192,14 @@
       "paths": ["test/sync/bitcoin"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/sync/bitcoin"]
+      "code": ["src/sync/bitcoin", "src/sync/bitcoin/outgoing-store.ts"]
+    },
+    {
+      "name": "evm sync",
+      "paths": ["test/sync/evm"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/evm", "src/sync/evm", "simulators/evm"]
     },
     {
       "name": "database schema and roles",
@@ -195,13 +210,15 @@
         "test/sync/bitcoin-cancel-migration.db-spec.ts",
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",
+        "test/sync/device-accounts-migration.db-spec.ts",
+        "test/sync/dfx-swap-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
         "test/sync/ultra-multisig-migration.db-spec.ts"
       ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/migrations", "src/database/database-roles.ts"]
+      "code": ["src/migrations", "src/migrations/1799552160000-OpenCryptoPay.ts", "src/database/database-roles.ts"]
     },
     {
       "name": "dfx history and fiat balances",
@@ -212,17 +229,29 @@
     },
     {
       "name": "portfolio and prices",
-      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts"],
+      "paths": [
+        "test/portfolio",
+        "test/sync/prices.db-spec.ts",
+        "test/sync/asset-reload.db-spec.ts",
+        "test/balance-reload.db-spec.ts"
+      ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/portfolio", "src/prices", "src/sync/portfolio", "src/sync/prices"]
+      "code": [
+        "src/portfolio",
+        "src/prices",
+        "src/balances",
+        "src/sync/portfolio",
+        "src/sync/prices",
+        "src/sync/balances"
+      ]
     },
     {
       "name": "spark routes",
       "paths": ["test/spark"],
       "command": "npx jest -c jest.spark.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/spark"]
+      "code": ["src/spark", "src/spark/spark.store.ts"]
     },
     {
       "name": "spark sync and lnurl lookups",
@@ -237,6 +266,23 @@
         "src/sync/spark/sign-bridge.ts",
         "src/sync/spark/claim-leaves.ts",
         "src/sync/spark/spark-address-store.ts"
+      ]
+    },
+    {
+      "name": "open crypto pay",
+      "paths": ["test/open-crypto-pay", "test/sync/open-crypto-pay"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": [
+        "src/open-crypto-pay",
+        "src/sync/open-crypto-pay",
+        "src/bitcoin/bitcoin-send.service.ts",
+        "src/bitcoin/bitcoin-send.store.ts",
+        "src/sync/bitcoin/outgoing-store.ts",
+        "src/spark/spark.store.ts",
+        "src/lnurl",
+        "src/migrations/1799552160000-OpenCryptoPay.ts",
+        "src/migrations/1799556360000-OpenCryptoPaySend.ts"
       ]
     },
     {
@@ -263,20 +309,14 @@
       "paths": ["test/waystone", "test/sync/waystone"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": [
-        "src/waystone",
-        "src/sync/waystone",
-        "src/waystone/live",
-        "src/waystone/p2mr.ts",
-        "src/waystone/p2mr-transaction.ts"
-      ]
+      "code": ["src/waystone", "src/sync/waystone"]
     },
     {
       "name": "waystone acceptance",
       "paths": ["test/sync/regtest/waystone-shared.regtest-spec.ts"],
       "command": "npx jest -c jest.regtest.config.js --runInBand --json --outputFile='{dir}/acceptance.json'",
       "needs": "waystone",
-      "code": ["src/waystone/live", "src/waystone/p2mr.ts", "src/waystone/p2mr-transaction.ts", "src/sync/waystone"],
+      "code": ["src/waystone", "src/sync/waystone"],
       "check": "node scripts/waystone-acceptance-check.mjs '{dir}/acceptance.json'"
     },
     {
@@ -286,6 +326,7 @@
       "needs": "regtest",
       "code": [
         "src/sync/bitcoin",
+        "src/sync/bitcoin/outgoing-store.ts",
         "src/live-events",
         "src/bitcoin/bitcoin-cancel.ts",
         "src/bitcoin/bitcoin-send.service.ts",
@@ -294,6 +335,20 @@
         "src/bitcoin/package-fee.ts",
         "docker/electrs"
       ]
+    },
+    {
+      "name": "sync coverage",
+      "suite": true,
+      "command": "npx jest -c jest.sync.config.js --runInBand",
+      "needs": "lnurl",
+      "code": []
+    },
+    {
+      "name": "spark coverage",
+      "suite": true,
+      "command": "npx jest -c jest.spark.config.js --runInBand",
+      "needs": "database",
+      "code": []
     }
   ]
 }

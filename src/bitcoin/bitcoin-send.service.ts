@@ -1,4 +1,4 @@
-import { HttpException, Injectable, Optional } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
@@ -6,6 +6,7 @@ import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import type { OpenCryptoPayKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import {
   MAX_LIVE_PREPARES,
   MAX_PAYMENT_VERSIONS,
@@ -16,6 +17,7 @@ import {
 } from './bitcoin-limits';
 import {
   BitcoinNetwork,
+  DecodedAddress,
   DUST_THRESHOLD,
   decodeDestination,
   decodeWalletAddress,
@@ -28,11 +30,17 @@ import {
   OutgoingRow,
   OutgoingStatus,
   ParentTransaction,
+  PreparedOutgoingRow,
   PreparedRow,
   SpendTransaction,
+  SpendableOutput,
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import type { SwapTargets } from '../swap/payment-swap';
+import { PaymentSwap, assertSwapOffered, parsePaymentSwap, storedSwap } from '../swap/payment-swap';
+import { SWAP_NETWORKS } from '../swap/swap-networks';
+import { SwapService } from '../swap/swap.service';
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
@@ -78,8 +86,10 @@ import {
 } from './coin-selection';
 import {
   FEE_RATE_CHOICES,
+  FEE_RATE_STEP_SAT_PER_VB,
   FeeRateLimits,
   FeeRates,
+  MAX_FEE_RATE_SAT_PER_VB,
   customFeeRateLimits,
   feeForVsize,
   feeRateOf,
@@ -88,7 +98,8 @@ import {
 } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
-import { paymentDerivations } from './hardware-wallet';
+import { parseImportId } from './chain/wallet-selector';
+import { StoredDerivation, paymentDerivations } from './hardware-wallet';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
 import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
@@ -123,9 +134,17 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'PaymentUnresolved',
 ]);
 
-/** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
+/**
+ * 409 `PaymentUnresolved` naming the account's queued payment, and the OpenCryptoPay payment it belongs to when it does;
+ * the DFX Ultra routes answer it the same way.
+ */
 export function paymentUnresolved(row: OutgoingRow) {
-  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
+  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined, ...openCryptoPayOf(row) });
+}
+
+/** `openCryptoPayId` of an outgoing transaction that pays an OpenCryptoPay payment or takes its coins back; else nothing. */
+function openCryptoPayOf(row: Pick<OutgoingRow, 'openCryptoPayId'>): { openCryptoPayId?: string } {
+  return row.openCryptoPayId ? { openCryptoPayId: row.openCryptoPayId } : {};
 }
 
 /** Outgoing transactions that became final within this time stay in the account view. */
@@ -134,8 +153,8 @@ export const OUTGOING_RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** Outgoing transactions in one account view. */
 export const MAX_OUTGOING_IN_VIEW = 50;
 /**
- * Sales an account answer reads for the `sale` of its history rows (README.md "Sales"): at least as many as history rows
- * it answers at most ({@link MAX_HISTORY_LIMIT}), so every row of a sale in the answer finds its sale.
+ * Sales, and swaps, an account answer reads for the `sale` and `swap` of its history rows (README.md "Sales", "Swap"): at
+ * least as many as history rows it answers at most ({@link MAX_HISTORY_LIMIT}), so every such row finds its own.
  */
 export const MAX_SALES_IN_VIEW = 1000;
 
@@ -151,6 +170,50 @@ type SpentInput = { txid: string; vout: number; value: number; script: Uint8Arra
 type PreviousTransactions = Map<string, ParsedTransaction>;
 
 export type SubmitResult = { httpStatus: 200 | 202; body: BitcoinSubmitResponseDto };
+
+/**
+ * An OpenCryptoPay payment prepared for the provider to broadcast (feature `openCryptoPay`, README.md "OpenCryptoPay"):
+ * the amount and address the provider named are the destination of the request.
+ */
+export type HandoverPrepare = {
+  openCryptoPayId: string;
+  key: OpenCryptoPayKey;
+  /** Until when it may be handed over (`handoverEndsAt`): the prepared payment does not outlive it. */
+  expiresAt: Date;
+  /** The lowest fee rate the provider takes, sat/vB; 0 when it names none. */
+  minFeeRate: number;
+};
+
+/** The submit of an OpenCryptoPay payment, or of the transaction that takes its coins back (`recover`). */
+export type OpenCryptoPaySubmit = { openCryptoPayId: string; key: OpenCryptoPayKey; recover: boolean };
+
+/**
+ * Inputs of a payment the provider broadcasts. Its signed transaction travels as hex in the query of a GET, and an input
+ * takes about 300 characters: 25 of them about 7,600. Measured on 2026-12-31 on the DFX API of `dev`, over HTTP/1.1 and
+ * HTTP/2: a request with 15,500 characters of hex reaches the application, one with 16,200 is refused with 431 (16 KiB
+ * for the request line and all headers). 25 inputs take half of that, which leaves room for the headers of a proxy.
+ */
+export const MAX_HANDOVER_INPUTS = 25;
+
+/**
+ * The fee rate of a payment the provider broadcasts: at least its lowest rate, in whole steps of
+ * {@link FEE_RATE_STEP_SAT_PER_VB}. A chosen speed below it is raised to it; a rate the user typed is never changed, so
+ * one below it is refused with 422 `FeeRateOutOfRange`. A lowest rate above {@link MAX_FEE_RATE_SAT_PER_VB}, or that is
+ * no number, is never paid: 409 `OpenCryptoPayMethodUnavailable`, before any coin is selected.
+ */
+export function handoverFeeRate(rate: number, typed: boolean, limits: FeeRateLimits | undefined, minFeeRate: number) {
+  if (!Number.isFinite(minFeeRate) || minFeeRate > MAX_FEE_RATE_SAT_PER_VB) {
+    throw walletError(409, 'OpenCryptoPayMethodUnavailable');
+  }
+  const min = Math.ceil(minFeeRate / FEE_RATE_STEP_SAT_PER_VB - 1e-9) / Math.round(1 / FEE_RATE_STEP_SAT_PER_VB);
+  if (rate >= min) {
+    return rate;
+  }
+  if (typed) {
+    throw walletError(422, 'FeeRateOutOfRange', { min, max: limits?.max ?? MAX_FEE_RATE_SAT_PER_VB });
+  }
+  return min;
+}
 
 /** `max`, or an integer number of sats from 1 to 21 million BTC. Throws 400 `AmountInvalid`. */
 export function parseAmount(raw: unknown): number | 'max' {
@@ -422,6 +485,7 @@ function speedUpFields(
     // version, count as well, as for the route.
     hasDescendant: row.hasDescendant === true || row.preparedDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
+    handover: row.handover,
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
   const atLimit = (row.versionCount ?? 0) > MAX_PAYMENT_VERSIONS;
@@ -437,14 +501,21 @@ function speedUpFields(
  * The account view of one outgoing transaction. `cancelEnabled` is the switch `bitcoinCancel`: while it is off no row
  * is `cancellable`; a replacement made while it was on is still shown with its state. `speedUpEnabled` is the switch
  * `bitcoinSpeedUp`: only while it is on the row carries `speedUp`, `replacementKind`, `currentTxid` and `parentTxid`.
+ * `swapEnabled` is the switch `dfxSwap`: only while it is on the row carries `swap`.
  */
-export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEnabled = false): BitcoinOutgoingDto {
+export function outgoingView(
+  row: OutgoingRow,
+  cancelEnabled = false,
+  speedUpEnabled = false,
+  swapEnabled = false,
+): BitcoinOutgoingDto {
   const facts = {
     status: row.status,
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     hasDescendant: row.hasDescendant === true,
     currentStatus: row.currentStatus,
+    handover: row.handover,
   };
   const state = cancellationState(facts);
   return {
@@ -474,7 +545,79 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
     sale: storedSale(row.sale),
+    ...(swapEnabled ? { swap: storedSwap(row.swap) } : {}),
+    ...openCryptoPayOf(row),
   };
+}
+
+/**
+ * The account view of a live prepared payment of a bound device account that was not submitted yet: in the shape of
+ * {@link outgoingView}, with `expiresAt`. The node does not have it, so it can be neither cancelled nor sped up.
+ * `swapEnabled` as in {@link outgoingView}.
+ */
+export function preparedView(
+  row: PreparedOutgoingRow,
+  speedUpEnabled: boolean,
+  swapEnabled = false,
+): BitcoinOutgoingDto {
+  const destination = row.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
+  return {
+    txid: row.txid,
+    prepareId: row.prepareId,
+    status: 'prepared',
+    amount: Number(row.amount),
+    fee: Number(row.fee),
+    destination: destination.address,
+    createdAt: row.createdAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(),
+    broadcastAt: null,
+    confirmedAt: null,
+    blockHeight: null,
+    attempts: 0,
+    reason: null,
+    replacesTxid: row.replacesTxid,
+    cancellable: false,
+    cancellation: null,
+    ...(speedUpEnabled
+      ? {
+          speedUp: speedUpView(walletError(409, 'PaymentNotBroadcast')),
+          replacementKind: row.replacementKind,
+          currentTxid: row.txid,
+          parentTxid: row.parentTxid,
+        }
+      : {}),
+    sale: storedSale(row.sale),
+    ...(swapEnabled ? { swap: storedSwap(row.swap) } : {}),
+    ...openCryptoPayOf(row),
+  };
+}
+
+/** The bound device account a prepare with `importId` spends from: its wallet id, its descriptor and the id of its key. */
+type DeviceAccount = { descriptorId: string; descriptor: string; keyId: string };
+
+/** The outputs a payment may spend; of a device account also its change address and the keys of all their addresses. */
+type PaymentCoins = { outputs: SpendableOutput[]; change?: string; keys?: StoredDerivation[] };
+
+/** The scripts of own addresses, each decoded once. */
+const walletScripts = (network: BitcoinNetwork, addresses: readonly string[]): Map<string, Uint8Array> =>
+  new Map([...new Set(addresses)].map((address) => [address, decodeWalletAddress(network, address).script]));
+
+/**
+ * The BIP-32 derivation of every address of `keyed` (the inputs, and the change address when the payment has change)
+ * for a hardware wallet (`hardware-wallet.ts`). 422 `DerivationUnknown` when one of them has none or they come from
+ * more than one descriptor: a device could not sign such a payment, or would show its own change as a payment to
+ * someone else. Nothing is stored then.
+ */
+function knownDerivations(
+  network: BitcoinNetwork,
+  rows: readonly StoredDerivation[],
+  keyed: ReadonlyMap<string, Uint8Array>,
+): Map<string, Bip32Derivation> {
+  const derivations = paymentDerivations(network, rows, keyed);
+  if (!derivations) {
+    throw walletError(422, 'DerivationUnknown');
+  }
+  return derivations;
 }
 
 /**
@@ -494,53 +637,98 @@ export class BitcoinSendService {
     @Optional() private readonly prices?: PriceValueService,
     // The check of a transaction confirmation (feature `transactionPasskeyConfirmation`, BitcoinModule provides it).
     @Optional() private readonly confirmationCheck?: TransactionConfirmations,
+    // What a payment of a swap can name as its target now (feature `dfxSwap`). Required by the application (SwapModule
+    // provides it); a service built without it refuses every swap.
+    @Inject(SwapService) private readonly swapTargets?: SwapTargets,
   ) {}
 
   private get environment(): string | undefined {
     return this.config.get<string>('ENVIRONMENT');
   }
 
+  /**
+   * Prepares a payment. With `handover` it is an OpenCryptoPay payment the provider broadcasts: it lives no longer than
+   * it may be handed over, pays at least the provider's lowest fee rate, spends at most {@link MAX_HANDOVER_INPUTS}
+   * outputs, signals no BIP 125 whatever `rbf` says, and is refused with 409 `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
+   */
   async prepare(
     walletAccountId: string,
     blockchain: string,
     dto: BitcoinPrepareRequestDto,
+    handover?: HandoverPrepare,
   ): Promise<BitcoinPrepareResponseDto> {
     // The derivation for a hardware wallet is part of the feature `hardwareWallets`: while it is off, asking for it is
     // refused before any other check, and a prepare without it is the same as before the feature.
     const withDerivation = dto.bip32Derivation === true;
-    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+    if ((withDerivation || dto.importId !== undefined) && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
+    // The swap a payment pays is part of the feature `dfxSwap`, in the same way.
+    if (dto.swap !== undefined && !this.swapEnabled) {
       throw WalletErrors.walletFeatureDisabled();
     }
     const network = chainNetwork(this.environment, blockchain);
-    const wallet = decodeWalletAddresses(network, dto.addresses);
-    const change = decodeWalletAddress(network, dto.changeAddress);
+    // A payment of a bound device account names its wallet; this service selects from its coins and chooses the change.
+    // Nothing below reads its addresses one by one: it may have thousands, and any number of coins.
+    const deviceId = parseImportId(dto.importId);
+    const account =
+      deviceId === null ? undefined : await this.deviceAccount(blockchain, walletAccountId, deviceId, dto);
+    const given = account ? [] : decodeWalletAddresses(network, dto.addresses);
+    const givenChange = account ? undefined : decodeWalletAddress(network, dto.changeAddress);
+    // The addresses the payment may spend from; none are named for a device account.
+    const spendable = given.map((row) => row.address);
     const destination = decodeDestination(network, dto.destination);
-    const own = new Set([...wallet.map((decoded) => decoded.address), change.address]);
-    if (own.has(destination.address) && dto.allowOwnDestination !== true) {
+    const device =
+      account && (await this.store.deviceState(walletAccountId, account.descriptorId, destination.address));
+    const own = device?.own ?? [...spendable, givenChange?.address].includes(destination.address);
+    if (own && dto.allowOwnDestination !== true) {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
     // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
     const sale = parseSale(dto.sale);
+    // The swap through DFX the payment pays (README.md "Swap"): 400 `SwapInvalid`, also together with a sale and on a
+    // network no swap goes through, so never on a test network.
+    if (dto.swap !== undefined && (sale || !SWAP_NETWORKS.has(blockchain))) {
+      throw walletError(400, 'SwapInvalid');
+    }
+    const swap = dto.swap === undefined ? undefined : parsePaymentSwap(dto.swap, `${blockchain}:BTC`);
+    if (swap) {
+      await assertSwapOffered(swap, this.swapTargets);
+    }
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
-    // one replaces, as the locked count runs after their release.
-    const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
-    if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
+    // one replaces, as the locked count runs after their release; only an account at the limit needs that second count.
+    const replaced = { blockchain, addresses: spendable, walletId: account?.descriptorId };
+    if (
+      (await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES &&
+      (await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES
+    ) {
       throw walletError(429, 'PrepareRateLimited');
     }
-    const { feeRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
-    const rbf = dto.rbf !== false;
+    const { feeRate: resolvedRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
+    const feeRate = handover
+      ? handoverFeeRate(resolvedRate, typeof dto.feeRateSatPerVb === 'number', feeRateLimits, handover.minFeeRate)
+      : resolvedRate;
+    // A payment the provider broadcasts never signals BIP 125: the merchant takes it before it is in a block, and this
+    // wallet replaces none of them. Taking the coins back (`prepareRecovery`) spends the same inputs and needs no signal.
+    const rbf = dto.rbf !== false && !handover;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
     await this.assertChainSynced(blockchain);
-    await this.assertAddressesSynced(
-      blockchain,
-      walletAccountId,
-      wallet.map((decoded) => decoded.address),
-      change.address,
-    );
+    if (givenChange) {
+      await this.assertAddressesSynced(blockchain, walletAccountId, spendable, givenChange.address);
+    } else if (!device?.ready) {
+      // As for given addresses: coins the sync service has not read yet would be missing from the payment. The same
+      // answer until it added the public key to every address stored without one: deriving them takes too long here.
+      throw walletError(409, 'AccountSyncPending');
+    }
 
-    const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
-    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    // Of a device account only the addresses of the selected inputs are decoded.
+    const scripts = new Map(given.map((decoded) => [decoded.address, decoded.script]));
+    const scriptOf = (address: string) => scripts.get(address) ?? decodeWalletAddress(network, address).script;
+    const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      if (handover && (await tx.openCryptoPayUnresolved(walletAccountId, handover.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
+      }
       // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
       // between this look and the stored prepare.
       const unresolved = await tx.unresolved(walletAccountId);
@@ -551,10 +739,11 @@ export class BitcoinSendService {
       // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
       // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
       // prepare leaves them as they were.
-      await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
-      const utxos = (
-        await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
-      ).map((output): BudgetedUtxo => ({
+      const coins = account
+        ? await this.deviceCoins(tx, walletAccountId, account, includeUnconfirmed)
+        : await this.givenCoins(tx, walletAccountId, spendable, includeUnconfirmed);
+      const change = givenChange ?? decodeWalletAddress(network, coins.change as string);
+      const utxos = coins.outputs.map((output): BudgetedUtxo => ({
         txid: output.txid,
         vout: output.vout,
         value: output.value,
@@ -574,20 +763,25 @@ export class BitcoinSendService {
         },
         ancestorsOf,
       );
+      if (handover && selection.inputs.length > MAX_HANDOVER_INPUTS) {
+        throw walletError(422, 'TooManyInputs');
+      }
+      // The addresses a device needs the keys of: those of the inputs and, with change, the change address.
+      const keyed = new Map(
+        [...new Set(selection.inputs.map((input) => input.address))].map((address) => [address, scriptOf(address)]),
+      );
+      if (selection.change > 0) {
+        keyed.set(change.address, change.script);
+      }
+      // Those of a device account came with its outputs and its change address.
       const derivations = withDerivation
-        ? await this.paymentDerivations(
-            tx,
-            network,
-            walletAccountId,
-            selection.inputs.map((input) => input.address),
-            selection.change > 0 ? change.address : undefined,
-          )
+        ? knownDerivations(network, coins.keys ?? (await this.storedDerivations(tx, walletAccountId, keyed)), keyed)
         : undefined;
       const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
         txid,
         vout,
         value,
-        script: scripts.get(address) as Uint8Array,
+        script: keyed.get(address) as Uint8Array,
         derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
@@ -639,6 +833,10 @@ export class BitcoinSendService {
       if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
         throw walletError(429, 'PrepareRateLimited');
       }
+      const ttlMs = handover ? Math.min(PREPARE_TTL_MS, handover.expiresAt.getTime() - Date.now()) : PREPARE_TTL_MS;
+      if (ttlMs <= 0) {
+        throw walletError(410, 'OpenCryptoPayExpired');
+      }
       const record = await tx.insertPrepared({
         walletAccountId,
         blockchain,
@@ -649,15 +847,16 @@ export class BitcoinSendService {
         amount: selection.amount,
         fee: selection.fee,
         feeRate,
-        ttlMs: PREPARE_TTL_MS,
+        ttlMs,
         sale,
+        swap,
+        ...(handover ? { openCryptoPayId: handover.openCryptoPayId, handoverUntil: handover.expiresAt } : {}),
       });
 
-      return {
+      const answer = {
         prepareId: record.id,
         expiresAt: record.expiresAt.toISOString(),
         blockchain,
-        psbt: unsigned.psbt,
         txid: unsigned.txid,
         destination: destination.address,
         amount: selection.amount,
@@ -678,8 +877,91 @@ export class BitcoinSendService {
         // Only when an unconfirmed output is spent; otherwise the answer is as before.
         ...(packageFee ? { packageFee } : {}),
       };
+      return { unsigned, answer };
     });
-    return this.withFiat(prepared);
+    // The PSBT with every previous transaction is written once the lock is free (`UnsignedPayment.psbt`).
+    return this.withFiat({ ...answer, psbt: unsigned.psbt });
+  }
+
+  /**
+   * The bound device account `walletId` a prepare with `importId` spends from. 400
+   * `WalletSelectorInvalid` when the request also names addresses or leaves `bip32Derivation` out (a device signs only
+   * with it), 404 `WalletNotFound` for an id that is no `xpub` wallet of the account on this blockchain (also another
+   * account's), 409 `ProofRequired` while no proof bound the wallet.
+   */
+  private async deviceAccount(
+    blockchain: string,
+    walletAccountId: string,
+    walletId: string,
+    dto: BitcoinPrepareRequestDto,
+  ): Promise<DeviceAccount> {
+    if (dto.addresses !== undefined || dto.changeAddress !== undefined || dto.bip32Derivation !== true) {
+      throw walletError(400, 'WalletSelectorInvalid');
+    }
+    const wallet = await this.store.deviceWallet(blockchain, walletAccountId, walletId);
+    if (!wallet) {
+      throw walletError(404, 'WalletNotFound');
+    }
+    if (wallet.keyId === null) {
+      throw walletError(409, 'ProofRequired');
+    }
+    return { descriptorId: walletId, descriptor: wallet.descriptor, keyId: wallet.keyId };
+  }
+
+  /**
+   * The outputs a payment from the given addresses may spend, after the release of the account's earlier prepares of
+   * these addresses, whose coins count again.
+   */
+  private async givenCoins(
+    tx: SpendTransaction,
+    walletAccountId: string,
+    addresses: readonly string[],
+    includeUnconfirmed: boolean,
+  ): Promise<PaymentCoins> {
+    await tx.releaseReplacedPrepares(walletAccountId, addresses);
+    return { outputs: await tx.spendableOutputs(addresses, includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ) };
+  }
+
+  /**
+   * As {@link givenCoins} for a bound device account, with the keys of the outputs' addresses and the change address:
+   * the first address of chain 1 without a transaction that no payment of the wallet itself pays which can still be
+   * submitted, and no queued or broadcast payment from an address of its key, whichever account submitted it
+   * (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two
+   * payments never take the same one. 409 `ProofRequired` when the wallet lost its binding meanwhile, 409
+   * `AccountSyncPending` while there is no such address the sync service has read, or it has no public key yet.
+   */
+  private async deviceCoins(
+    tx: SpendTransaction,
+    walletAccountId: string,
+    account: DeviceAccount,
+    includeUnconfirmed: boolean,
+  ): Promise<PaymentCoins> {
+    const { descriptorId, descriptor, keyId } = account;
+    await tx.releaseWalletPrepares(walletAccountId, descriptorId);
+    const taken = await tx.addressesInPayments(walletAccountId, descriptorId, keyId);
+    const change = await tx.changeAddress(walletAccountId, descriptorId, taken);
+    if (change === 'unbound') {
+      throw walletError(409, 'ProofRequired');
+    }
+    if (!change) {
+      throw walletError(409, 'AccountSyncPending');
+    }
+    const outputs = await tx.walletOutputs(
+      walletAccountId,
+      descriptorId,
+      keyId,
+      includeUnconfirmed,
+      MAX_SPENDABLE_OUTPUTS_READ,
+    );
+    const keys = [...outputs, change].map(({ address, chain, index, publicKey }) => ({
+      address,
+      descriptorId,
+      descriptor,
+      chain,
+      index,
+      publicKey,
+    }));
+    return { outputs, change: change.address, keys };
   }
 
   /**
@@ -763,12 +1045,17 @@ export class BitcoinSendService {
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
    * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
    * out) 410 `PrepareExpired`.
+   *
+   * With `payment` it is the submit of an OpenCryptoPay payment (feature `openCryptoPay`): only a payment prepared for it
+   * is found. One the provider broadcasts is queued for the hand-over, never for the broadcaster, and only while no
+   * other payment of the same link or payment stands (409 `OpenCryptoPayUnresolved`).
    */
   async submit(
     walletAccountId: string,
     blockchain: string,
     dto: BitcoinSubmitRequestDto,
     sessionKey?: string,
+    payment?: OpenCryptoPaySubmit,
   ): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
     // A prepareId that is not a UUID can never name a prepared payment.
@@ -781,14 +1068,11 @@ export class BitcoinSendService {
       throw walletError(400, 'SubmitPayloadInvalid');
     }
     if (!hasHex && !hasPsbt) {
-      return this.outcome(walletAccountId, blockchain, dto.prepareId);
+      return this.outcome(walletAccountId, blockchain, dto.prepareId, payment);
     }
     const raw = hasHex ? parseTransactionHex(dto.transactionHex) : extractFromPsbt(dto.psbt);
     const tx = parseRawTransaction(raw);
-    const record = await this.store.findPrepared(dto.prepareId, walletAccountId, blockchain);
-    if (!record) {
-      throw walletError(404, 'PrepareNotFound');
-    }
+    const record = await this.preparedOf(walletAccountId, blockchain, dto.prepareId, payment);
     if (tx.txid !== record.txid) {
       throw walletError(422, 'TransactionMismatch');
     }
@@ -857,6 +1141,10 @@ export class BitcoinSendService {
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
       }
+      // The same OpenCryptoPay payment by another way (a Spark send, another prepared payment): never both.
+      if (payment && !payment.recover && (await spend.openCryptoPayUnresolved(walletAccountId, payment.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
+      }
       // A second payment while one is queued: its outcome is not known yet, and paying again could pay twice. Read
       // under the spend lock of the blockchain, which every queue of it holds, so two submits cannot both pass.
       // The payment's own row (queued by a parallel submit of it) is answered below, never refused.
@@ -877,33 +1165,43 @@ export class BitcoinSendService {
       // `WalletFeatureDisabled`); one that is queued already keeps its outcome, answered above.
       // A speed-up (feature `bitcoinSpeedUp`) likewise: only while its payment can still be sped up, with the
       // payment's prepared row locked, so a cancellation and a speed-up of one payment are never both queued.
-      if (locked.replacesTxid) {
+      //
+      // The transaction that takes the coins of an OpenCryptoPay payment back belongs to that feature alone, and has
+      // its own condition: the payment may still be taken back (`recoverableAtSql`).
+      if (payment?.recover === true) {
+        const handedOver = await spend.handedOver(payment.openCryptoPayId, walletAccountId);
+        if (handedOver?.recoverable !== true || handedOver.txid !== locked.replacesTxid) {
+          throw walletError(409, 'OpenCryptoPayNotRecoverable');
+        }
+      } else if (locked.replacesTxid) {
         const speedUp = locked.replacementKind === 'speedUp';
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
-        if (payment) {
-          await lockPaymentRow(spend, payment, walletAccountId);
+        const replaced = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
+        if (replaced) {
+          await lockPaymentRow(spend, replaced, walletAccountId);
         }
-        const refusal = !payment
+        const refusal = !replaced
           ? walletError(404, 'PaymentNotFound')
           : speedUp
             ? speedUpRefusal({
-                status: payment.status,
-                replacesTxid: payment.replacesTxid,
-                cancelStatus: payment.cancelStatus,
-                currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
-                signals: signalsFromHex(payment.paymentRawHex),
+                status: replaced.status,
+                replacesTxid: replaced.replacesTxid,
+                cancelStatus: replaced.cancelStatus,
+                currentStatus: replaced.currentStatus as OutgoingStatus,
+                hasDescendant: replaced.hasDescendant || replaced.preparedDescendant || replaced.spentOnward === true,
+                signals: signalsFromHex(replaced.paymentRawHex),
+                handover: replaced.handover,
               })
             : cancelRefusal({
-                status: payment.status,
-                replacesTxid: payment.replacesTxid,
-                cancelStatus: payment.cancelStatus,
-                hasDescendant: payment.hasDescendant,
-                cancelPrepared: payment.cancelPrepared,
-                currentStatus: payment.currentStatus,
+                status: replaced.status,
+                replacesTxid: replaced.replacesTxid,
+                cancelStatus: replaced.cancelStatus,
+                hasDescendant: replaced.hasDescendant,
+                cancelPrepared: replaced.cancelPrepared,
+                currentStatus: replaced.currentStatus,
+                handover: replaced.handover,
               });
         if (refusal) {
           throw refusal;
@@ -1001,17 +1299,38 @@ export class BitcoinSendService {
   }
 
   /**
+   * The prepared payment a submit names: an ordinary one, or with `payment` one of that OpenCryptoPay payment, prepared
+   * for the provider or (`recover`) to take the coins back. 404 `PrepareNotFound` for every other.
+   */
+  private async preparedOf(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+    payment?: OpenCryptoPaySubmit,
+  ): Promise<PreparedRow> {
+    const record = payment
+      ? await this.store.findPrepared(prepareId, walletAccountId, blockchain, payment.openCryptoPayId)
+      : await this.store.findPrepared(prepareId, walletAccountId, blockchain);
+    if (!record || (payment && payment.recover !== !record.handoverUntil)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    return record;
+  }
+
+  /**
    * The outcome of a prepared payment by its id alone (submit without a signed transaction), for a client that lost the
    * answer of its submit or the signed transaction (a reload, another login, another passkey): the status of its outbox
    * row, as a repeat submit answers it; 409 `PaymentNotSubmitted` when this service never received its signed
    * transaction (then nothing was sent: only this service broadcasts), 410 `PrepareExpired` when it expired so, 404
    * `PrepareNotFound` when there is no such payment.
    */
-  private async outcome(walletAccountId: string, blockchain: string, prepareId: string): Promise<SubmitResult> {
-    const record = await this.store.findPrepared(prepareId, walletAccountId, blockchain);
-    if (!record) {
-      throw walletError(404, 'PrepareNotFound');
-    }
+  private async outcome(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+    payment?: OpenCryptoPaySubmit,
+  ): Promise<SubmitResult> {
+    const record = await this.preparedOf(walletAccountId, blockchain, prepareId, payment);
     if (await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
       return this.answer(blockchain, record, true);
     }
@@ -1053,7 +1372,7 @@ export class BitcoinSendService {
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
-    return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled) : null;
+    return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled, this.swapEnabled) : null;
   }
 
   /**
@@ -1125,8 +1444,8 @@ export class BitcoinSendService {
 
   /**
    * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet) that are not final yet
-   * or became final recently, newest first. `account` reads them on its read snapshot (`db`), so they agree with its
-   * outputs.
+   * or became final recently, newest first, those of a bound device account with its live prepared payments. `account`
+   * reads them on its read snapshot (`db`), so they agree with its outputs.
    */
   async outgoing(
     walletAccountId: string,
@@ -1144,7 +1463,14 @@ export class BitcoinSendService {
       // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
       this.speedUpEnabled,
     );
-    return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+    const sent = rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled, this.swapEnabled));
+    if (importId === null) {
+      return sent;
+    }
+    const prepared = await this.store.preparedOfDevice(walletAccountId, blockchain, importId, MAX_OUTGOING_IN_VIEW, db);
+    return [...prepared.map((row) => preparedView(row, this.speedUpEnabled, this.swapEnabled)), ...sent]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, MAX_OUTGOING_IN_VIEW);
   }
 
   /**
@@ -1153,6 +1479,20 @@ export class BitcoinSendService {
    */
   sales(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, BitcoinSale>> {
     return this.store.salesOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db);
+  }
+
+  /**
+   * The swaps of the account's sent transactions of the blockchain by txid (README.md "Swap"), for the `swap` of the
+   * history rows as {@link sales} for the sales. While the feature `dfxSwap` is off nothing is read and there is none.
+   */
+  async swaps(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, PaymentSwap>> {
+    return this.swapEnabled
+      ? this.store.swapsOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db)
+      : new Map<string, PaymentSwap>();
+  }
+
+  private get swapEnabled(): boolean {
+    return this.features?.isEnabled('dfxSwap') === true;
   }
 
   private get cancelEnabled(): boolean {
@@ -1198,7 +1538,7 @@ export class BitcoinSendService {
     const marketRate = (await this.feeRates(network)).fast;
     await this.assertChainSynced(blockchain);
 
-    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       const requested = await tx.lockOutgoing(txid, walletAccountId);
       if (!requested) {
         throw walletError(404, 'PaymentNotFound');
@@ -1219,6 +1559,7 @@ export class BitcoinSendService {
         cancelStatus: payment.cancelStatus,
         hasDescendant: payment.hasDescendant,
         currentStatus: payment.currentStatus,
+        handover: payment.handover,
       });
       if (refusal) {
         throw refusal;
@@ -1238,20 +1579,18 @@ export class BitcoinSendService {
       const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
       const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       // A hardware wallet signs only inputs, and recognises the refund as its own, with their BIP-32 derivations.
+      const scripts = walletScripts(
+        network,
+        payment.inputs.map((input) => input.address),
+      );
       const derivations = withDerivation
-        ? await this.paymentDerivations(
-            tx,
-            network,
-            walletAccountId,
-            payment.inputs.map((input) => input.address),
-            refund.address,
-          )
+        ? await this.paymentDerivations(tx, network, walletAccountId, scripts, refund)
         : undefined;
       const spent: SpentInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
         vout,
         value,
-        script: decodeWalletAddress(network, address).script,
+        script: scripts.get(address) as Uint8Array,
         derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
@@ -1296,14 +1635,13 @@ export class BitcoinSendService {
         ttlMs: PREPARE_TTL_MS,
         replacesTxid: payment.txid,
       });
-      return {
+      const answer = {
         prepareId: record.id,
         expiresAt: record.expiresAt.toISOString(),
         blockchain,
         // The live version it replaces, the requested txid (the payment itself without a speed-up). The prepared row
         // and the outbox record the cancellation against the payment, as every version of it.
         replacesTxid: txid,
-        psbt: unsigned.psbt,
         txid: unsigned.txid,
         refundAddress: refund.address,
         refund: fee.refund,
@@ -1320,7 +1658,131 @@ export class BitcoinSendService {
         inputs,
         outputs,
       };
+      return { unsigned, answer };
     });
+    return { ...answer, psbt: unsigned.psbt };
+  }
+
+  /**
+   * Prepares the transaction that takes the coins of an OpenCryptoPay payment back (feature `openCryptoPay`, README.md
+   * "OpenCryptoPay"), for a payment the provider was given and whose outcome never came: it spends every input of the
+   * payment and pays everything but its fee to `changeAddress`, so at most one of the two can ever be in a block. The fee
+   * follows {@link replacementFee} with the requested rate, high enough to replace the payment should the provider have
+   * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with
+   * `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of this service. Independent of
+   * `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour ago, 14 days for a payment the
+   * provider accepted, and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409
+   * `PaymentUnresolved` while another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync
+   * answers of prepare.
+   */
+  async prepareRecovery(
+    walletAccountId: string,
+    blockchain: string,
+    openCryptoPayId: string,
+    dto: Pick<BitcoinPrepareRequestDto, 'changeAddress' | 'feeRate' | 'feeRateSatPerVb'>,
+  ): Promise<BitcoinPrepareResponseDto & { originalFee: number; originalTransaction: string }> {
+    const network = chainNetwork(this.environment, blockchain);
+    const refund = decodeWalletAddress(network, dto.changeAddress);
+    const { feeRate: marketRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
+    await this.assertChainSynced(blockchain);
+    // The coins come back to an address the sync service watches, so the wallet sees them.
+    const watched = await this.store.watch(
+      blockchain,
+      walletAccountId,
+      [refund.address],
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!watched) {
+      throw walletError(409, 'TooManyAddresses');
+    }
+
+    const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const payment = await tx.handedOver(openCryptoPayId, walletAccountId);
+      if (payment?.recoverable !== true) {
+        throw walletError(409, 'OpenCryptoPayNotRecoverable');
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      await tx.endPreparedReplacements(payment.txid, walletAccountId);
+      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        address,
+      }));
+      const spent: SpentInput[] = inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const totalInput = inputs.reduce((sum, input) => sum + input.value, 0);
+      const fee = replacementFee({
+        inputCount: inputs.length,
+        totalInput,
+        originalFee: Number(payment.fee),
+        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        marketRate,
+      });
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        [{ value: fee.refund, script: refund.script }],
+        RBF_SEQUENCE,
+      );
+      const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
+      await tx.sweepExpired();
+      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+        throw walletError(429, 'PrepareRateLimited');
+      }
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        ttlMs: PREPARE_TTL_MS,
+        replacesTxid: payment.txid,
+        openCryptoPayId,
+      });
+      const answer = {
+        prepareId: record.id,
+        expiresAt: record.expiresAt.toISOString(),
+        blockchain,
+        txid: unsigned.txid,
+        destination: refund.address,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        change: 0,
+        changeAddress: null,
+        changeAddedToFee: 0,
+        vsize: fee.vsize,
+        rbf: true,
+        totalInput,
+        uneconomicalUtxos: 0,
+        oversizedUtxos: 0,
+        inputs,
+        outputs,
+        // As for a cancellation: the device reads the coins and the fee of the payment from its signed transaction.
+        originalFee: Number(payment.fee),
+        originalTransaction: payment.rawHex,
+        ...(feeRateLimits ? { feeRateLimits } : {}),
+      };
+      return { unsigned, answer };
+    });
+    // The PSBT is written once the lock is free, as in `prepare`.
+    return this.withFiat({ ...answer, psbt: unsigned.psbt });
   }
 
   /**
@@ -1385,7 +1847,7 @@ export class BitcoinSendService {
       await this.assertAddressesSynced(blockchain, walletAccountId, addresses, addresses[0]);
     }
 
-    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       const payment = await tx.lockOutgoing(txid, walletAccountId, null, true);
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
@@ -1401,6 +1863,7 @@ export class BitcoinSendService {
         currentStatus: payment.currentStatus as OutgoingStatus,
         hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
+        handover: payment.handover,
       });
       if (refusal) {
         throw refusal;
@@ -1456,20 +1919,18 @@ export class BitcoinSendService {
       const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
         ({ txid: inputTxid, vout, value, address }) => ({ txid: inputTxid, vout, value, address }),
       );
+      const scripts = walletScripts(
+        network,
+        inputs.map((input) => input.address),
+      );
       const derivations = withDerivation
-        ? await this.paymentDerivations(
-            tx,
-            network,
-            walletAccountId,
-            inputs.map((input) => input.address),
-            plan.change > 0 ? change.address : undefined,
-          )
+        ? await this.paymentDerivations(tx, network, walletAccountId, scripts, plan.change > 0 ? change : undefined)
         : undefined;
       const spent: SpentInput[] = inputs.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
         vout,
         value,
-        script: decodeWalletAddress(network, address).script,
+        script: scripts.get(address) as Uint8Array,
         derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
@@ -1530,7 +1991,7 @@ export class BitcoinSendService {
         replacesTxid: payment.txid,
         replacementKind: 'speedUp',
       });
-      return {
+      const answer = {
         prepareId: record.id,
         expiresAt: record.expiresAt.toISOString(),
         blockchain,
@@ -1538,7 +1999,6 @@ export class BitcoinSendService {
         replacesTxid: payment.txid,
         currentTxid: payment.currentTxid as string,
         versionTransactionsHex,
-        psbt: unsigned.psbt,
         txid: unsigned.txid,
         destination: destination.address,
         amount,
@@ -1563,8 +2023,9 @@ export class BitcoinSendService {
         originalTransactionHex: payment.rawHex,
         ...(plan.packageFee ? { packageFee: plan.packageFee } : {}),
       };
+      return { unsigned, answer };
     });
-    return this.withFiat(prepared);
+    return this.withFiat({ ...answer, psbt: unsigned.psbt });
   }
 
   /**
@@ -1604,7 +2065,7 @@ export class BitcoinSendService {
     await this.assertChainSynced(blockchain);
     await this.assertAddressesSynced(blockchain, walletAccountId, addresses, addresses[0]);
 
-    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       const parent = await tx.parentTransaction(txid);
       // Only a transaction that pays one of the account's `addresses`, or a payment the account sent, is answered by
       // its state: any other stored transaction answers as an unknown txid does, so the route tells no account what
@@ -1664,20 +2125,18 @@ export class BitcoinSendService {
         value,
         address,
       }));
+      const scripts = walletScripts(
+        network,
+        inputs.map((input) => input.address),
+      );
       const derivations = withDerivation
-        ? await this.paymentDerivations(
-            tx,
-            network,
-            walletAccountId,
-            inputs.map((input) => input.address),
-            destination.address,
-          )
+        ? await this.paymentDerivations(tx, network, walletAccountId, scripts, destination)
         : undefined;
       const spent: SpentInput[] = inputs.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
         vout,
         value,
-        script: decodeWalletAddress(network, address).script,
+        script: scripts.get(address) as Uint8Array,
         derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
@@ -1710,13 +2169,12 @@ export class BitcoinSendService {
         ttlMs: PREPARE_TTL_MS,
         parentTxid: txid,
       });
-      return {
+      const answer = {
         prepareId: record.id,
         expiresAt: record.expiresAt.toISOString(),
         blockchain,
         kind: 'childPaysForParent' as const,
         parentTxid: txid,
-        psbt: unsigned.psbt,
         txid: unsigned.txid,
         destination: destination.address,
         amount: plan.value,
@@ -1734,8 +2192,9 @@ export class BitcoinSendService {
         originalTransactionHex: (parent as ParentTransaction).rawHex,
         packageFee: plan.packageFee,
       };
+      return { unsigned, answer };
     });
-    return this.withFiat(prepared);
+    return this.withFiat({ ...answer, psbt: unsigned.psbt });
   }
 
   /**
@@ -1824,24 +2283,38 @@ export class BitcoinSendService {
   }
 
   /**
-   * The BIP-32 derivation of every input address and of the change address (when the payment has change) for a
-   * hardware wallet, from the registered descriptor of the account that derives them (`hardware-wallet.ts`). 422
-   * `DerivationUnknown` when one of them has none or they come from more than one descriptor: a device could not sign
-   * such a payment, or would show its own change as a payment to someone else. Nothing is stored then.
+   * The derivations ({@link knownDerivations}) of the input addresses of a replacement or a child, with their
+   * `scripts`, and of its own output, when it has one.
    */
   private async paymentDerivations(
     tx: SpendTransaction,
     network: BitcoinNetwork,
     walletAccountId: string,
-    inputAddresses: readonly string[],
-    changeAddress: string | undefined,
+    scripts: ReadonlyMap<string, Uint8Array>,
+    output: DecodedAddress | undefined,
   ): Promise<Map<string, Bip32Derivation>> {
-    const addresses = changeAddress === undefined ? [...inputAddresses] : [...inputAddresses, changeAddress];
-    const derivations = paymentDerivations(network, await tx.derivations(walletAccountId, addresses), addresses);
-    if (!derivations) {
-      throw walletError(422, 'DerivationUnknown');
+    const keyed = new Map(scripts);
+    if (output) {
+      keyed.set(output.address, output.script);
     }
-    return derivations;
+    return knownDerivations(network, await this.storedDerivations(tx, walletAccountId, keyed), keyed);
+  }
+
+  /**
+   * The stored derivations of the addresses of `keyed`, from the registered descriptor or the bound device account that
+   * derives them. 409 `AccountSyncPending` while the sync service still adds the public key of one a device account
+   * holds: such a payment has up to 200 inputs, too many keys to derive in a request.
+   */
+  private async storedDerivations(
+    tx: SpendTransaction,
+    walletAccountId: string,
+    keyed: ReadonlyMap<string, Uint8Array>,
+  ): Promise<StoredDerivation[]> {
+    const rows = await tx.derivations(walletAccountId, [...keyed.keys()]);
+    if (rows.some((row) => row.keyMissing)) {
+      throw walletError(409, 'AccountSyncPending');
+    }
+    return rows;
   }
 
   /**
@@ -1888,7 +2361,7 @@ export class BitcoinSendService {
    */
   private async resolveFeeRate(
     network: BitcoinNetwork,
-    dto: BitcoinPrepareRequestDto,
+    dto: Pick<BitcoinPrepareRequestDto, 'feeRate' | 'feeRateSatPerVb'>,
   ): Promise<{ feeRate: number; feeRateLimits?: FeeRateLimits }> {
     const hasChoice = dto.feeRate !== undefined && dto.feeRate !== null;
     const hasExplicit = dto.feeRateSatPerVb !== undefined && dto.feeRateSatPerVb !== null;

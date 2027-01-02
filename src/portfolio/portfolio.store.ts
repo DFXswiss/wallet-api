@@ -2,7 +2,14 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../database/read-snapshot';
 import { PRICE_ASSET } from '../prices/price-periods';
-import { PortfolioCurrency, PortfolioPeriod, PortfolioState, valueColumn, walletsKeySql } from './portfolio-model';
+import {
+  PortfolioCurrency,
+  PortfolioPeriod,
+  PortfolioState,
+  PortfolioWallets,
+  valueColumn,
+  walletsKeySql,
+} from './portfolio-model';
 
 export type PortfolioAccountRow = {
   walletsKey: string;
@@ -64,11 +71,11 @@ export class PortfolioStore {
   }
 
   /**
-   * The md5 of the account's wallets as they are now; `EMPTY_WALLETS_KEY` without a wallet. With `fiat` (the fiat
-   * balances are part of the portfolio) the account's `active` DFX link is one of them, as the sync service counts it.
+   * The md5 of the account's wallets as they are now, as the sync service counts them; `EMPTY_WALLETS_KEY` without a
+   * wallet. `wallets` says which count besides those of the Bitcoin chain (`walletPartsSql`).
    */
-  async walletsKey(walletAccountId: string, fiat: boolean, spark: boolean): Promise<string> {
-    const [row] = await this.db.query(walletsKeySql(fiat, spark), [walletAccountId]);
+  async walletsKey(walletAccountId: string, wallets: PortfolioWallets): Promise<string> {
+    const [row] = await this.db.query(walletsKeySql(wallets), [walletAccountId]);
     return row.key;
   }
 

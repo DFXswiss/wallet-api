@@ -8,6 +8,8 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
+import { sendWaitPayload } from '../../src/spark/spark-send-wait.channel';
+import { SparkSendWatch } from '../../src/spark/spark-send-watch';
 import { SparkController, clientGone } from '../../src/spark/spark.controller';
 import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
 import { walletError } from '../../src/common/wallet-error';
@@ -191,7 +193,7 @@ describe.each([
       signature: { type: 'transfer' },
     });
     const answer = await response.json();
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on, undefined);
     if (on) {
       expect(response.status).toBe(403);
       expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired' });
@@ -206,6 +208,57 @@ describe.each([
     expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`, {}, false)).status).toBe(401);
     expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, {})).status).toBe(400);
     expect(store.send).not.toHaveBeenCalled();
+  });
+});
+
+// One unsettled send per invoice and account, with the real service and the real filter. The store answers as the unique
+// index of the open invoices does (test/spark/spark.db-spec.ts covers its SQL): no second row for the same invoice.
+describe('POST /v1/wallet/spark/send to an invoice that has an open send', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const OTHER_ACCOUNT = 'account-2';
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), session: session() };
+  const rows: { accountId: string; id: string; destination: string }[] = [];
+  const openSend = (accountId: string, destination: string) =>
+    rows.find((row) => row.accountId === accountId && row.destination === destination);
+  const store = {
+    createSend: jest.fn(async (accountId: string, { destination }: { destination: string }) => {
+      if (openSend(accountId, destination)) {
+        return undefined;
+      }
+      const id = `00000000-0000-4000-8000-0000000000a${rows.length + 1}`;
+      rows.push({ accountId, id, destination });
+      return { created: true, row: { id, destination, status: 'requested', fiat: null, lnurl: null, swapSats: null } };
+    }),
+    unsettledSendTo: jest.fn(async (accountId: string, destination: string) => openSend(accountId, destination)?.id),
+  };
+
+  beforeAll(async () => {
+    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService, accounts));
+  });
+  afterAll(() => app?.close());
+
+  it('answers 409 SparkInvoiceSendOpen with the id of that send, and only to the account that owns it', async () => {
+    const send = () => request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: BOLT11_INVOICE });
+    const first = await send();
+    expect(first.status).toBe(201);
+    const { id } = (await first.json()) as { id: string };
+
+    const second = await send();
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({
+      statusCode: 409,
+      code: 'SparkInvoiceSendOpen',
+      message: 'SparkInvoiceSendOpen',
+      sendId: id,
+    });
+
+    // Another account pays the same invoice with a send of its own and learns nothing of the first one.
+    accounts.requireAccountId.mockResolvedValueOnce(OTHER_ACCOUNT);
+    const other = await send();
+    expect(other.status).toBe(201);
+    expect(((await other.json()) as { id: string }).id).not.toBe(id);
   });
 });
 
@@ -578,6 +631,15 @@ describe('Spark routes while the spark family is on', () => {
     expect(response.status).toBe(201);
   });
 
+  it('hands the swap a send pays to the service as it was sent, whatever its shape', async () => {
+    const swap = { orderUid: 'Q1', targetAssetId: 'Ethereum:ETH', targetAmount: '0.1' };
+    for (const value of [swap, null, 'Q1', [swap]]) {
+      const response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'spark1', swap: value });
+      expect(response.status).toBe(201);
+      expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, { destination: 'spark1', swap: value });
+    }
+  });
+
   it('lists the sends of the account, all or only the ones that are not final', async () => {
     let response = await request(baseUrl, 'GET', '/v1/wallet/spark/sends');
     expect(response.status).toBe(200);
@@ -880,7 +942,7 @@ describe('Spark answers and signatures over HTTP within the size limit', () => {
     const call = field === 'answer' ? store.closeSignRequest : store.signSend;
     expect(call).toHaveBeenCalledTimes(times);
     expect(call).toHaveBeenLastCalledWith(
-      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean)]),
+      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean), undefined]),
     );
   }
 
@@ -970,7 +1032,7 @@ describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched 
   });
 });
 
-// The long poll of `GET send/:id` with the real service and its real pause between two reads.
+// The long poll of `GET send/:id` with the real service; the tests hand it the events the database would send.
 describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () => {
   let app: INestApplication;
   let baseUrl: string;
@@ -1000,52 +1062,18 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     updatedAt: new Date(),
   };
   const V1 = { status: 'prepared', version: '1' };
-  const store = {
-    send: jest.fn(),
-    sendVersion: jest.fn(),
-    // The read of the watch: each watched send as `sendVersion` answers it.
-    sendVersions: jest.fn(async (sends: { accountId: string; id: string }[]) => {
-      const versions = new Map<string, unknown>();
-      for (const send of sends) {
-        const version = await store.sendVersion(send.accountId, send.id);
-        if (version) {
-          versions.set(send.id, version);
-        }
-      }
-      return versions;
-    }),
-  };
-  // A test that sets `gated` ends each pause itself, so it judges no time window.
-  let gated = false;
-  const pauses: Array<() => void> = [];
-  // The timer of a deadline (20 s) never comes in these tests; unref'd, it keeps no process alive. A test that sets
-  // `gated` ends each pause of the watch itself.
-  const sleep = (ms: number) =>
-    new Promise<void>((resolve) => {
-      // The timer of a deadline of 20 s; the pauses of the watch's beat are far shorter, also after a pause the test
-      // ended early.
-      if (ms > 10_000) {
-        setTimeout(resolve, ms).unref();
-      } else if (gated) {
-        pauses.push(resolve);
-      } else {
-        setTimeout(resolve, ms);
-      }
-    });
-  const until = async (done: () => boolean) => {
-    while (!done()) {
+  const store = { send: jest.fn(), sendVersion: jest.fn(), sendVersions: jest.fn() };
+  // The only timer of a wait is that of its deadline (20 s), which never comes in these tests.
+  const sleep = jest.fn(() => new Promise<void>(() => undefined));
+  /** Until the wait of the request has begun: it has set the timer of its deadline. */
+  const waiting = async () => {
+    while (sleep.mock.calls.length === 0) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   };
 
-  const service = new SparkService(
-    store as unknown as SparkStore,
-    featuresWith({}),
-    Date.now,
-    sleep,
-    undefined,
-    async () => new Set([SESSION]),
-  );
+  const watch = new SparkSendWatch(store as unknown as SparkStore, async () => new Set([SESSION]), Date.now, sleep);
+  const service = new SparkService(store as unknown as SparkStore, featuresWith({}), Date.now, sleep, undefined, watch);
 
   beforeAll(async () => {
     ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService));
@@ -1054,28 +1082,26 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   beforeEach(() => {
     store.send.mockReset();
     store.sendVersion.mockReset();
-    gated = false;
-    pauses.length = 0;
+    sleep.mockClear();
   });
 
   it('answers as soon as the prepared swap gets its package, under the same status', async () => {
-    store.sendVersion
-      .mockResolvedValueOnce(V1)
-      .mockResolvedValueOnce(V1)
-      .mockResolvedValue({ status: 'prepared', version: '2' });
+    store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue({ status: 'prepared', version: '2' });
     store.send.mockResolvedValueOnce(row).mockResolvedValue({ ...row, package: { type: 'transfer' } });
-    const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
+    const pending = request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
+    await waiting();
+    watch.notify(sendWaitPayload(ID));
+    const response = await pending;
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ id: ID, status: 'prepared', package: { type: 'transfer' } });
-    // The request's first read, the two polls of the watch, the request's read after the wait.
-    expect(store.sendVersion).toHaveBeenCalledTimes(4);
-    expect(store.sendVersions).toHaveBeenCalledTimes(2);
+    // The request's first read and its read after the event; nothing read the database while it waited.
+    expect(store.sendVersion).toHaveBeenCalledTimes(2);
+    expect(store.sendVersions).not.toHaveBeenCalled();
   });
 
   it('stops reading the database when the client has gone', async () => {
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(row);
-    gated = true;
     const awaitSend = jest.spyOn(service, 'awaitSend');
     let closed: Promise<unknown> | undefined;
     const server = app.getHttpServer();
@@ -1092,25 +1118,18 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
       true,
       controller.signal,
     );
-    // The request's first read, then two pauses of the watch each followed by a poll; the third pause is running.
-    for (let pause = 0; pause < 2; pause += 1) {
-      await until(() => pauses.length > pause);
-      pauses[pause]();
-    }
-    await until(() => pauses.length === 3);
-    expect(store.sendVersion).toHaveBeenCalledTimes(3);
+    await waiting();
     controller.abort();
     await expect(pending).rejects.toThrow();
     await closed;
     server.off('request', onRequest);
-    // The wait ends when the client goes, while the third pause still runs: no read of the request follows it.
+    // The wait ends when the client goes: no read of the request follows it, also not after a later event.
     await expect(awaitSend.mock.results[0].value).resolves.toMatchObject({ id: ID });
     awaitSend.mockRestore();
-    // The pause that ran ends without a poll: the watch has nothing left to watch.
-    pauses[2]();
+    watch.notify(sendWaitPayload(ID));
     await new Promise((resolve) => setImmediate(resolve));
-    expect(pauses).toHaveLength(3);
-    expect(store.sendVersion).toHaveBeenCalledTimes(3);
+    expect(store.sendVersion).toHaveBeenCalledTimes(1);
+    expect(store.sendVersions).not.toHaveBeenCalled();
   });
 });
 

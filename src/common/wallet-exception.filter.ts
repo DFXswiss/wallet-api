@@ -8,18 +8,27 @@ type ExceptionBody = {
   userMessage?: unknown;
   retryable?: unknown;
   prepareId?: unknown;
+  openCryptoPayId?: unknown;
   min?: unknown;
   max?: unknown;
   packageFee?: unknown;
   replacedBy?: unknown;
   retryAfter?: unknown;
+  sendId?: unknown;
   reason?: unknown;
   index?: unknown;
   contact?: unknown;
+  assetId?: unknown;
+  required?: unknown;
+  available?: unknown;
+  missing?: unknown;
 };
 
 /** A Bitcoin txid as the service stores and answers it: 64 lower-case hex digits. */
 const TXID = /^[0-9a-f]{64}$/;
+
+/** A UUID as the database answers it: lower-case hex digits in groups of 8, 4, 4, 4 and 12. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** `retryAfter` of an error body when it is whole seconds (at least 1), else undefined. */
 function retryAfterOf(body: ExceptionBody): number | undefined {
@@ -33,16 +42,28 @@ function contactOf(body: ExceptionBody): { id: string; name: string } | undefine
   return typeof id === 'string' && typeof name === 'string' ? { id, name } : undefined;
 }
 
+/** A whole number in the smallest unit of an asset, decimal. */
+const AMOUNT = /^[0-9]{1,79}$/;
+
+/** What is missing of which asset, or nothing when the error body does not say all of it. */
+function missingFundsOf({ assetId, ...body }: ExceptionBody): Record<string, string> {
+  const amounts = [body.required, body.available, body.missing];
+  return typeof assetId === 'string' && amounts.every((amount) => typeof amount === 'string' && AMOUNT.test(amount))
+    ? ({ assetId, required: amounts[0], available: amounts[1], missing: amounts[2] } as Record<string, string>)
+    : {};
+}
+
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
- * `prepareId`, the bounds `min` and `max` of `FeeRateOutOfRange` and `min` of `FeeRateTooLow` (sat/vB in steps of
- * 0.1, such as 0.1), the
+ * `prepareId` and `openCryptoPayId` of `PaymentUnresolved`, the bounds `min` and `max` of `FeeRateOutOfRange` and
+ * `min` of `FeeRateTooLow` (sat/vB in steps of 0.1, such as 0.1), the
  * `packageFee` of `FeeExceedsAmount` (whole sats), `replacedBy` of `PaymentSpedUp` (a txid: on submit the speed-up in
  * a block, on cancel the live version to cancel instead), `retryAfter` (whole seconds; the filter also sends it as
- * the `Retry-After` header), the `reason` of a code answered with one (`WALLET_ERROR_REASONS`), the `index` of the
- * refused address of a contact, and the `contact` of `ContactAddressDuplicate` are passed on when `walletError` set
- * them, each only in its own shape.
+ * the `Retry-After` header), `sendId` of `SparkInvoiceSendOpen` (a UUID: the account's send that holds the invoice),
+ * the `reason` of a code answered with one (`WALLET_ERROR_REASONS`), the `index` of the refused address of a contact,
+ * the `contact` of `ContactAddressDuplicate`, and `assetId`, `required`, `available` and `missing` of
+ * `InsufficientFunds` of an EVM network are passed on when `walletError` set them, each only in its own shape.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const contact = contactOf(body);
@@ -53,6 +74,7 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     message: body.code,
     ...(catalogued ? { userMessage: body.userMessage, retryable: body.retryable } : {}),
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
+    ...(typeof body.openCryptoPayId === 'string' ? { openCryptoPayId: body.openCryptoPayId } : {}),
     ...(typeof body.min === 'number' && Number.isFinite(body.min) ? { min: body.min } : {}),
     ...(typeof body.max === 'number' && Number.isFinite(body.max) ? { max: body.max } : {}),
     ...(typeof body.packageFee === 'number' && Number.isSafeInteger(body.packageFee) && body.packageFee >= 0
@@ -60,11 +82,13 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
       : {}),
     ...(typeof body.replacedBy === 'string' && TXID.test(body.replacedBy) ? { replacedBy: body.replacedBy } : {}),
     ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
+    ...(typeof body.sendId === 'string' && UUID.test(body.sendId) ? { sendId: body.sendId } : {}),
     ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
     ...(typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0
       ? { index: body.index }
       : {}),
     ...(contact ? { contact } : {}),
+    ...missingFundsOf(body),
   };
 }
 

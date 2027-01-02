@@ -59,6 +59,14 @@ export class ContactDto {
   @ApiProperty({ maxLength: MAX_CONTACT_NAME_LENGTH })
   name: string;
 
+  @ApiProperty({
+    description:
+      'An opaque text that is another one whenever the name or the addresses are other ones. A change and ' +
+      '`POST /v1/wallet/contacts/:id/delete-unchanged` hand it back as `version`, so they are made only while the ' +
+      'contact still is this one.',
+  })
+  version: string;
+
   @ApiProperty({ type: [ContactAddressDto], description: 'At least one, in the order they were given.' })
   addresses: ContactAddressDto[];
 
@@ -123,4 +131,28 @@ export class ChangeContactDto {
   })
   @IsOptional()
   addresses?: unknown;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 64,
+    description:
+      'The `version` of the contact the change was made from. With it the change is made only while the contact still ' +
+      'is that one: 409 `ContactChanged` when another change came first, and the contact as it is when it already has ' +
+      'every value this change names (a repeated request). Without it the change is made whatever the contact is now.',
+  })
+  @IsOptional()
+  version?: unknown;
+}
+
+/** The body of `POST /v1/wallet/contacts/:id/delete-unchanged`; the service refuses one without its `version`. */
+export class DeleteUnchangedContactDto {
+  @ApiProperty({
+    type: String,
+    maxLength: 64,
+    description:
+      'The `version` of the contact the user decided to delete. The contact is deleted only while it still is that ' +
+      'one: 409 `ContactChanged` when a change came first.',
+  })
+  @IsOptional()
+  version?: unknown;
 }

@@ -1,6 +1,8 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { WalletFeatures } from '../config/wallet-features';
 import type { HistoryDetail, HistoryEntry } from './history-entry';
+import { historyEntries } from './history-source';
 
 export type LinkState = 'none' | 'active' | 'revoking' | 'refused' | 'revoked';
 
@@ -16,11 +18,9 @@ export type HistoryCursor = { time: string; id: string };
 
 /**
  * The parts of an entry's detail that name assets or a network, read with each entry of a page for the network policy:
- * the rates, fees and chain transactions, and the method of a payment of the Spark wallet (`spark`, null for others).
+ * the rates, fees and chain transactions.
  */
-export type HistoryNetworkParts = Pick<HistoryDetail, 'rates' | 'fees' | 'chainTransactions'> & {
-  spark: { method?: unknown } | null;
-};
+export type HistoryNetworkParts = Pick<HistoryDetail, 'rates' | 'fees' | 'chainTransactions'>;
 
 type LinkRow = { state: LinkState; linked_at: Date; last_sync_at: Date | null; last_error: string | null };
 
@@ -40,7 +40,16 @@ const view = (row: LinkRow | undefined): LinkView =>
  */
 @Injectable()
 export class DfxHistoryStore {
-  constructor(@Inject(DataSource) private readonly db: DataSource) {}
+  constructor(
+    @Inject(DataSource) private readonly db: DataSource,
+    // Provided by the module (WalletConfigModule); a store built without it answers the history without the swaps.
+    @Optional() private readonly features?: WalletFeatures,
+  ) {}
+
+  /** The entries of the history by the switch `dfxSwap` of this service, for a query whose `$1` is the account. */
+  private history(page?: string): string {
+    return `${historyEntries(this.features?.isEnabled('dfxSwap') === true, page)} "history"`;
+  }
 
   async link(walletAccountId: string): Promise<LinkView> {
     const [row] = await this.db.query(
@@ -89,18 +98,17 @@ export class DfxHistoryStore {
     cursor: HistoryCursor | null,
     limit: number,
   ): Promise<{ entries: HistoryEntry[]; networkParts: HistoryNetworkParts[]; matchedAt: string | null }> {
+    const page = `($2::timestamptz IS NULL OR ("time", "id") < ($2::timestamptz, $3::text))
+       ORDER BY "time" DESC, "id" DESC LIMIT $4`;
     const rows: {
       entry: HistoryEntry;
       rates: HistoryNetworkParts['rates'] | null;
       fees: HistoryNetworkParts['fees'] | null;
       chainTransactions: HistoryNetworkParts['chainTransactions'] | null;
-      spark: { method?: unknown } | null;
     }[] = await this.db.query(
       `SELECT "entry", "detail"->'rates' AS "rates", "detail"->'fees' AS "fees",
-              "detail"->'chainTransactions' AS "chainTransactions", "detail"->'spark' AS "spark"
-       FROM "wallet_history_entry"
-       WHERE "wallet_account_id" = $1 AND ($2::timestamptz IS NULL OR ("time", "id") < ($2::timestamptz, $3::text))
-       ORDER BY "time" DESC, "id" DESC LIMIT $4`,
+              "detail"->'chainTransactions' AS "chainTransactions"
+       FROM ${this.history(page)} WHERE "wallet_account_id" = $1 AND ${page}`,
       [walletAccountId, cursor?.time ?? null, cursor?.id ?? null, limit],
     );
     const [state]: { matched_at: Date | null }[] = await this.db.query(
@@ -113,7 +121,6 @@ export class DfxHistoryStore {
         rates: Array.isArray(row.rates) ? row.rates : [],
         fees: Array.isArray(row.fees) ? row.fees : [],
         chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],
-        spark: row.spark && typeof row.spark === 'object' ? row.spark : null,
       })),
       matchedAt: state?.matched_at?.toISOString() ?? null,
     };
@@ -122,7 +129,7 @@ export class DfxHistoryStore {
   async entry(walletAccountId: string, id: string): Promise<(HistoryEntry & HistoryDetail) | undefined> {
     // (The list reads only the parts of the detail its network policy needs, `page`; this route answers all of it.)
     const [row] = await this.db.query(
-      `SELECT "entry", "detail" FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND "id" = $2`,
+      `SELECT "entry", "detail" FROM ${this.history()} WHERE "wallet_account_id" = $1 AND "id" = $2`,
       [walletAccountId, id],
     );
     return row ? { ...(row.entry as HistoryEntry), ...(row.detail as HistoryDetail) } : undefined;

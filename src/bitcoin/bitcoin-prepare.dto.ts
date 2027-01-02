@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Allow, IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { Allow, IsArray, IsBoolean, IsNumber, IsString, ValidateIf } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import {
@@ -34,25 +34,65 @@ export class BitcoinSaleDto {
   payoutAccount?: string | null;
 }
 
+// Declared before BitcoinPrepareRequestDto, as BitcoinSaleDto.
+export class PaymentSwapDto {
+  @ApiProperty({ description: 'The `uid` of the order as the DFX API answered it.', example: 'Q3F2A9C41D5B7E60' })
+  orderUid: string;
+
+  @ApiProperty({
+    description:
+      'The asset the customer receives: an `assetId` that `targets` of `GET /v1/wallet/swap/assets` lists at that moment.',
+    example: 'Spark:BTC',
+  })
+  targetAssetId: string;
+
+  @ApiProperty({
+    description:
+      'The amount DFX estimated, a decimal string above zero in units of the target asset, with at most as many ' +
+      'decimals as that asset has. An estimate, not the final amount.',
+    example: '0.00099',
+  })
+  targetAmount: string;
+}
+
+/** `addresses` and `changeAddress` stay required for a prepare that names no wallet (400 `BadRequest`). */
+const withoutImportId = (dto: { importId?: unknown }) => dto.importId === undefined;
+
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
 // BitcoinService, which answers the documented codes (`AddressInvalid`, `DestinationInvalid`, `AmountInvalid`,
 // `FeeRateChoiceInvalid`, ...).
 export class BitcoinPrepareRequestDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
+    format: 'uuid',
     description:
-      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). The prepare replaces the ' +
+      'A bound `xpub` wallet of the account (README.md "Hardware wallets"), in place of `addresses` and ' +
+      '`changeAddress` and with `bip32Derivation: true`: the payment spends the coins of that wallet only, and the ' +
+      "service chooses the change address. It replaces the account's earlier unsubmitted prepared payments of the wallet.",
+  })
+  // Only kept through the whitelist: the service checks its form (400 `ImportIdInvalid`).
+  @Allow()
+  importId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). Required without `importId`. ' +
+      'The prepare replaces the ' +
       "account's earlier unsubmitted prepared payments with an input at one of them; their submit then answers 410.",
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,
   })
+  @ValidateIf(withoutImportId)
   @IsArray()
   @IsString({ each: true })
-  addresses: string[];
+  addresses?: string[];
 
-  @ApiProperty({ description: 'P2WPKH change address on the route network, derived by the device.' })
+  @ApiPropertyOptional({
+    description: 'P2WPKH change address on the route network, derived by the device. Required without `importId`.',
+  })
+  @ValidateIf(withoutImportId)
   @IsString()
-  changeAddress: string;
+  changeAddress?: string;
 
   @ApiProperty({ description: 'P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the route network.' })
   @IsString()
@@ -113,7 +153,7 @@ export class BitcoinPrepareRequestDto {
     default: false,
     description:
       'For a hardware wallet: add the BIP-32 derivation (master fingerprint and full path) of every input and of the ' +
-      'change output to the PSBT, from the registered descriptor that derives the addresses. Feature `hardwareWallets`; ' +
+      'change output to the PSBT, from the registered descriptor or the bound wallet that derives the addresses. Feature `hardwareWallets`; ' +
       'while it is off, `true` answers 403 `WalletFeatureDisabled`.',
   })
   @IsAbsentOr()
@@ -130,6 +170,19 @@ export class BitcoinPrepareRequestDto {
   // Only kept through the whitelist: the service checks every shape (parseSale) and answers 400 `SaleInvalid`.
   @Allow()
   sale?: BitcoinSaleDto;
+
+  @ApiPropertyOptional({
+    type: PaymentSwapDto,
+    description:
+      'The swap through DFX whose deposit this payment pays (README.md "Swap"), so the history and the account answer ' +
+      'show the payment as a swap from the first second. Feature `dfxSwap`; while it is off, a present `swap` answers ' +
+      '403 `WalletFeatureDisabled`. 400 `SwapInvalid` for anything else than such an object, for a target that is not ' +
+      'offered at that moment or the paid asset itself, for more decimals than the target has, together with `sale`, ' +
+      'and on a test network.',
+  })
+  // Only kept through the whitelist: the service checks every shape (parsePaymentSwap) and answers 400 `SwapInvalid`.
+  @Allow()
+  swap?: PaymentSwapDto;
 }
 
 export class BitcoinPreparedInputDto {
@@ -181,7 +234,7 @@ export class BitcoinPrepareFiatDto {
   @ApiProperty({ description: 'The oldest source time of these prices, ISO 8601.' })
   sourceTime: string;
 
-  @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
+  @ApiProperty({ description: 'True once the oldest of these prices is older than 120 seconds.' })
   stale: boolean;
 
   @ApiProperty({

@@ -19,14 +19,16 @@ function setup(families: WalletFamilies = allFamiliesOn()) {
     find: jest.fn(async (): Promise<Row[]> => []),
   };
   const save = jest.fn(async (value: unknown) => value);
+  const query = jest.fn(async (_sql: string, _params: unknown[]) => []);
   const dataSource = {
+    query,
     transaction: jest.fn(async (work: (manager: unknown) => Promise<unknown>) =>
-      work({ create: (_entity: unknown, value: unknown) => value, save }),
+      work({ create: (_entity: unknown, value: unknown) => value, save, query }),
     ),
   };
   const proofs = acceptingSparkProofs();
   const service = new AddressesService(repository as any, dataSource as any, families, proofs, allNetworksOn(families));
-  return { service, repository, dataSource, save, proofs };
+  return { service, repository, dataSource, save, query, proofs };
 }
 
 /** The challenges of SparkStore in memory, for the real SparkIdentityProofs. */
@@ -159,11 +161,66 @@ describe('AddressesService Spark addresses', () => {
 
   it('does not apply the Spark checks to other chains', async () => {
     const { service, proofs } = setup();
-    await expect(service.upsert('account', { chain: 'ethereum', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
-      chain: 'ethereum',
-      address: VALID_SPARK_ADDRESS,
+    const address = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    await expect(service.upsert('account', { chain: 'bitcoin', address })).resolves.toEqual({
+      chain: 'bitcoin',
+      address,
     });
     expect(proofs.verify).not.toHaveBeenCalled();
+  });
+});
+
+describe('AddressesService EVM addresses', () => {
+  const CHECKSUMMED = '0x52908400098527886E0F7030069857D2E4169EE7';
+  const LOWER = CHECKSUMMED.toLowerCase();
+  const MIXED = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+  const put = (service: AddressesService, address: string) => service.upsert('account', { chain: 'ethereum', address });
+
+  it('stores an address as it came, and makes it known to the sync service in lower case', async () => {
+    const { service, save, query, dataSource } = setup();
+    await expect(put(service, MIXED)).resolves.toEqual({ chain: 'ethereum', address: MIXED });
+    expect(save).toHaveBeenCalledWith({ walletAccountId: 'account', chain: 'ethereum', address: MIXED });
+    expect(query.mock.calls).toEqual([
+      [expect.stringContaining('INSERT INTO "evm_account_address"'), ['account', MIXED.toLowerCase()]],
+    ]);
+    expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a placeholder', '0xexample'],
+    ['a short one', '0x1234'],
+    ['a wrong checksum', MIXED.replace('5aA', '5Aa')],
+    ['the zero address', `0x${'0'.repeat(40)}`],
+    ['a Spark address', VALID_SPARK_ADDRESS],
+  ])('refuses %s with 400 AddressInvalid before any database access', async (_case, address) => {
+    const { service, repository, dataSource } = setup();
+    await expect(walletCodeAsync(() => put(service, address))).resolves.toEqual(ADDRESS_INVALID);
+    expect(repository.findOneBy).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('answers 403 for an invalid one while the family is off, as before', async () => {
+    const { service } = setup(launchFamilies());
+    await expect(walletCodeAsync(() => put(service, 'x'))).resolves.toEqual({
+      status: 403,
+      code: 'WalletFamilyDisabled',
+    });
+  });
+
+  it('takes another case of the stored address for the same one, and makes it known again', async () => {
+    const { service, repository, dataSource, query } = setup();
+    repository.findOneBy.mockResolvedValue({ chain: 'ethereum', address: CHECKSUMMED });
+    await expect(put(service, LOWER)).resolves.toEqual({ chain: 'ethereum', address: CHECKSUMMED });
+    expect(query).toHaveBeenCalledWith(expect.any(String), ['account', LOWER]);
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+    await expect(walletCodeAsync(() => put(service, MIXED))).resolves.toEqual(ADDRESS_CONFLICT);
+  });
+
+  it('answers the address a concurrent request stored in another case', async () => {
+    const { service, repository, save } = setup();
+    save.mockRejectedValueOnce(uniqueViolation());
+    repository.findOneBy.mockResolvedValueOnce(null).mockResolvedValueOnce({ chain: 'ethereum', address: CHECKSUMMED });
+    await expect(put(service, LOWER)).resolves.toEqual({ chain: 'ethereum', address: CHECKSUMMED });
   });
 });
 

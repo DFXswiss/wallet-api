@@ -101,7 +101,10 @@ describe('which addresses the contact book takes', () => {
     const chain = bitcoinNetwork(kind === 'bitcoinAddress' ? network : 'Bitcoin') as BitcoinNetwork;
     const answer = classifyDestination(raw, {
       families: { bitcoin: true, spark: true },
-      lnurl: { enabled: true, hosts: LnurlHostList.forEnvironment('loc', undefined) },
+      lnurl: {
+        switches: { lnurl: true, openCryptoPay: true },
+        hosts: LnurlHostList.forEnvironment('loc', undefined),
+      },
       network: chain,
       now: 0,
     });
