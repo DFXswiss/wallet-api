@@ -17,6 +17,7 @@ import {
   CHECKPOINT_GUARD,
   DeuroFrankencoinBounds1799573500000,
 } from '../../../src/migrations/1799573500000-DeuroFrankencoinBounds';
+import { DeuroFrankencoinReloadId1799577000000 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import {
   AccountState,
@@ -701,7 +702,7 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(log.entries).toEqual([]);
     });
 
-    it('with the reload of the account that asked, which ends only then', async () => {
+    async function reloadsEndWithTheirState(): Promise<void> {
       const [withAddress, without] = [await account(A, 'prf', 60), await account(null, 'password')];
       const reloads = new ReloadStore(source);
       await reloads.request(withAddress);
@@ -719,6 +720,20 @@ describe('the state per address of dEUROFrankencoin', () => {
       await reloadsJob.run();
       expect(await isDone(withAddress)).toBe(true);
       expect(await accounts()).toHaveLength(1);
+    }
+
+    it('with the reload of the account that asked, which ends only then', reloadsEndWithTheirState);
+
+    it('with such a reload also before the migration of its ID', async () => {
+      const id = new DeuroFrankencoinReloadId1799577000000();
+      const runner = source.createQueryRunner();
+      try {
+        await id.down(runner);
+        await reloadsEndWithTheirState();
+      } finally {
+        await id.up(runner);
+        await runner.release();
+      }
     });
 
     it('with no reload ended whose state a reorg took back while another read was in flight', async () => {

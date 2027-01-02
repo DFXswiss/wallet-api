@@ -24,8 +24,8 @@ export const MAX_NONCES = 25;
  * Before that it reads the senders of each new block, once for all addresses, and who signed an authorization in it
  * (EIP-7702): whoever of them sent something is due, also when the balance is the same again. The nonce is only the
  * safety net beside it, compared when the user asks, when a wallet opens, and every five minutes while it is open. What
- * it finds is logged as a lost event, unless nobody could read the blocks, as after a longer stop: then it is the way to
- * catch up.
+ * it finds is logged as a lost event, unless nobody could read the blocks, as after a longer stop, or one of them held
+ * more authorizations than are read: then it is the way to catch up.
  */
 export class EvmChangesJob implements SyncJob {
   readonly name: string;
@@ -34,8 +34,11 @@ export class EvmChangesJob implements SyncJob {
   private allAt = -Infinity;
   /** When the nonce of an address was compared last, while that is not longer ago than `NONCE_MS`. */
   private readonly nonceAt = new Map<Hex, number>();
-  /** The newest block whose senders are noted, and the first one of the unbroken row of blocks up to it. */
-  private noted: { height: number; hash: Hex; from: number } | null = null;
+  /**
+   * The newest block whose senders are noted, the first one of the unbroken row of blocks up to it, and the newest one of
+   * them that holds more authorizations than are read (0: none): it does not name everybody whose nonce it can have moved.
+   */
+  private noted: { height: number; hash: Hex; from: number; cutAt: number } | null = null;
 
   constructor(
     private readonly deps: EvmAccountDependencies & {
@@ -100,7 +103,14 @@ export class EvmChangesJob implements SyncJob {
         sentAt.set(address, senders.get(address));
       }
       const lowest = head.height - read.length + 1;
-      this.noted = { height: head.height, hash: head.hash, from: goesOn ? Math.min(last.from, lowest) : lowest };
+      const newestCut = read.findIndex(({ hasMoreAuthorities }) => hasMoreAuthorities);
+      const cutAt = newestCut < 0 ? 0 : head.height - newestCut;
+      this.noted = {
+        height: head.height,
+        hash: head.hash,
+        from: goesOn ? Math.min(last.from, lowest) : lowest,
+        cutAt: goesOn ? Math.max(last.cutAt, cutAt) : cutAt,
+      };
       for (const [address, height] of sentAt) {
         if (height < oldest) {
           sentAt.delete(address);
@@ -184,9 +194,9 @@ export class EvmChangesJob implements SyncJob {
     compared.forEach(([address]) => this.nonceAt.set(address, now));
   }
 
-  /** Whether the senders of every block since the address was known are noted. */
+  /** Whether every block since the nonce of the address was known is noted with everybody who used one. */
   private isCovered({ nonceHeight }: EvmCandidate): boolean {
-    return nonceHeight >= this.noted.from - 1;
+    return nonceHeight >= Math.max(this.noted.from - 1, this.noted.cutAt);
   }
 
   /** The addresses whose nonce is compared now, and whether it is the one of their last sync. */

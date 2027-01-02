@@ -302,7 +302,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const log = new MemoryLogger();
         const listen = new FakeListenClient();
         const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
-        // The deployed LNURL and OpenCryptoPay modules take the default listen client; here each gets a fake one instead
+        // The deployed LNURL, OpenCryptoPay and balance reload modules take the default listen client; here each gets a fake one instead
         // of a connection.
         const defaultListens: FakeListenClient[] = [];
         const listenClient = jest.spyOn(databaseListener, 'pgListenClient').mockImplementation(() => {
@@ -346,6 +346,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           OPEN_CRYPTO_PAY_JOBS.payments,
           OPEN_CRYPTO_PAY_JOBS.handovers,
           OPEN_CRYPTO_PAY_JOBS.purge,
+          'balance-reloads',
         ]);
         expect(log.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.message)).toEqual([
           'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
@@ -454,10 +455,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
-        // Only the LNURL and the OpenCryptoPay listener took the default listen client, on the database of the sync
-        // service, and both ended.
-        expect(listenClient.mock.calls).toEqual([[BASE_ENV.SYNC_DATABASE_URL], [BASE_ENV.SYNC_DATABASE_URL]]);
-        expect(defaultListens.map((client) => client.ended)).toEqual([true, true]);
+        // Only the listeners of LNURL, OpenCryptoPay and the balance reload took the default listen client, on the
+        // database of the sync service, and all ended.
+        expect(listenClient.mock.calls).toEqual(Array(3).fill([BASE_ENV.SYNC_DATABASE_URL]));
+        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true]);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {

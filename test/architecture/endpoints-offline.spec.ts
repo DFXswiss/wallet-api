@@ -298,9 +298,12 @@ type Context = {
   pricesAtVolume: () => Promise<undefined>;
   /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
-   * the contract state or in that of the prices. It gives no body: the reload takes none.
+   * the contract state, in that of the balances or in that of the prices. It gives no body: the reload takes none.
    */
-  reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'asset_price_reload') => Promise<undefined>;
+  reloadsWithin: (
+    recent: number,
+    table?: 'deuro_frankencoin_reload' | 'balance_reload' | 'asset_price_reload',
+  ) => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
   /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
@@ -1881,6 +1884,24 @@ function cases(context: Context): Case[] {
       ...answer,
     })),
 
+    // The reload of the balances (README.md, "Reload of the balances"): a request row of the account, no switch and no
+    // family. The keeper has a row already, as above.
+    ...(
+      [
+        ['GET', 'the progress of a reload of the balances', 4, { status: 200 }],
+        ['POST', 'the last reload of the balances of a minute', 3, { status: 202 }],
+        ['POST', 'a reload of the balances over the budget', 4, { status: 429, code: 'BalanceReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/balances/reload`,
+      label,
+      method,
+      path: '/v1/wallet/balances/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent, 'balance_reload'),
+      ...answer,
+    })),
+
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
 
@@ -3321,8 +3342,8 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
  * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
  */
 async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
-  // The reloads of the prices are rows of the same form in a table of their own.
-  for (const table of ['deuro_frankencoin_reload', 'asset_price_reload']) {
+  // The reloads of the balances and of the prices are rows of the same form, each in a table of its own.
+  for (const table of ['deuro_frankencoin_reload', 'balance_reload', 'asset_price_reload']) {
     await dataSource.query(
       `INSERT INTO ${table} (wallet_account_id, requested_at)
        SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
