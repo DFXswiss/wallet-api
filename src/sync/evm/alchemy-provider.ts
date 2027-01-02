@@ -56,6 +56,7 @@ export const ALCHEMY_URLS: Readonly<Record<EvmNetworkId, string>> = {
 
 /** Alchemy has no index of internal transfers on Arbitrum and Optimism. */
 const INTERNAL_INDEXED: readonly EvmNetworkId[] = ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Base'];
+export const hasInternalIndex = (network: EvmNetworkId): boolean => INTERNAL_INDEXED.includes(network);
 
 /** Calls of one Multicall3 request. */
 const CALLS_PER_REQUEST = 500;
@@ -270,7 +271,7 @@ export class AlchemyProvider implements EvmProvider {
         maxCount: toQuantity(TRANSFERS_PER_PAGE),
         ...(query.kind === 'token'
           ? { category: ['erc20'], contractAddresses: query.contracts }
-          : { category: INTERNAL_INDEXED.includes(this.network.id) ? ['external', 'internal'] : ['external'] }),
+          : { category: hasInternalIndex(this.network.id) ? ['external', 'internal'] : ['external'] }),
         ...(query.page ? { pageKey: query.page } : {}),
       },
     ];

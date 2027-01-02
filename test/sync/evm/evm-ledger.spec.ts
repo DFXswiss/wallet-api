@@ -323,17 +323,72 @@ describe('the statements of the account data', () => {
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
       const { sql, params } = db.calls.at(-1);
       expect(sql).toMatch(
-        /"due_at" = CASE WHEN \$14 THEN [^]*ELSE now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
+        /"due_at" = [^]*WHEN \$16::boolean THEN [^]*ELSE now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = [^]*WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
       const explained = isIncomplete ? 40 : 50;
-      expect(params.slice(3)).toEqual([50, explained, null, false, isIncomplete, 0, false, null, null, false, false]);
-      // Each of both is a parameter of its own.
-      expect(sql).toContain('"index_answered" = "index_answered" OR $13,');
+      // Then: a look, pending, answered by the index, held.
+      expect(params.slice(3)).toEqual([
+        50,
+        explained,
+        null,
+        false,
+        isIncomplete,
+        0,
+        false,
+        null,
+        null,
+        false,
+        false,
+        false,
+        false,
+      ]);
+      // Each of them is a parameter of its own.
+      expect(sql).toContain('"index_answered" = "index_answered" OR $15::boolean,');
       expect(sql).toContain('coalesce($11::bigint, "nonce")');
     }
   });
 
   // Which adjustments count is tested in evm-accounts.db-spec.ts.
+  it.each([
+    ['Ethereum', 0, undefined, 2],
+    ['Ethereum', 60_000, 30_000, 90],
+    // Without an index of internal transfers, a look has a use only when the difference is to become an adjustment.
+    ['Arbitrum', 0, undefined, 600],
+    ['Arbitrum', 60_000, Infinity, 540],
+    ['Optimism', ADJUST_AFTER_MS, 30_000, 90],
+  ] as const)(
+    'on %s make a difference that is %d ms old, looked at %p ms ago, due after %d s',
+    async (network, age, lookedAgo, seconds) => {
+      const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + age) };
+      const { db, store } = storeOn((sql) => {
+        if (sql.includes('FOR UPDATE')) {
+          return [{ explained_height: '40', nonce_height: '30', history_done: true, history_at: null }];
+        }
+        if (sql.includes('"unexplained" IS NOT NULL')) {
+          return [{ asset_id: REGISTRY.native, unexplained: '7', height: '80', since: TIME }];
+        }
+        return sql.includes('FOR SHARE') ? [{}] : [];
+      });
+      const snapshot: EvmSnapshot = {
+        address: ME,
+        historyAt: null,
+        nonce: 5,
+        balances: new Map([[REGISTRY.native, 7n]]),
+        transactions: [],
+        movements: [],
+        gone: [],
+        waiting: false,
+        hasMoreLost: false,
+        index: 'notAsked',
+        lookedAgo,
+        lacksSent: 0,
+        toHistory: false,
+      };
+      expect(await store.saveSnapshots(network, HEAD, REGISTRY, [snapshot])).toBe(true);
+      expect(db.calls.at(-1).params[5]).toBe(seconds);
+    },
+  );
+
   it.each([
     [1, 1, undefined, false],
     [2, 1, undefined, true],
@@ -368,7 +423,8 @@ describe('the statements of the account data', () => {
     };
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, true, false]);
+    // No look and nothing pending; the index answered, and nothing is held.
+    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
     // Above the last block up to which every payment is known.
     const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
     expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);

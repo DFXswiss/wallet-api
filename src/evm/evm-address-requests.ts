@@ -69,8 +69,8 @@ export class EvmAddressRequests {
   /**
    * A read of the portfolio, whose answer holds no EVM data: the wallet was opened, or a live event let the app read it
    * again. Because of the latter it is noted at most once a minute; a reload of the EVM data itself is `reloaded`. No
-   * timer may call this, because it is what lets the provider's transfer index be asked. Never fails: the caller has its
-   * own answer to give.
+   * timer may call this, because it ends the pauses of the address and has the provider's transfer index asked at once.
+   * Never fails: the caller has its own answer to give.
    */
   async requested(walletAccountId: string): Promise<void> {
     await this.note(

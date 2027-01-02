@@ -30,6 +30,7 @@ import { EvmEstimatesJob } from './evm-estimates.job';
 import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
+import { EvmIndexJob } from './evm-index.job';
 import { EvmPaymentSyncStore } from './evm-payment-store';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient, EvmRpcOptions } from './evm-rpc-client';
@@ -144,8 +145,15 @@ export function evmModule(
         gapProvider: providerFor('accounts'),
         onRead: readAddresses,
       });
+      const index: EvmIndexJob = new EvmIndexJob({
+        ...accounts('index'),
+        onOpened: () => trigger(index.name),
+        onHistory: () => trigger(history.name),
+        onStored: () => trigger(broadcast.name),
+      });
       const addresses: EvmAddressesJob = new EvmAddressesJob({
         ...accounts('accounts'),
+        index,
         onHistory: () => trigger(history.name),
         // Not an interval: one wake-up at the moment the look at the index of an address is due.
         onHeld: wakeIn(readAddresses),
@@ -214,6 +222,10 @@ export function evmModule(
         trigger(addresses.name);
         trigger(changes.name);
         trigger(broadcast.name);
+        // Looks the budget or a node stopped go on with it.
+        if (index.isOpen()) {
+          trigger(index.name);
+        }
         // A run that waits for its turn takes the head along.
         if (contractState?.headStored(height)) {
           trigger(contractState.name);
@@ -274,7 +286,7 @@ export function evmModule(
         listener.onListening = (time) => contractState.listening(time);
       }
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
-      const jobs: SyncJob[] = [head, changes, addresses, history, estimates, broadcast, ...frankencoin];
+      const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, ...frankencoin];
       return { guard, confirm, heads, contractState, wakes: [estimatesWake, broadcastWake], jobs };
     });
     return {

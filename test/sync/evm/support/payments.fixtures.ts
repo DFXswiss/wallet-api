@@ -137,7 +137,7 @@ export function paymentNetwork(
     async round() {
       await jobs.head.run();
       await jobs.changes.run();
-      await jobs.addresses.run();
+      await jobs.compare();
       await broadcast.run();
     },
     /** New blocks whose addresses are not read: only the head and what follows a payment. */

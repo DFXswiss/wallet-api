@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import { EvmAccountDependencies, EvmHeadMoved, answerOrNull, isFailure } from './evm-account-run';
+import type { EvmDueAddress } from './evm-account-store';
 import { MAX_READ_BLOCKS } from './evm-blocks';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
@@ -411,6 +412,31 @@ export class EvmAccountReader {
     return height > this.head.height
       ? 'waiting'
       : { hash, height, time: await this.timeOf(receipt), from, to, success, fee, l1Fee, feeKnown };
+  }
+
+  /**
+   * How many nonces the address used since its nonce was stored that neither these transactions, nor the stored ones, nor
+   * its authorizations in the newest blocks account for; and the heights of the transactions by their hash.
+   */
+  async unnamedSent(
+    { address, nonce: before, nonceHeight }: Pick<EvmDueAddress, 'address' | 'nonce' | 'nonceHeight'>,
+    nonce: number,
+    transactions: readonly EvmStoredTransaction[],
+  ): Promise<{ count: number; sent: Map<Hex, number> }> {
+    const own = transactions.filter(({ from }) => from === address);
+    const sent = new Map(own.map(({ hash, height }) => [hash, height]));
+    if (before === null) {
+      return { count: 0, sent };
+    }
+    const at = { nonce: before, height: nonceHeight };
+    let count = unnamedNonces(at, nonce, sent.values());
+    if (count > 0) {
+      const stored = await this.deps.store.sentAbove(this.deps.network.id, address, nonceHeight);
+      stored.forEach(({ hash, height }) => sent.set(hash, height));
+      count = unnamedNonces(at, nonce, sent.values());
+    }
+    const authorized = count > 0 ? await this.authorized(address, nonceHeight) : 0;
+    return { count: Math.max(0, count - authorized), sent };
   }
 
   private unavailable(reason: string): EvmProviderUnavailable {
