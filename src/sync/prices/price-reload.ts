@@ -1,6 +1,6 @@
 import { assetReloadKey } from '../../prices/asset-reload-key';
 import type { AssetReloadReason, AssetReloadResult } from '../../prices/asset-reload.dto';
-import { CONTRACT_QUOTE_FRESH_MS, PRICE_ASSET, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import { CONTRACT_QUOTE_FRESH_MS, PRICE_ASSET, PriceCurrency, PricePeriod, isPrice } from '../../prices/price-periods';
 import { AnnouncedRequests } from '../announced-requests';
 import type { Queryable } from '../database';
 import type { SyncJob } from '../job-runner';
@@ -8,11 +8,20 @@ import type { SyncLogger } from '../logger';
 import { ContractPrice, ContractPriceStore, deriveContractPrice } from './contract-prices';
 import type { ReloadBudget } from './history-budget';
 import { CoinNotFoundError } from './http-json';
-import { MarketSource, askChart, askQuotes } from './market-source';
+import {
+  HISTORY_MAX_BYTES,
+  MarketSource,
+  QUOTE_MAX_BYTES,
+  QuotesAnswer,
+  chartUrl,
+  quotesUrl,
+  readChart,
+} from './market-source';
 import { servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
 import { PERIOD_STEP_SECONDS, keepFrom, missingPoints } from './price-series';
 import type { PriceSource, PriceWriter } from './price-writer';
+import { SOURCE_CACHE_MS } from './source-requests';
 
 export const PRICE_RELOAD_JOB = 'price-reload';
 /** The safety net alone: every request starts a run. It reads the database, and the source only for a pending request. */
@@ -20,11 +29,10 @@ export const PRICE_RELOAD_INTERVAL_MS = 60_000;
 /** What a payload of `ASSET_RELOAD_CHANNEL` begins with that is for this job. */
 export const PRICE_RELOAD_PREFIX = 'price:';
 /**
- * How long the price proxy answers the same request from its cache. The same thing is not asked again within it: the
- * answer would be the one it gave before, whatever the source says now. A reload that falls into this pause is not
- * compared and ends as failed with `limit`.
+ * The cache of the price proxy: a reload that falls into it for a URL, whichever job or instance asked for that URL, is
+ * not compared and ends as failed with `limit`.
  */
-export const SOURCE_CACHE_MS = 60_000;
+export { SOURCE_CACHE_MS };
 /** So often a price of a contract is derived anew when what it was read from changed before it was stored. */
 const DERIVE_TRIES = 3;
 /** So many series are compared at a time: a source that hangs for one does not hold the others. */
@@ -44,9 +52,6 @@ export type PendingReload = {
 };
 
 type Outcome = { result: AssetReloadResult; reason: AssetReloadReason | null };
-
-/** An answer of the source for the current prices, with the time it was read at. */
-type QuotesAnswer = { body: unknown; readAt: Date };
 
 /**
  * What the reloads of one run share: the one request for the current prices, once a reload of the run sent it. Its
@@ -96,7 +101,7 @@ export type PriceReloadDependencies = {
         budget: ReloadBudget;
         /** The prices of contracts; `writer` marks them as simulated where the chain is. */
         contracts: {
-          store: Pick<ContractPriceStore, 'read' | 'accept'>;
+          store: Pick<ContractPriceStore, 'read' | 'accept' | 'dropQuotes'>;
           writer: Pick<PriceWriter, 'saveGuarded'>;
         };
       })
@@ -136,10 +141,11 @@ async function failingAs<T>(reason: AssetReloadReason, work: () => Promise<T>): 
  * and a request it ends although no notification named it is logged as missed.
  *
  * Requests for the same series share one comparison, and the reloads of one run share one request for the current prices
- * of every coin, the same the quote job sends. A series costs one more for its history. Each of the two is sent at most
- * once within `SOURCE_CACHE_MS` and within the budget. A reload is only ever ended with what the source answered to a
- * request sent for it: where the pause or the budget allows none, it ends as failed with `limit`, and never as unchanged
- * from an answer that was read before. The price of a contract is derived anew from the stored state with the market
+ * of every coin, the same the quote job sends. A series costs one more for its history. Each of the two is sent only
+ * while no answer of its URL can be in the cache of the price proxy, whichever job or instance of the sync service asked
+ * for that URL last (`SourceRequests`), and within the budget. A reload is only ever ended with what the source answered
+ * to a request sent for it: where the cache or the budget allows none, it ends as failed with `limit`, and never as
+ * unchanged from an answer that was read before. The price of a contract is derived anew from the stored state with the market
  * price just compared. What is new is stored like any other price, so the live event `assets` follows from the tables. A
  * request ends when its comparison is stored; a run that is cut off leaves it pending, and the next one compares again.
  */
@@ -149,10 +155,6 @@ export class PriceReloadJob implements SyncJob {
   readonly inHealth = false;
   private readonly now: () => number;
   private readonly announced = new AnnouncedRequests();
-  /** When this job last sent a request for the current prices that the source answered. */
-  private quotesAt = -Infinity;
-  /** When the history of each series was last compared. */
-  private readonly compared = new Map<string, number>();
 
   constructor(private readonly deps: PriceReloadDependencies) {
     this.now = deps.now ?? Date.now;
@@ -279,51 +281,66 @@ export class PriceReloadJob implements SyncJob {
   }
 
   /**
-   * Asks the source for the current prices of every coin, for the reloads of one run. Within `SOURCE_CACHE_MS` of the
-   * last request it answered, and once the budget is used up, nothing is asked and the failure is `limit`: no answer
-   * read before stands in, neither that of an earlier run nor that of the quote job. After a failure of the source the
-   * next run asks again at once.
+   * Sends one request for a reload and answers what the source answered, with the time of the database at which it was
+   * read. The request is begun in the record all jobs and instances share (`SourceRequests.beginFresh`): while an answer
+   * of `url` may be in the cache of the proxy, whoever asked for it, or a request to it is under way, nothing is asked
+   * and the failure is `limit`. So is it once the budget `grant` counts is used up. No answer read before stands in. A
+   * request that was not sent or that failed leaves no note, so the next reload asks at once.
    */
-  private async askQuotes(sources: readonly PriceSource[]): Promise<QuotesAnswer> {
-    const { source } = this.deps;
-    const at = this.now();
-    if (at - this.quotesAt < SOURCE_CACHE_MS) {
-      throw new ReloadFailure('limit', `the current prices were compared less than ${PAUSE_SECONDS} s ago`);
+  private async ask(url: URL, what: string, grant: () => Promise<boolean>, maxBytes: number): Promise<QuotesAnswer> {
+    const { config, client, requests } = this.deps.source;
+    const claim = await requests.beginFresh(url);
+    if (claim === null) {
+      throw new ReloadFailure('limit', `${what} asked for less than ${PAUSE_SECONDS} s ago`);
     }
-    if (!(await source.budget.quotes())) {
+    // What ended the request is what is told; a note that cannot be taken back ends by itself (`SOURCE_REQUEST_MS`).
+    const release = () => requests.failed(claim).catch(() => undefined);
+    let isGranted: boolean;
+    try {
+      isGranted = await grant();
+    } catch (error) {
+      await release();
+      throw error;
+    }
+    if (!isGranted) {
+      await release();
       throw new ReloadFailure('limit', 'the requests for reloads of this day are used up');
     }
-    const body = await failingAs('source_failed', () =>
-      askQuotes(
-        source,
-        sources.map(({ marketId }) => marketId),
-      ),
-    );
-    this.quotesAt = at;
-    return { body, readAt: new Date(this.now()) };
+    let body: unknown;
+    try {
+      body = await client.getJson(url, config.access, maxBytes);
+    } catch (error) {
+      await release();
+      const reason = error instanceof CoinNotFoundError ? 'no_price' : 'source_failed';
+      throw new ReloadFailure(reason, messageOf(error));
+    }
+    // Not a failure of the source: a record that cannot be written leaves the request pending.
+    return { body, readAt: await requests.answered(claim) };
+  }
+
+  /** Asks the source for the current prices of every coin, for the reloads of one run (`ask`). */
+  private askQuotes(sources: readonly PriceSource[]): Promise<QuotesAnswer> {
+    const { source } = this.deps;
+    const marketIds = sources.map(({ marketId }) => marketId);
+    const url = quotesUrl(source.config, marketIds);
+    return this.ask(url, 'the current prices were', () => source.budget.quotes(), QUOTE_MAX_BYTES);
   }
 
   /**
-   * Stores the points of the source for the steps that have none, and answers how many there were. Within
-   * `SOURCE_CACHE_MS` of the last comparison of the series nothing is asked and the failure is `limit`: that the series
-   * had no new point then says nothing of the source now.
+   * Stores the points of the source for the steps that have none, and answers how many there were. The history is asked
+   * for under the rules of `ask`: that the series had no new point when any job last read it says nothing of the source
+   * now.
    */
   private async compareHistory(asked: PriceSource, currency: PriceCurrency, period: PricePeriod): Promise<number> {
     const { source, log } = this.deps;
     const { writer } = source;
-    const { asset } = asked;
+    const { asset, marketId } = asked;
     const series = `${asset}/${currency}/${period}`;
-    const at = this.now();
-    if (at - (this.compared.get(series) ?? -Infinity) < SOURCE_CACHE_MS) {
-      throw new ReloadFailure('limit', `the history of ${series} was compared less than ${PAUSE_SECONDS} s ago`);
-    }
-    if (!(await source.budget.history())) {
-      throw new ReloadFailure('limit', 'the requests for reloads of this day are used up');
-    }
-    const { points } = await failingAs('source_failed', () =>
-      askChart(source, asked, currency, period, log, this.now).catch((error: unknown) => {
-        throw error instanceof CoinNotFoundError ? new ReloadFailure('no_price', error.message) : error;
-      }),
+    const url = chartUrl(source.config, marketId, currency, period);
+    const what = `the history of ${series} was`;
+    const { body } = await this.ask(url, what, () => source.budget.history(), HISTORY_MAX_BYTES);
+    const { points } = await failingAs('source_failed', async () =>
+      readChart(body, asset, currency, period, log, this.now),
     );
     if (points.length === 0) {
       throw new ReloadFailure('no_price', `the price source has no history of ${asset}`);
@@ -339,7 +356,6 @@ export class PriceReloadJob implements SyncJob {
       await writer.addPoints(asset, currency, period, missing, step);
       return missing.length;
     });
-    this.compared.set(series, at);
     return added;
   }
 
@@ -367,8 +383,17 @@ export class PriceReloadJob implements SyncJob {
     if (this.now() - contract.time.getTime() > CONTRACT_QUOTE_FRESH_MS) {
       throw new ReloadFailure('source_failed', `the stored state of the contract of ${asset} is old`);
     }
-    if (!contract.rates.some((rate) => rate.currency === currency)) {
+    if (contract.price === null) {
+      // The stored prices were taken back with the derivation above.
+      throw new ReloadFailure('no_price', `the contract of ${asset} has no price: it has no equity or no shares`);
+    }
+    const rate = contract.rates.find((entry) => entry.currency === currency);
+    if (!rate) {
       throw new ReloadFailure('no_price', `no market price to convert ${asset} in ${currency}`);
+    }
+    if (!isPrice(Number(contract.price) * rate.price)) {
+      // Nothing derived from this state was stored (`deriveContractPrice`).
+      throw new ReloadFailure('no_price', `the price of ${asset} in ${currency} is not a positive finite number`);
     }
   }
 }

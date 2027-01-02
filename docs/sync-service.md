@@ -87,16 +87,17 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`    | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
+| Role          | Reads                                                                                                        | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`, `price_source_request` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps)                      | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
 contracts of the EVM networks, without `wallet_asset_identity` (migration `1799531400000-EvmChain`).
 The list of the priced assets (`price_source`, [asset-prices.md](asset-prices.md)) is written by migrations only as
-well, and both roles may read it. `price_request_day` is the sync service's alone.
+well, and both roles may read it. `price_request_day` and `price_source_request`, the count and the record of its
+requests to the price source, are the sync service's alone; from the record it never deletes.
 
 The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
 read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
@@ -318,15 +319,15 @@ Bitcoin routes; the routes of the assets answer an unknown price as `null`. The 
 defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
 hard rule").
 
-| Job                     | Interval             | Writes                                                                                                         |
-| ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `price-quotes`          | 30 s                 | Bitcoin: `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point`       |
-| `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes             |
-| `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
-| `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
-| `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF (asset-prices.md, "Contract")   |
-| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s     |
-| `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
+| Job                     | Interval             | Writes                                                                                                                            |
+| ----------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `price-quotes`          | 30 s                 | Bitcoin: `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point`                          |
+| `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes                                |
+| `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                                    |
+| `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                                   |
+| `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF, or that it has none (asset-prices.md, "Contract") |
+| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s                        |
+| `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md)                    |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
@@ -340,7 +341,18 @@ step and drop what is older than their period.
 
 `price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
 only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`,
-which is the time the answer was read at and never moves back.
+which is the time the answer was read at and never moves back. That time is read once, from the clock of the database,
+when the source answers, and goes with every price of the answer; no write compares it with a clock again, so the clock
+of the sync service plays no part in it.
+
+Every request to the price source is noted in `price_source_request`, per URL, before it is sent and when it ends, by
+every job and every instance. A reload reads there whether an answer of a URL would come from the 60 s cache of the
+pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload").
+
+A price is a positive finite number: the writer refuses a write or a fill with anything else before its first statement,
+and the tables refuse zero, negative numbers, `Infinity` and `NaN`. Every transaction that adds points to a series holds
+a transaction-scoped advisory lock of the series of its asset, so two writers never leave two points in one step
+(asset-prices.md, "Sync jobs").
 
 The service can start before the migrations of the asset prices have run. The jobs of Bitcoin then write as before
 them, and every other job of this table waits without a read or a write and ends its runs as `partial`, until the
@@ -2340,7 +2352,9 @@ state that is stored afterwards is more than 60 s old, the age from which wallet
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
 kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). After each stored state the job
 `price-contracts` derives the price of FPS and WFPS from it ([asset-prices.md](asset-prices.md), "Contract"), and logs a state it
-finds without having been started for exactly that one as `contract price event missed`. While the feature is off
+finds without having been started for exactly that one as `contract price event missed`. The start names the state by
+the time of its block and by its price, equity and supply, so a block that took the place of another with the same
+timestamp counts as another state. While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 

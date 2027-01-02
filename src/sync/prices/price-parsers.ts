@@ -1,4 +1,4 @@
-import { PRICE_CURRENCIES, PriceCurrency } from '../../prices/price-periods';
+import { PRICE_CURRENCIES, PriceCurrency, isPrice } from '../../prices/price-periods';
 
 export type Quote = { currency: PriceCurrency; price: number };
 
@@ -18,10 +18,6 @@ export type SeriesPoint = {
 
 function malformed(what: string): never {
   throw new Error(`malformed ${what}`);
-}
-
-function isPrice(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

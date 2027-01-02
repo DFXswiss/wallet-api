@@ -20,7 +20,14 @@ import { ContractPriceStore, contractPriceJob, deriveContractPrice } from '../..
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs, pricesModule } from '../../src/sync/prices/prices.module';
-import { PriceWriter } from '../../src/sync/prices/price-writer';
+import { PRICE_SERIES_ADVISORY_LOCK, PriceWriter } from '../../src/sync/prices/price-writer';
+import {
+  SOURCE_CACHE_MS,
+  SOURCE_REQUEST_MS,
+  SourceRequestStore,
+  UncachedRequests,
+  requestKey,
+} from '../../src/sync/prices/source-requests';
 import { SyncDatabase } from '../../src/sync/database';
 import { SyncMetrics } from '../../src/sync/metrics';
 import type { SyncContext } from '../../src/sync/sync-app';
@@ -249,7 +256,9 @@ describe('price tables (step 4)', () => {
         price: 100,
         sourceTime: new Date((t + 10) * 1000),
       });
-      await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }], 3600)).rejects.toThrow('check constraint');
+      await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }], 3600)).rejects.toThrow(
+        'a point of btc in eur has a price that is not a positive finite number',
+      );
       expect(await writer.series('eur', '1m')).toEqual([]);
     } finally {
       await source.query(`DROP TRIGGER IF EXISTS "refuse_13" ON "price_point"`);
@@ -307,6 +316,7 @@ describe('price tables (step 4)', () => {
       // The URLs of this test name no coin, so the jobs ask for Bitcoin alone.
       const jobs = priceJobs(config, client, writer.prices, {
         budget: UNLIMITED,
+        requests: new SourceRequestStore(db),
         log: new MemoryLogger(),
         retry: () => undefined,
         now: () => now * 1000,
@@ -382,6 +392,205 @@ describe('price tables (step 4)', () => {
     expect(await asRole(source, SYNC_ROLE, day)).toBe('ok');
     expect(await asRole(source, API_ROLE, day)).toContain('permission denied');
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_request_day"')).toContain('permission denied');
+    // The record of the requests to the source is the sync service's alone, and it never deletes from it.
+    const request = `INSERT INTO "price_source_request" VALUES ('${'a'.repeat(64)}', now(), NULL)`;
+    expect(await asRole(source, SYNC_ROLE, request)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "price_source_request" SET "asked_at" = NULL`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "price_source_request"`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, request)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_source_request"')).toContain('permission denied');
+    expect(
+      await asRole(source, SYNC_ROLE, `INSERT INTO "price_source_request" VALUES ('https://prices.example', now())`),
+    ).toContain('check constraint');
+  });
+
+  it.each(["'Infinity'", "'NaN'", '0', '-1'])('refuses %s as a price in every table that holds one', async (value) => {
+    const price = `${value}::float8`;
+    const statements = [
+      `INSERT INTO "price_quote" VALUES ('X', 'chf', ${price}, now(), now())`,
+      `INSERT INTO "price_point" VALUES ('X', 'chf', '1d', now(), ${price}, now())`,
+      `INSERT INTO "price_tick" VALUES ('X', 'chf', now(), ${price}, now())`,
+      `INSERT INTO "price_contract_quote" VALUES ('X', ${value}::numeric, now(), now())`,
+    ];
+    for (const statement of statements) {
+      expect(await asRole(source, SYNC_ROLE, statement)).toContain('check constraint');
+    }
+  });
+
+  it('stores the largest number as a price, and a contract without a price as null', async () => {
+    const statements = [
+      `INSERT INTO "price_quote" VALUES ('X', 'chf', 1.7976931348623157e308, now(), now())`,
+      `INSERT INTO "price_contract_quote" VALUES ('X', NULL, now(), now())`,
+    ];
+    for (const statement of statements) {
+      expect(await asRole(source, SYNC_ROLE, statement)).toBe('ok');
+    }
+  });
+
+  it('stores every price of an answer for the time the answer was read at, whatever the clocks say', async () => {
+    const db = syncDatabase();
+    try {
+      await source.query(`DELETE FROM "price_quote" WHERE "asset" IN ('UNI', 'MKR')`);
+      const writer = new PriceWriter(db);
+      const [{ now }]: { now: Date }[] = await source.query(`SELECT date_trunc('second', now()) AS "now"`);
+      const stored = async (asset: string) =>
+        (
+          await source.query(
+            `SELECT "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 AND "currency" = 'chf'`,
+            [asset],
+          )
+        )[0];
+      const quotes = (price: number) => [{ currency: 'chf' as const, price }];
+      const at = (ms: number) => new Date(now.getTime() + ms);
+      // The answer was read five minutes ahead of the clock of this write, and the source names a time after that.
+      const ahead = { quotes: quotes(1), sourceTime: at(3_600_000), readAt: at(300_000) };
+      // Its prices are stored by two writes, as the job of Bitcoin and that of the other assets do.
+      await writer.saveQuotes([{ asset: 'UNI', ...ahead }]);
+      await writer.saveQuotes([{ asset: 'MKR', ...ahead }]);
+      const first = await stored('UNI');
+      expect(first).toEqual({ price: 1, source_time: at(300_000), synced_at: at(300_000) });
+      expect(await stored('MKR')).toEqual(first);
+      // The same answer written again changes nothing.
+      const both = (answer: typeof ahead) => ['UNI', 'MKR'].map((asset) => ({ asset, ...answer }));
+      await writer.saveQuotes(both(ahead));
+      expect([await stored('UNI'), await stored('MKR')]).toEqual([first, first]);
+      // An answer read later with a real time before that read is the newer one, and takes its place in both.
+      await writer.saveQuotes(both({ quotes: quotes(2), sourceTime: at(300_001), readAt: at(310_000) }));
+      const second = { price: 2, source_time: at(300_001), synced_at: at(310_000) };
+      expect([await stored('UNI'), await stored('MKR')]).toEqual([second, second]);
+      // An answer read an hour behind the clock of this write keeps the time of its read, and replaces nothing.
+      const behind = { quotes: quotes(3), sourceTime: at(0), readAt: at(-3_600_000) };
+      await writer.saveQuotes(both(behind));
+      expect([await stored('UNI'), await stored('MKR')]).toEqual([second, second]);
+      await source.query(`DELETE FROM "price_quote" WHERE "asset" = 'MKR'`);
+      await writer.saveQuotes([{ asset: 'MKR', ...behind }]);
+      expect(await stored('MKR')).toEqual({ price: 3, source_time: at(-3_600_000), synced_at: at(-3_600_000) });
+    } finally {
+      await source.query(`DELETE FROM "price_quote" WHERE "asset" IN ('UNI', 'MKR')`);
+      await source.query(`DELETE FROM "price_tick" WHERE "asset" IN ('UNI', 'MKR')`);
+      await db.close();
+    }
+  });
+
+  it('gives a step one point when two fills and the current price write it at once', async () => {
+    const db = syncDatabase();
+    const other = syncDatabase();
+    const holder = new Client({ connectionString: testDatabaseUrl() });
+    await holder.connect();
+    try {
+      await source.query(`DELETE FROM "price_point" WHERE "asset" = 'LINK'`);
+      // Starts a step of 5 minutes.
+      const t = 1_779_300_000;
+      const writers = [new PriceWriter(db), new PriceWriter(other)];
+      await writers[0].addPoints('LINK', 'chf', '1d', [{ time: t - 300, price: 1 }], 300);
+      // Someone holds the lock of the series of the asset, so every writer has looked before any of them writes.
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))', [
+        PRICE_SERIES_ADVISORY_LOCK,
+        'LINK',
+      ]);
+      const fills = [
+        writers[0].addPoints('LINK', 'chf', '1d', [{ time: t + 10, price: 10 }], 300),
+        writers[1].addPoints('LINK', 'chf', '1d', [{ time: t + 20, price: 20 }], 300),
+        // Two points of one step in one fill: the newest of them.
+        writers[1].addPoints(
+          'LINK',
+          'chf',
+          '1d',
+          [t + 30, t + 40].map((time) => ({ time, price: time - t })),
+          300,
+        ),
+        writers[0].saveQuotes([
+          { asset: 'LINK', quotes: [{ currency: 'chf', price: 50 }], sourceTime: new Date((t + 50) * 1000) },
+        ]),
+      ];
+      await pollUntil(async () => {
+        const [{ waiting }] = await source.query(
+          `SELECT count(*)::int AS "waiting" FROM pg_locks WHERE "locktype" = 'advisory' AND "classid" = $1::oid
+             AND NOT "granted"`,
+          [PRICE_SERIES_ADVISORY_LOCK],
+        );
+        return waiting === fills.length;
+      });
+      await holder.query('COMMIT');
+      await Promise.all(fills);
+      const points: { time: number }[] = await writers[0].series('LINK', 'chf', '1d');
+      const steps = points.map((point) => Math.floor(point.time / 300));
+      expect(new Set(steps).size).toBe(steps.length);
+      expect(points.filter((point) => point.time >= t)).toHaveLength(1);
+      // Of two points of one step in one fill the newest is stored.
+      const pair = [
+        { time: t + 630, price: 1 },
+        { time: t + 640, price: 2 },
+      ];
+      await writers[0].addPoints('LINK', 'chf', '1d', pair, 300);
+      const filled = await writers[0].series('LINK', 'chf', '1d');
+      expect(filled.filter((point) => point.time >= t + 600)).toEqual([pair[1]]);
+    } finally {
+      await holder.end();
+      await source.query(`DELETE FROM "price_point" WHERE "asset" = 'LINK'`);
+      await source.query(`DELETE FROM "price_quote" WHERE "asset" = 'LINK'`);
+      await source.query(`DELETE FROM "price_tick" WHERE "asset" = 'LINK'`);
+      await Promise.all([db.close(), other.close()]);
+    }
+  });
+
+  it('records each request to the source for every job and instance, and lets one of two ask afresh', async () => {
+    const [first, second] = [syncDatabase(), syncDatabase()];
+    const url = new URL('https://prices.example/simple?ids=bitcoin');
+    const read = `SELECT "asked_at", "answered_at" FROM "price_source_request" WHERE "request" = $1`;
+    const row = async (): Promise<{ asked_at: Date | null; answered_at: Date | null }> =>
+      (await source.query(read, [requestKey(url)]))[0];
+    try {
+      await source.query(`DELETE FROM "price_source_request"`);
+      const instances = [new SourceRequestStore(first), new SourceRequestStore(second)];
+      // Two instances ask for a fresh answer at once: one of them may.
+      const claims = await Promise.all(instances.map((requests) => requests.beginFresh(url)));
+      expect(claims.filter((claim) => claim !== null)).toHaveLength(1);
+      const claim = claims.find((entry) => entry !== null)!;
+      // While that request is under way no other one asks afresh, and no other URL is held by it.
+      await expect(instances[1].beginFresh(url)).resolves.toBeNull();
+      await expect(instances[1].beginFresh(new URL(`${url}&x=1`))).resolves.not.toBeNull();
+      // A request that stopped without an end holds the URL no longer than a request can take.
+      await source.query(
+        `UPDATE "price_source_request" SET "asked_at" = "asked_at" - $1 * interval '1 millisecond' WHERE "request" = $2`,
+        [SOURCE_REQUEST_MS, claim.request],
+      );
+      const again = await instances[1].beginFresh(url);
+      expect(again).not.toBeNull();
+      // The answer of the first request: its time is that of the database, and the later request keeps its own note.
+      const readAt = await instances[0].answered(claim);
+      const [{ now }]: { now: Date }[] = await source.query(`SELECT clock_timestamp() AS "now"`);
+      expect(Math.abs(now.getTime() - readAt.getTime())).toBeLessThan(5000);
+      expect(await row()).toMatchObject({ answered_at: readAt });
+      expect((await row()).asked_at).not.toBeNull();
+      await instances[1].answered(again!);
+      expect((await row()).asked_at).toBeNull();
+      // Within the cache of the proxy any answer is the stored one: the regular job asks, a fresh answer is refused.
+      await expect(instances[0].beginFresh(url)).resolves.toBeNull();
+      const regular = await instances[1].begin(url);
+      await instances[1].failed(regular);
+      expect((await row()).asked_at).toBeNull();
+      await expect(instances[0].beginFresh(url)).resolves.toBeNull();
+      // Once the cache has let the answer go, a fresh one can be had; a failed request holds nothing.
+      await source.query(
+        `UPDATE "price_source_request" SET "answered_at" = "answered_at" - $1 * interval '1 millisecond'
+         WHERE "request" = $2`,
+        [SOURCE_CACHE_MS, claim.request],
+      );
+      const fresh = await instances[0].beginFresh(url);
+      expect(fresh).not.toBeNull();
+      await instances[0].failed(fresh!);
+      await expect(instances[1].beginFresh(url)).resolves.not.toBeNull();
+      // The table holds no address of the source.
+      const [{ request }] = await source.query(`SELECT "request" FROM "price_source_request" WHERE "request" = $1`, [
+        claim.request,
+      ]);
+      expect(request).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await source.query(`DELETE FROM "price_source_request"`);
+      await Promise.all([first.close(), second.close()]);
+    }
   });
 
   it('seeds one consistent source per price', async () => {
@@ -546,6 +755,7 @@ describe('price tables (step 4)', () => {
       const simulator = new PriceSimulator(() => writer.sources());
       const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, {
         budget: UNLIMITED,
+        requests: new UncachedRequests(db),
         log: new MemoryLogger(),
         retry: () => undefined,
       });
@@ -586,7 +796,8 @@ describe('price tables (step 4)', () => {
           WALLET_PRICE_HISTORY_URL: 'https://prices.example/coins/bitcoin/chart?c={currency}&d={days}',
           WALLET_PRICE_HOSTS: 'prices.example',
         })!;
-        const tools = { budget: UNLIMITED, log, retry: () => undefined };
+        // The simulator of the requests: these tests ask the same URL again at once, as no cache were there.
+        const tools = { budget: UNLIMITED, requests: new UncachedRequests(db), log, retry: () => undefined };
         const jobs = priceJobs(config, { getJson: async (url) => answer(url) }, new PriceWriter(db), tools);
         for (const name of names) {
           await jobs.find((job) => job.name === name)!.run();
@@ -917,12 +1128,15 @@ describe('price tables (step 4)', () => {
     it('derives FPS and WFPS from the stored state of the contract and the price of ZCHF, and collects them', async () => {
       const now = Math.floor(Date.now() / 1000);
       const service = new AssetPriceService(new PriceStore(source));
-      const state = (price: string, height: number, seconds: number) =>
+      // `holdings`: the equity and the shares of the contract; without either it has no price.
+      const state = (price: string, height: number, seconds: number, holdings: [number, number] = [1, 1]) =>
         source.query(
-          `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, $1, $2, to_timestamp($3::bigint)) ON CONFLICT ("id")
-           DO UPDATE SET "price" = EXCLUDED."price", "height" = EXCLUDED."height", "block_time" = EXCLUDED."block_time"`,
-          [price, height, seconds],
+          `INSERT INTO "frankencoin_state" VALUES (1, $4, $5, $1, $2, to_timestamp($3::bigint)) ON CONFLICT ("id")
+           DO UPDATE SET "price" = EXCLUDED."price", "height" = EXCLUDED."height", "block_time" = EXCLUDED."block_time",
+             "equity" = EXCLUDED."equity", "total_supply" = EXCLUDED."total_supply"`,
+          [price, height, seconds, ...holdings],
         );
+      const ONE = '1000000000000000000';
       const zchf = (price: number, seconds: number) =>
         new PriceWriter(db).saveQuotes([
           { asset: 'ZCHF', quotes: [{ currency: 'chf', price }], sourceTime: new Date(seconds * 1000) },
@@ -938,10 +1152,11 @@ describe('price tables (step 4)', () => {
       const history = ['asset:history:FPS', 'asset:history:WFPS'];
       try {
         expect(await notified(derive)).toEqual([]);
-        // Without equity or shares the contract answers a constant.
-        await state('1000000000000000000', 1, now - 60);
-        expect(await notified(derive)).toEqual([]);
-        expect(await service.current('FPS')).toMatchObject({ reason: 'not_synced', contractPrice: null });
+        // Without equity or shares the contract answers a constant, which is no price: the route says that it has none.
+        await state(ONE, 1, now - 60, [0, 0]);
+        expect(await notified(derive)).toEqual(both);
+        expect(await service.current('FPS')).toMatchObject({ reason: 'no_price', contractPrice: null });
+        expect(await source.query(`SELECT "price" FROM "price_contract_quote"`)).toEqual([{ price: null }]);
 
         await state('1324061251906770474102', 2, now - 50);
         expect(await notified(derive)).toEqual(both);
@@ -970,8 +1185,39 @@ describe('price tables (step 4)', () => {
         // The same again changes no answer.
         expect(await notified(derive)).toEqual([]);
 
+        // The contract loses its equity, or its shares: the derived prices are unknown at once, with the reason, and
+        // never zero. The open apps are told, and the points of the chart stay.
+        for (const [height, holdings, again] of [
+          [3, [0, 5], 1],
+          [5, [5, 0], 3],
+        ] as [number, [number, number], number][]) {
+          await state(ONE, height, now - 28 + height, holdings);
+          expect(await notified(derive)).toEqual(both);
+          for (const asset of ['FPS', 'WFPS']) {
+            expect(await service.current(asset)).toMatchObject({
+              state: 'unknown',
+              reason: 'no_price',
+              contractPrice: null,
+              ...none,
+            });
+          }
+          expect(await source.query(`SELECT "price" FROM "price_quote" WHERE "asset" = 'FPS'`)).toEqual([]);
+          expect(await source.query(`SELECT "price" FROM "price_contract_quote"`)).toEqual([{ price: null }]);
+          expect((await service.history('FPS', 'chf', '1d')).points).not.toHaveLength(0);
+          // The same state again tells nothing.
+          expect(await notified(derive)).toEqual([]);
+          // It has a price again, the first time of exactly one ZCHF: a price as any other.
+          await state(`${again}${ONE.slice(1)}`, height + 1, now - 27 + height);
+          expect(await notified(derive)).toEqual([...history, ...both]);
+          expect(await service.current('WFPS')).toMatchObject({
+            state: 'known',
+            chf: again * 2,
+            contractPrice: { price: String(again), asset: 'ZCHF' },
+          });
+        }
+
         // On an environment with the EVM simulator the state is invented, so the price is.
-        await state('1350000000000000000000', 3, now - 20);
+        await state('1350000000000000000000', 7, now - 20);
         await derive(true);
         expect(await service.current('FPS')).toMatchObject({ reason: 'simulated', contractPrice: null, ...none });
         expect((await service.history('FPS', 'chf', '1d')).simulated).toBe(true);
