@@ -356,7 +356,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
   and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
   valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
-  at once (`rollBackPayments`). `sends` counts how
+  at once (`rollBackPayments`), 2,000 rows a statement. `follow` takes due payments only while the head of its run is
+  still on the chain, so a run from before a reorg never uses up the look the reorg made due. `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
@@ -376,6 +377,11 @@ what the chain says about it is public, an account watches one address at most, 
 registry and 101 transfers at a time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
 1 million transfers, 100,000 addresses and one address of 100,000 transfers; the maximum is 500 ms
 ([response-time-rule.md](response-time-rule.md)).
+
+`chain_nonce_height` has no index on purpose. Measured on Postgres 16 with 100,000 addresses and 2,500 live payments: the
+addresses whose nonce is to be read are found in 12 ms, and the nonces above the last valid block in 7 ms, with an index
+in 1 ms. Each statement of a roll-back that changes 2,000 rows takes at most 71 ms, with and without it. An index would
+be written with every read of a nonce.
 
 ## 7. Jobs and request budget
 
