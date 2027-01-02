@@ -123,6 +123,29 @@ describe('the guard of a Lightning payment against its Bitcoin payment', () => {
     }
   });
 
+  // A link is paid once, on whatever network: the transaction a provider got on an EVM network stands as Bitcoin's does.
+  it('counts a transaction handed to the provider on Bitcoin and on an EVM network by the same rule', async () => {
+    const asked: { sql: string; params?: unknown[] }[] = [];
+    const db = {
+      query: async (sql: string, params?: unknown[]) => {
+        asked.push({ sql: sql.replace(/\s+/g, ' '), params });
+        return [{ pays: false }];
+      },
+    };
+    expect(await handoverPays(db, ACCOUNT, { link: LINK, paymentId: 'plp_1' })).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].params).toEqual([ACCOUNT, LINK, 'plp_1']);
+    const rule = (outbox: string) =>
+      `SELECT 1 FROM "${outbox}" o JOIN "open_crypto_pay_payment" p ON p."id" = o."open_crypto_pay_id" ` +
+      `WHERE o."wallet_account_id" = $1::uuid AND o."handover_until" IS NOT NULL ` +
+      `AND ((o."status" = 'queued' AND p."link" = $2) ` +
+      `OR (o."status" IN ('queued', 'broadcast', 'confirmed') AND p."offer"->>'paymentId' = $3))`;
+    expect(asked[0].sql).toContain(rule('btc_outgoing_transaction'));
+    expect(asked[0].sql).toContain(rule('evm_outgoing_transaction'));
+    // Refused, taken back or reverted: it paid nothing, so it does not stand.
+    expect(asked[0].sql).not.toMatch(/'rejected'|'replaced'|'reverted'/);
+  });
+
   it('asks nothing for any other send', async () => {
     const { store, calls, locks } = spark(true);
     await store.createSend(ACCOUNT, send(PLAIN), 5);

@@ -16,7 +16,12 @@ import type { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
 import { EvmUnfinished } from '../../../src/sync/evm/evm-hops';
 import { EvmPaymentProof, EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
-import { SENDING_MS } from '../../../src/sync/evm/evm-payment-store';
+import {
+  EVM_HANDOVER_EXPIRED_ERROR,
+  EvmPaymentSyncStore,
+  HANDOVER_EXCLUDED,
+  SENDING_MS,
+} from '../../../src/sync/evm/evm-payment-store';
 import {
   EvmBroadcastAnswer,
   EvmProvider,
@@ -158,6 +163,7 @@ function payment(versions: EvmFollowedVersion[]) {
       change({ type: 'mined', id, height: block.height }),
   );
   const store = {
+    expireHandovers: async () => 0,
     takeQueued: async () => (queue.length === 0 ? null : row(queue.shift())),
     nextStep: async (_network: string, { id }: { id: string }) => nextStep(versions, id),
     startSend: async (_network: string, { id }: { id: string }): Promise<EvmSendStart | null> => {
@@ -1001,6 +1007,7 @@ describe('a node that does not answer one payment', () => {
       }
     };
     const store = {
+      expireHandovers: async () => 0,
       takeQueued: async () => (queue.length === 0 ? null : row(queue.shift(), null)),
       nextStep: async () => 'send',
       startSend: async () => ({ number: 1, isAlone: true }),
@@ -1115,5 +1122,129 @@ describe('a node that does not answer one payment', () => {
     own.gates.forEach((open) => open());
     await own.sender.flights.landed();
     expect(own.told).toHaveLength(21);
+  });
+});
+
+// The payment of an OpenCryptoPay link: its provider broadcasts it, this service hands it to no node. On a database, with
+// a restart, a retry and the roll-back of a reorganization: evm-payments.db-spec.ts.
+describe('a payment its provider broadcasts', () => {
+  /** The store over a database that records its statements and answers what `answer` says. */
+  function recording(answer: (sql: string) => unknown[] = () => []) {
+    const calls: { sql: string; params: readonly unknown[] }[] = [];
+    const query = async (sql: string, params: readonly unknown[] = []) => {
+      calls.push({ sql, params });
+      return answer(sql);
+    };
+    const db = { query, transaction: <T>(work: (tx: { query: typeof query }) => Promise<T>) => work({ query }) };
+    return { calls, store: new EvmPaymentSyncStore(db as never) };
+  }
+  const squeezed = (sql: string) => sql.replace(/\s+/g, ' ');
+  const queuedVersion = { ...unsent, id: '7', from: FROM, nonce: '1' };
+
+  it('is left out by the one condition of every statement that hands a payment to a node', async () => {
+    expect(HANDOVER_EXCLUDED).toBe('"handover_until" IS NULL');
+    const { calls, store } = recording((sql) => (sql.includes('"broadcast_at" IS NOT NULL AS "sent"') ? [queuedVersion] : []));
+    // The take, whatever made the row due: a submit, a retry, a restart or the roll-back of a reorganization.
+    expect(await store.takeQueued('Base', 5_000, 60_000, [])).toBeNull();
+    expect(squeezed(calls[0].sql)).toContain(
+      `o."next_attempt_at" <= clock_timestamp() AND o.${HANDOVER_EXCLUDED} AND NOT (o."id" = ANY($4::bigint[]))`,
+    );
+    // The second send of one no node knows anymore.
+    await store.sendAgain({ id: '7' });
+    expect(squeezed(calls[1].sql)).toContain(`"status" = 'broadcast' AND "height" IS NULL AND ${HANDOVER_EXCLUDED}`);
+    // The wake-up of the broadcaster and its count.
+    await store.pendingSends('Base', []);
+    expect(squeezed(calls[2].sql)).toContain(`"next_attempt_at" IS NOT NULL AND ${HANDOVER_EXCLUDED}`);
+    // The note of a start, the last guard: without it nothing goes out, also for a row that was taken before it became one.
+    calls.length = 0;
+    expect(await store.startSend('Base', { id: '7', from: FROM, nonce: '1' } as never)).toBeNull();
+    const noted = calls[calls.length - 1];
+    expect(squeezed(noted.sql)).toContain(`WHERE "id" = $1 AND ${HANDOVER_EXCLUDED} RETURNING "id"`);
+    expect(noted.params).toEqual(['7', 1, SENDING_MS]);
+  });
+
+  it('notes a start only for a payment this service sends', async () => {
+    const { store } = recording((sql) =>
+      sql.includes('"broadcast_at" IS NOT NULL AS "sent"') ? [queuedVersion] : sql.includes('RETURNING "id"') ? [{ id: '7' }] : [],
+    );
+    expect(await store.startSend('Base', { id: '7', from: FROM, nonce: '1' } as never)).toEqual({
+      number: 1,
+      isAlone: true,
+    });
+  });
+
+  it('ends one that was never handed over before its quote ran out, and no other one', async () => {
+    const due = [{ id: '7', from: FROM, nonce: '1' }];
+    const { calls, store } = recording((sql) =>
+      sql.includes('"handover_sent_at" IS NULL')
+        ? due
+        : sql.includes('"broadcast_at" IS NOT NULL AS "sent"')
+          ? [queuedVersion]
+          : [],
+    );
+    expect(await store.expireHandovers('Base')).toBe(1);
+    expect(squeezed(calls[0].sql)).toContain(
+      `"status" = 'queued' AND "handover_until" <= clock_timestamp() AND "handover_sent_at" IS NULL`,
+    );
+    expect(calls[0].sql).toContain('FOR UPDATE SKIP LOCKED');
+    // It ends as a refusal, by the one place that decides what becomes of a version.
+    const written = calls.find(({ sql }) => sql.includes('jsonb_to_recordset($1::jsonb) AS v('));
+    expect(JSON.parse(written?.params[0] as string)).toMatchObject([{ id: '7', status: 'rejected', isChanged: true }]);
+    const last = calls[calls.length - 1];
+    expect(last.params).toEqual([['7'], EVM_HANDOVER_EXPIRED_ERROR]);
+    expect(squeezed(last.sql)).toContain(`WHERE "id" = ANY($1::bigint[]) AND "status" = 'rejected'`);
+
+    const none = recording();
+    expect(await none.store.expireHandovers('Base')).toBe(0);
+    expect(none.calls).toHaveLength(1);
+  });
+
+  it('is ended by every run of the broadcaster, also while the chain is not confirmed, and counted', async () => {
+    for (const isConfirmed of [true, false]) {
+      const metrics = new SyncMetrics();
+      const steps: string[] = [];
+      const store = {
+        expireHandovers: async () => {
+          steps.push('expire');
+          return 2;
+        },
+        takeQueued: async (): Promise<null> => {
+          steps.push('take');
+          return null;
+        },
+        pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs: null as null }),
+      };
+      const { sender } = paymentJobs(
+        {
+          network: EVM_NETWORKS.Base,
+          chainId: EVM_NETWORKS.Base.chainId,
+          store: store as never,
+          provider: {} as EvmProvider,
+          parents: new EvmParents(),
+          isConfirmed: () => isConfirmed,
+          metrics,
+          log,
+        },
+        heads,
+      );
+      await sender.run();
+      expect(steps).toEqual(isConfirmed ? ['expire', 'take'] : ['expire']);
+      expect(metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'handoverExpired' })).toBe(2);
+    }
+  });
+
+  it('is never sped up, and cancelled only once it is recoverable', () => {
+    const version = { version: 0, kind: 'payment', height: null } as const;
+    const speedUp = { possible: false, reason: 'SpeedUpNotPossible' };
+    for (const status of ['queued', 'broadcast'] as const) {
+      expect(possibleOf([{ ...version, status }], false, { recoverable: false })).toEqual({
+        speedUp,
+        cancel: { possible: false, reason: 'PaymentNotCancellable' },
+      });
+      expect(possibleOf([{ ...version, status }], false, { recoverable: true })).toEqual({
+        speedUp,
+        cancel: { possible: true },
+      });
+    }
   });
 });

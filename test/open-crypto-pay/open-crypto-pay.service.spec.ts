@@ -1,19 +1,33 @@
+import type { WalletEnvironment } from '../../src/config/environment';
 import type { WalletNetworks } from '../../src/config/wallet-networks';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
+import { EVM_NETWORK_IDS } from '../../src/evm/evm-networks';
 import { LNURL_LOOKUP_LIMITS } from '../../src/lnurl/lnurl-lookup.service';
 import { BITCOIN_METHOD_ID, HANDOVER_MARGIN_MS, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
 import { OPEN_CRYPTO_PAY_LIMITS, OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.service';
 import type { OpenCryptoPayRow, OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import { LINK, NOW, QUOTE_EXPIRATION, SATS, encodeLnurl } from '../lnurl/lnurl.fixtures';
+import { launchFamilies } from '../wallet-families.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 import {
+  EVM_AMOUNT,
+  EVM_CHAIN_ID,
+  EVM_COIN,
+  EVM_MIN_GAS_PRICE,
+  EVM_PREPARE,
+  EVM_RECIPIENT,
+  EVM_TOKEN,
   LOOKUP,
   PAYMENT,
   PROVIDER_ADDRESS,
   PROVIDER_PAYMENT,
   activation,
   bitcoinRow,
+  evmActivation,
+  evmHandover,
+  evmOffered,
+  evmRow,
   handover,
   lightningRow,
   offer,
@@ -37,6 +51,8 @@ function setup(
     created?: string | undefined;
     selected?: boolean;
     lookup?: boolean;
+    /** The environment whose EVM payments pay a link; absent: nothing pays on an EVM network. */
+    evm?: WalletEnvironment;
   } = {},
 ) {
   let reads = 0;
@@ -51,6 +67,10 @@ function setup(
     prepareRecovery: jest.fn(async () => ({ prepareId: PREPARE })),
     submit: jest.fn(async () => ({ httpStatus: 202, body: { prepareId: PREPARE, status: 'queued' } })),
   };
+  const evm = {
+    prepareHandover: jest.fn(async () => ({ prepareId: EVM_PREPARE, status: 'estimating' })),
+    submit: jest.fn(async () => ({ httpStatus: 202, body: { prepareId: EVM_PREPARE, status: 'queued' } })),
+  };
   const sleep = jest.fn(async () => undefined);
   const service = new OpenCryptoPayService(
     store as unknown as OpenCryptoPayStore,
@@ -60,8 +80,9 @@ function setup(
     options.networks ?? networksWith({}, { environment: 'prd' }),
     options.now ?? (() => NOW),
     sleep,
+    options.evm ? { payments: evm as never, environment: options.evm } : null,
   );
-  return { service, store, lookups, bitcoin, sleep };
+  return { service, store, lookups, bitcoin, evm, sleep };
 }
 
 describe('opening an OpenCryptoPay payment', () => {
@@ -495,5 +516,227 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       expect(await walletCodeAsync(call)).toEqual({ status: 403, code: 'WalletNetworkDisabled' });
     }
     expect(store.payment).not.toHaveBeenCalled();
+  });
+});
+
+describe('the payment of an OpenCryptoPay link on an EVM network', () => {
+  const signed = { prepareId: EVM_PREPARE, transaction: '0x02f8ab' };
+  const handedOver = {
+    openCryptoPayId: PAYMENT,
+    key: KEY,
+    assetId: EVM_TOKEN.id,
+    recipient: EVM_RECIPIENT,
+    amount: EVM_AMOUNT,
+  };
+  const prd = { evm: 'prd' as const };
+
+  it('pays on the effective EVM networks of production only, and on none without the payments of the family', () => {
+    expect(setup([evmRow()], prd).service.evmNetworks).toEqual([...EVM_NETWORK_IDS]);
+    const some = networksWith({ Polygon: false, Base: false }, { environment: 'prd' });
+    expect(setup([evmRow()], { ...prd, networks: some }).service.evmNetworks).toEqual(
+      EVM_NETWORK_IDS.filter((network) => network !== 'Polygon' && network !== 'Base'),
+    );
+    const familyOff = networksWith({}, { environment: 'prd', families: launchFamilies() });
+    expect(setup([evmRow()], { ...prd, networks: familyOff }).service.evmNetworks).toEqual([]);
+    // Where the EVM networks are simulated no provider could take a payment of the wallet.
+    for (const environment of ['loc', 'dev'] as const) {
+      const networks = networksWith({}, { environment });
+      expect(setup([evmRow()], { evm: environment, networks }).service.evmNetworks).toEqual([]);
+    }
+    expect(setup([evmRow()]).service.evmNetworks).toEqual([]);
+  });
+
+  it('is chosen as the link offers it, and activated by the sync service', async () => {
+    const unchosen = evmRow({ selectedMethod: null, activationMethod: null, activation: null });
+    const waiting = evmRow({ activationMethod: null, activation: null });
+    const { service, store, lookups } = setup([unchosen, waiting], prd);
+    expect(await service.select(ACCOUNT, PAYMENT, EVM_TOKEN.id)).toMatchObject({ status: 'selecting' });
+    expect(store.select).toHaveBeenCalledWith(ACCOUNT, PAYMENT, null, EVM_TOKEN.id, null);
+    expect(lookups.create).not.toHaveBeenCalled();
+
+    // Not while the family, the network or the payments of the family are off, and not where they are simulated.
+    for (const options of [
+      {},
+      { ...prd, networks: networksWith({ Polygon: false }, { environment: 'prd' }) },
+      { evm: 'dev' as const, networks: networksWith({}, { environment: 'dev' }) },
+    ]) {
+      const off = setup([unchosen], options);
+      expect(await walletCodeAsync(() => off.service.select(ACCOUNT, PAYMENT, EVM_TOKEN.id))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayMethodUnavailable',
+      });
+      expect(off.store.select).not.toHaveBeenCalled();
+    }
+  });
+
+  it('is prepared to the address, asset and amount of the provider: the client names only the fee', async () => {
+    const { service, evm } = setup([evmRow()], prd);
+    expect(await service.prepareEvm(ACCOUNT, PAYMENT, 'fast')).toEqual({
+      prepareId: EVM_PREPARE,
+      status: 'estimating',
+      paymentId: PAYMENT,
+    });
+    expect(evm.prepareHandover).toHaveBeenCalledWith(ACCOUNT, 'Polygon', {
+      ...handedOver,
+      fee: 'fast',
+      until: new Date(LAST),
+      minGasPrice: BigInt(EVM_MIN_GAS_PRICE),
+    });
+  });
+
+  it('ends with the activation when that runs out before the quote, and rounds the lowest price up', async () => {
+    const expiresAt = new Date(END - 1000).toISOString();
+    const methods = [evmOffered(EVM_TOKEN, { minFeeRate: 0.01 })];
+    const row = evmRow({ offer: offer({ methods }), activation: evmActivation({ expiresAt }) });
+    const { service, evm } = setup([row], prd);
+    await service.prepareEvm(ACCOUNT, PAYMENT, 'normal');
+    expect(evm.prepareHandover.mock.calls[0]).toEqual([
+      ACCOUNT,
+      'Polygon',
+      expect.objectContaining({ until: new Date(LAST - 1000), minGasPrice: 1n }),
+    ]);
+  });
+
+  it('is prepared only once its way is chosen and activated, and before the quote runs out', async () => {
+    for (const [row, now, status, code] of [
+      [offeredRow(), NOW, 409, 'OpenCryptoPayNotReady'],
+      [bitcoinRow(), NOW, 409, 'OpenCryptoPayNotReady'],
+      [lightningRow(), NOW, 409, 'OpenCryptoPayNotReady'],
+      [evmRow({ activationMethod: null, activation: null }), NOW, 409, 'OpenCryptoPayNotReady'],
+      [evmRow({ activation: null, activationError: 'amountMismatch' }), NOW, 409, 'OpenCryptoPayNotReady'],
+      [evmRow({ activation: null, activationError: 'malformedAnswer' }), NOW, 409, 'OpenCryptoPayNotReady'],
+      // The expired quote: nothing is prepared for it, and nothing in the part a request could outlast.
+      [evmRow(), END, 410, 'OpenCryptoPayExpired'],
+      [evmRow(), LAST, 410, 'OpenCryptoPayExpired'],
+      // Paying twice: a transaction was submitted for the payment, whatever became of it.
+      [evmRow({ evmHandover: evmHandover() }), NOW, 409, 'OpenCryptoPayUnresolved'],
+      [evmRow({ evmHandover: evmHandover({ sent: true }) }), END, 409, 'OpenCryptoPayUnresolved'],
+      [evmRow({ evmHandover: evmHandover({ status: 'broadcast', sent: true }) }), NOW, 409, 'OpenCryptoPayUnresolved'],
+      [evmRow({ evmHandover: evmHandover({ status: 'confirmed', sent: true }) }), NOW, 409, 'OpenCryptoPayUnresolved'],
+      [evmRow({ evmHandover: evmHandover({ status: 'rejected', sent: true }) }), NOW, 409, 'OpenCryptoPayNotReady'],
+      [evmRow({ evmHandover: evmHandover({ status: 'reverted', sent: true }) }), NOW, 409, 'OpenCryptoPayNotReady'],
+      // An earlier Lightning send of the same payment may still pay it.
+      [evmRow({ lookupId: LOOKUP, sendStatus: 'unknown' }), NOW, 409, 'OpenCryptoPayUnresolved'],
+    ] as const) {
+      const { service, evm } = setup([row], { ...prd, now: () => now });
+      expect([row.evmHandover, now, await walletCodeAsync(() => service.prepareEvm(ACCOUNT, PAYMENT, 'normal'))]).toEqual(
+        [row.evmHandover, now, { status, code }],
+      );
+      expect(evm.prepareHandover).not.toHaveBeenCalled();
+    }
+  });
+
+  it('is submitted for the hand-over with what the activation of now asks for', async () => {
+    const { service, evm } = setup([evmRow()], prd);
+    expect(await service.submitEvm(ACCOUNT, PAYMENT, signed, 'session')).toEqual({
+      httpStatus: 202,
+      body: { prepareId: EVM_PREPARE, status: 'queued', paymentId: PAYMENT },
+    });
+    expect(evm.submit).toHaveBeenCalledWith(ACCOUNT, 'Polygon', signed, 'session', handedOver);
+
+    // The coin of the network is named the same way.
+    const coin = evmRow({
+      offer: offer({ methods: [evmOffered(EVM_COIN, { amount: '7' })] }),
+      selectedMethod: EVM_COIN.id,
+      activationMethod: EVM_COIN.id,
+      activation: evmActivation({
+        evm: { network: 'Polygon', chainId: EVM_CHAIN_ID, assetId: EVM_COIN.id, contract: null },
+        amount: '7',
+      }),
+    });
+    const paid = setup([coin], prd);
+    await paid.service.submitEvm(ACCOUNT, PAYMENT, signed);
+    expect(paid.evm.submit).toHaveBeenCalledWith(ACCOUNT, 'Polygon', signed, undefined, {
+      ...handedOver,
+      assetId: EVM_COIN.id,
+      amount: '7',
+    });
+  });
+
+  it('takes no signed transaction after the quote ran out, but answers the stored outcome', async () => {
+    const late = setup([evmRow()], { ...prd, now: () => LAST });
+    expect(await walletCodeAsync(() => late.service.submitEvm(ACCOUNT, PAYMENT, signed))).toEqual({
+      status: 410,
+      code: 'OpenCryptoPayExpired',
+    });
+    expect(late.evm.submit).not.toHaveBeenCalled();
+    // A question for the outcome, and the repeat of a submit that was stored in time.
+    await late.service.submitEvm(ACCOUNT, PAYMENT, { prepareId: EVM_PREPARE });
+    expect(late.evm.submit).toHaveBeenCalledTimes(1);
+    const repeat = setup([evmRow({ evmHandover: evmHandover() })], { ...prd, now: () => END });
+    await repeat.service.submitEvm(ACCOUNT, PAYMENT, signed);
+    expect(repeat.evm.submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('is neither prepared nor submitted without an activation of an EVM way', async () => {
+    for (const row of [pendingRow(), offeredRow(), bitcoinRow(), lightningRow()]) {
+      const { service, evm } = setup([row], prd);
+      expect(await walletCodeAsync(() => service.submitEvm(ACCOUNT, PAYMENT, signed))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayNotReady',
+      });
+      expect(evm.submit).not.toHaveBeenCalled();
+    }
+    // The Bitcoin routes take no payment of an EVM way either.
+    const { service, bitcoin } = setup([evmRow()], prd);
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, PAYMENT, { addresses: ['a'], changeAddress: 'c' })),
+    ).toEqual({ status: 409, code: 'OpenCryptoPayNotReady' });
+    expect(bitcoin.prepare).not.toHaveBeenCalled();
+  });
+
+  it('is refused while its network is off or pays no link here', async () => {
+    const calls = (service: OpenCryptoPayService) => [
+      () => service.prepareEvm(ACCOUNT, PAYMENT, 'normal'),
+      () => service.submitEvm(ACCOUNT, PAYMENT, signed),
+    ];
+    const off = setup([evmRow()], { ...prd, networks: networksWith({ Polygon: false }, { environment: 'prd' }) });
+    for (const call of calls(off.service)) {
+      expect(await walletCodeAsync(call)).toEqual({ status: 403, code: 'WalletNetworkDisabled' });
+    }
+    const simulated = setup([evmRow()], { evm: 'dev', networks: networksWith({}, { environment: 'dev' }) });
+    const absent = setup([evmRow()]);
+    for (const { service, evm } of [simulated, absent]) {
+      for (const call of calls(service)) {
+        expect(await walletCodeAsync(call)).toEqual({ status: 409, code: 'OpenCryptoPayMethodUnavailable' });
+      }
+      expect(evm.prepareHandover).not.toHaveBeenCalled();
+      expect(evm.submit).not.toHaveBeenCalled();
+    }
+    expect(off.evm.prepareHandover).not.toHaveBeenCalled();
+    expect(off.evm.submit).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 for a payment the account does not have', async () => {
+    const { service, evm } = setup([undefined], prd);
+    for (const call of [
+      () => service.prepareEvm(ACCOUNT, PAYMENT, 'normal'),
+      () => service.submitEvm(ACCOUNT, PAYMENT, signed),
+    ]) {
+      expect(await walletCodeAsync(call)).toEqual({ status: 404, code: 'OpenCryptoPayNotFound' });
+    }
+    expect(evm.prepareHandover).not.toHaveBeenCalled();
+    expect(evm.submit).not.toHaveBeenCalled();
+  });
+
+  it('is neither renewed nor changed while its transaction may pay it', async () => {
+    for (const state of [evmHandover(), evmHandover({ status: 'broadcast', sent: true })]) {
+      const { service, store } = setup([evmRow({ evmHandover: state })], { ...prd, now: () => END + 1 });
+      for (const call of [
+        () => service.renew(ACCOUNT, PAYMENT),
+        () => service.select(ACCOUNT, PAYMENT, BITCOIN_METHOD_ID),
+      ]) {
+        expect(await walletCodeAsync(call)).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
+      }
+      expect(store.create).not.toHaveBeenCalled();
+      expect(store.select).not.toHaveBeenCalled();
+    }
+    // A transaction the provider refused, one that moved nothing and one that was taken back leave the link to pay.
+    for (const status of ['rejected', 'reverted', 'replaced'] as const) {
+      const ended = evmRow({ evmHandover: evmHandover({ status, sent: true }) });
+      const { service, store } = setup([ended, pendingRow()], prd);
+      await service.renew(ACCOUNT, PAYMENT);
+      expect(store.create).toHaveBeenCalledTimes(1);
+    }
   });
 });
