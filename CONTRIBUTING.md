@@ -294,7 +294,10 @@ locally:
   `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
   builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
   the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
-  (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
+  (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`) with the device accounts of
+  hardware wallets (their proof, the migration `1799470000000-DeviceAccounts`, and the migration
+  `1799578200000-DeviceAccountIndexes`, which builds its indexes and fills in the rows from before outside the
+  transaction of the run, with the helpers of `src/database/migration-steps.ts`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
@@ -1433,14 +1436,17 @@ Staging also need two key approvals; an approved two-key gate for all environmen
 
 The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
-(`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
-`evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
-list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
-`walletLookups` (`lnurl`, `true` or `false`; `ens`, only `false` until step 7b of
+(`environment-config.ts`) and listed in `index.ts`. Its switches are in four sections: `walletFamilies` (`bitcoin`,
+`spark`, `evm`, each `true` or `false`), `walletNetworks` (one switch per network, the list `WALLET_NETWORKS` of
+`src/config/wallet-networks.ts`, each `true` or `false`; README.md, "Wallet networks"), `walletFeatures` (one switch
+per feature that is deployed before it is released, the list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each
+`true` or `false`; README.md, "Features"), and `walletLookups` (`lnurl`, `true` or `false`; `ens`, only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
-sections, and all four files set it.
+sections, and all four files set it. The fifth section, `walletLifetimes`, holds no switch but two settings in whole
+seconds, the lifetimes of short-lived challenges (`src/config/wallet-lifetimes.ts`; README.md, "Configuration"); Staging
+and Production set them alike too, and only on `loc` an environment variable may set one, so a test sees one expire.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
 differ outside these files, for example the Electrum servers. The Bitcoin networks themselves are the same on every
@@ -1454,13 +1460,15 @@ How this repository implements the chapter
 and where it stands:
 
 1. One versioned file per environment (`dev`, `stg`, `prd`, and `loc` for local runs and tests) holds only non-secret
-   boolean switches; secrets and connection settings stay in environment variables. Met.
+   boolean switches and the two lifetimes above; secrets and connection settings stay in environment variables. Met.
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
-   file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
-   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and
-   `WalletLookupSwitches` over `WALLET_LOOKUPS` (`lnurl` a boolean, `ens` only `false`, `src/config/wallet-lookups.ts`);
-   `test/environment-configs.spec.ts`,
-   `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
+   file has exactly the keys, with only booleans for the switches and only numbers for the lifetimes, and that an
+   unknown environment name is refused. Met:
+   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletNetwork, boolean>` over `WALLET_NETWORKS`,
+   `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, `WalletLookupSwitches` over `WALLET_LOOKUPS` (`lnurl` a
+   boolean, `ens` only `false`, `src/config/wallet-lookups.ts`), and `WalletLifetimeSeconds` over `WALLET_LIFETIMES`;
+   `test/environment-configs.spec.ts`, `test/wallet-families.spec.ts`, `test/wallet-networks.spec.ts`,
+   `test/wallet-features.spec.ts`, `test/wallet-lookups.spec.ts`, and `test/wallet-lifetimes.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`). A local run (`ENVIRONMENT=loc`) may select the file of `dev`
    or `stg` instead with `WALLET_LOC_PROFILE` (README.md, "Configuration"), for a local or isolated stack that needs
@@ -1468,11 +1476,12 @@ and where it stands:
    switch, and on `dev`, `stg`, and `prd` any value stops boot, so no hosted environment ever runs with it.
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
    module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
-   `src/config/wallet-features.ts` (`readWalletFeatures`, `WalletFeatures`), and `src/config/wallet-lookups.ts`
-   (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts` fails when any other module of `src/`
-   imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules instead of
-   one. Recommendation: one accessor over the whole `EnvironmentConfig` that the three modules use, in a pull request
-   of its own.
+   `src/config/wallet-networks.ts` (`readWalletNetworks`, `WalletNetworks`), `src/config/wallet-features.ts`
+   (`readWalletFeatures`, `WalletFeatures`), `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and
+   `src/config/wallet-lifetimes.ts` (`readWalletLifetimes`, `WalletLifetimes`), and `test/environment-configs.spec.ts`
+   fails when any other module of `src/` imports an environment file, by a relative path or by a `src/` path. Deviation:
+   five accessor modules instead of one. Recommendation: one accessor over the whole `EnvironmentConfig` that the five
+   modules use, in a pull request of its own.
 5. Off everywhere means here: the routes of a switched-off feature refuse before validation, database access, and
    outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
