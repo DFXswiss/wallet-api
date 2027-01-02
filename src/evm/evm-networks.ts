@@ -65,6 +65,12 @@ export function isEvmSimulated(environment: WalletEnvironment): boolean {
   return environment !== 'prd';
 }
 
+/**
+ * A head the provider did not confirm for this long is not the newest block anymore: no payment is prepared with it
+ * (`ChainSyncStale`), and a balance read at it is the last known one, not the current one.
+ */
+export const EVM_HEAD_STALE_SECONDS = 60;
+
 /** The chain id a transaction is signed for and the provider must answer in this environment. */
 export function evmChainId(network: EvmNetwork, environment: WalletEnvironment): bigint {
   return isEvmSimulated(environment) ? network.simulatedChainId : network.chainId;

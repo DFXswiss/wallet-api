@@ -20,7 +20,9 @@ export class AssetPositionNetworkDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'In the smallest unit on this network, a decimal string; null while the network syncs.',
+    description:
+      'In the smallest unit on this network, a decimal string; null while the network syncs, also before the EVM ' +
+      'address of the account was first read on it.',
   })
   amount: string | null;
 
@@ -45,7 +47,12 @@ export class AssetPositionNetworkDto {
   })
   share: number | null;
 
-  @ApiProperty({ enum: PORTFOLIO_STATES })
+  @ApiProperty({
+    enum: PORTFOLIO_STATES,
+    description:
+      'On an EVM network `stale` is the last known amount: the newest block was not confirmed for 60 seconds, a ' +
+      'token of the address could not be read, or a reorg took the block the balance was read at.',
+  })
   state: PortfolioState;
 }
 
@@ -99,7 +106,9 @@ export class AssetPositionDto {
 
   @ApiProperty({
     enum: ASSET_POSITION_STATES,
-    description: '`unavailable`: the portfolio counts no balance of this asset at the moment.',
+    description:
+      '`unavailable`: no stored balance of this asset is counted at the moment (no network of it is effective, or ' +
+      'only Waystone is).',
   })
   state: AssetPositionState;
 
@@ -124,7 +133,12 @@ export class AssetPositionDto {
   })
   value: number | null;
 
-  @ApiProperty({ type: [AssetPositionNetworkDto], description: 'One entry per network that holds the asset.' })
+  @ApiProperty({
+    type: [AssetPositionNetworkDto],
+    description:
+      'One entry per network that holds the asset; each effective EVM network of the asset once the account has an ' +
+      'EVM address, also with an amount of 0.',
+  })
   networks: AssetPositionNetworkDto[];
 
   @ApiProperty({ type: AssetPositionPriceDto })
@@ -134,14 +148,19 @@ export class AssetPositionDto {
     type: String,
     nullable: true,
     description:
-      'As `syncedAt` of the portfolio, ISO 8601; null before the sync service first computed the account and while ' +
-      '`state` is `unavailable`.',
+      'Up to when all of it is known, ISO 8601: `syncedAt` of the portfolio, the last read of the EVM address on the ' +
+      'networks of the answer, or the earlier of both. Null before the first of them and while `state` is ' +
+      '`unavailable`.',
   })
   syncedAt: string | null;
 
   @ApiProperty({ description: 'The stored price is invented by the price simulator (Develop and Staging).' })
   simulated: boolean;
 
-  @ApiProperty({ description: 'A test coin: it has no market value and is valued at the price of the real coin.' })
+  @ApiProperty({
+    description:
+      'A test coin: it has no market value and is valued at the price of the real coin. Also true for an asset of ' +
+      'the EVM networks where their chains are simulated (every environment but production).',
+  })
   testValue: boolean;
 }

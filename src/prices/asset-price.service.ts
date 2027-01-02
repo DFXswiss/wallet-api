@@ -42,14 +42,24 @@ export class AssetPriceService {
    * null. Answers 404 `AssetNotFound` for an asset that is not listed. The prices and the answer of the
    * contract they are derived from are read as one state of the database (`PriceStore.current`): the answer never
    * shows the prices of one answer of the contract beside another.
+   *
+   * With `testCoins` the price is asked for coins of a chain without value, such as an EVM chain that is simulated
+   * (docs/evm-foundation.md, section 11): the answer is that of a test coin, so it has `testValue` true and answers a
+   * simulated price as well. Only a caller that values nothing but such coins sets it.
    */
-  async current(asset: string, now: number = Date.now(), only?: PriceCurrency): Promise<AssetPriceDto> {
+  async current(
+    asset: string,
+    now: number = Date.now(),
+    only?: PriceCurrency,
+    testCoins = false,
+  ): Promise<AssetPriceDto> {
     const rows = ASSET_KEY.test(asset) ? await this.store.current(asset) : null;
     if (!rows) {
       throw walletError(404, 'AssetNotFound');
     }
     const quotes = rows.quotes.filter((row) => only === undefined || row.currency === only);
-    return priceAnswer(asset, rows.listed, quotes, rows.contract, now);
+    const listed = testCoins ? { ...rows.listed, testValue: true } : rows.listed;
+    return priceAnswer(asset, listed, quotes, rows.contract, now);
   }
 
   /**

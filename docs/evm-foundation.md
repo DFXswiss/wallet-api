@@ -1849,6 +1849,10 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   ledger of section 8, source `evm`. The sum by asset is that of #417; no view groups by network. The first address sync
   counts as `syncing`. A changed `evm_balance` makes the account due in the portfolio job. On a simulated chain the
   holdings are test values (section 11), marked and counted as those of the Bitcoin test networks.
+- **Position of an asset.** `GET /v1/wallet/assets/:asset/position` does not wait for `evmHoldings`: it reads
+  `evm_balance` of the account's address itself and answers amount, value and share per network
+  ([asset-prices.md](asset-prices.md), "GET .../position", "EVM networks"). The portfolio, its total and its history
+  are not changed by it.
 - **Total with an asset without a price.** Today `total` is null then (README.md, "GET portfolio"). Anybody could blank
   a customer's total by sending a listed token without a price source, such as `DGC`. This is a requirement toward the
   portfolio (#417 and its task), which owns the model; this series builds no second one:

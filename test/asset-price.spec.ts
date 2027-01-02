@@ -129,6 +129,25 @@ describe('the current price of an asset', () => {
     expect(await service(mixed).current('ETH', NOW)).toMatchObject({ chf: null, usd: 2, simulated: false });
   });
 
+  it('answers a real asset as a test coin where it is asked for the coins of a chain without value', async () => {
+    const store = assetStore({}, { quotes: [quote('chf', 1, { simulated: true })] });
+    expect(await service(store).current('ETH', NOW, 'chf', true)).toMatchObject({
+      asset: 'ETH',
+      state: 'known',
+      reason: null,
+      chf: 1,
+      simulated: true,
+      testValue: true,
+    });
+    // Asked without it, the same rows are the withheld price of a real asset.
+    expect(await service(store).current('ETH', NOW, 'chf')).toMatchObject({
+      state: 'unknown',
+      reason: 'simulated',
+      chf: null,
+      testValue: false,
+    });
+  });
+
   describe('of a contract', () => {
     const FPS = { priceAsset: 'FPS', source: 'contract', quoteAsset: 'ZCHF' } as const;
     const contract = { price: '1311.09', sourceTime: ago(10 * MINUTE), simulated: false };

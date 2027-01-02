@@ -767,27 +767,57 @@ the price over `period`. `currency` and `period` are those of the history:
 }
 ```
 
-- **Holdings.** The amounts and values are the stored holdings of the portfolio, summed as `holdings` of
-  `GET /v1/wallet/portfolio` (README.md, "GET portfolio"), so both show the same; only a value below 1 is more exact
-  here. `networks` has one entry per network
+- **Holdings.** On Bitcoin and Spark the amounts and values are the stored holdings of the portfolio, summed as
+  `holdings` of `GET /v1/wallet/portfolio` (README.md, "GET portfolio"), so both show the same; only a value below 1 is
+  more exact here. On the six EVM networks they are the stored balances of the account's EVM address ("EVM networks"
+  below). `networks` has one entry per network
   that holds the asset, in the order of the registry; the Spark wallet, which Lightning is paid from, is `Spark`. A
   network that is not effective is left out, also of the sum. Test coins and real money are never one position.
+- **EVM networks.** The portfolio job counts no balance of an EVM network, so the position reads them itself, from the
+  database alone: `evm_balance` of the one address of the account (`evm_account_address`), as the sync service stores
+  it for `GET /v1/wallet/evm/:network/account` (docs/evm-foundation.md, section 8). That is every asset that only EVM
+  networks hold, among them FPS, WFPS, nDEPS and DEPS. `GET /v1/wallet/portfolio`, its total and its history stay as
+  they are and do not count these balances.
+  - **Entries.** Each effective EVM network of the asset is one entry as soon as the account has an EVM address, also
+    with the amount `"0"`: the state is said per network, and a token without a balance has no stored row. An account
+    without an EVM address holds nothing there and has no such entry. The feature `portfolioHistory` is not needed.
+  - **`syncing`.** Until the sync service has read the address on a network for the first time, the entry has the
+    `amount` null, and so has the whole position. It is never answered as 0.
+  - **`stale`.** The stored amount is answered as the last known one while it is not known to be the newest: the
+    newest block of the network was not confirmed for 60 s (`EVM_HEAD_STALE_SECONDS`, the limit of a payment) or none
+    is stored, a token of the address could not be read (`incomplete_reads`), or a reorg has set the address back below
+    the block the balance was read at. These are the marks `complete` of the account route rests on, without the two
+    that speak of the history alone: a history that is still loaded and a difference the ledger does not explain yet
+    leave a balance current, because a balance is read from the chain and never added up.
+  - **Value.** Nothing stores a value of these balances. It is the amount at `price.price`: with 2 decimals from 1
+    on, and with up to 12 significant digits below, as the other values. The amounts are whole numbers of up to 78
+    digits and are summed digit by digit; a value that is no finite number is null.
+  - **Simulated chains.** On every environment but `prd` the EVM networks are simulated and their coins are test
+    coins (docs/evm-foundation.md, section 11). The position of such an asset is one of test coins: `testValue` is
+    true, and a simulated price is answered and values it. On `prd` the coins are real, `testValue` is false and a
+    simulated price values nothing. Where the portfolio counts real money of the same asset, the test coins are left
+    out of the position; no asset of the registry is on both today.
+- **Waystone** has no stored balance of an account that the position could read, and the portfolio counts none. An
+  asset that only Waystone holds stays `unavailable`, and beside another network its coins are not part of the sum.
 - **`decimals`** is the unit of `amount`, the most decimals the asset has on any network of the registry. It is a number
   in every state. The entries keep the decimals of their network.
 - **`amount`** is `"0"` with no entries when the account holds none. While a network syncs, or the account has a wallet
   that is not computed yet, `amount`, `value` and every `share` are null: never a partial sum. The other networks keep
   their own `amount` and `value`.
 - **`value`** is the sum of the values of the networks. It and the value of every network are null while `price.price` is
-  null, and until the portfolio job has valued the holding. The amounts and shares are answered all the same. So a
+  null, and until the portfolio job has valued a holding of Bitcoin or Spark. The amounts and shares are answered all
+  the same. So a
   simulated price never values real coins; test coins are valued with it. The stored values have 2 decimals. A value
   whose stored one is below 1, of a network or of the whole, is the amount at `price.price` with up to 12 significant
   digits instead. So the value is 0 only for an amount of 0: one worth 0.0004 answers `0.0004`.
 - **`share`** is the percentage of the whole amount with 2 decimals. The shares add up to exactly 100: they are rounded
   down, and the hundredths left go to the largest remainders. It is null when the whole amount is 0.
-- **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone, or `unavailable`: the
-  portfolio counts no balance of the asset. That is so while no network of the asset is effective, while the portfolio is off
-  (`portfolioHistory`), and while only networks of the family `evm` or `Waystone` are effective, whose balances the
-  portfolio does not count. Then `amount`, `value` and `syncedAt` are null and `networks` is empty; the price is answered.
+- **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone: `syncing` while one of its
+  networks is, else `stale` while one is, and also while the portfolio says so of an asset it has no holding of. Or it
+  is `unavailable`: no stored balance of the asset is counted. That is so while no network of the asset is effective,
+  for an asset of Bitcoin or Spark while the portfolio is off (`portfolioHistory`), for an asset of the EVM networks
+  while the family `evm` is off, and while only `Waystone` is effective. Then `amount`, `value` and `syncedAt` are null
+  and `networks` is empty; the price is answered.
 - **`price`** is the price of the price route in this one currency: `state`, `reason` and `sourceTime` are those of the
   currency, and `price` is null exactly while `state` is `unknown`. `sourceTime` is null while no price is stored or only
   a withheld simulated one. The position has no limit of freshness of its own: a market price is `known` up to the
@@ -797,8 +827,25 @@ the price over `period`. `currency` and `period` are those of the history:
   `change` is that of the history route, with its `period`; it is null with fewer than two
   stored points. It is the change of the price. The answer has no profit, loss or cost basis, because no purchase price
   is stored.
-- **`syncedAt`** is that of the portfolio: null before the sync service first computed the account.
-- **`simulated`** and **`testValue`** are those of the price route.
+- **`syncedAt`** is up to when all of it is known: that of the portfolio, the time the address was last read on each
+  EVM network of the answer, and the earliest of them where the asset has both. It is null before the sync service
+  first computed the account or read the address, and for an account without an EVM address in an asset of the EVM
+  networks alone.
+- **`simulated`** and **`testValue`** are those of the price route, except on a simulated chain ("EVM networks"), where
+  the asset is answered as the test coin it is there.
+- **When to read it again.** The answer changes with three things, and the live stream (README.md, "Live events") has
+  an event for each. No poll is needed.
+  - The price: the event `assets` names the asset ("Live event").
+  - A balance of an EVM network: `changed` with the kind `chain`. The triggers on `evm_balance` and `evm_address` send
+    it to every account that has the address, for a balance that came, changed or went, for the end of the first
+    sync, and for a token that cannot be read or can again (docs/evm-foundation.md, section 12).
+  - A holding of Bitcoin or Spark: `changed` with the kind `portfolio`.
+  - **What has no event of the account.** Two things turn a balance of an EVM network `stale` without changing its
+    amount, and neither is told to the account: the newest block of the network is not confirmed for 60 s, because
+    then nothing is written; and a reorg sets the address back without taking a transfer of it. The app learns both
+    with its next read. Back to `synced`, a block that comes again sends the kind `evmHead` to every stream, a balance
+    read again with another amount sends `chain`, and one read again with the same amount sends `chain` only once the
+    history of the address is complete. A block that is only confirmed again sends nothing.
 - Errors: 401 without a session, then 400 `CurrencyInvalid`, 400 `PeriodInvalid`, and 404 `AssetNotFound` for a key that
   has no entry in the registry. That includes an asset that is only listed for prices: its price and
   history are answered, its position is not. The answer is sent with `Cache-Control: no-store`.
@@ -814,7 +861,9 @@ the routes above, with limits of their own that do not look at the source time; 
 Each route has the default maximum of 500 ms for the request and for every statement, and a row in
 [response-times.csv](response-times.csv). Statements are bounded by the primary keys: a price reads its source, at most 3
 prices and at most one contract answer, a chart its source, one series and the 3 current prices. A position reads both,
-the entries of its asset and the portfolio rows of its account, in one read-only snapshot. A reload reads the source
+the entries of its asset, the portfolio rows of its account where the portfolio counts the asset, and in one statement
+the balances of its address on the EVM networks of the asset, at most six rows found by primary keys, all in one
+read-only snapshot. A reload reads the source
 and the few rows of its account; its lock is held only for the one statement that writes the request. The sync service finds
 the newest point of each series by one index lookup, never by a scan of `price_point`.
 

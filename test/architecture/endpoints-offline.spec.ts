@@ -984,16 +984,20 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
       json: () => context.pricesAtVolume(),
     },
-    // The position of the account in an asset, for a passkey account and for one that signs in with a password.
-    ...(['keeper', 'email'] as const).map((session): Case => ({
-      route: 'GET /v1/wallet/assets/:asset/position',
-      label: `position in an asset, session ${session}`,
-      status: 200,
-      method: 'GET',
-      path: '/v1/wallet/assets/BTC/position?currency=chf&period=all',
-      session,
-      json: () => context.positionAtVolume(),
-    })),
+    // The position of the account in an asset, for a passkey account and for one that signs in with a password: in
+    // Bitcoin, which the portfolio holds, and in USDC, which is read from the balances of the six EVM networks. The
+    // password account has an EVM address with balances; the passkey account has none.
+    ...(['keeper', 'email'] as const).flatMap((session) =>
+      (['BTC', 'USDC'] as const).map((asset): Case => ({
+        route: 'GET /v1/wallet/assets/:asset/position',
+        label: `position in ${asset}, session ${session}`,
+        status: 200,
+        method: 'GET',
+        path: `/v1/wallet/assets/${asset}/position?currency=chf&period=all`,
+        session,
+        json: () => context.positionAtVolume(),
+      })),
+    ),
     // Its reload is a request row. The keeper has one already, among those of 2,000 other accounts (storeAssetReloads):
     // the progress of its reload, one more request while its window has room for one, and one that finds it full. The
     // routes need no key, so a password account (e-mail login) asks and reads the same way: its first reload, and the
@@ -2672,6 +2676,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     positionAtVolume: async () => {
       await context().pricesAtVolume();
       await storePortfolios(app.get(DataSource), keeper.credentialId);
+      await storeEvmPositions(app.get(DataSource));
       return undefined;
     },
     deviceProofBody: async () => {
@@ -3988,6 +3993,34 @@ async function storePortfolios(dataSource: DataSource, credentialId: string): Pr
      ON CONFLICT DO NOTHING`,
   );
   await dataSource.query('ANALYZE btc_address_request, portfolio_account, portfolio_holding');
+}
+
+/**
+ * What the sync service keeps of the EVM networks at volume, for the position cases: the 2,000 accounts of
+ * `storeContacts` each have an address of their own, read on all six networks, with a balance of every asset of the
+ * registry there. The addresses of the accounts of the cases stay as `storeEvmHistory` left them, and no head is added,
+ * so no other case sees a change.
+ */
+async function storeEvmPositions(dataSource: DataSource): Promise<void> {
+  const address = `'0x' || md5('evm' || n) || lpad(to_hex(n), 8, '0')`;
+  await dataSource.query(
+    `INSERT INTO evm_account_address (wallet_account_id, address)
+     SELECT md5('account' || n)::uuid, ${address} FROM generate_series(1, 2000) n
+     ON CONFLICT DO NOTHING`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
+     SELECT w.id, ${address}, 1000, now(), now()
+     FROM wallet_network w, generate_series(1, 2000) n WHERE w.family = 'evm'
+     ON CONFLICT DO NOTHING`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
+     SELECT a.network_id, ${address}, a.id, 1000000000000000000, 1000
+     FROM wallet_asset a JOIN wallet_network w ON w.id = a.network_id AND w.family = 'evm', generate_series(1, 2000) n
+     ON CONFLICT DO NOTHING`,
+  );
+  await dataSource.query('ANALYZE evm_account_address, evm_address, evm_balance');
 }
 
 /** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */

@@ -12,9 +12,10 @@ import { AssetPositionDto } from './asset-position.dto';
 import { AssetPositionService } from './asset-position.service';
 import { PORTFOLIO_CURRENCIES, PORTFOLIO_PERIODS } from './portfolio-model';
 
-// The position of the session's account in one asset (docs/asset-prices.md). A base feature without a switch: while the
-// portfolio is off, or the asset has no network here, it answers the price with the state `unavailable`. The answer
-// describes one account, so it is never stored by a cache.
+// The position of the session's account in one asset (docs/asset-prices.md). A base feature without a switch: while no
+// stored balance of the asset is counted (the portfolio is off for an asset of Bitcoin or Spark, the family `evm` for
+// one of the EVM networks, or the asset has no network here), it answers the price with the state `unavailable`. The
+// answer describes one account, so it is never stored by a cache.
 @ApiTags('portfolio')
 @ApiBearerAuth()
 @Controller('wallet/assets/:asset/position')

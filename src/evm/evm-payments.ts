@@ -12,7 +12,7 @@ import { readEvmAddress } from './evm-address';
 import type { EvmFeeChoice, EvmPayment } from './evm-api.types';
 import { paymentPrice, replacementPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
-import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
+import { EVM_HEAD_STALE_SECONDS, EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
 import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds, spendsOf } from './evm-payment';
 import { ceilingOf, fieldsOf, nativeAssetOf, paymentAnswer } from './evm-payment-answer';
 import { EvmImpossible, decisiveOf, possibleOf, unsentAnswer } from './evm-payment-states';
@@ -24,7 +24,7 @@ import { EvmSignedTransaction, decodeSigned, isSameTransaction } from './evm-tra
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AMOUNT = /^[1-9][0-9]{0,77}$/;
 /** A head or fees that were not confirmed for this long are not paid with. */
-export const STALE_SECONDS = 60;
+export const STALE_SECONDS = EVM_HEAD_STALE_SECONDS;
 const CONFIRMATION_REFUSALS = ['TransactionConfirmationRequired', 'TransactionConfirmationInvalid'];
 
 /** The answer of a submit: 202 while the payment is `queued`, else 200. */

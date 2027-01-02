@@ -1,4 +1,4 @@
-import { positionValue, sharesOf } from '../../src/portfolio/asset-position.service';
+import { balanceValue, positionValue, sharesOf } from '../../src/portfolio/asset-position.service';
 
 // The position over the database: asset-position.db-spec.ts.
 describe('the value of a position', () => {
@@ -15,6 +15,36 @@ describe('the value of a position', () => {
     ['unknown while the holding is not valued', null, '1', 8, 40_000, null],
   ])('is %s', (_case, stored, balance, decimals, price, value) => {
     expect(positionValue(stored, balance, decimals, price)).toBe(value);
+  });
+});
+
+describe('the value of a balance nothing stores a value of', () => {
+  const MOST = '9'.repeat(78);
+
+  it.each<[string, string | null, number, number | null, number | null]>([
+    ['the balance at the price, with 2 decimals', '3000000000000000000', 18, 2500.56, 7501.68],
+    ['that of the unit of the entry', '1500000', 6, 0.8, 1.2],
+    ['0 for a balance of 0', '0', 18, 2500, 0],
+    ['0 where 2 decimals are too few, which the position then computes', '1', 18, 2500, 0],
+    ['a number for the largest balance there is', MOST, 18, 2500, 2.5e63],
+    ['unknown where it is no finite number', MOST, 0, 1e300, null],
+    ['unknown without a price, never 0', '3000000000000000000', 18, null, null],
+    ['unknown without a balance, never 0', null, 18, 2500, null],
+  ])('is %s', (_case, balance, decimals, price, value) => {
+    const answered = balanceValue(balance, decimals, price);
+    if (value === null || value < 1e15) {
+      expect(answered).toBe(value);
+    } else {
+      expect((answered as number) / value).toBeCloseTo(1, 12);
+    }
+  });
+
+  it('is answered by the position as it is from 1 on, and more exactly below', () => {
+    const value = (balance: string, price: number) =>
+      positionValue(balanceValue(balance, 18, price), balance, 18, price);
+    expect(value('3000000000000000000', 2500)).toBe(7500);
+    expect(value('1', 2500)).toBe(2.5e-15);
+    expect(value('0', 2500)).toBe(0);
   });
 });
 

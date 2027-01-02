@@ -625,7 +625,8 @@ The switches:
   a `credentialId`; before the feature, one without it answered 400 `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
-  `GET /v1/wallet/assets/:asset/position` stays on and then answers no amount (section "Prices of the assets").
+  `GET /v1/wallet/assets/:asset/position` stays on and then answers no amount of an asset of Bitcoin or Spark; the
+  balances of the EVM networks do not need the switch (section "Prices of the assets").
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
   DFX Web Wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
   stored while it was on. The activity signal `POST /v1/wallet/session/activity` belongs to no switch: the idle limit
@@ -2133,10 +2134,16 @@ changes. Both routes need no key: a password account (e-mail login) gets the
 reload exactly as a PRF account does ([docs/asset-prices.md](docs/asset-prices.md#reload)).
 
 `GET /v1/wallet/assets/:asset/position?currency=chf|eur|usd&period=1d|1w|1m|1y|all` answers what the account of the
-session holds of one asset of the registry: amount and value summed over all networks as in `holdings` of
-`GET /v1/wallet/portfolio`, the share of each network in percent, the price, and the change of the price over the period. It needs a
-session and has no switch of its own; while the feature `portfolioHistory` is off, or the portfolio counts no balance of
-the asset, it answers the price with the `state` `unavailable`. What is not known is `null`, never 0 and never a partial sum.
+session holds of one asset of the registry: amount and value summed over all networks, the share of each network in
+percent, the price, and the change of the price over the period. On Bitcoin and Spark the amounts are those of
+`holdings` of `GET /v1/wallet/portfolio`; on the six EVM networks they are the stored balances of the account's EVM
+address, which the portfolio does not count, so every asset of the registry has a position, FPS, WFPS, nDEPS and DEPS
+among them. It needs a session and has no switch of its own. It answers the price with the `state` `unavailable` while
+no stored balance of the asset is counted: for an asset of Bitcoin or Spark while the feature `portfolioHistory` is
+off, for an asset of the EVM networks while the family `evm` is off, while no network of the asset is effective, and
+for an asset that only Waystone holds. What is not known is `null`, never 0 and never a partial sum: a network whose
+address is not read yet is `syncing`, one whose balance is not known to be the newest is `stale`. The live events
+`assets`, `changed` with the kind `chain` and `changed` with the kind `portfolio` tell when to read it again.
 Errors: 401 without a session, 400 `CurrencyInvalid`, 400 `PeriodInvalid`, 404 `AssetNotFound`.
 
 The assets, their sources, the fields and the caching: [docs/asset-prices.md](docs/asset-prices.md).
