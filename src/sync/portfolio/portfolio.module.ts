@@ -157,8 +157,9 @@ export function portfolioJob(
         `step:${Math.floor(started / 1000 / 900)}`,
         `blockchains:${[...blockchains].sort().join(',')}`,
       ]);
-      const readKeys = () => store.accountKeys(started);
-      const live = await (net ? net.judged(db, readKeys) : readKeys());
+      // Before the keys, so the run reads every write whose mark it takes.
+      await net?.judge(db);
+      const live = await store.accountKeys(started);
       const stored = await store.storedAccounts();
       await store.remove(
         db,
@@ -262,7 +263,7 @@ export const portfolioModuleOf =
       if (payload === undefined) {
         net.connected();
       } else {
-        net.notified();
+        net.notified(payload);
       }
       run();
     });

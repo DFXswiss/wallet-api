@@ -38,4 +38,16 @@ describe('the migration of the Waystone balance in the portfolio', () => {
     expect(forget(await statementsOf('up'))).toEqual([expect.stringContaining('"waystone_address_read"')]);
     expect(forget(await statementsOf('down'))).toEqual([expect.not.stringContaining('"waystone_address_read"')]);
   });
+
+  it('leaves the mark of the transaction with every notification, which names it', async () => {
+    const triggers = (await statementsOf('up')).filter((sql) => sql.includes('RETURNS trigger'));
+    expect(triggers).toHaveLength(5);
+    for (const sql of triggers) {
+      expect(sql).toContain(
+        'INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING; ' +
+          "PERFORM pg_notify('waystone_portfolio', txid_current()::text);",
+      );
+      expect(sql.match(/pg_notify/g)).toHaveLength(1);
+    }
+  });
 });

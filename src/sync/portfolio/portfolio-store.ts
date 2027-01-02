@@ -3,7 +3,7 @@ import { requestLapsed } from '../../bitcoin/chain/address-request';
 import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
 import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import { sparkKeyPartsSql } from '../spark/spark-portfolio-source';
-import { WAYSTONE_ANNOUNCED_KEY_SQL, waystoneKeyPartsSql } from '../waystone/waystone-portfolio-source';
+import { waystoneKeyPartsSql } from '../waystone/waystone-portfolio-source';
 import {
   COUNTED_HOLDING_SQL,
   PORTFOLIO_CURRENCIES,
@@ -20,11 +20,8 @@ import type { TransactionalDb } from '../prices/price-writer';
 import type { ComputedPortfolio, CurrencyValues, PortfolioPrices } from './portfolio-series';
 import { quoteKey, seriesKey } from './portfolio-series';
 
-/**
- * The keys of an account's inputs: its wallets (`wallets_key`, see `walletPartsSql`) and everything else it reads; and of
- * its live address of Waystone what the database announces (`WAYSTONE_ANNOUNCED_KEY_SQL`), absent without one.
- */
-export type AccountKeys = { walletsKey: string; inputsKey: string; announcedKey?: string };
+/** The keys of an account's inputs: its wallets (`wallets_key`, see `walletPartsSql`) and everything else it reads. */
+export type AccountKeys = { walletsKey: string; inputsKey: string };
 
 export type StoredAccount = { inputsKey: string; checkedAt: Date };
 
@@ -103,8 +100,7 @@ const accountKeysSql = (filter: string, wallets: PortfolioWallets, nowParam: str
   )
   SELECT "account" AS "wallet_account_id",
     md5(coalesce(string_agg("part", '|' ORDER BY "part") FILTER (WHERE "member"), '')) AS "wallets_key",
-    md5(string_agg("part", '|' ORDER BY "part")) AS "inputs_key",
-    ${wallets.waystone ? WAYSTONE_ANNOUNCED_KEY_SQL : 'NULL'} AS "announced_key"
+    md5(string_agg("part", '|' ORDER BY "part")) AS "inputs_key"
   FROM "parts" GROUP BY "account"`;
 
 const WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
@@ -112,7 +108,6 @@ const WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WIN
 const toKeys = (row: KeysRow): AccountKeys => ({
   walletsKey: row.wallets_key,
   inputsKey: row.inputs_key,
-  announcedKey: row.announced_key ?? undefined,
 });
 
 type PricePointRow = {
@@ -123,7 +118,7 @@ type PricePointRow = {
   price: number;
 };
 
-type KeysRow = { wallets_key: string; inputs_key: string; announced_key: string | null };
+type KeysRow = { wallets_key: string; inputs_key: string };
 /** One stored point, keyed by holding (`asset|source`, or `` for the total), period, and time. */
 type StoredPoint = { balance: string | null; values: CurrencyValues };
 

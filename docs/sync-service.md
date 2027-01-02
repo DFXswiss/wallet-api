@@ -729,8 +729,8 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
   computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
   points), `checked_at` (the job's last look at the account), and `synced_at` (up to when the computed values are known
   current: the time of the computation, or the last confirmation of a chain tip that was behind then, or the last sync
-  of fiat balances that were stale then, whichever is earliest; the routes answer it as `syncedAt` while a holding is
-  `stale`).
+  of fiat balances that were stale then, or the time a Waystone balance that was stale then was last known current
+  (source `waystone` below), whichever is earliest; the routes answer it as `syncedAt` while a holding is `stale`).
 - `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
   `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
   that value it.
@@ -777,24 +777,31 @@ sync role may not read which account an address belongs to; they answer no scrip
 - Balance: the stored outputs of the address. `syncing` until a scan read the address, without holding back the other
   holdings of the account; `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
 live/account`, also when a later scan had to leave the address out: `waystone_address_read` keeps that it was read, so a
-  last balance of 0 stays known.
+  last balance of 0 stays known. A stale balance was last known current at the end of the last scan that got through; once
+  a later scan left the address out, at the later of the first scan that read it and the last change of its balance
+  (`known_at` of `waystone_portfolio_state`).
 - History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
-  trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. The migration starts
+  trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. Its time is the start
+  of that transaction, which one change per transaction needs, so it may lie before the outputs were stored by as long as
+  the scan took. The migration starts
   it with the balances stored then. The changes of a script go once no account has it as its live address and no output
   of it is stored: with its last output, or with the next scan of all addresses (`waystone_scan_forget`). Those of a live
   address stay, because they are its history: at most one row per transaction of a scan that changed its outputs, without
   a fixed bound while it is in use.
-- Event: triggers send `NOTIFY waystone_portfolio`, without a payload, in the transaction of a write that changes an output,
-  the live address, the proof of its scan, or whether the node or the last scan counts. The module listens
+- Event: triggers send `NOTIFY waystone_portfolio` in the transaction of a write that changes an output,
+  the live address, the proof of its scan, or whether the node or the last scan counts. The payload is the mark of the
+  write, the number of its transaction, which also stays in `waystone_portfolio_mark`. The module listens
   (`DatabaseListener`) and requests the job `portfolio`. A check or a scan that ends as the one before sends nothing. The
   event comes from the database, so it also arrives when an isolated worker runs the Waystone job (section "Welcome grant",
   "Isolated worker"). That a check or a scan is missing for more than 60 s sends no event; the next interval finds it.
 - Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
-  compares what it reads of Waystone with the run before; a change whose notification does not arrive within 2 s after
-  it was found is logged as a defect of the event path, with the number of changes and no account, address or amount:
-  `change of Waystone found by the portfolio without its notification`. Not judged: the first run, the run after a
-  connect of the listener (the catch-up), and a state that only grew old. A notification names no change and its run
-  reads everything, so it also covers an earlier change whose own notification was lost since the run before.
+  takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
+  arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such writes and no
+  account, address or amount: `change of Waystone found by the portfolio without its notification`. The notification of
+  another write stands for none, whenever it arrives. Not judged: the first run and the run after a connect of the
+  listener (the catch-up). Not logged: a mark no run took within an hour, which the next scan of all addresses removes,
+  and one whose 2 s the end of the process cuts off. A state that only grew old is no write and has no mark, and neither
+  has a write the triggers do not take for a change.
 
 **A run.**
 
@@ -2189,7 +2196,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
   registration and no account of an address. A worker role set up before that migration needs no change. Nor does one set up
   before `1799581500000-WaystonePortfolio`: its triggers record the changes of the balances and wake the portfolio, and the
-  role may neither read `waystone_balance_change` nor call the functions `waystone_portfolio_*`.
+  role may neither read `waystone_balance_change` or `waystone_portfolio_mark` nor call the functions `waystone_portfolio_*`.
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two

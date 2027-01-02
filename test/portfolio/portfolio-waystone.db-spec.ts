@@ -78,7 +78,7 @@ describe('the Waystone test network in the portfolio', () => {
   beforeEach(async () => {
     await owner.query(
       `TRUNCATE "wallet_account", "portfolio_account", "waystone_utxo", "waystone_balance_change", "waystone_address_scan",
-         "waystone_address_read", "waystone_node_state", "sync_job_state", "price_quote", "price_point", "btc_chain_tip",
+         "waystone_address_read", "waystone_portfolio_mark", "waystone_node_state", "sync_job_state", "price_quote", "price_point", "btc_chain_tip",
          "btc_watched_address", "btc_wallet_descriptor" CASCADE`,
     );
     await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
@@ -247,6 +247,19 @@ describe('the Waystone test network in the portfolio', () => {
     await scan([output('11', 21_000)]);
     expect(await state()).toEqual(['synced', '21000']);
 
+    // A check or a scan in the future of the clock, which was set back, says nothing of now.
+    for (const [table, columns] of [
+      ['waystone_node_state', ['checked_at', 'rules_checked_at']],
+      ['sync_job_state', ['last_success_at']],
+    ] as const) {
+      const set = (time: string) =>
+        owner.query(`UPDATE "${table}" SET ${columns.map((column) => `"${column}" = ${time}`).join(', ')}`);
+      await set(`now() + interval '1 hour'`);
+      expect(await state()).toEqual(['stale', '21000']);
+      await set('now()');
+      expect(await state()).toEqual(['synced', '21000']);
+    }
+
     // No scan for more than a minute: current up to the last one.
     await owner.query(
       `UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds' WHERE "job" = 'waystone.utxos'`,
@@ -320,9 +333,9 @@ describe('the Waystone test network in the portfolio', () => {
       expect(await read('changes', '"amount_sats"', rules)).toEqual([[account, sats]]);
     }
     const current = (rules: number) =>
-      db.query(`SELECT "current", "usable" FROM "waystone_portfolio_current"(${rules}::smallint)`);
-    expect(await current(3)).toEqual([{ current: true, usable: true }]);
-    expect(await current(2)).toEqual([{ current: false, usable: false }]);
+      db.query(`SELECT "current" FROM "waystone_portfolio_current"(${rules}::smallint)`);
+    expect(await current(3)).toEqual([{ current: true }]);
+    expect(await current(2)).toEqual([{ current: false }]);
     await run();
     expect(await holdings(PRF)).toEqual(waystone('synced', '21000', 10.5));
     expect(await holdings(PASSWORD)).toEqual([]);
@@ -404,12 +417,15 @@ describe('the Waystone test network in the portfolio', () => {
     ]);
   });
 
-  it('logs each written change a run finds without its event, and no state that only grew old', async () => {
+  it('logs each written change a run finds without its own event, and no state that only grew old', async () => {
     const log = new MemoryLogger();
     const late: (() => void)[] = [];
     const net = waystonePortfolioNet(log, {
       timers: { setTimeout: (callback) => late.push(callback), clearTimeout: () => undefined },
     });
+    const listener = new Client({ connectionString: testDatabaseUrl() });
+    const payloads: string[] = [];
+    listener.on('notification', ({ payload }) => payloads.push(payload ?? ''));
     const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: [], waystone: true };
     const job = portfolioJob(db, config, () => undefined, log, bitcoinHoldings, undefined, net);
     /** The changes the next run logs. */
@@ -435,6 +451,45 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await missed()).toEqual(lost(1));
     await node('unavailable');
     expect(await missed()).toEqual(lost(1));
+
+    // Two writes, of which only the later one is told: in the time the earlier one waits, and before the run.
+    await listener.connect();
+    try {
+      await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHANNEL}"`);
+      const told = async (write: () => Promise<unknown>) => {
+        payloads.length = 0;
+        await write();
+        await pollUntil(() => payloads.length === 1);
+        return payloads[0];
+      };
+      await told(() => node('ok'));
+      log.entries.length = 0;
+      await job.run();
+      net.notified(await told(() => register(PRF, SCRIPT_2)));
+      expect(await missed()).toEqual(lost(1));
+      await told(() => node('unavailable'));
+      net.notified(await told(() => register(PRF)));
+      expect(await missed()).toEqual(lost(1));
+      net.notified(await told(() => node('ok')));
+      expect(await missed()).toEqual([]);
+    } finally {
+      await listener.end();
+    }
+  });
+
+  it('removes the marks no run took within an hour with the next scan, and keeps the newer ones', async () => {
+    await register(PRF);
+    await owner.query(`UPDATE "waystone_portfolio_mark" SET "created_at" = now() - interval '61 minutes'`);
+    await register(PASSWORD, SCRIPT_2);
+    const marks = async () =>
+      (await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_portfolio_mark"`))[0].n as number;
+    expect(await marks()).toBeGreaterThan(1);
+    await db.transaction((tx) => forgetScannedScripts(tx));
+    expect(await marks()).toBe(1);
+    await run();
+    expect(await marks()).toBe(1);
+    expect(await db.query(`SELECT "mark" FROM "waystone_portfolio_marks"()`)).toHaveLength(1);
+    expect(await marks()).toBe(0);
   });
 
   it('gives the history each change of the balance, a payment with its change as one', async () => {
@@ -499,10 +554,15 @@ describe('the Waystone test network in the portfolio', () => {
         await pollUntil(() => marks >= mark);
       };
       await settle();
+      await db.query(`SELECT "waystone_portfolio_marks"()`);
       heard = [];
       await write();
       await settle();
-      return heard.filter((event) => event === WAYSTONE_PORTFOLIO_CHANNEL).length;
+      const own = heard.filter((event) => event.startsWith(`${WAYSTONE_PORTFOLIO_CHANNEL} `));
+      // Each names the mark its transaction left.
+      const left = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);
+      expect(own.sort()).toEqual(left.map(({ mark }) => `${WAYSTONE_PORTFOLIO_CHANNEL} ${mark}`).sort());
+      return own.length;
     }
 
     it('tells every change of a balance or of its state once, and nothing else', async () => {
@@ -530,6 +590,14 @@ describe('the Waystone test network in the portfolio', () => {
       );
       expect(await told(() => node('ok'))).toBe(1);
       await owner.query(`UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds'`);
+      expect(await told(() => recordUtxoScan(db, null))).toBe(1);
+      // The same after the clock was set back.
+      await owner.query(
+        `UPDATE "waystone_node_state" SET "checked_at" = now() + interval '1 hour',
+           "rules_checked_at" = now() + interval '1 hour'`,
+      );
+      expect(await told(() => node('ok'))).toBe(1);
+      await owner.query(`UPDATE "sync_job_state" SET "last_success_at" = now() + interval '1 hour'`);
       expect(await told(() => recordUtxoScan(db, null))).toBe(1);
       // Another job of the sync service, and a transaction that rolls back.
       expect(
@@ -608,6 +676,7 @@ describe('the Waystone test network in the portfolio', () => {
           `SELECT 1 FROM "waystone_balance_change"`,
           `INSERT INTO "waystone_balance_change" VALUES (3, 's', now(), 1)`,
           `SELECT 1 FROM "waystone_address_read"`,
+          `SELECT 1 FROM "waystone_portfolio_mark"`,
         ]) {
           await expect(connection.query(sql)).rejects.toThrow('permission denied');
         }
@@ -618,7 +687,7 @@ describe('the Waystone test network in the portfolio', () => {
            FROM pg_proc WHERE "proname" LIKE 'waystone\\_portfolio\\_%' AND "prosecdef" ORDER BY 1`,
       );
       expect(definers).toEqual(
-        ['changes', 'outputs', 'proof', 'state', 'wallets'].map((name) => ({
+        ['address', 'changes', 'marks', 'node', 'outputs', 'proof', 'scan', 'state', 'wallets'].map((name) => ({
           name: `waystone_portfolio_${name}`,
           fixed: true,
         })),

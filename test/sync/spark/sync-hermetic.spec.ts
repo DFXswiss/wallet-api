@@ -293,6 +293,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       // The LNURL and the OpenCryptoPay module of the deployed list run as well (spark, lnurl and openCryptoPay on):
       // their jobs below, their listeners on fake clients.
       walletFamilies: { spark: true },
+      walletNetworks: { Waystone: true },
       walletLookups: { lnurl: true },
     };
 

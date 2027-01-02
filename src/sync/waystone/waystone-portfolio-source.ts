@@ -23,20 +23,12 @@ export const waystoneKeyPartsSql = (filter: string): string => `
     FROM "waystone_portfolio_changes"(${filteredAccountSql(filter)}, ${PORTFOLIO_RULES_SQL}) c`;
 
 /**
- * SQL: the md5 of the parts of an account that change only with a write the database announces (`NOTIFY
- * waystone_portfolio`): its live address (`y`), the state of its outputs (`yb`) and their changes (`yc`); null without a
- * live address. Not whether the node and the scan are current (`nc`), which also ends by the passing of time.
+ * Removes and answers the marks of the transactions that changed what the portfolio reads of Waystone: each announced
+ * itself with its own (`NOTIFY waystone_portfolio`, migration `1799581500000-WaystonePortfolio`).
  */
-export const WAYSTONE_ANNOUNCED_KEY_SQL = `md5(string_agg("part", '|' ORDER BY "part") FILTER (WHERE "part" LIKE 'y%'))`;
-
-/** Whether the node and the last scan are current, and whether they count apart from their age (`usable`). */
-export type WaystoneCurrent = { current: boolean; usable: boolean };
-
-export async function waystoneCurrent(db: Queryable): Promise<WaystoneCurrent> {
-  const [state] = await db.query<WaystoneCurrent>(
-    `SELECT n."current", n."usable" FROM "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}) n`,
-  );
-  return state;
+export async function takeWaystoneMarks(db: Queryable): Promise<string[]> {
+  const rows = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);
+  return rows.map(({ mark }) => mark);
 }
 
 /**

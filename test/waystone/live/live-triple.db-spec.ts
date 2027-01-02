@@ -1147,13 +1147,26 @@ describe('the key and the rules generations of the live path in the database', (
       }
       // The state of the node is reset only once nothing refuses any more.
       expect(await service.nodeState()).toEqual({ status: 'ok', height: 300 });
-      // Two of them belong to the later migration of the portfolio.
-      expect(
-        await owner.query(
-          `SELECT count(*)::int AS "n" FROM information_schema.columns
-            WHERE "table_name" LIKE 'waystone%' AND "column_name" = 'rules_version'`,
-        ),
-      ).toEqual([{ n: 12 }]);
+      // Its own tables keep the column. So do the two of the later migration of the portfolio, which this one neither
+      // checks nor changes: that migration goes down before it and drops them (`beforeRules`).
+      const tables = await owner.query(
+        `SELECT "table_name" AS "name" FROM information_schema.columns
+          WHERE "table_name" LIKE 'waystone%' AND "column_name" = 'rules_version'`,
+      );
+      expect(tables.map(({ name }: { name: string }) => name).sort()).toEqual([
+        'waystone_address_read',
+        'waystone_balance_change',
+        'waystone_chain_block',
+        'waystone_faucet_request',
+        'waystone_grant',
+        'waystone_incoming',
+        'waystone_live_address',
+        'waystone_node_state',
+        'waystone_payment',
+        'waystone_prepare',
+        'waystone_retired_address',
+        'waystone_utxo',
+      ]);
       expect(
         await owner.query(`SELECT count(*)::int AS "n" FROM pg_constraint WHERE conname = $1`, [
           'CHK_waystone_live_address_rules',

@@ -1,15 +1,19 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
-/** The channel that tells the portfolio of the sync service that a Waystone balance, or its state, changed. */
+/**
+ * The channel that tells the portfolio of the sync service that a Waystone balance, or its state, changed. The payload is
+ * the mark of the write: the number of its transaction.
+ */
 export const WAYSTONE_PORTFOLIO_CHANNEL = 'waystone_portfolio';
 
-/** The functions the portfolio reads, with the roles that may call each; no other role may. */
+/** The functions the portfolio calls, with the roles that may call each; no other role may. */
 export const WAYSTONE_PORTFOLIO_READS: readonly (readonly [signature: string, roles: readonly string[]])[] = [
   ['waystone_portfolio_wallets(uuid, smallint)', [API_ROLE, SYNC_ROLE]],
   ['waystone_portfolio_state(uuid, smallint)', [SYNC_ROLE]],
   ['waystone_portfolio_changes(uuid, smallint)', [SYNC_ROLE]],
   ['waystone_portfolio_current(smallint)', [SYNC_ROLE]],
+  ['waystone_portfolio_marks()', [SYNC_ROLE]],
 ];
 
 /** The functions of the triggers: no role calls them. */
@@ -47,8 +51,24 @@ const SCAN_STATE_ROW = 'waystone.utxos';
 /** The age up to which wallet-api takes the state of the node and the last scan for current. */
 const FRESH = `interval '60 seconds'`;
 
+/** Whether a time is at most that old and not in the future of the database clock, which may have been set back. */
+const fresh = (time: string) => `${time} > clock_timestamp() - ${FRESH} AND ${time} <= clock_timestamp()`;
+
 /** Whether the last check of this row of `waystone_node_state` found a usable node. */
 const foundUsable = (row: string) => `(${row}."status" = 'ok' AND ${row}."rules_checked_at" = ${row}."checked_at")`;
+
+/** Whether this row of `waystone_node_state` says that the node is usable now. */
+const nodeCurrent = (row: string) => `(${foundUsable(row)} AND ${fresh(`${row}."checked_at"`)})`;
+
+/** Whether this row of `sync_job_state` says that the last scan of all live addresses is current. */
+const scanCurrent = (row: string) => `(${row}."last_error" IS NULL AND ${fresh(`${row}."last_success_at"`)})`;
+
+/** How long a mark waits for a run of the portfolio; without one for that long, the next scan removes it. */
+const MARK_KEPT = `interval '1 hour'`;
+
+/** SQL: removes the marks `where` names, without waiting for one another transaction is removing. */
+const dropMarksSql = (where = ''): string => `DELETE FROM "waystone_portfolio_mark" m WHERE m."transaction" IN (
+          SELECT k."transaction" FROM "waystone_portfolio_mark" k ${where} FOR UPDATE SKIP LOCKED)`;
 
 /**
  * SQL: removes the changes of the scripts `scripts` names that are no live address any more and hold no stored output.
@@ -102,14 +122,18 @@ const scanForgetFunction = (
  *   then nothing says that the balance is 0.
  * - `waystone_portfolio_changes(account, rules)`: the changes of its script.
  * - `waystone_portfolio_current(rules)`: whether the node and the last scan of all live addresses are current, by the
- *   rule of `balanceStale` of `GET live/account`, when that scan ended, and whether both count apart from their age
- *   (`usable`), which only a write changes, so the sync service can tell a lost event from the passing of time.
- * - The triggers send `NOTIFY waystone_portfolio` without a payload, in the transaction of the write, when a write changes
- *   one of these answers: an output, the address, the proof of its scan, whether the node is usable, and whether the last
- *   scan counts. A check or a scan that ends as the one before sends nothing. The sync service that computes the
- *   portfolio listens, also when an isolated worker runs the Waystone job.
+ *   rule of `balanceStale` of `GET live/account`, and when that scan ended.
+ * - The triggers send `NOTIFY waystone_portfolio` in the transaction of the write, when a write changes one of these
+ *   answers: an output, the address, the proof of its scan, whether the node is usable, and whether the last scan counts.
+ *   A check or a scan that ends as the one before sends nothing. The sync service that computes the portfolio listens,
+ *   also when an isolated worker runs the Waystone job.
+ * - `waystone_portfolio_mark`: each such transaction also leaves its number here, and its notification names the same
+ *   number, so a notification that is lost is found whatever else is announced (`waystonePortfolioNet` of
+ *   src/sync/waystone/waystone-portfolio-net.ts). The number says nothing of the account, the address or the amount.
+ *   `waystone_portfolio_marks()` removes the marks and answers them, at each run of the portfolio. While none runs, the
+ *   scan of all addresses removes those older than an hour (`waystone_scan_forget`). No role reads or writes the table.
  *
- * The functions that read an account, and the ones that record a change or a read, run with the rights of the schema owner
+ * The functions that read an account or the marks, and the ones of the triggers, run with the rights of the schema owner
  * (`SECURITY DEFINER`, a fixed `search_path` that ends with `pg_temp`): the sync role may not read which account an
  * address belongs to, and the role of an isolated worker neither that nor the balances. `EXECUTE` is revoked from
  * `PUBLIC` and granted to the roles of `WAYSTONE_PORTFOLIO_READS`, so a worker gets no new right and needs none: revoking
@@ -123,7 +147,9 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
 
     // No scan may commit between the look at its rows and the triggers below: its change would be in no record. Creating
-    // the triggers would lock out writes anyway, and reads go on.
+    // the triggers would lock out writes anyway, and reads go on. The lock lasts as long as the transaction, so `up` must
+    // run in one, as the runner of the migrations does it: with the transaction mode `none` PostgreSQL refuses this
+    // statement, and nothing has changed yet.
     await queryRunner.query(
       `LOCK TABLE ${WAYSTONE_PORTFOLIO_LOCKED.map((table) => `"${table}"`).join(', ')} IN SHARE ROW EXCLUSIVE MODE`,
     );
@@ -146,8 +172,14 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     await queryRunner.query(`INSERT INTO "waystone_address_read"
       SELECT l."registration", l."rules_version", l."script_pubkey", s."scanned_at"
       FROM "waystone_address_scan" s JOIN "waystone_live_address" l ON l."registration" = s."registration"`);
+    await queryRunner.query(`CREATE TABLE "waystone_portfolio_mark" (
+      "transaction" bigint NOT NULL,
+      "created_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
+      CONSTRAINT "PK_waystone_portfolio_mark" PRIMARY KEY ("transaction")
+    )`);
     await queryRunner.query(
-      scanForgetFunction(`WITH "left" AS (
+      scanForgetFunction(`${dropMarksSql(`WHERE k."created_at" < clock_timestamp() - ${MARK_KEPT}`)};
+        WITH "left" AS (
           DELETE FROM "waystone_address_read" r
            WHERE NOT EXISTS (SELECT 1 FROM "waystone_live_address" a WHERE a."registration" = r."registration")
           RETURNING r."rules_version", r."script_pubkey"
@@ -209,15 +241,15 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     // Without `ROWS 1` the planner takes 1000 rows for the one: joined with the accounts it then expects a million, and
     // compiles the statement (JIT) at every call, which takes hundreds of times as long as running it.
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_current"("rules" smallint)
-      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz, "usable" boolean) LANGUAGE sql ROWS 1 AS $$
+      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz) LANGUAGE sql ROWS 1 AS $$
         SELECT EXISTS (SELECT 1 FROM "waystone_node_state" n WHERE n."id" = 1 AND n."rules_version" = "rules"
-              AND ${foundUsable('n')} AND n."checked_at" > clock_timestamp() - ${FRESH})
-            AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND s."last_error" IS NULL
-              AND s."last_success_at" > clock_timestamp() - ${FRESH} AND s."last_success_at" <= clock_timestamp()),
-          (SELECT s."last_success_at" FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}'),
-          EXISTS (SELECT 1 FROM "waystone_node_state" n WHERE n."id" = 1 AND n."rules_version" = "rules"
-              AND ${foundUsable('n')})
-            AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND s."last_error" IS NULL)
+              AND ${nodeCurrent('n')})
+            AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND ${scanCurrent('s')}),
+          (SELECT s."last_success_at" FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}')
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_marks"() RETURNS TABLE ("mark" text)
+      LANGUAGE sql ${definer} AS $$
+        ${dropMarksSql()} RETURNING m."transaction"::text
     $$`);
     for (const [signature, roles] of WAYSTONE_PORTFOLIO_READS) {
       await queryRunner.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC`);
@@ -228,9 +260,11 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
   }
 
   private async createEvents(queryRunner: QueryRunner): Promise<void> {
-    const notify = `PERFORM pg_notify('${WAYSTONE_PORTFOLIO_CHANNEL}', '');`;
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_outputs"() RETURNS trigger LANGUAGE plpgsql
-      SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+    const trigger = `RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`;
+    // However many rows a transaction changes, it has one mark and sends one notification.
+    const notify = `INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING;
+          PERFORM pg_notify('${WAYSTONE_PORTFOLIO_CHANNEL}', txid_current()::text);`;
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_outputs"() ${trigger} AS $$
       BEGIN
         INSERT INTO "waystone_balance_change" AS c ("rules_version", "script_pubkey", "changed_at", "amount_sats")
         SELECT r."rules_version", r."script_pubkey", now(),
@@ -248,7 +282,7 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       END
     $$`);
     // The columns are compared in the functions and not in a WHEN of the trigger, which would bind the columns to it.
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_address"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_address"() ${trigger} AS $$
       BEGIN
         IF TG_OP = 'INSERT' OR OLD."registration" IS DISTINCT FROM NEW."registration"
           OR OLD."rules_version" IS DISTINCT FROM NEW."rules_version" THEN
@@ -257,8 +291,7 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_proof"() RETURNS trigger LANGUAGE plpgsql
-      SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_proof"() ${trigger} AS $$
       BEGIN
         IF TG_OP = 'INSERT' THEN
           INSERT INTO "waystone_address_read" ("registration", "rules_version", "script_pubkey", "scanned_at")
@@ -270,21 +303,22 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
-    // Usable now and not before or the other way round, also by a check that ends more than 60 s without one.
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_node"() RETURNS trigger LANGUAGE plpgsql AS $$
+    // Usable now and not before or the other way round, also by a check that ends more than 60 s without one, or a time
+    // in the future of the clock.
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_node"() ${trigger} AS $$
       BEGIN
         IF TG_OP = 'INSERT' OR ${foundUsable('OLD')} IS DISTINCT FROM ${foundUsable('NEW')}
           OR OLD."rules_version" IS DISTINCT FROM NEW."rules_version"
-          OR (NEW."status" = 'ok' AND OLD."checked_at" <= clock_timestamp() - ${FRESH}) THEN
+          OR (${nodeCurrent('NEW')} AND ${nodeCurrent('OLD')} IS NOT TRUE) THEN
           ${notify}
         END IF;
         RETURN NULL;
       END
     $$`);
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_scan"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_scan"() ${trigger} AS $$
       BEGIN
         IF TG_OP = 'INSERT' OR (OLD."last_error" IS NULL) <> (NEW."last_error" IS NULL)
-          OR (NEW."last_error" IS NULL AND coalesce(OLD."last_success_at" <= clock_timestamp() - ${FRESH}, true)) THEN
+          OR (${scanCurrent('NEW')} AND ${scanCurrent('OLD')} IS NOT TRUE) THEN
           ${notify}
         END IF;
         RETURN NULL;
@@ -315,7 +349,9 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    // Only the history of play coins is lost; the outputs stay, and `up` starts their history again.
+    // Only the history of play coins is lost; the outputs stay, and `up` starts their history again. The tables go with
+    // their rows of every rules generation, and before `1799561961000-WaystoneRulesVersion` goes down, because migrations
+    // go down in the reverse order: what that one refuses to mix with the first chain is never one of these rows.
     for (const [table, trigger] of WAYSTONE_PORTFOLIO_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${trigger}" ON "${table}"`);
     }
@@ -326,6 +362,7 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       await queryRunner.query(`DROP FUNCTION ${signature}`);
     }
     await queryRunner.query(scanForgetFunction(''));
+    await queryRunner.query(`DROP TABLE "waystone_portfolio_mark"`);
     await queryRunner.query(`DROP TABLE "waystone_address_read"`);
     await queryRunner.query(`DROP TABLE "waystone_balance_change"`);
   }

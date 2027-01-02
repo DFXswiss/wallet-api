@@ -4095,7 +4095,7 @@ The account's live address on the Waystone test network (section "Waystone regte
 `Waystone:BTC` with the source `waystone`, a balance in sats, valued like BTC, always a test value, so it is a part of the
 holding `test:BTC`. Its balance is that of `GET /v1/wallet/waystone/regtest/live/account`: the outputs the last scan of the sync service found. It is
 `syncing` (never 0) until a scan read the address, and `stale` while `balanceStale` of that route is `true`: the last known
-balance stays. Its history counts each change of the balance at the time the sync service stored it (a payment with change
+balance stays. Its history counts each change of the balance at the time the transaction of the sync service that stored it began (a payment with change
 is one change); a balance that was stored before the migration `1799581500000-WaystonePortfolio` starts with one change at
 the time of that migration. The address another one replaced is no wallet any more. While the network is off, no Waystone
 row is read and the portfolio is the same as without it.
@@ -4295,7 +4295,8 @@ time, else `synced`. `syncedAt` is when the sync service last found the stored p
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
 time it computed the stored values, or, when a chain tip was behind at that computation, the time the sync service
 last confirmed that tip, and when the fiat balances were stale then, the time of their last sync, and when the Waystone
-balance was stale then, the time it was last known current, whichever is earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
+balance was stale then, the time it was last known current (the end of the last scan that got through; once a later scan
+left the address out, the later of the first scan that read it and the last change of its balance), whichever is earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
 computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
@@ -5378,8 +5379,9 @@ The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250
 with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
 transaction may be mined), and except what the next scan of all live addresses removes once the address is gone: the proof
 that a scan read it, the record that one ever did (`waystone_address_read`), and with its outputs the changes of its
-balance (`waystone_balance_change`): a script, an amount and a time, without the account. No role reads these last two
-tables itself.
+balance (`waystone_balance_change`): a script, an amount and a time, without the account. `waystone_portfolio_mark` holds the
+number of each transaction that changed one of these, without the account or the script, until the next run of the portfolio
+takes it, or a scan after an hour. No role reads these last three tables itself.
 
 ## DFX history
 
