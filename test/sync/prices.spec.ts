@@ -746,6 +746,52 @@ describe('PriceWriter', () => {
     expect(mixed.tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [named], false, [clock]]);
   });
 
+  it('keeps an answer nobody knows the read of at the time of the source, and counts it as synced while the cache can hold it', async () => {
+    const clock = new Date((T + 7200) * 1000);
+    const quotes = [{ currency: 'chf' as const, price: 1 }];
+    // The source names a time three minutes ago; the cache that answered was filled less than a minute ago.
+    const named = new Date(clock.getTime() - 180_000);
+    const filledAfter = new Date(clock.getTime() - SOURCE_CACHE_MS - 400);
+    const unread = { asset: 'btc', quotes, sourceTime: named, readAt: null };
+    const { writer, tx } = writerWith();
+    // The price and the tick keep the time of the source, the same at every read; only the sync time is the later one.
+    await expect(writer.prices.saveQuotes([{ ...unread, filledAfter }])).resolves.toEqual(filledAfter);
+    expect(tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [named], false, [filledAfter]]);
+    expect(tx.calls[1].sql).toContain('"synced_at" = greatest("price_quote"."synced_at", EXCLUDED."synced_at")');
+    expect(tx.calls[2].sql).toContain('INSERT INTO "price_tick"');
+    expect(tx.calls[2].params).toEqual([['btc'], ['chf'], [1], [named], 'btc', false]);
+    // A read half a minute later: the same price at the same time, synced half a minute later.
+    const later = new Date(filledAfter.getTime() + QUOTE_INTERVAL_MS);
+    const again = writerWith();
+    await again.writer.prices.saveQuotes([{ ...unread, filledAfter: later }]);
+    expect(again.tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [named], false, [later]]);
+    expect(again.tx.calls[2].params).toEqual(tx.calls[2].params);
+    // The source names a later time than that: the price is never synced before the time it is of.
+    const fresh = new Date(clock.getTime() - 5000);
+    const newer = writerWith();
+    await expect(newer.writer.prices.saveQuotes([{ ...unread, sourceTime: fresh, filledAfter }])).resolves.toEqual(
+      fresh,
+    );
+    expect(newer.tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [fresh], false, [fresh]]);
+    // Several assets of one answer: each at its own source time, all with one sync time, the one the write answers.
+    const batch = writerWith();
+    await expect(
+      batch.writer.prices.saveQuotes([
+        { ...unread, asset: 'ETH', filledAfter },
+        { ...unread, asset: 'ZCHF', sourceTime: fresh, filledAfter },
+        { ...unread, asset: 'UNI', sourceTime: new Date(clock.getTime() + 1), filledAfter },
+      ]),
+    ).resolves.toEqual(fresh);
+    expect(batch.tx.calls[1].params).toEqual([
+      ['ETH', 'ZCHF'],
+      ['chf', 'chf'],
+      [1, 1],
+      [named, fresh],
+      false,
+      [fresh, fresh],
+    ]);
+  });
+
   it('drops a series of the other source instead of extending it, but never one of Bitcoin', async () => {
     const { writer, tx } = writerWith((sql) =>
       isHeads(sql)
@@ -1416,15 +1462,17 @@ describe('price jobs', () => {
     const second = setup(() => answer, undefined, filled);
     await expect(second.runQuotes()).resolves.toEqual({ lagSeconds: 35 });
     // No read time at all, for Bitcoin and for the other assets: the writer stores such an answer for the time the
-    // source names, which is the same at both reads. No clock of a read stands in (formerly: each read minus 60 s).
+    // source names, which is the same at both reads. No clock of a read stands in for it. What differs is from when
+    // on the prices count as synced: the lifetime of the cache before each request was begun.
     const handed = [first, second].flatMap(({ writer }) =>
-      writer.saveQuotes.mock.calls.map(([[price]]) => [price.asset, price.sourceTime, price.readAt]),
+      writer.saveQuotes.mock.calls.map(([[price]]) => [price.asset, price.sourceTime, price.readAt, price.filledAfter]),
     );
+    const [early, late] = [NOW + 5000, NOW + 5000 + QUOTE_INTERVAL_MS].map((at) => new Date(at - SOURCE_CACHE_MS));
     expect(handed).toEqual([
-      ['btc', new Date(NOW), null],
-      ['ETH', new Date(NOW), null],
-      ['btc', new Date(NOW), null],
-      ['ETH', new Date(NOW), null],
+      ['btc', new Date(NOW), null, early],
+      ['ETH', new Date(NOW), null, early],
+      ['btc', new Date(NOW), null, late],
+      ['ETH', new Date(NOW), null, late],
     ]);
     // The answer of the source that follows is read at its own time, and a hit within its cache at that time.
     let cache: CacheStatus = 'fresh';
@@ -1435,6 +1483,8 @@ describe('price jobs', () => {
     cache = 'hit';
     await third.runQuotes();
     expect(third.writer.saveQuotes.mock.calls.map(([[price]]) => price.readAt)).toEqual(Array(4).fill(new Date(read)));
+    // An answer with a read time needs no other one.
+    expect(third.writer.saveQuotes.mock.calls.map(([[price]]) => price.filledAfter)).toEqual(Array(4).fill(undefined));
     // Once the cache has let that answer go, a hit is of a fill nobody here noted again.
     now = read + SOURCE_CACHE_MS;
     await third.runQuotes();
@@ -1498,6 +1548,45 @@ describe('price jobs', () => {
     expect(changedStates(told, states(last + QUOTE_FRESH_MS))).toEqual(unchanged);
     expect(isStale(last + QUOTE_FRESH_MS + 1)).toBe(true);
     expect(changedStates(told, states(last + QUOTE_FRESH_MS + 1))).toEqual({ price: ['BTC'], history: [] });
+  });
+
+  it('keeps a price known while hits of a cache others fill keep coming, and stale once they stop', async () => {
+    let now = NOW;
+    let cache: CacheStatus = 'hit';
+    // The source has named this price for five minutes: a quiet asset, whose time does not move.
+    const named = NOW - 300_000;
+    const answer = { bitcoin: { ...every(88_000), last_updated_at: named / 1000 } };
+    const { writer, runQuotes } = setup(() => answer, undefined, { clock: () => now, cache: () => cache });
+    /** The sync time the writer stores for what the job handed it last (`PriceWriter.write`). */
+    const syncedAt = () => {
+      const { sourceTime, readAt, filledAfter } = writer.saveQuotes.mock.lastCall![0][0];
+      expect(readAt).toBeNull();
+      return new Date(Math.max(sourceTime.getTime(), filledAfter!.getTime()));
+    };
+    const isStale = (at: number) => priceFreshness(syncedAt(), QUOTE_FRESH_MS, at).stale;
+    // Every run reads the answer out of a cache this service never filled, for five minutes.
+    for (; now <= NOW + 300_000; now += QUOTE_INTERVAL_MS) {
+      await runQuotes();
+      // The price is stored for the time the source names, at every read.
+      expect(writer.saveQuotes.mock.lastCall![0][0].sourceTime).toEqual(new Date(named));
+      // It counts as synced when the cache can have been filled at the earliest, and stays current until the next
+      // run and the time that run may take.
+      expect(syncedAt()).toEqual(new Date(now - SOURCE_CACHE_MS));
+      for (const at of [now, now + QUOTE_INTERVAL_MS, now + QUOTE_INTERVAL_MS + QUOTE_RUN_MARGIN_MS]) {
+        expect(isStale(at)).toBe(false);
+      }
+    }
+    const last = now - QUOTE_INTERVAL_MS;
+    // The source stops answering: the proxy gives its stale copy, every run fails and stores nothing.
+    cache = 'stale';
+    const writes = writer.saveQuotes.mock.calls.length;
+    for (; now <= last + QUOTE_FRESH_MS; now += QUOTE_INTERVAL_MS) {
+      await expect(runQuotes()).rejects.toThrow('answered a stale copy');
+    }
+    expect(writer.saveQuotes.mock.calls).toHaveLength(writes);
+    // The price grows old from the last time it was confirmed: the limit less the lifetime of the cache after that run.
+    expect(isStale(last + QUOTE_FRESH_MS - SOURCE_CACHE_MS)).toBe(false);
+    expect(isStale(last + QUOTE_FRESH_MS - SOURCE_CACHE_MS + 1)).toBe(true);
   });
 
   it('fills a series from a hit of the price proxy: its points are stored for their own times', async () => {

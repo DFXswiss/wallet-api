@@ -82,13 +82,14 @@ export class MemoryRequests implements SourceRequests {
     const request = requestKey(url);
     this.begun.push(url.toString());
     // The note of a request that is under way stays: this one has none of its own.
+    const begunAt = new Date(this.now());
     if (this.isUnderWay(request)) {
-      return { request, askedAt: null, recorded: true };
+      return { request, askedAt: null, recorded: true, begunAt };
     }
     this.claims += 1;
     const askedAt = `${this.now()}#${this.claims}`;
     this.rows.set(request, { askedAt, answeredAt: this.rows.get(request)?.answeredAt ?? null });
-    return { request, askedAt, recorded: true };
+    return { request, askedAt, recorded: true, begunAt };
   }
 
   async beginFresh(url: URL): Promise<RequestClaim | null> {

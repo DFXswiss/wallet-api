@@ -372,8 +372,9 @@ a price without it is malformed, and so is one with a time before 2009 or more t
 ahead of the time its answer was read at is taken as that time, whenever the price is written, so no price is stored for
 a time it was not yet known at (asset-prices.md, "Sync jobs"). An answer out of the cache of the proxy that this service
 did not read itself has no read time, and none is made up for it: it is stored for the source time alone, once that time
-has come, so one answer of the source leaves one row however often and by whomever it is read (asset-prices.md, "Cache
-status of an answer"). With the proxy's 60 s cache that is about one row a minute
+has come, so one answer of the source leaves one row however often and by whomever it is read; only its `synced_at`
+follows the reads, as a time the cache was certainly filled after (asset-prices.md, "Cache status of an answer"). With
+the proxy's 60 s cache that is about one row a minute
 per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
@@ -388,8 +389,9 @@ Every request to the price source is noted in `price_source_request`, per URL, b
 every job and every instance. A reload reads there whether an answer of a URL would come from the 60 s cache of the
 pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload"). Every answer carries what the
 proxy says of its cache (`X-Cache-Status`): a stale copy is the failure of the request and stores nothing, an answer out
-of the cache counts as read when the answer it copies was read, or, where this service did not read that one, at the time
-the source names, and ends no reload as compared, and only an answer of the source itself is read at the time it came
+of the cache counts as read when the answer it copies was read, or, where this service did not read that one, has no
+read time and counts as synced 60 s before its request was begun (or at the newest time the source names, where that is
+later), and ends no reload as compared, and only an answer of the source itself is read at the time it came
 (asset-prices.md, "Cache status of an answer").
 
 A price is a positive finite number: the writer refuses a write or a fill with anything else before its first statement,

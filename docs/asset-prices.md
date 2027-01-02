@@ -312,12 +312,21 @@ which have a fixed limit of their own for all customers together.
     from the clock of each read would differ from read to read, and one price of the source would stay in `price_tick`
     at as many times as it was read, each before the time the source names, where the value of a receipt reads it. Such
     an answer is stored for the time the source itself names (`last_updated_at`), for the current price, the tick and
-    the point alike, and counts as synced at that time. That time is the same at every read of the answer, by every job
-    and instance and after every restart, so one answer of the source leaves at most one tick, and the answer of the
-    source that follows it with the same time leaves none beside it. While the time the source names is still ahead of
-    the clock of the database, nothing of that asset is stored; the first read after it has come stores it. A price
-    that is only ever read this way is as fresh as the source says it is: it goes `stale` 120 s after the time the
-    source names.
+    the point alike. That time is the same at every read of the answer, by every job and instance and after every
+    restart, so one answer of the source leaves at most one tick, and the answer of the source that follows it with
+    the same time leaves none beside it. While the time the source names is still ahead of the clock of the database,
+    nothing of that asset is stored; the first read after it has come stores it.
+
+    The sync time of such a price is another column, names no price and may differ from read to read. It is a time at
+    which the source certainly still named the price: the clock of the database when the request was begun, less the
+    60 s of the cache. The proxy answers from its cache for no longer than that and answered after the request was
+    begun, so the source gave the cached answer after that time. Where the source names a later time in what is
+    written together (the prices of Bitcoin, or those of the other assets of one answer), the newest of those times is
+    taken: the source named all of them when it gave the answer. So all prices of one write have one sync time, the
+    one the event of that write tells, and a stored sync time never moves back. A price that such hits keep
+    confirming therefore stays current, 60 to 90 s old as with a hit of a read this service noted, however long ago
+    the source updated it, and it goes `stale` once no read confirms it any more: a stale copy fails the read, so
+    120 s after the time the last hit was synced at.
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 

@@ -11,6 +11,7 @@ import { MemoryRequests, RecordingDb } from './support/fakes';
 const URL_A = new URL('https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf');
 const NOW = new Date('2027-01-02T10:00:00.000Z');
 const ASKED = '2027-01-02 10:00:00.123456+00';
+const BEGUN = new Date('2027-01-02T10:00:00.123Z');
 const MS = `* interval '1 millisecond'`;
 
 describe('the record of the requests to the price source', () => {
@@ -23,10 +24,17 @@ describe('the record of the requests to the price source', () => {
   });
 
   it('notes each request before it is sent, and its end with the time of the database', async () => {
-    const db = new RecordingDb((sql) => (sql.includes('"read_at"') ? [{ read_at: NOW }] : [{ asked_at: ASKED }]));
+    const db = new RecordingDb((sql) =>
+      sql.includes('"read_at"') ? [{ read_at: NOW }] : [{ begun_at: BEGUN, asked_at: ASKED }],
+    );
     const requests = new SourceRequestStore(db);
     const claim = await requests.begin(URL_A);
-    expect(claim).toEqual({ request: requestKey(URL_A), askedAt: ASKED, recorded: true });
+    expect(claim).toEqual({ request: requestKey(URL_A), askedAt: ASKED, recorded: true, begunAt: BEGUN });
+    // The clock of the database before the request is sent comes with the note, in the one statement.
+    expect(db.calls[0].sql).toMatch(/^WITH n AS \(INSERT INTO "price_source_request"/);
+    expect(db.calls[0].sql).toContain(
+      'SELECT clock_timestamp() AS "begun_at", (SELECT n."asked_at" FROM n) AS "asked_at"',
+    );
     // The note is taken only where none of a request under way is there, whatever was answered before.
     expect(db.calls[0].sql).toContain('INSERT INTO "price_source_request"');
     expect(db.calls[0].sql).toContain('ON CONFLICT ("request") DO UPDATE SET "asked_at" = EXCLUDED."asked_at"');
@@ -45,11 +53,15 @@ describe('the record of the requests to the price source', () => {
   });
 
   it('leaves the note of a request that is under way, and the request then has none of its own', async () => {
-    const db = new RecordingDb((sql) => (sql.includes('"read_at"') ? [{ read_at: NOW.toISOString() }] : []));
+    const db = new RecordingDb((sql) =>
+      sql.includes('"read_at"')
+        ? [{ read_at: NOW.toISOString() }]
+        : [{ begun_at: BEGUN.toISOString(), asked_at: null }],
+    );
     const requests = new SourceRequestStore(db);
     const claim = await requests.begin(URL_A);
-    // No row came back: the URL is held, and stays held.
-    expect(claim).toEqual({ request: requestKey(URL_A), askedAt: null, recorded: true });
+    // No note came back: the URL is held, and stays held. The request still knows when it was begun.
+    expect(claim).toEqual({ request: requestKey(URL_A), askedAt: null, recorded: true, begunAt: BEGUN });
     // Its end is still recorded, and takes no note back: none is its own.
     await expect(requests.answered(claim, 'fresh')).resolves.toEqual(NOW);
     expect(db.calls[1].params).toEqual([requestKey(URL_A), null, true, SOURCE_CACHE_MS]);
@@ -85,12 +97,12 @@ describe('the record of the requests to the price source', () => {
   });
 
   it('decides and notes a fresh request in one statement, by the clock of the database', async () => {
-    const rows: unknown[][] = [[{ asked_at: ASKED }], []];
+    const rows: unknown[][] = [[{ begun_at: BEGUN, asked_at: ASKED }], [{ begun_at: BEGUN, asked_at: null }]];
     const db = new RecordingDb(() => rows.shift()!);
     const requests = new SourceRequestStore(db);
-    const claim = { request: requestKey(URL_A), askedAt: ASKED, recorded: true };
+    const claim = { request: requestKey(URL_A), askedAt: ASKED, recorded: true, begunAt: BEGUN };
     await expect(requests.beginFresh(URL_A)).resolves.toEqual(claim);
-    // No row came back: an answer is in the cache, or a request is under way.
+    // No note came back: an answer is in the cache, or a request is under way.
     await expect(requests.beginFresh(URL_A)).resolves.toBeNull();
     const [{ sql, params }] = db.calls;
     expect(sql).toContain('ON CONFLICT ("request") DO UPDATE SET "asked_at" = EXCLUDED."asked_at"');
@@ -102,15 +114,17 @@ describe('the record of the requests to the price source', () => {
   it('records nothing before the migration of the asset prices, and still reads the time of the database', async () => {
     const db = new RecordingDb(() => [{ now: NOW.toISOString() }]);
     const requests = new SourceRequestStore(db, { prices: async () => false });
-    const none = { request: requestKey(URL_A), askedAt: null, recorded: false };
+    // Nothing is noted; the request only reads when it was begun.
+    const none = { request: requestKey(URL_A), askedAt: null, recorded: false, begunAt: NOW };
     await expect(requests.begin(URL_A)).resolves.toEqual(none);
     await expect(requests.beginFresh(URL_A)).resolves.toEqual(none);
     await requests.failed(none);
-    expect(db.calls).toEqual([]);
+    const clock = 'SELECT now() AS "now"';
+    expect(db.calls.map((call) => call.sql)).toEqual([clock, clock]);
     await expect(requests.answered(none, 'fresh')).resolves.toEqual(NOW);
     // Nothing is noted, so nobody knows when a hit was read: it has no time, and the clock is not asked for one.
     await expect(requests.answered(none, 'hit')).resolves.toBeNull();
-    expect(db.calls.map((call) => call.sql)).toEqual(['SELECT now() AS "now"']);
+    expect(db.calls.map((call) => call.sql)).toEqual([clock, clock, clock]);
   });
 
   it('has no pause for the simulator, which has no cache, and reads the time of the database', async () => {
@@ -143,6 +157,28 @@ describe('the record of the requests to the price source', () => {
       cache: 'hit' as const,
     }));
     expect(hit.readAt).toEqual(new Date(NOW.getTime() + 700));
+    expect(hit.filledAfter).toBeUndefined();
+    // A hit of a fill nobody noted has no read time. The cache that answered it was filled after the request was
+    // begun less the lifetime of the cache, however long the answer took: that is told with it.
+    now += SOURCE_CACHE_MS;
+    const begunAt = now;
+    const unread = await recorded(requests, await requests.begin(URL_A), async () => {
+      now += 900;
+      return { body: 'body', cache: 'hit' as const };
+    });
+    expect(unread).toEqual({
+      body: 'body',
+      cache: 'hit',
+      readAt: null,
+      filledAfter: new Date(begunAt - SOURCE_CACHE_MS),
+    });
+    // A request that does not know when it was begun (the simulator) tells no such time.
+    const untimed = { answered: jest.fn().mockResolvedValue(null), failed: jest.fn() };
+    const blind = { request: 'x', askedAt: null, recorded: false };
+    await expect(recorded(untimed, blind, async () => ({ cache: 'hit' as const }))).resolves.toEqual({
+      cache: 'hit',
+      readAt: null,
+    });
     // A failed request filled no cache: its note is taken back, and the failure is the one of the request.
     const other = new URL(`${URL_A}&x=1`);
     const failing = recorded(requests, await requests.begin(other), () => Promise.reject(new Error('502')));
@@ -163,7 +199,7 @@ describe('the record of the requests to the price source', () => {
     // Under way: no second one, and a regular request leaves the note as it is.
     await expect(requests.beginFresh(URL_A)).resolves.toBeNull();
     const regular = await requests.begin(URL_A);
-    expect(regular).toEqual({ request: requestKey(URL_A), askedAt: null, recorded: true });
+    expect(regular).toEqual({ request: requestKey(URL_A), askedAt: null, recorded: true, begunAt: new Date(0) });
     await requests.failed(regular);
     now += SOURCE_REQUEST_MS - 1;
     await expect(requests.beginFresh(URL_A)).resolves.toBeNull();

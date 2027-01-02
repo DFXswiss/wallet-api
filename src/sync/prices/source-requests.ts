@@ -27,9 +27,10 @@ export type ReadStatus = Exclude<CacheStatus, 'stale'>;
 /**
  * A request that was begun. `askedAt` is the note the database holds for it, as the text the database gave: null where
  * it holds none of its own, because nothing is recorded (`recorded` false) or because the URL is held by the note of a
- * request that is under way, which is left as it is.
+ * request that is under way, which is left as it is. `begunAt` is the clock of the database when the request was begun,
+ * before it was sent; absent for the simulator, which has no cache and asks no clock for it.
  */
-export type RequestClaim = { request: string; askedAt: string | null; recorded: boolean };
+export type RequestClaim = { request: string; askedAt: string | null; recorded: boolean; begunAt?: Date };
 
 /**
  * The record of the requests to the price source, per URL, shared by every job and every instance of the sync service
@@ -56,7 +57,8 @@ export type SourceRequests = {
    * noted. Where none is noted within the lifetime of the cache, this service did not read the answer the cache holds
    * (another user of the proxy filled it, or the read was never noted): nobody here knows when it was read, and the
    * answer is null. No time is made up for it: what is stored of such an answer has the time the source itself names
-   * (`AssetQuotes.readAt`). A hit notes no answer.
+   * (`AssetQuotes.readAt`), and counts as synced no later than the cache can have been filled (`recorded`). A hit notes
+   * no answer.
    */
   answered(claim: RequestClaim, cache: ReadStatus): Promise<Date | null>;
   /** The request failed: it filled no cache, so the next one may be sent at once. */
@@ -78,13 +80,19 @@ const INSERT = `INSERT INTO "price_source_request" AS r ("request", "asked_at") 
 
 const RETURNING = `RETURNING r."asked_at"::text AS "asked_at"`;
 
-/** A row comes back only for the request that took the note. */
-const BEGIN = `${INSERT} WHERE ${NOTE_FREE} ${RETURNING}`;
+/** The clock of the database when a request is begun, with the note where the statement `noted` took one. */
+const begun = (noted: string): string =>
+  `WITH n AS (${noted}) SELECT clock_timestamp() AS "begun_at", (SELECT n."asked_at" FROM n) AS "asked_at"`;
 
-/** A row comes back only for the request that may be sent for a fresh answer. */
-const BEGIN_FRESH = `${INSERT}
+/** A note comes back only for the request that took it. */
+const BEGIN = begun(`${INSERT} WHERE ${NOTE_FREE} ${RETURNING}`);
+
+/** A note comes back only for the request that may be sent for a fresh answer. */
+const BEGIN_FRESH = begun(`${INSERT}
   WHERE ${NOTE_FREE} AND (r."answered_at" IS NULL OR r."answered_at" <= clock_timestamp() - $3 ${MS})
-  ${RETURNING}`;
+  ${RETURNING}`);
+
+type Begun = { begun_at: Date | string; asked_at: string | null };
 
 /**
  * Ends a request: `$3` says whether its answer was fresh. A later request that is still under way keeps its own note.
@@ -110,26 +118,30 @@ export class SourceRequestStore implements SourceRequests {
     private readonly schema: Pick<PriceSchemaState, 'prices'> = MIGRATED,
   ) {}
 
+  /** A request before the migration: nothing is noted, and the clock of the database is still read. */
+  private async unrecorded(request: string): Promise<RequestClaim> {
+    const [clock]: { now: Date | string }[] = await this.db.query(CLOCK);
+    return { request, askedAt: null, recorded: false, begunAt: new Date(clock.now) };
+  }
+
   async begin(url: URL): Promise<RequestClaim> {
     const request = requestKey(url);
     if (!(await this.schema.prices())) {
-      return { request, askedAt: null, recorded: false };
+      return this.unrecorded(request);
     }
-    const rows: { asked_at: string }[] = await this.db.query(BEGIN, [request, SOURCE_REQUEST_MS]);
-    return { request, askedAt: rows.length > 0 ? rows[0].asked_at : null, recorded: true };
+    const [row]: Begun[] = await this.db.query(BEGIN, [request, SOURCE_REQUEST_MS]);
+    return { request, askedAt: row.asked_at, recorded: true, begunAt: new Date(row.begun_at) };
   }
 
   async beginFresh(url: URL): Promise<RequestClaim | null> {
     const request = requestKey(url);
     if (!(await this.schema.prices())) {
-      return { request, askedAt: null, recorded: false };
+      return this.unrecorded(request);
     }
-    const rows: { asked_at: string }[] = await this.db.query(BEGIN_FRESH, [
-      request,
-      SOURCE_REQUEST_MS,
-      SOURCE_CACHE_MS,
-    ]);
-    return rows.length > 0 ? { request, askedAt: rows[0].asked_at, recorded: true } : null;
+    const [row]: Begun[] = await this.db.query(BEGIN_FRESH, [request, SOURCE_REQUEST_MS, SOURCE_CACHE_MS]);
+    return row.asked_at === null
+      ? null
+      : { request, askedAt: row.asked_at, recorded: true, begunAt: new Date(row.begun_at) };
   }
 
   async answered({ request, askedAt, recorded }: RequestClaim, cache: ReadStatus): Promise<Date | null> {
@@ -192,12 +204,18 @@ async function readWithoutRecord(db: Queryable, cache: ReadStatus): Promise<Date
  * Sends one request to the source and records it: `send` sends it, and its end is noted whatever became of it. Answers
  * what was answered, where it comes from and the time of the database it counts as read at, null for a hit whose read
  * this service did not note.
+ *
+ * Such a hit has `filledAfter`: the clock of the database when the request was begun, less the lifetime of the cache.
+ * The proxy answers from its cache for no longer than that lifetime, and it answered after the request was begun, so
+ * the source gave the answer the cache holds after that time: the source still named every price of the answer then,
+ * unless it names a later time for it itself. It is no read time and no price is stored for it; it only says from
+ * when on the prices certainly count as synced (`AssetQuotes.filledAfter`).
  */
 export async function recorded<T extends { cache: ReadStatus }>(
   requests: Pick<SourceRequests, 'answered' | 'failed'>,
   claim: RequestClaim,
   send: () => Promise<T>,
-): Promise<T & { readAt: Date | null }> {
+): Promise<T & { readAt: Date | null; filledAfter?: Date }> {
   let answer: T;
   try {
     answer = await send();
@@ -206,5 +224,8 @@ export async function recorded<T extends { cache: ReadStatus }>(
     await requests.failed(claim).catch(() => undefined);
     throw error;
   }
-  return { ...answer, readAt: await requests.answered(claim, answer.cache) };
+  const readAt = await requests.answered(claim, answer.cache);
+  const filledAfter =
+    readAt === null && claim.begunAt ? new Date(claim.begunAt.getTime() - SOURCE_CACHE_MS) : undefined;
+  return { ...answer, readAt, filledAfter };
 }

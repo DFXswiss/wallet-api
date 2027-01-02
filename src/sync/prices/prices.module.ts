@@ -136,7 +136,7 @@ type AssetJobContext = {
  * An answer of the quote job, for the prices of the assets but Bitcoin in it, and when it was read: null for a hit of
  * the price proxy whose read this service did not note (`SourceRequests.answered`).
  */
-type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; readAt: Date | null };
+type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; readAt: Date | null; filledAfter?: Date };
 
 /** The event of an answer, told by its number. */
 export const QUOTE_ANSWER_EVENT = 'answer';
@@ -189,8 +189,10 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       // out of the cache of the price proxy counts as read when the cache was filled, so it renews no sync time, and a
       // stale copy, which the proxy gives while the source fails, is the failure of this run (`readSource`). An answer
       // out of a cache this service did not fill has no read time (null): the writer stores it for the time the source
-      // names, the same at every read of it, and never for a time made up from the clock of a read.
-      const { body, readAt } = await askQuotes(market, marketIds);
+      // names, the same at every read of it, and never for a time made up from the clock of a read. It counts as synced
+      // from `filledAfter` on, a time the cache was certainly filled after, so a price that such hits keep confirming
+      // stays current.
+      const { body, readAt, filledAfter } = await askQuotes(market, marketIds);
       tools.answered?.(body);
       try {
         const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, readAt?.getTime() ?? now());
@@ -199,12 +201,12 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         }
         const { quotes: prices, sourceTime } = parsed;
         // The writer takes a source time ahead of the read time as that time.
-        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt }]);
+        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt, filledAfter }]);
         const storedFor = Math.min(sourceTime.getTime(), readAt?.getTime() ?? Infinity);
         return { lagSeconds: lag(now(), storedFor / 1000) };
       } finally {
         // Not awaited, and also without a price of Bitcoin.
-        assetQuotes.take({ body, assets: others, readAt });
+        assetQuotes.take({ body, assets: others, readAt, filledAfter });
       }
     },
   };
@@ -350,7 +352,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (!waiting) {
         return;
       }
-      const { id, body, assets, readAt } = waiting;
+      const { id, body, assets, readAt, filledAfter } = waiting;
       waiting = null;
       const troubles = new Map<string, string>();
       const prices: AssetQuotes[] = [];
@@ -363,7 +365,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
             troubles.set(asset, 'the price source has no price');
             continue;
           }
-          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime, readAt });
+          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime, readAt, filledAfter });
           if (parsed.missing.length > 0) {
             troubles.set(asset, `the price source has no price in ${parsed.missing.join(', ')}`);
           }
