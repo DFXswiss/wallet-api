@@ -3094,8 +3094,7 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
 
 /**
  * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 20,000 others, as the sync service
- * stores it: a position in both savings contracts, ETH, FPS and WFPS. That address has 20,000 transfers on Ethereum besides,
- * half of them of FPS and all after the block of its state: twenty times what `GET account` looks at.
+ * stores it: a position in both savings contracts, ETH, FPS and WFPS.
  */
 async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
   const height = 26744281;
@@ -3109,7 +3108,7 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
   await dataSource.query(
     `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
        holding_duration, height, block_hash, block_time)
-     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now() - interval '20 days' FROM (${addresses}) a`,
+     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now() FROM (${addresses}) a`,
     [height, hash],
   );
   await dataSource.query(
@@ -3129,17 +3128,7 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
      FROM (${addresses}) a, unnest(ARRAY['Ethereum:ETH', 'Ethereum:FPS', 'Ethereum:WFPS']) asset`,
     [height],
   );
-  await dataSource.query(
-    `INSERT INTO evm_transfer (network_id, address, id, hash, asset_id, kind, amount, counterparty, height, block_time)
-     SELECT 'Ethereum', '0x' || repeat('ab', 20), 'fps:' || n, '0x' || lpad(to_hex(n), 64, '0'),
-       CASE WHEN n % 2 = 0 THEN 'Ethereum:FPS' ELSE 'Ethereum:WFPS' END, 'token', 1, '0x' || repeat('c', 40),
-       $1::bigint - n, now() - (n - 1) * interval '1 minute'
-     FROM generate_series(1, 20000) n`,
-    [height],
-  );
-  await dataSource.query(
-    'ANALYZE deuro_frankencoin_account, deuro_savings_account, evm_address, evm_balance, evm_transfer',
-  );
+  await dataSource.query('ANALYZE deuro_frankencoin_account, deuro_savings_account, evm_address, evm_balance');
 }
 
 /**

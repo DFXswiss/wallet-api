@@ -34,6 +34,7 @@ import {
   DeuroFrankencoinReloadsJob,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import type { EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import { lockHead } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
@@ -610,19 +611,60 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await during(() => save(A, blockAt(4)))).toEqual([]);
     });
 
-    it('once of the same values that replace a state a reorg took back', async () => {
+    it('once when a reorg takes their state back, and once of the next one, also with the same values', async () => {
+      const ids = [await account(A, 'prf'), await account(A, 'password')];
+      await account(B);
+      const chain = new EvmStore(db);
+      await chain.saveHead('Ethereum', 1n, blockAt(100), { forkHeight: null, anchor: null });
+      await chain.saveHead('Ethereum', 1n, blockAt(105), { forkHeight: null, anchor: null });
+      await save(B, blockAt(100));
+      await save(A, blockAt(105));
+      const changesOf = (events: string[]) => events.filter((event) => event.endsWith(':deuroFrankencoin'));
+      const head = { ...blockAt(103), hash: hashOf(7) };
+      const reorg = () => chain.saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
+      expect(changesOf(await during(reorg))).toEqual(eventsOf(...ids));
+      const both = [stateOf(A, head), stateOf(B, head)];
+      expect(await during(() => store.save(head, both))).toEqual(eventsOf(...ids));
+      expect(await during(() => save(A, blockAt(106)))).toEqual([]);
+      // The trigger tells of a changed value as well: that is still one event.
+      await source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [A]);
+      expect(await during(() => save(A, blockAt(107), { canRedeem: true }))).toEqual(eventsOf(...ids));
+    });
+
+    it('once of a read of the same balances, and once of the state that follows it with the same values', async () => {
       const ids = [await account(A, 'prf'), await account(A, 'password')];
       await account(B);
       await save(A, blockAt(1));
-      await save(B, blockAt(1));
-      await source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [A]);
-      const both = [stateOf(A, blockAt(2)), stateOf(B, blockAt(2))];
+      for (const address of [A, B]) {
+        await balanceAt(address, 1);
+      }
       await checkpoint(blockAt(2));
-      expect(await during(() => store.save(blockAt(2), both))).toEqual(eventsOf(...ids));
+      const registry = { native: nativeAsset('Ethereum'), tokens: new Map<Hex, string>(), version: '' };
+      const read = async (address: Hex) => {
+        const snapshot: EvmSnapshot = {
+          address,
+          historyAt: null,
+          nonce: 0,
+          balances: new Map([[registry.native, 1n]]),
+          transactions: [],
+          movements: [],
+          gone: [],
+          waiting: false,
+          hasMoreLost: false,
+          index: 'notAsked',
+          lacksSent: 0,
+          toHistory: false,
+        };
+        const changes = await during(() =>
+          databaseStores(db).store.saveSnapshots('Ethereum', blockAt(2), registry, [snapshot]),
+        );
+        return changes.filter((event) => event.endsWith(':deuroFrankencoin'));
+      };
+      expect(await read(A)).toEqual(eventsOf(...ids));
+      // Nothing is answered of an address without a state.
+      expect(await read(B)).toEqual([]);
+      expect(await during(() => save(A, blockAt(2)))).toEqual(eventsOf(...ids));
       expect(await during(() => save(A, blockAt(3)))).toEqual([]);
-      // The trigger tells of a changed value as well: that is still one event.
-      await source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [A]);
-      expect(await during(() => save(A, blockAt(4), { canRedeem: true }))).toEqual(eventsOf(...ids));
     });
 
     it('nothing of a write that is rolled back', async () => {

@@ -1953,12 +1953,11 @@ same answer as a passkey account; the route needs no key.
   answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS, and null while it
   is not known. `redeemableFrom` is when the 90 days are over if nothing changes: more FPS received move it to later, and
   the time alone never turns `redeemable` to true. It is always to come: once the time has passed and the contract was not
-  asked since, it is null with `redeemable` false until the next read. FPS that came in or went out after the block of
-  `state` count at once, as the contract counts them: what came in from the time of its transfer, while what went out
-  changes nothing of the average. That needs every transfer since, so the redemption is not known while the history of the
-  address is not read, the balance of FPS is not explained by the transfers or not of the last read, or the address has
-  1,000 transfers or more of any token since `state`. Nor is it once a reorg took the block of `state` back. The next
-  read of the contract ends all of that. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that
+  asked since, it is null with `redeemable` false until the next read. Only the contract knows what FPS that came in or
+  went out do to the average, so the service computes nothing in its place: the redemption is not known while the contract
+  was not asked at the block of the balance of FPS or later, while that balance is not of the last read, and once a reorg
+  took one of the two blocks back. An app offers no redemption then. The sync service asks the contract again by itself
+  whenever it has read the balances anew. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that
   gives count as received then.
 - `state`: the block the savings and the redemption were read at, its time (`readAt`) and its age. `stale` is true once it
   is older than 60 seconds, the bound of the quote; the values are still answered. That is normal for a wallet that was
@@ -1969,9 +1968,10 @@ An account without an EVM address gets `address`, `savings`, `shares` and `state
 yet gets its `address`, and the others as null. Neither is an error. The refusals before the session and 401 are those of
 the quote above, and every answer carries `Cache-Control: no-store`.
 
-The live kind `deuroFrankencoin` tells the app of a changed position, redemption, or rate, of the first state, of one that
-is fresh again after 60 seconds and of the first one after a reorg took the one before back, and the kind `chain` of a changed balance of FPS or WFPS (section "Live events"); on
-both the app reads the route again. A fresh comparison on demand is the section "Reload of the contract state", and for the
+The live kind `deuroFrankencoin` tells the app of every change of this answer (section "Live events"): a changed position,
+redemption, or rate, the first state, one that is fresh again after 60 seconds, a reorg that took the state back, each
+read of the balances, and the next state after either of these, also when no value is another one. The app reads the route
+again then. What only passes with the time sends nothing: the age, `stale`, and a `redeemableFrom` that has come. A fresh comparison on demand is the section "Reload of the contract state", and for the
 balances of FPS and WFPS the section "Reload of the balances".
 
 ## Reload of the contract state
@@ -6145,7 +6145,8 @@ data: {"kinds":["chain","portfolio"]}
   none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
   reload has ended; the progress tells which (section "Reload of the contract state"). They also get it when what the
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
-  savings, and when that state was read for the first time or is fresh again after more than 60 seconds (section "dEURO
+  savings, when that state was read for the first time or is fresh again after more than 60 seconds, when a reorg took it
+  back, when the balances of the address on Ethereum were read anew, and with the next state after either (section "dEURO
   savings, FPS and WFPS of the account", which answers all but the allowances). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
 - The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
@@ -6191,8 +6192,9 @@ Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 only `deuroFrankencoin`, `swapAssets`, `evmHead` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
 `balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
-on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address; the first state
-after a reorg, also one with the same values, is told by the write of the sync service itself. Those of the
+on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. A reorg that
+takes such a state back, a new read of the balances of its address, and the first state after either change no value these
+triggers look at, so the writes of the sync service send them themselves. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

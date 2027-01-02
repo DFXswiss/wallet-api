@@ -5,7 +5,6 @@ import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
-import { TRANSFERS_SCANNED } from '../../../src/deuro-frankencoin/account-state.store';
 import { checksumAddress } from '../../../src/evm/evm-address';
 import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
@@ -14,6 +13,7 @@ import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroF
 import { SyncDatabase } from '../../../src/sync/database';
 import { DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { events, openSse } from '../../live-events/live-events.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -184,9 +184,10 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 1, $1) ON CONFLICT DO NOTHING`,
       [hash],
     );
+    const time = new Date(Math.floor(Date.now() / 1000) * 1000);
     const saveAt = (height: number, of: Hex, saved: bigint) => {
       const savings = { ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false };
-      return states.save({ height, hash, time: new Date() }, [
+      return states.save({ height, hash, time }, [
         {
           address: of,
           zchfAllowance: 0n,
@@ -216,6 +217,16 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       await saveAt(1, otherAddress, 0n);
       expect(changes(await otherStream.until((text) => changes(text).length >= 1))).toEqual([change]);
       expect(changes(stream.text())).toHaveLength(1);
+
+      // A reorg takes the state back, and the next read has the same values: the app hears of both and reads again.
+      const block = async () => (await call('GET', `${BASE}/account`, session)).body.state.block;
+      expect(await block()).toBe(1);
+      await rollBackAccounts(db, 'Ethereum', 0);
+      expect(changes(await stream.until((text) => changes(text).length >= 2))).toEqual([change, change]);
+      expect(await block()).toBeNull();
+      await saveAt(1, address, 5n);
+      expect(changes(await stream.until((text) => changes(text).length >= 3))).toEqual([change, change, change]);
+      expect(await block()).toBe(1);
     } finally {
       stream.close();
       otherStream.close();
@@ -246,20 +257,22 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       [block.hash],
     );
     const position = { saved: 100n, ticks: 7n, accruedInterest: 3n, claimableInterest: 0n, nonCompounding: false };
-    await new DeuroFrankencoinAccountsStore(db).save(block, [
-      {
-        address,
-        zchfAllowance: 0n,
-        fpsAllowance: 0n,
-        deuroAllowance: 0n,
-        canRedeem: true,
-        holdingDuration: 8_000_000n,
-        savings: [
-          { version: 'v2', ...position },
-          { version: 'v3', ...position, saved: 2n ** 191n, claimableInterest: 5n, nonCompounding: true },
-        ],
-      },
-    ]);
+    const saveAt = (at: typeof block, canRedeem: boolean, holdingDuration: bigint) =>
+      new DeuroFrankencoinAccountsStore(db).save(at, [
+        {
+          address,
+          zchfAllowance: 0n,
+          fpsAllowance: 0n,
+          deuroAllowance: 0n,
+          canRedeem,
+          holdingDuration,
+          savings: [
+            { version: 'v2', ...position },
+            { version: 'v3', ...position, saved: 2n ** 191n, claimableInterest: 5n, nonCompounding: true },
+          ],
+        },
+      ]);
+    await saveAt(block, true, 8_000_000n);
     // The balances were not read yet: that is no balance of zero.
     const first = await read(session);
     expect(first).toMatchObject({
@@ -281,7 +294,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
        VALUES ('Ethereum', $1, 'Ethereum:FPS', 100, 2), ('Ethereum', $1, 'Ethereum:ETH', 1, 2)`,
       [address],
     );
-    // A token could not be read, and WFPS has no row. The history is not read, which a state this new does not need.
+    // A token could not be read, and WFPS has no row.
     const some = { fps: '100', wfps: null as null, balancesCurrent: false, redeemable: true };
     expect((await read(session)).shares).toMatchObject(some);
     await owner.query(`UPDATE "evm_address" SET "incomplete_reads" = 0 WHERE "address" = $1`, [address]);
@@ -294,89 +307,58 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       redeemableFrom: null,
     });
 
-    // A read of the balances at a block after the state.
-    const balances = (set: string) => owner.query(`UPDATE "evm_balance" SET ${set} WHERE "address" = $1`, [address]);
-    const sync = (set: string) => owner.query(`UPDATE "evm_address" SET ${set} WHERE "address" = $1`, [address]);
-    await balances('"height" = 3');
-    await sync('"synced_height" = 3, "history_done_at" = now()');
-    // FPS that came in by the block of the state are in its answer; what went out after it changes nothing.
-    const transfer = (name: string, assetId: string, amount: number, seconds: number) =>
-      owner.query(
-        `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
-           "block_time")
-         VALUES ('Ethereum', $1, $2, $3, $4, 'token', $5, 3, $6::timestamptz + make_interval(secs => $7))`,
-        [address, name, block.hash, assetId, amount, block.time, seconds],
-      );
-    await transfer('known', 'Ethereum:FPS', 50, 0);
-    await transfer('sent', 'Ethereum:FPS', -50, 12);
-    await transfer('wrapped', 'Ethereum:WFPS', 50, 12);
-    expect((await read(session)).shares.redeemable).toBe(true);
-    const from = (seconds: number) => new Date(block.time.getTime() + seconds * 1000).toISOString();
-    await transfer('received', 'Ethereum:FPS', 50, 12);
+    // The balances were read at a later block. The transfers do not say yet what happened, and the contract was not asked
+    // since: the FPS may have just come in, and what it said of the block before is not said of them.
+    const set = (table: string, change: string) =>
+      owner.query(`UPDATE "${table}" SET ${change} WHERE "address" = $1`, [address]);
     const shares = async () => (await read(session)).shares;
-    // 50 of the 100 held since 8,000,000 seconds before the state are left, the other 50 are held since 12 seconds after it.
-    const diluted = { fps: '100', redeemable: false, redeemableFrom: from(7_776_000 - 3_999_994) };
-    expect(await shares()).toMatchObject(diluted);
+    const unknown = { redeemable: null as null, redeemableFrom: null as null };
+    await set('evm_balance', `"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE 1 END`);
+    await set('evm_address', '"synced_height" = 3');
+    expect(await shares()).toMatchObject({ fps: '150', balancesCurrent: true, ...unknown });
 
-    // While the transfers may lack something of it, the redemption is not known, and is again once they do not.
-    const unknown = { fps: '100', redeemable: null as null, redeemableFrom: null as null };
+    // The contract was asked at that block: its answer counts as it is.
+    const next = { height: 3, hash: `0x${'ce'.repeat(32)}` as Hex, time: new Date(block.time.getTime() + 1_000) };
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 3, $1) ON CONFLICT DO NOTHING`,
+      [next.hash],
+    );
+    await saveAt(next, false, 7_000_000n);
+    const answered = {
+      fps: '150',
+      balancesCurrent: true,
+      redeemable: false,
+      redeemableFrom: new Date(next.time.getTime() + 776_000_000).toISOString(),
+    };
+    expect(await shares()).toMatchObject(answered);
+
     for (const [change, back, balancesCurrent] of [
-      [() => sync('"history_done_at" = NULL'), () => sync('"history_done_at" = now()'), true],
-      [
-        () => balances('"unexplained" = 50, "unexplained_height" = 3, "unexplained_since" = now()'),
-        () => balances('"unexplained" = NULL, "unexplained_height" = NULL, "unexplained_since" = NULL'),
-        true,
-      ],
-      // A reorg set the address back below the block of its balances.
-      [() => sync('"synced_height" = 2'), () => sync('"synced_height" = 3'), true],
       // The contract of FPS did not answer at the last read: the balance is that of the read before.
       [
-        () => balances(`"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
-        () => balances('"height" = 3'),
+        () => set('evm_balance', `"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
+        () => set('evm_balance', '"height" = 3'),
         false,
       ],
+      // A reorg took the block of the balances back.
+      [() => set('evm_address', '"synced_height" = 2'), () => set('evm_address', '"synced_height" = 3'), true],
     ] as const) {
       await change();
-      expect(await shares()).toMatchObject({ ...unknown, balancesCurrent });
+      expect(await shares()).toMatchObject({ fps: '150', ...unknown, balancesCurrent });
       await back();
-      expect(await shares()).toMatchObject({ ...diluted, balancesCurrent: true });
+      expect(await shares()).toMatchObject(answered);
     }
 
-    // The wallet was not open for 40 days: the state is that old, and the FPS came in at its own time, 30 days after it.
-    const DAY = 86_400;
-    const age = (days: number) =>
-      owner.query(
-        `UPDATE "deuro_frankencoin_account" SET "block_time" = $2::timestamptz - make_interval(days => $3)
-         WHERE "address" = $1`,
-        [address, block.time, days],
-      );
-    await age(40);
-    await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1`, [address]);
-    await transfer('later', 'Ethereum:FPS', 50, -10 * DAY);
-    const late = (-8_000_000 - 40 * DAY - 10 * DAY) / 2 + 7_776_000;
-    expect(await shares()).toMatchObject({ redeemable: false, redeemableFrom: from(late) });
-    // As many transfers as are looked at and more: one of FPS may be among those that are not.
-    await owner.query(
-      `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
-         "block_time")
-       SELECT 'Ethereum', $1, 'many:' || n, $2, 'Ethereum:WFPS', 'token', 1, 3,
-         $3::timestamptz - make_interval(secs => $4 - n)
-       FROM generate_series(1, $4::integer) n`,
-      [address, block.hash, block.time, TRANSFERS_SCANNED - 1],
-    );
-    expect(await shares()).toMatchObject(unknown);
-    await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1 AND "id" = 'many:1'`, [address]);
-    expect(await shares()).toMatchObject({ redeemable: false, redeemableFrom: from(late) });
-    await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1`, [address]);
-    await age(0);
-    expect((await shares()).redeemable).toBe(true);
+    // The time has passed since, but the contract was not asked again.
+    await set('deuro_frankencoin_account', `"block_time" = "block_time" - interval '9 days'`);
+    expect(await shares()).toMatchObject({ fps: '150', redeemable: false, redeemableFrom: null });
+    await set('deuro_frankencoin_account', `"block_time" = "block_time" + interval '9 days'`);
 
     // What a reorg does with the state; the savings stay until the address is read again, the redemption is not known.
-    await owner.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [address]);
+    await rollBackAccounts(db, 'Ethereum', 2);
     const rolledBack = await read(session);
-    expect(rolledBack.state).toMatchObject({ block: null, readAt: block.time.toISOString(), stale: false });
+    expect(rolledBack.state).toMatchObject({ block: null, readAt: next.time.toISOString(), stale: false });
     expect(rolledBack.savings).toEqual(first.savings);
-    expect(rolledBack.shares).toMatchObject({ fps: '100', redeemable: null, redeemableFrom: null });
+    expect(rolledBack.shares).toMatchObject({ fps: '150', ...unknown });
     expect(await read(other)).toEqual({ address: null, ...nothing });
   });
 

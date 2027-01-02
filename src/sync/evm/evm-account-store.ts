@@ -4,7 +4,7 @@ import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
 import { hasInternalIndex } from './alchemy-provider';
 import { ADJUST_AFTER_MS, EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
-import { lockHead, saveMovements } from './evm-ledger-store';
+import { lockHead, saveMovements, tellAccountStates } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** An address that is due. */
@@ -925,4 +925,8 @@ async function saveBalances(
       head.height,
     ],
   );
+  if (network === 'Ethereum') {
+    // Also the same balances at a newer block change what is known of the FPS: the contract was not asked since then.
+    await tellAccountStates(tx, [address]);
+  }
 }

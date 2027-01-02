@@ -15,7 +15,7 @@ import {
   SharesDto,
 } from './deuro-frankencoin.dto';
 import { EXCHANGE_ROUTES, ExchangeRoute, SLIPPAGE_BPS, largestAmount, quoteExchange } from './exchange-quote';
-import { redemptionAfter } from './holding-time';
+import { redemptionOf } from './holding-time';
 import { Reload, ReloadStore } from './reload.store';
 import { EXCHANGE_RISKS } from './risks';
 import { SAVINGS_ACTIONS, SavingsVersion, judgedAt, pendingRateChange, takesDeposits } from './savings';
@@ -85,13 +85,13 @@ const positionOf = (position?: StoredPosition): Omit<SavingsPositionDto, 'versio
 });
 
 /**
- * The shares and whether the FPS can be redeemed. The balance can be newer than the state, and the contract says of an
- * address without FPS that it can redeem: what came in and went out since is counted as the contract does, so FPS that
- * were just bought never show as redeemable. Nothing is known of the redemption while that is not known to the last
- * transfer, nor while the block of the state is no longer on the chain.
+ * The shares and whether the FPS can be redeemed, which only the contract knows: it averages the time of holding over
+ * everything that came in and went out, and says of an address without FPS that it can redeem. So its answer counts only
+ * when it was asked at the block of the balance or later; until then the redemption is not known, and nothing is computed
+ * in its place. Nor is it while the block of the state is no longer on the chain, whose height is then 0.
  */
 function sharesOf(
-  { fps, wfps, fpsSince, readAt, areCurrent }: StoredShares,
+  { fps, wfps, readAt, areCurrent, isStateOfFps }: StoredShares,
   state: StoredAccountState,
   now: number,
 ): SharesDto {
@@ -101,21 +101,15 @@ function sharesOf(
     balancesReadAt: readAt?.toISOString() ?? null,
     balancesCurrent: areCurrent,
   };
-  if (fps === 0n) {
-    return { ...amounts, redeemable: false, redeemableFrom: null };
-  }
-  if (fps === null || fpsSince === null || !state.isOnChain) {
+  if (fps !== 0n && !isStateOfFps) {
     return { ...amounts, redeemable: null, redeemableFrom: null };
   }
-  const { redeemable, redeemableFrom } = redemptionAfter(
-    {
-      balance: fpsSince.reduce((balance, { received, sent }) => balance - received + sent, fps),
-      canRedeem: state.canRedeem,
-      holdingDuration: state.holdingDuration,
-      readAt: Math.floor(state.block.time.getTime() / 1000),
-    },
-    fpsSince,
-  );
+  const { redeemable, redeemableFrom } = redemptionOf({
+    balance: fps,
+    canRedeem: state.canRedeem,
+    holdingDuration: state.holdingDuration,
+    readAt: Math.floor(state.block.time.getTime() / 1000),
+  });
   // A time that has passed since the state says nothing any more: only the contract unlocks the FPS, at the next read.
   const isToCome = redeemableFrom !== null && redeemableFrom * 1000 > now;
   return { ...amounts, redeemable, redeemableFrom: isToCome ? isoOf(redeemableFrom) : null };

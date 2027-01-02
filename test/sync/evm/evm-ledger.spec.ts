@@ -1,4 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import {
   ADJUST_AFTER_MS,
@@ -232,7 +233,8 @@ describe('the statements of the account data', () => {
         : [],
     );
     await rollBackAccounts(db, 'Ethereum', 50);
-    const calls = db.calls.filter(({ sql }) => sql.includes('"deuro_frankencoin_account"'));
+    const tells = db.calls.filter(({ sql }) => sql.includes('pg_notify'));
+    const calls = db.calls.filter((call) => call.sql.includes('"deuro_frankencoin_account"') && !tells.includes(call));
     const [reads, writes] = ['SELECT', 'UPDATE'].map((verb) => calls.filter(({ sql }) => sql.startsWith(verb)));
     const last = states[STATES_ABOVE_PAGE - 1];
     expect(reads.map(({ params }) => params)).toEqual([
@@ -242,7 +244,40 @@ describe('the statements of the account data', () => {
     const written = writes.map(({ params }) => params[0] as string[]);
     expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
     expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
+    // The open apps are told of each part.
+    expect(tells.map(({ params }) => params)).toEqual(written.map((part) => [LIVE_EVENTS_CHANNEL, part]));
   });
+
+  it.each([
+    ['Ethereum', [[LIVE_EVENTS_CHANNEL, [ME]]]],
+    ['Base', []],
+  ] as const)(
+    'tell of each read of the balances on %s what dEUROFrankencoin answers of them',
+    async (network, told) => {
+      const { db, store } = storeOn((sql) => {
+        if (sql.includes('FOR UPDATE')) {
+          return [{ explained_height: '4', nonce_height: '4', history_done: true, history_at: null }];
+        }
+        return sql.includes('FOR SHARE') ? [{}] : [];
+      });
+      const snapshot: EvmSnapshot = {
+        address: ME,
+        historyAt: null,
+        nonce: 1,
+        balances: new Map([[REGISTRY.native, 0n]]),
+        transactions: [],
+        movements: [],
+        gone: [],
+        waiting: false,
+        hasMoreLost: false,
+        index: 'notAsked',
+        lacksSent: 0,
+        toHistory: false,
+      };
+      expect(await store.saveSnapshots(network, head, REGISTRY, [snapshot])).toBe(true);
+      expect(db.calls.filter(({ sql }) => sql.includes('pg_notify')).map(({ params }) => params)).toEqual(told);
+    },
+  );
 
   it('keep an address due while a token could not be read, and do not call it explained', async () => {
     const HEAD = { height: 50, hash: HASH, time: TIME };

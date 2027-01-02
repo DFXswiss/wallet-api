@@ -36,35 +36,19 @@ export function redemptionOf({ balance, canRedeem, holdingDuration, readAt }: Ho
     : { redeemable: false, redeemableFrom: unlockedAt(readAt, holdingDuration) };
 }
 
-/** What an address received of FPS, also by unwrapping or buying, and what it sent, in one block. */
-export interface FpsMovement {
-  received: bigint;
-  sent: bigint;
-  /** The time of the block, in seconds since 1970. */
-  at: number;
-}
-
 /**
- * What the contract says after these movements, the oldest first, which are all there were since `state`. It asks for the
- * average time of holding: what comes in counts from its own time and is averaged with the balance there was; what goes
- * out takes of all alike and changes nothing. Within a block what went out counts as sent first, which is never too early.
+ * From when an address can sell its FPS after it received `received` more, also by unwrapping or buying: the holding
+ * time it has counts only for the balance it had, `holdingDuration * balance / (balance + received)`.
  */
-export function redemptionAfter(state: HoldingState, movements: readonly FpsMovement[]): Redemption {
-  if (movements.length === 0) {
+export function redemptionAfterReceiving(state: HoldingState, received: bigint): Redemption {
+  if (received <= 0n) {
     return redemptionOf(state);
   }
-  let { balance } = state;
-  let heldSince = BigInt(state.readAt - state.holdingDuration);
-  for (const { received, sent, at } of movements) {
-    const kept = balance > sent ? balance - sent : 0n;
-    balance += received - sent;
-    if (balance > 0n) {
-      // Rounded up: to the later second.
-      heldSince = (kept * heldSince + (balance - kept) * BigInt(at) + balance - 1n) / balance;
-    }
-  }
-  const readAt = movements.at(-1).at;
-  const holdingDuration = readAt - Number(heldSince);
-  const canRedeem = state.canRedeem && holdingDuration >= MIN_HOLDING_SECONDS;
-  return redemptionOf({ balance, canRedeem, holdingDuration, readAt });
+  const holdingDuration = Number((BigInt(state.holdingDuration) * state.balance) / (state.balance + received));
+  return redemptionOf({
+    balance: state.balance + received,
+    canRedeem: holdingDuration >= MIN_HOLDING_SECONDS,
+    holdingDuration,
+    readAt: state.readAt,
+  });
 }

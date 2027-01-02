@@ -204,7 +204,7 @@ export class SharesDto {
     type: Boolean,
     nullable: true,
     description:
-      'Whether the FPS can be redeemed; false without any. Null while it is not known: the balance of FPS was not read, its transfers since `state` are not all known, or a reorg took back the block of `state`.',
+      'Whether the FPS can be redeemed; false without any. Null while it is not known: the balance of FPS was not read, or the contract was not asked since that read, also after a reorg.',
   })
   redeemable: boolean | null;
 

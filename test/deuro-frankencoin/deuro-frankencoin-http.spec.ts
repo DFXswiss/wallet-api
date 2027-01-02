@@ -87,20 +87,14 @@ const accountRow = (changes = {}) => ({
   balances_at: new Date(NOW - 5_000),
   fps: '0',
   wfps: '0',
-  fps_since: [],
   are_current: true,
+  is_state_of_fps: true,
   savings: [],
   ...changes,
 });
 /** FPS that are held for 5379108 of the 7776000 seconds the contract asks for, as of one address on mainnet. */
 const HELD_TOO_SHORT = { fps: '100', can_redeem: false, holding_duration: '5379108' };
 const afterBlock = (added: number) => new Date(BLOCK_TIME.getTime() + added * 1000).toISOString();
-const DAY = 86_400;
-const daysFromNow = (days: number) => new Date(NOW + days * DAY * 1000);
-/** FPS received and sent so many days after now. */
-const movedAt = (days: number, received: string, sent = '0') => ({ received, sent, at: seconds(NOW) + days * DAY });
-/** The address held FPS for 60 of the 90 days when its state was read 40 days ago: since 100 days before now. */
-const READ_LONG_AGO = { block_time: daysFromNow(-40), can_redeem: false, holding_duration: String(60 * DAY) };
 
 describe('/v1/wallet/deuro-frankencoin', () => {
   let app: INestApplication | undefined;
@@ -599,14 +593,14 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       ['the FPS it held', { fps: '100' }, { fps: '100', redeemable: null, redeemableFrom: null }],
       ['no FPS', {}, { fps: '0', redeemable: false, redeemableFrom: null }],
     ])('names no block once a reorg took it back, nor the redemption of %s', async (_case, changes, shares) => {
-      const { get } = await start({}, { account: [accountRow({ height: '0', ...changes })] });
+      const { get } = await start({}, { account: [accountRow({ height: '0', is_state_of_fps: false, ...changes })] });
       const { body } = await get(ACCOUNT);
       expect(body.state).toEqual({ block: null, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false });
       expect(body.shares).toMatchObject(shares);
     });
 
     it('says nothing of the redemption while the balance was not read', async () => {
-      const unread: object = { fps: null, wfps: null, balances_at: null, fps_since: null, are_current: false };
+      const unread: object = { fps: null, wfps: null, balances_at: null, are_current: false, is_state_of_fps: false };
       const { get } = await start({}, { account: [accountRow(unread)] });
       expect((await get(ACCOUNT)).body.shares).toEqual({
         fps: null,
@@ -618,74 +612,30 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       });
     });
 
-    it.each<[string, object, boolean, number | null]>([
-      // The state still says what the contract says of an address without FPS.
-      ['the first FPS received', { fps: '100', fps_since: [movedAt(0, '100')] }, false, 90],
-      // The old half is held since 100 days before now, the new one since now. On the time of the state it would be 20.
-      ['as many again received', { ...READ_LONG_AGO, fps: '200', fps_since: [movedAt(0, '100')] }, false, 40],
-      [
-        'as many again received a while ago',
-        { ...READ_LONG_AGO, fps: '200', fps_since: [movedAt(-30, '100')] },
-        false,
-        25,
-      ],
-      ['a few more received after years', { fps: '100', fps_since: [movedAt(0, '1')] }, true, null],
-      ['all FPS sent', { fps: '0', fps_since: [movedAt(0, '0', '300')] }, false, null],
-      // 90 days after the state these would have been due 50 days from now.
-      [
-        'the first FPS received long after the state',
-        { block_time: daysFromNow(-40), fps: '1', fps_since: [movedAt(-1, '1')] },
-        false,
-        89,
-      ],
-      // Held for 200 days, then averaged with as many new ones to 100 days: sending half of them changes nothing of it.
-      [
-        'as many received as sent after it',
-        {
-          block_time: daysFromNow(-1),
-          holding_duration: String(199 * DAY),
-          fps: '100',
-          fps_since: [movedAt(0, '100'), { ...movedAt(0, '0', '100'), at: seconds(NOW) + 12 }],
-        },
-        true,
-        null,
-      ],
-      // The other way round all of the old ones are gone first.
-      [
-        'as many received as sent before it',
-        {
-          block_time: daysFromNow(-2),
-          holding_duration: String(198 * DAY),
-          fps: '100',
-          fps_since: [movedAt(-1, '0', '100'), movedAt(0, '100')],
-        },
-        false,
-        90,
-      ],
-      // The time has come, but the contract was not asked since: no time in the past, and not redeemable by time alone.
-      ['nothing', { ...READ_LONG_AGO, fps: '100' }, false, null],
-      [
-        'FPS received so long ago that the time has passed',
-        { ...READ_LONG_AGO, block_time: daysFromNow(-300), fps: '200', fps_since: [movedAt(-290, '100')] },
-        false,
-        null,
-      ],
-    ])('counts %s since the state as the contract does', async (_case, changes, redeemable, days) => {
-      const { get } = await start({}, { account: [accountRow(changes)] });
-      const redeemableFrom = days === null ? null : daysFromNow(days).toISOString();
-      expect((await get(ACCOUNT)).body.shares).toMatchObject({ redeemable, redeemableFrom });
-    });
-
-    it('withholds the redemption while the transfers since the state are not all known', async () => {
-      const shares = async (fps: string) => {
-        const { get } = await start({}, { account: [accountRow({ fps, fps_since: null })] });
+    it('names no redemption while the balance is newer than the answer of the contract, whatever that says', async () => {
+      const shares = async (changes: object) => {
+        const { get } = await start({}, { account: [accountRow({ is_state_of_fps: false, ...changes })] });
         const { body } = await get(ACCOUNT);
         await app.close();
         return body.shares;
       };
-      expect(await shares('100')).toMatchObject({ fps: '100', redeemable: null, redeemableFrom: null });
-      // Without any there is nothing to redeem, whatever happened before.
-      expect(await shares('0')).toMatchObject({ fps: '0', redeemable: false, redeemableFrom: null });
+      const unknown = { fps: '100', redeemable: null as null, redeemableFrom: null as null };
+      // The contract says of an address without FPS that it can redeem: these may just have come in.
+      expect(await shares({ fps: '100' })).toMatchObject(unknown);
+      expect(await shares(HELD_TOO_SHORT)).toMatchObject(unknown);
+      expect(await shares({ fps: '100', are_current: false })).toMatchObject({ ...unknown, balancesCurrent: false });
+      // Without any there is nothing to redeem, whatever the contract says.
+      expect(await shares({})).toMatchObject({ fps: '0', redeemable: false, redeemableFrom: null });
+    });
+
+    it.each([
+      [1, false],
+      [0, true],
+    ])('names a time only while it is to come, here %i s from now, and never unlocks by it', async (left, isPast) => {
+      const held = String(7_776_000 - 20 - left);
+      const { get } = await start({}, { account: [accountRow({ ...HELD_TOO_SHORT, holding_duration: held })] });
+      const redeemableFrom = isPast ? null : new Date(NOW + left * 1000).toISOString();
+      expect((await get(ACCOUNT)).body.shares).toMatchObject({ redeemable: false, redeemableFrom });
     });
 
     it('describes its own rule of a stale state, not that of a quote', () => {

@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { Queryable } from '../database';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
 
@@ -104,6 +105,21 @@ async function replaceStoredAdjustments(
   }
 }
 
+/**
+ * Tells the open apps of the accounts with one of these addresses that what the contracts of `dEUROFrankencoin` hold of it,
+ * or whether that is known, may have changed (README.md, "dEURO savings, FPS and WFPS of the account"): for the writes
+ * whose change no trigger of the tables sees. Postgres folds the notifications of one account in a transaction into one.
+ * An address without a stored state is left out: of it nothing is answered yet.
+ */
+export async function tellAccountStates(tx: Queryable, addresses: readonly string[]): Promise<void> {
+  await tx.query(
+    `SELECT pg_notify($1, a."wallet_account_id"::text || ':deuroFrankencoin') FROM "evm_account_address" a
+     WHERE a."address" = ANY($2::text[])
+       AND EXISTS (SELECT 1 FROM "deuro_frankencoin_account" s WHERE s."address" = a."address")`,
+    [LIVE_EVENTS_CHANNEL, addresses],
+  );
+}
+
 /** Rows of one statement of a reorg, so none of them takes long however many addresses there are. */
 const ROLL_BACK_ROWS = 2_000;
 
@@ -166,7 +182,8 @@ export const STATES_ABOVE_PAGE = 10_000;
  * Sets the height of the states above this block to 0. First it reads which ones they are, page by page from the index
  * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
  * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
- * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.)
+ * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.) The open apps
+ * are told: from then on wallet-api names no block of the state and no redemption.
  */
 async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
   const above: string[] = [];
@@ -183,13 +200,15 @@ async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> 
   } while (rows.length === STATES_ABOVE_PAGE);
   above.sort();
   for (let at = 0; at < above.length; at += ROLL_BACK_ROWS) {
+    const part = above.slice(at, at + ROLL_BACK_ROWS);
     await tx.query(
       `UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" IN (
          SELECT "address" FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[])
          ORDER BY "address" FOR UPDATE
        )`,
-      [above.slice(at, at + ROLL_BACK_ROWS)],
+      [part],
     );
+    await tellAccountStates(tx, part);
   }
 }
 

@@ -2330,11 +2330,12 @@ them.
   only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
-A changed allowance or position, another start of the holding time, a state that is fresh again after 60 s, and the first
-state after a reorg took the one before back reach the
-open apps of every account with the address as the live kind `deuroFrankencoin`. The last one is sent by the write itself,
-the others by the triggers of the tables. wallet-api answers this
-state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`.
+A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
+open apps of every account with the address as the live kind `deuroFrankencoin`, sent by the triggers of the tables.
+wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`, and says of the
+redemption only what the contract answered at the block of the balances or later. So three writes send the kind
+themselves, also when no value changed: the reorg that takes a state back, each read of the balances on Ethereum of an
+address that has a state, and the first state after either of them.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
