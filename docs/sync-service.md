@@ -2110,14 +2110,22 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   has a grant to sign asks for the reserve once more. A short run does so only while the job does not know yet that the
   outputs do not fit (the first run that meets it, or the first after a restart). As soon as they fit, the scan counts
   again.
-  - The proof has bounds. The job keeps what the blocks it scans spend in memory. After a restart a run reads the older
-    ones again, from the tip down, at most 200 (`WALK_BLOCKS`) and none after three quarters of its time, but always one;
-    the next run goes on below them. The walk ends at the oldest known change, at the latest 1000 blocks deep
-    (`KEEP_BLOCKS`), or when the blocks read have 200000 spends and blocks together (`MAX_FACTS`): what is kept up to there
-    is not pushed out, so no block is read again for it. Change below that end is unknown and not used. While the walk is
-    on its way and the change proven so far is too little, the grants stay `pending`, the run logs
-    `waystone shared scan left out: the node is busy or slow` with the step `grants`, and the next one comes after the
-    pause of a retry.
+  - The proof has bounds. While the reserve does not fit, the job keeps in memory what the blocks it scans spend; once it
+    fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: after its commit,
+    outside its transaction and without the advisory lock, so no confirmation of a payment or a grant waits for them. One
+    such step begins no further block after 0.1 s (`READ_AHEAD_MS`) and reads at most 200 (`WALK_BLOCKS`), but always one.
+    It starts the next run, 0.5 s later, and that one signs, under all checks of "Signing", or has the next blocks read.
+    An event that comes during a step waits for the rest of it and the 0.5 s, unless the node is slow with one block.
+  - The blocks are read from the scanned tip down to the oldest known change, at the latest 1000 blocks deep
+    (`KEEP_BLOCKS`), or until they have 200000 spends and blocks together (`MAX_FACTS`): what is kept up to there is not
+    pushed out, so no block is read again for it. Change below that end is unknown and not used. At 6 ms a block a step
+    reads about 17, so 1000 blocks take about 40 s after a restart (calculated, not measured). Until the proven change is
+    enough, the grants stay `pending`. When the node does not answer for a block, the run before stays as it is, the job
+    logs `waystone grant blocks not read: grants stay pending`, and the next run comes after the pause of a retry.
+  - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
+    proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
+  - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not
+    measured). The memory limit of the sync container is set outside this repository and must leave room for it.
   - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
     the scan does not fit, and neither is the change of older grants. Without enough change that is known and proven
     unspent, for example when it happens before the first grant is confirmed or when the change was spent, the grants
@@ -2125,14 +2133,25 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     `the grant reserve has more outputs than one answer takes, ...`: that is the `last_error` of `waystone.shared`, and
     `/health` becomes `degraded`. It starts no earlier next run. The node stays available, and payments, blocks and
     balances go on as always.
-  - What the operator does then: spend the outputs of the address together into a few with the key of the reserve, or
-    set a new key with a funded address (the grants wait and are signed from it). The job may run meanwhile, and the change
-    of its grants may be spent as well: from the block of that transaction on no grant is signed from it. The grants then
-    stay `pending` until the outputs of the address fit one answer, so the consolidation must leave few enough of them
-    and pay back to the address. When they still do not fit, the same step is repeated or the key is replaced.
-  - A grant signed just before the block of the consolidation from an output it spends is refused by the producer. It
-    becomes `failed` like after any other final refusal and is not paid again (see "Handing out"). To lose none, start the
-    consolidation while no grant is `queued`.
+  - What the operator does then: either set a new key with a funded address, and the grants that wait are signed from it,
+    or spend the outputs of the address together into a few that pay back to it. When they still do not fit one answer,
+    the step is repeated.
+  - Spending outputs of the reserve while the job has its key can cost grants. The job learns of that transaction only
+    from its block. A grant it signs before that, or has signed already, from an output that transaction spends is refused
+    by the producer. It becomes `failed` like after any other final refusal: it is never signed again, and that account
+    gets no grant. That no grant is `queued` when the transaction is made does not prevent this, because the job may sign
+    the next one before the block comes.
+  - The way without that loss uses the key as it is configured today. First restart the sync process without
+    `WAYSTONE_GRANT_RESERVE_KEY` and make sure that the process before it has ended: it logs
+    `waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending`, signs none, and still
+    hands out and confirms the `queued` ones; payments go on. Then wait until no row of `waystone_grant` is `queued`. Only
+    then spend the outputs together, wait until the block of that transaction is on the chain of the node, and restart
+    with the key: the job signs only after it has scanned up to the tip of the node. Grants registered meanwhile are
+    `pending` and are signed then. The same order holds for an address whose key was replaced: its outputs are free once
+    no grant signed with the old key is `queued`. A reorg that removes the block of a grant or of the transaction
+    afterwards can still lead to a refusal.
+  - The switch `waystoneWelcomeGrant` is not the way for this: while it is off, `queued` grants are not handed out either
+    and stay `queued`.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2167,7 +2186,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
   exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
   reorgs and the queue's answers work as for a payment (step 3), with slots of their own besides the payments; a
-  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+  final refusal of the producer makes the grant `failed` (logged, never signed again). Its inputs are free again for a
+  grant signed from a scan, which shows whether they are unspent. Without a scan ("A reserve with too many outputs")
+  change a failed grant named is left out: the refusal may mean that it is spent.
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when
   no scanned block is left, on whatever chain the node has then.

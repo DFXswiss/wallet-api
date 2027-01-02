@@ -460,6 +460,18 @@ describe('the way from a recorded block to the chain of the node', () => {
       return node.mineTxids([name]);
     };
     const always = () => true;
+    /** What the blocks tell once one call has read on. */
+    const readDown = async (spends: ChainSpends, tip: NodeTip, first: number, goesOn: () => boolean) => {
+      await spends.read(tip, first, goesOn);
+      return spends.since(tip, first, WANTED);
+    };
+
+    it('answers from the blocks it has and asks the node for none', () => {
+      const spends = new ChainSpends(client, new BlockFacts(client));
+      spend('first', A);
+      expect(spends.since(at(101), 101, WANTED)).toEqual({ spent: new Set(), lowest: 102, ended: false });
+      expect(reads()).toBe(0);
+    });
 
     it('tells every spend of the chain of the tip, and reads each block once', async () => {
       const spends = new ChainSpends(client, new BlockFacts(client));
@@ -470,15 +482,15 @@ describe('the way from a recorded block to the chain of the node', () => {
         lowest: 101,
         ended: true,
       };
-      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
-      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
+      expect(await readDown(spends, at(102), 101, always)).toEqual(first);
+      expect(await readDown(spends, at(102), 101, always)).toEqual(first);
       expect(reads()).toBe(2);
       // Another chain of the same height is another one.
       node.invalidate(102);
       spend('third', C);
-      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(new Set([A, C].map(outpoint)));
+      expect((await readDown(spends, at(102), 101, always)).spent).toEqual(new Set([A, C].map(outpoint)));
       // Nothing to read above the tip.
-      expect(await spends.since(at(102), 103, WANTED, always)).toEqual({
+      expect(await readDown(spends, at(102), 103, always)).toEqual({
         spent: new Set(),
         lowest: 103,
         ended: true,
@@ -490,15 +502,15 @@ describe('the way from a recorded block to the chain of the node', () => {
       spend('first', A);
       node.mineTxids([]);
       node.mineTxids([]);
-      const short = await spends.since(at(103), 101, WANTED, () => false);
+      const short = await readDown(spends, at(103), 101, () => false);
       expect(short).toEqual({ spent: new Set(), lowest: 103, ended: false });
-      await spends.since(at(103), 101, WANTED, () => false);
-      const last = await spends.since(at(103), 101, WANTED, () => false);
+      await readDown(spends, at(103), 101, () => false);
+      const last = await readDown(spends, at(103), 101, () => false);
       expect(last).toMatchObject({ spent: new Set([outpoint(A)]), lowest: 101, ended: true });
       expect(reads()).toBe(3);
       // One block more than a walk reads lies above the ones it knows.
       node.height = 104 + WALK_BLOCKS;
-      const long = await spends.since(at(node.height), 101, WANTED, always);
+      const long = await readDown(spends, at(node.height), 101, always);
       expect(long).toMatchObject({ spent: new Set(), lowest: 105, ended: false });
       expect(reads()).toBe(3 + WALK_BLOCKS);
     });
@@ -512,7 +524,7 @@ describe('the way from a recorded block to the chain of the node', () => {
         const spends = new ChainSpends(client, new BlockFacts(client), limit);
         spend('old', A);
         node.height = 101 + 3 * WALK_BLOCKS;
-        const walkDown = () => spends.since(at(node.height), 101, WANTED, always);
+        const walkDown = () => readDown(spends, at(node.height), 101, always);
         let walked = await walkDown();
         for (let walks = 1; !walked.ended; walks++) {
           expect(walks).toBeLessThan(3);
@@ -537,12 +549,12 @@ describe('the way from a recorded block to the chain of the node', () => {
     it('keeps no block deeper than the reorg check', async () => {
       const spends = new ChainSpends(client, new BlockFacts(client));
       node.height = 100 + KEEP_BLOCKS;
-      while (!(await spends.since(at(node.height), 101, WANTED, always)).ended);
+      while (!(await readDown(spends, at(node.height), 101, always)).ended);
       expect(reads()).toBe(KEEP_BLOCKS);
       spends.take(await client.getBlock(node.mineTxids([]), node.height));
-      expect(await spends.since(at(node.height), 102, WANTED, always)).toMatchObject({ lowest: 102, ended: true });
+      expect(await readDown(spends, at(node.height), 102, always)).toMatchObject({ lowest: 102, ended: true });
       expect(reads()).toBe(KEEP_BLOCKS + 1);
-      await spends.since(at(node.height), 101, WANTED, always);
+      await readDown(spends, at(node.height), 101, always);
       expect(reads()).toBe(KEEP_BLOCKS + 2);
     });
 
@@ -551,21 +563,21 @@ describe('the way from a recorded block to the chain of the node', () => {
       const spends = new ChainSpends(client, new BlockFacts(client), 4);
       spend('first', A);
       spend('second', B);
-      await spends.since(at(102), 101, WANTED, always);
+      await readDown(spends, at(102), 101, always);
       node.invalidate(102);
       spend('third', C);
       const walked = { spent: new Set([A, C].map(outpoint)), lowest: 101, ended: true };
-      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(walked);
-      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(walked);
+      expect(await readDown(spends, at(102), 101, always)).toEqual(walked);
+      expect(await readDown(spends, at(102), 101, always)).toEqual(walked);
       expect(reads()).toBe(3);
     });
 
     it('forgets what it read', async () => {
       const spends = new ChainSpends(client, new BlockFacts(client));
       spend('first', A);
-      await spends.since(at(101), 101, WANTED, always);
+      await readDown(spends, at(101), 101, always);
       spends.forget();
-      await spends.since(at(101), 101, WANTED, always);
+      await readDown(spends, at(101), 101, always);
       expect(reads()).toBe(2);
     });
 
@@ -578,7 +590,7 @@ describe('the way from a recorded block to the chain of the node', () => {
         spends.take(await client.getBlock(node.blockHash(height), height));
       }
       const before = reads();
-      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(new Set([A, B].map(outpoint)));
+      expect((await readDown(spends, at(102), 101, always)).spent).toEqual(new Set([A, B].map(outpoint)));
       expect(reads()).toBe(before);
     });
   });

@@ -72,6 +72,11 @@ export const RESERVE_NOT_READ =
 export const SCAN_SHARE = 1 / 2;
 export const QUEUE_SHARE = 3 / 4;
 export const UTXO_SHARE = 9 / 10;
+/**
+ * The time after which the step behind a run begins no further block for the change of the grants (`readAhead`). An event
+ * that comes meanwhile waits for it and for `WAKE_DISTANCE_MS`, so both together leave the rest of a second to its run.
+ */
+export const READ_AHEAD_MS = 100;
 /** Live scripts one `scantxoutset` asks for at most: a request of under a megabyte and an answer of a few. */
 export const SCAN_CHUNK = 10_000;
 /** How often a run asks for a scan while the node is busy with the one of another caller, and the pause in between. */
@@ -126,7 +131,8 @@ type QueuedRow = { kind: 'payment' | 'grant'; id: string };
 /**
  * What a run got from the queue: the rows it answered for with the scan caught up, whether these were all it was asked,
  * and the rows of earlier runs it refused without a block; why the outputs were left out (null when they were not), and
- * the block the stored ones were read at; and whether grants wait because the reserve could not be read.
+ * the block the stored ones were read at; whether grants wait because the reserve could not be read; and the blocks to
+ * read after the commit, from `tip` down to `first`, before the known change of the grants is proven (null for none).
  */
 type Answers = {
   answered: string[];
@@ -135,6 +141,7 @@ type Answers = {
   utxosLeftOut: string | null;
   utxosAt: string | null;
   reserveNotRead: boolean;
+  readAhead: { tip: StoredBlock; first: number } | null;
 };
 
 /**
@@ -233,8 +240,11 @@ export type SharedJobBounds = {
  *    until the reserve has `RESERVE_OUTPUTS`); a reserve too small leaves them pending (logged). A reserve with more
  *    outputs than one answer of the node takes is asked for again once per full run at most; meanwhile the grants are
  *    signed from the change of the confirmed ones, which the stored rows name (`WaystoneGrantStore.ownChange`) and the
- *    blocks since then prove unspent (`ChainSpends`), also by transactions that are no grant. Change the blocks do not
- *    prove unspent is not used. When the rest is not enough the grants stay pending and the full runs fail after their
+ *    blocks since then prove unspent (`ChainSpends`), also by transactions that are no grant, and only while the node
+ *    still has the tip of that proof. A run uses the blocks it knows; those still missing are read after its commit,
+ *    outside the transaction and the lock and for `READ_AHEAD_MS` at a time (`readAhead`), and the next run goes on with
+ *    them. So no confirmation waits for them, and every grant is signed under the checks of a run. Change the blocks do
+ *    not prove unspent is not used. When the rest is not enough the grants stay pending and the full runs fail after their
  *    commit, at the pace of any other full run (`RESERVE_NOT_READ`). The signing comes after the answers of the queue, so
  *    what a refused grant frees is used in the same run. A grant signed in a run is handed out only by a later run, after
  *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
@@ -322,8 +332,6 @@ export function waystoneSharedJob(
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
   const spends = new ChainSpends(scanner, facts, spendsLimit);
-  /** Whether a walk for spent outputs may ask for another block: the scans and the writes come after it. */
-  const walksOn = () => left(QUEUE_SHARE) > 0;
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429, which holds whatever becomes of the run. */
   let queueNotBefore = 0;
   /** What the job knows of the stored rows. A run works on a copy, which `once` keeps only with the commit. */
@@ -631,7 +639,8 @@ export function waystoneSharedJob(
         throw new NodeResultError('the chain of the node changed before its first block was read');
       }
       facts.block(block);
-      if (reserve) {
+      if (reserve && oversized.has(reserve.scriptPubKey)) {
+        // Only then is the change of the grants proven by the blocks; else none is kept in memory.
         spends.take(block);
       }
       run.link([block]);
@@ -705,31 +714,34 @@ export function waystoneSharedJob(
       return undefined;
     }
     const { parts } = await scanHalved([signer.scriptPubKey]);
+    if (parts.length > 0) {
+      spends.forget();
+    }
     return parts[0];
   };
 
   /**
    * The change of the grants that is unspent on the chain of `tip`: every block from the one that created it up to `tip`
-   * was read, and no transaction in them spends it. Change more than `KEEP_BLOCKS` deep, and what the walk did not come
-   * down to, is not proven and left out. `ended` is false while the next run gets further down; when the walk is at its
-   * end, the rest stays unknown.
+   * is known, and no transaction in them spends it. Change more than `KEEP_BLOCKS` deep, and what the known blocks do not
+   * lead down to, is not proven and left out. It asks the node for nothing. `ended` is false while blocks down to `first`
+   * are left to read (`readAhead`); when it is true, the rest stays unknown.
    */
   const provenChange = async (grants: WaystoneGrantStore, signer: GrantReserve, tip: StoredBlock) => {
     const change = (await grants.ownChange(signer)).filter((output) => output.height > tip.height - KEEP_BLOCKS);
     const first = Math.min(tip.height + 1, ...change.map((output) => output.height));
     const outpoint = (output: ReserveOutput) => `${output.txid}:${output.vout}`;
-    const way = await inScanTime(() => spends.since(tip, first, change.map(outpoint), walksOn));
+    const way = spends.since(tip, first, change.map(outpoint));
     const unspent = change.filter((output) => output.height >= way.lowest && !way.spent.has(outpoint(output)));
-    return { unspent, ended: way.ended };
+    return { unspent, first, ended: way.ended };
   };
 
   /**
    * Signs pending grants from the reserve: mature outputs not held by a queued or confirmed grant (`spendableOutputs`), at
    * most `GRANT_MAX_INPUTS` per grant. While the reserve has fewer mature outputs than `RESERVE_OUTPUTS`, held ones
    * included, the change of the next grant makes up for the missing ones. When the reserve has more outputs than one
-   * answer takes, they are those of `provenChange`, which are proven at `tip`, the node's tip at the start of the run. The
-   * node is not asked for its tip again. When a reorg comes after that, the next run follows it: it queues the grants whose
-   * blocks are gone again.
+   * answer takes, they are those of `provenChange`, which are proven at `tip`, the node's tip at the start of the run.
+   * Either way nothing is signed when the node has another tip by then: its blocks may spend what was unspent, and the next
+   * run follows them.
    */
   const signGrants = async (
     run: WaystoneRun,
@@ -767,8 +779,8 @@ export function waystoneSharedJob(
     let scanned: NodeUnspent[] = [];
     let spendable: ReserveOutput[];
     let mature: number;
-    /** Whether no further run learns more of the known change at this tip; a scan always names all outputs. */
-    let ended = true;
+    /** The height down to which blocks are left to read for the known change; null for none, as after every scan. */
+    let unread: number | null = null;
     if (reserveScan) {
       await inScanTime(() => facts.tip(reserveScan));
       if (tipMoved(run, tip, reserveScan)) {
@@ -779,7 +791,12 @@ export function waystoneSharedJob(
       spendable = [...scanned];
     } else {
       const change = await provenChange(grants, signer, tip);
-      ended = change.ended;
+      const current = await inScanTime(async () => tipOf(await scanner.getBlockchainInfo()));
+      await inScanTime(() => facts.tip(current));
+      if (tipMoved(run, tip, current)) {
+        return;
+      }
+      unread = change.ended ? null : change.first;
       mature = change.unspent.length;
       spendable = change.unspent.filter((output) => !output.held).sort(largestFirst);
       log.warn('waystone grant reserve not read: its outputs are more than one answer takes', {
@@ -798,9 +815,10 @@ export function waystoneSharedJob(
         chosen.push(next);
         total += next.amountSats;
       }
-      if (total < need && !ended) {
-        // The blocks this run read are kept, so the next try gets further down.
-        throw new ScanLeftOut('the blocks since the known change of the grants are not all read yet');
+      if (total < need && unread !== null) {
+        // Nothing of this run waits for these blocks: they are read after its commit, and the next run signs.
+        answers.readAhead = { tip, first: unread };
+        return;
       }
       if (total < need) {
         log.warn('waystone grant reserve low: grants stay pending', {
@@ -1018,6 +1036,7 @@ export function waystoneSharedJob(
       utxosLeftOut: null,
       utxosAt,
       reserveNotRead: false,
+      readAhead: null,
     };
     try {
       if (!(await store.tryLock())) {
@@ -1174,6 +1193,29 @@ export function waystoneSharedJob(
   };
 
   /**
+   * Reads blocks the last run missed for the change of the grants (`ChainSpends.read`). That run is committed: nothing here
+   * undoes it or makes the node unavailable, and the blocks count only in a later run, which checks everything again.
+   */
+  const readAhead = async (run: WaystoneRun, { tip, first }: { tip: StoredBlock; first: number }) => {
+    const end = clock() + READ_AHEAD_MS;
+    try {
+      await spends.read(tip, first, () => clock() < end);
+      run.again();
+    } catch (error) {
+      if (!(error instanceof NodeUnreachableError || error instanceof NodeRpcError)) {
+        throw error;
+      }
+      if (error instanceof NodeRpcError) {
+        // An answer that contradicts another one: which of them was wrong is open.
+        spends.forget();
+      }
+      log.warn('waystone grant blocks not read: grants stay pending', { reason: error.message });
+      reserveNotRead = true;
+      run.retry();
+    }
+  };
+
+  /**
    * One run of the job; answers whether it got through. What a committed run left out is added to `failures`: what it did
    * is stored, so its next run must not wait for it.
    */
@@ -1242,6 +1284,9 @@ export function waystoneSharedJob(
     }
     if (ended.utxosLeftOut !== null) {
       failures.push(new Error(`the UTXOs of the live addresses were not read: ${ended.utxosLeftOut}`));
+    }
+    if (ended.readAhead !== null) {
+      await readAhead(run, ended.readAhead);
     }
     return true;
   };

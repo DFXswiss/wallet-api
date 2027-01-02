@@ -189,8 +189,8 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
 export const MAX_FACTS = 200_000;
 
 /**
- * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read, and
- * whether it is at its end, so no later walk from the same tip gets further down.
+ * What the kept blocks tell of the wanted outputs: those a block of the way spends, the lowest height they lead to, and
+ * whether the way is at its end, so reading more blocks tells no more about the same tip.
  */
 export type SpentSince = { spent: ReadonlySet<string>; lowest: number; ended: boolean };
 
@@ -200,12 +200,16 @@ type KeptBlock = { height: number; parent: NodeTip | undefined; spends: readonly
 /** What a kept block counts for the bound of `ChainSpends`. */
 const sizeOf = ({ spends }: KeptBlock) => 1 + spends.length;
 
+/** The way down from a tip through the kept blocks; `next` is the block it needs and does not have, if any. */
+type Way = { blocks: Map<string, KeptBlock>; size: number; lowest: number; next: NodeTip | undefined };
+
 /**
  * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
  * is kept over the runs. Kept are the highest blocks: as many as it takes to reach `limit` spends and blocks together,
- * and none `KEEP_BLOCKS` below the newest one. A walk ends with the block that reaches the limit, so it never pushes out
- * a block of its own way: each walk begins with what the ones before it read, and only a reorg can make it read a block
- * again.
+ * and none `KEEP_BLOCKS` below the newest one. A way ends with the block that reaches the limit, so reading never pushes
+ * out a block of its own way: it goes on where it stopped before, and only a reorg can make it read a block again.
+ *
+ * Reading (`read`) and answering (`since`) are apart: an answer never waits for the node.
  */
 export class ChainSpends {
   private readonly blocks = new Map<string, KeptBlock>();
@@ -229,53 +233,63 @@ export class ChainSpends {
   }
 
   /**
-   * Which of the `wanted` outputs the blocks from `tip` down to the height `first` spend. The way follows the parent each
-   * block names, so it is the one chain of `tip` whatever the node does meanwhile, and an output created at `lowest` or
-   * above it that is not `spent` is unspent on that chain. At most `WALK_BLOCKS` blocks are asked for, one at least, and
-   * none once `goesOn` says no; the next walk finds them kept and gets further. What lies below the blocks that fit the
-   * limit stays unknown.
+   * Which of the `wanted` outputs the kept blocks from `tip` down to the height `first` spend. The way follows the parent
+   * each block names, so it is the one chain of `tip` whatever the node does meanwhile, and an output created at `lowest`
+   * or above it that is not `spent` is unspent on that chain. What lies below the blocks that fit the limit stays unknown.
    */
-  async since(tip: NodeTip, first: number, wanted: readonly string[], goesOn: () => boolean): Promise<SpentSince> {
+  since(tip: NodeTip, first: number, wanted: readonly string[]): SpentSince {
     const open = new Set(wanted);
-    const spent = new Set<string>();
-    const way = new Set<string>();
-    let lowest = tip.height + 1;
-    let size = 0;
-    let at: NodeTip | undefined = tip;
-    let asked = 0;
-    while (at !== undefined && at.height >= first && size < this.limit) {
-      let block = this.blocks.get(at.hash);
-      if (block === undefined) {
-        if (asked > 0 && (asked === WALK_BLOCKS || !goesOn())) {
-          break;
-        }
-        asked++;
-        const read = await this.node.getBlock(at.hash, at.height);
-        this.facts.block(read);
-        block = this.keep(read);
-      }
-      block.spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
-      way.add(at.hash);
-      size += sizeOf(block);
-      lowest = at.height;
-      at = block.parent;
+    const { blocks, lowest, next } = this.follow(
+      { blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip },
+      first,
+    );
+    const spent = [...blocks.values()].flatMap(({ spends }) => spends.filter((outpoint) => open.has(outpoint)));
+    return { spent: new Set(spent), lowest, ended: next === undefined };
+  }
+
+  /**
+   * Reads the blocks `since` needs and does not have, from `tip` down: one at least, at most `WALK_BLOCKS`, and no further
+   * one once `goesOn` says no. What was read is kept, so the next call gets further down.
+   */
+  async read(tip: NodeTip, first: number, goesOn: () => boolean): Promise<void> {
+    const way = this.follow({ blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip }, first);
+    for (let asked = 0; way.next !== undefined && (asked === 0 || (asked < WALK_BLOCKS && goesOn())); asked++) {
+      const block = await this.node.getBlock(way.next.hash, way.next.height);
+      this.facts.block(block);
+      this.keep(block);
+      this.follow(way, first);
     }
     // The blocks of a chain that was left take no room from those of the way.
     for (const [hash, { height }] of this.blocks) {
-      if (height >= lowest && !way.has(hash)) {
+      if (height >= way.lowest && !way.blocks.has(hash)) {
         this.drop(hash);
       }
     }
     this.trim(tip.height);
-    return { spent, lowest, ended: at === undefined || at.height < first || size >= this.limit };
   }
 
-  private keep(block: NodeBlock): KeptBlock {
+  /** Goes on along the way as far as the kept blocks lead; at its end there is no `next`. */
+  private follow(way: Way, first: number): Way {
+    while (way.next !== undefined && way.next.height >= first && way.size < this.limit) {
+      const { hash, height } = way.next;
+      const block = this.blocks.get(hash);
+      if (block === undefined) {
+        return way;
+      }
+      way.blocks.set(hash, block);
+      way.size += sizeOf(block);
+      way.lowest = height;
+      way.next = block.parent;
+    }
+    way.next = undefined;
+    return way;
+  }
+
+  private keep(block: NodeBlock): void {
     this.drop(block.hash);
     const kept = { height: block.height, parent: parentOf(block), spends: block.tx.flatMap((tx) => tx.spends) };
     this.blocks.set(block.hash, kept);
     this.size += sizeOf(kept);
-    return kept;
   }
 
   private drop(hash: string): void {
