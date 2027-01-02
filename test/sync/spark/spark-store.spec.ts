@@ -91,6 +91,18 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await expect(store.expireRefreshes(60)).resolves.toBeNull();
   });
 
+  it('raises a balance and stores what waits beside it in one statement, and answers whether it did', async () => {
+    const raised = [[{ raised: 1 }], []];
+    const db = new RecordingDb(() => raised.shift() ?? []);
+    const store = new SparkSyncStore(db);
+    await expect(store.raiseClaimed(ACCOUNT, { count: 1, sats: 40 }, 9)).resolves.toBe(true);
+    await expect(store.raiseClaimed(ACCOUNT, null, 9)).resolves.toBe(false);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining('"balance_sats" < $4'), params: [ACCOUNT, 1, 40, 9] },
+      { sql: expect.stringContaining('"incoming_count" = $2'), params: [ACCOUNT, null, null, 9] },
+    ]);
+  });
+
   it('reads the last sync, none before the first one, and which payments are stored', async () => {
     const rows = [[{ balance_sats: '2500', synced_ms: '1800000000000.5' }], [], [{ id: 'p1', status: 'pending' }]];
     const db = new RecordingDb(() => rows.shift() ?? []);

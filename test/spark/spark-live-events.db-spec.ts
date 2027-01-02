@@ -373,6 +373,24 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await balance(B)).toBeNull();
     });
 
+    // Regression: what waits was taken away in a statement of its own, and the balance after it was not raised.
+    it('changes what waits only together with a balance the quick comparison raises', async () => {
+      const state = async () => {
+        const wallet = await endpoints.walletState(A);
+        return [wallet?.balanceSats, wallet?.incoming?.amountSats ?? 0];
+      };
+      await store.setWalletState(A, { status: 'ready', balanceSats: 2500, incoming: { count: 1, sats: 700 } });
+      expect(await notified(async () => expect(await store.raiseClaimed(A, null, 2500)).toBe(false))).toEqual([]);
+      expect(await store.raiseClaimed(A, null, 1400)).toBe(false);
+      expect(await state()).toEqual([2500, 700]);
+      expect(await notified(async () => expect(await store.raiseClaimed(A, null, 3200)).toBe(true))).toEqual(SPARK);
+      expect(await state()).toEqual([3200, 0]);
+      expect(await store.raiseClaimed(A, { count: 1, sats: 40 }, 3300)).toBe(true);
+      expect(await state()).toEqual([3300, 40]);
+      await store.setWalletState(A, { status: 'closed' });
+      expect(await store.raiseClaimed(A, null, 9000)).toBe(false);
+    });
+
     it('takes no half of it', async () => {
       for (const [count, sats] of [
         ['1', 'NULL'],

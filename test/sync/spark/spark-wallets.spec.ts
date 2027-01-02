@@ -245,6 +245,7 @@ function setup(
     setIncoming: jest.fn(async () => undefined),
     setBalance: jest.fn(async () => undefined),
     raiseBalance: jest.fn(async () => false),
+    raiseClaimed: jest.fn(async () => false),
     lastSync: jest.fn(async () => null),
     paymentStatuses: jest.fn(async () => new Map<string, string>()),
     setClaimed: jest.fn(async () => undefined),
@@ -4266,7 +4267,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
   /** What the account showed after each write of the store, from 2500 sats with nothing waiting on. */
   function shown(store: FakeStore) {
     type Shown = { balanceSats: number; incoming: { count: number; sats: number } | null };
-    type Write = Partial<Shown> & { raisedSats?: number };
+    type Write = Partial<Shown> & { raisedSats?: number; beside?: Shown['incoming'] };
     const writes: [number, Write][] = [];
     const add = (mock: jest.Mock, read: (args: unknown[]) => Write) =>
       mock.mock.calls.forEach((args, index) => writes.push([mock.mock.invocationCallOrder[index], read(args)]));
@@ -4281,14 +4282,17 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     add(store.setClaimed, ([, incoming, balanceSats]) => ({ incoming, balanceSats }) as Shown);
     add(store.setBalance, ([, balanceSats]) => ({ balanceSats: balanceSats as number }));
     add(store.raiseBalance, ([, raisedSats]) => ({ raisedSats: raisedSats as number }));
+    add(store.raiseClaimed, ([, beside, raisedSats]) => ({ raisedSats, beside }) as Write);
     let state: Shown = { balanceSats: 2500, incoming: null };
     return writes
       .sort(([a], [b]) => a - b)
-      .map(([, { raisedSats, ...change }]) => {
-        // The store takes only a higher balance (`raiseBalance`).
+      .map(([, { raisedSats, beside, ...change }]) => {
+        // The store takes only a higher balance (`raiseBalance`), and what waits beside it only with it (`raiseClaimed`).
+        const raised = beside !== undefined && (raisedSats as number) > state.balanceSats;
         state = {
           ...state,
           ...change,
+          ...(raised ? { incoming: beside } : {}),
           balanceSats: Math.max(change.balanceSats ?? state.balanceSats, raisedSats ?? 0),
         };
         return [state.balanceSats, state.incoming?.sats ?? 0];
@@ -6284,6 +6288,83 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       next();
       await wallets.idle();
       expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 3200 });
+    });
+
+    // Regression: before the first sync of an open ended, nothing kept the balance a quick comparison had raised, and
+    // that sync, which had read before the claim, stored its lower balance over it.
+    it('is not lost again when the first sync of an open read before a quick comparison raised the balance', async () => {
+      const streams: ((event: OperatorEvent) => void)[] = [];
+      const follow: FollowEvents = (_identity, _signal, onEvent) => new Promise(() => void streams.push(onEvent));
+      const { wallets, store, sdks } = setup({
+        events: { follow, balance: async () => 3200, waiting: async () => waiting(), recent: async () => [] },
+      });
+      const sdk = sdks.get(ID_A) as FakeSdk;
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      store.raiseBalance.mockResolvedValue(true);
+      const synced = holdSync(sdk);
+      await wallets.reconcile();
+      await flush();
+      expect(store.raiseBalance).toHaveBeenCalledWith(A, 3200);
+      // The sync read its 2500 before the claim by another wallet with the same seed.
+      const next = holdSync(sdk);
+      synced();
+      await flush();
+      const balances = () =>
+        store.setWalletState.mock.calls.map(([, state]) => (state as { balanceSats?: number }).balanceSats);
+      expect(balances()).not.toContain(2500);
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3200 });
+      next();
+      await wallets.idle();
+      expect(balances()).not.toContain(2500);
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 3200 });
+    });
+
+    // Regression: a quick comparison took a transfer whose claim had begun out of what is shown in a statement of its
+    // own, and then raised no balance: the stored one did not hold it, and its sats were missing.
+    it('whose claim has begun stays shown beside a balance a quick comparison does not raise', async () => {
+      const { wallets, store, sdk, streams, balance, waits, clock } = await followed();
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      waits.mockResolvedValue(waiting({ t1: 700 }));
+      streams[0].say(transfer());
+      await wallets.idle();
+      expect(shown(store).at(-1)).toEqual([2500, 700]);
+      const written = store.setIncoming.mock.calls.length;
+      clock.now += 1000;
+      waits.mockResolvedValue(waiting({ t1: 700 }, []));
+      balance.mockResolvedValue(2500);
+      const synced = holdSync(sdk);
+      running(store);
+      await wallets.requests();
+      await flush();
+      // One statement for both, which changes neither: the balance is not higher.
+      expect(store.raiseClaimed.mock.calls).toEqual([[A, null, 2500]]);
+      expect(store.setIncoming.mock.calls.slice(written)).not.toContainEqual([A, null]);
+      expect(shown(store).at(-1)).toEqual([2500, 700]);
+      synced();
+      await wallets.idle();
+    });
+
+    // Regression: the statement that stored a claimed balance failed, the transfer counted as claimed here and stayed
+    // stored as waiting, and the next balance was stored without what waits: 3100 sats beside 700 that were in them.
+    it('whose claimed balance was not stored leaves what is shown with the next balance that is', async () => {
+      const { wallets, store, sdk, streams, balance, claimCall } = await followed();
+      const synced = holdSync(sdk);
+      streams[0].say(transfer());
+      await flush();
+      store.setClaimed.mockRejectedValueOnce(new Error('connection lost'));
+      balance.mockResolvedValue(3200);
+      claimCall()();
+      await flush();
+      balance.mockResolvedValue(3100);
+      streams[0].say(transfer({ kind: 'outgoing', id: 'p1', sats: 100, type: 0, status: PENDING }));
+      await flush();
+      expect(store.setClaimed.mock.calls).toEqual([
+        [A, null, 3200],
+        [A, null, 3100],
+      ]);
+      expect(store.setBalance).not.toHaveBeenCalled();
+      synced();
+      await wallets.idle();
     });
 
     // Regression: an answer named a transfer whose claim had begun, and it was shown although a balance may hold it.

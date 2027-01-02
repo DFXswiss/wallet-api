@@ -191,6 +191,20 @@ export class SparkSyncStore {
     return rows.length > 0;
   }
 
+  /**
+   * Like `raiseBalance`, and stores what still waits beside that balance in the same statement: a higher balance may
+   * hold a transfer that was shown as waiting. A balance that is not higher changes neither; answers whether it was.
+   */
+  async raiseClaimed(accountId: string, incoming: Incoming | null, balanceSats: number): Promise<boolean> {
+    const rows = await this.db.query(
+      `UPDATE "spark_wallet_state"
+       SET "incoming_count" = $2, "incoming_sats" = $3, "balance_sats" = $4, "updated_at" = now()
+       WHERE "wallet_account_id" = $1 AND "status" = 'ready' AND "balance_sats" < $4::bigint RETURNING 1 AS "raised"`,
+      [accountId, incoming?.count ?? null, incoming?.sats ?? null, balanceSats],
+    );
+    return rows.length > 0;
+  }
+
   /** Stores that a waiting transfer was claimed: what still waits and the balance with it, in one statement. */
   async setClaimed(accountId: string, incoming: Incoming | null, balanceSats: number): Promise<void> {
     await this.db.query(

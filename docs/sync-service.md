@@ -1258,7 +1258,12 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     seed received and claimed. A payment stored before without the balance after it counts among them: its event came as
     the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves
     may be away in a swap for a moment, and the sync tells. A higher balance is stored, also while a transfer waits: it
-    is asked for so that it does not hold it ("A balance is never a sum"). A transfer that waits no longer was claimed or
+    is asked for so that it does not hold it ("A balance is never a sum"). A transfer that higher balance may hold
+    leaves `incoming` in the statement that raises the balance, and in no other: when the balance is not higher, the
+    stored one stays, and the transfer goes on waiting beside it. Before the first sync of an open has ended, the
+    raised balance is kept: that sync, when it began before and reads less, stores no balance, and another one follows.
+    When a statement that stores what waits fails, the next balance is stored together with what waits, whether or not
+    that changed, so no transfer stays stored beside a balance that holds it. A transfer that waits no longer was claimed or
     went back to its sender. It stays in `incoming` until a balance that holds it is stored in the same statement, or the
     operators name it as returned or expired: in an event, in the newest transfers, else asked for by its id. That it is missing from
     an answer, or that nobody answers, takes nothing away. When a payment left meanwhile, its event tells the balance, and
