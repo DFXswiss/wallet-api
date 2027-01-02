@@ -23,8 +23,8 @@ DFXswiss/app `docs/ci-runner-budget.md`; `test/ci-runner-budget.spec.ts` checks 
    runs held for approval (`action_required`) and cancellations without a runner add nothing. Report runs a person
    started (`triggering_actor`) and retries (attempt 2 and later) separately.
 
-The mean in [ci-workflows.md](ci-workflows.md) counts overlapping successful job intervals once per workflow; adding
-those means is no budget evidence.
+The times in [ci-workflows.md](ci-workflows.md) run from the start of a run to its end, with the wait for a runner and
+with parallel jobs counted once; neither they nor their totals are budget evidence.
 
 ## Measured events (2026-12-19)
 

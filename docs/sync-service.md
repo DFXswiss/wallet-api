@@ -24,7 +24,7 @@ its node (section "Events of the Waystone jobs"), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
 signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
-requested, the reload of an asset's price, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+requested, a prepared EVM payment (`evm_prepare`), a submitted one (`evm_outgoing`), the reload of an asset's price, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -87,10 +87,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                                        | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`, `price_source_request` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps)                      | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
+| Role          | Reads                                                                                                        | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`, `price_source_request` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                              |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps)                      | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -104,6 +104,9 @@ read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (
 So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
 reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
+The payments (`evm_prepared_payment`, `evm_outgoing_transaction`, migration `1799580060000-EvmPayments`) are inserted by
+wallet-api, which may change only the times of their end and submit; the sync service may write only the estimate and what
+became of a sent one (`test/sync/evm/evm-payments.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 So is its state per address (`deuro_frankencoin_account`, `deuro_savings_account`, migration
@@ -171,7 +174,9 @@ history, fiat, and portfolio jobs through their rows. The price jobs do so throu
 `price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
 An accepted reload of an asset and its end do so for the account that asked (migration `1799561500000-AssetReload`).
 The jobs of the EVM networks do it through the triggers on
-`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
+`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
+`evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`), the latter for every account
+with the address. The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
@@ -1918,7 +1923,9 @@ does the work, and a run that leaves some starts the next one itself.
   also when its scan was left out, and after one that failed or left its outputs out, once the pause before the next try
   has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
-  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run.
+  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run. A reserve
+  with more outputs than one answer takes is scanned by full runs only, once each, as soon as the job knows that: the run
+  that first meets it, or the first one after a restart, asks once, also when it is a short one.
 - **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
   whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
   starts the next run itself; that is no event, so the next run is judged like any other. When
@@ -2051,8 +2058,9 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
      below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
      others counts. How the scan ended is written in the same transaction to the row
-     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was read,
-     else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
+     left out addresses whose own outputs do not fit an answer (they are told by their missing proof, not by this row),
+     and `last_error` when it was missed. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
      writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
      (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
@@ -2077,7 +2085,7 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   hide full runs that fail. A run that did nothing because another process holds the advisory lock counts the same
   way: it read no block and no address, so it is no success and clears no earlier failure.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
-  from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  from the read of its login or token file to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
   read are kept, and the next run starts at once and goes on after them. After three quarters it makes no further call
   to the queue: the payments and grants stay `queued`, and the next run starts after a short pause. After nine tenths a
@@ -2090,7 +2098,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
   about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
   many keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
-  scan of the other scripts counts. An answer takes about five times
+  scan of the other scripts counts. For the reserve of the grants see section "Welcome grant", "A reserve with too many
+  outputs". An answer takes about five times
   its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
   (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
@@ -2146,6 +2155,69 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   becomes `queued` with its txid, its bytes, its inputs and the highest scanned block (`attempt_height`,
   `attempt_hash`). Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
+  does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
+  the change of its 200 newest confirmed grants (`WaystoneGrantStore.ownChange`) that no `queued` or `confirmed` grant
+  spends and no `failed` one named, as far as the blocks prove it unspent: the job reads every block from the one that
+  created the output up to the scanned tip, and an output any transaction in them spends is never used, whoever made that
+  transaction. It logs `waystone grant reserve not read: its outputs are more than one answer takes` with the reserve
+  address, the number of outputs it knows to be unspent and the number of grants it is about to sign. Each full run that
+  has a grant to sign asks for the reserve once more. A short run does so only while the job does not know yet that the
+  outputs do not fit (the first run that meets it, or the first after a restart). As soon as they fit, the scan counts
+  again.
+  - The proof has bounds. While the reserve does not fit, the job keeps in memory what the blocks it scans spend; once it
+    fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: once it
+    is committed and over, outside its transaction and without the advisory lock. So no confirmation of a payment or a
+    grant waits for them, and no event does either: an event that comes meanwhile starts the next run as always, 0.5 s
+    after the last one or at once when that has passed, and this run first ends the call to the node that is under way,
+    at once whatever that call waits for, the read of its login file included.
+    What was read until then is kept, and the next reading goes on below it. One reading takes at most 200 blocks
+    (`WALK_BLOCKS`) and then starts the next run, which signs, under all checks of "Signing", or has the next blocks read.
+    The stop of the service ends a reading at once as well.
+  - The blocks are read from the scanned tip down to the oldest known change, at the latest 1000 blocks deep
+    (`KEEP_BLOCKS`), or until they have 200000 spends and blocks together (`MAX_FACTS`): what is kept up to there is not
+    pushed out, so no block is read again for it. Change below that end is unknown and not used. At 6 ms a block 200
+    blocks take about 1.2 s and 1000 blocks about 6 s after a restart; while events start runs all the time, each pause of
+    0.5 s between them still gives about 80 (calculated, not measured). A node that needs longer than that pause for one
+    block makes no progress under such steady events, only once they pause. Until the proven change is enough, the grants
+    stay `pending`. One block may take 5 s (`READ_BLOCK_MS`). When the node does not answer for it, the run before stays as
+    it is, the job logs `waystone grant blocks not read: grants stay pending`, and the next run comes after 0.5 s, then
+    after twice the pause up to 5 s. Full runs fail after their commit while that lasts, with
+    `the blocks that prove the change of the grants were not read: grants stay pending` and the reason.
+  - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
+    proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
+    The hash alone decides, so no block is read for it. The run holds what it confirmed meanwhile, so this call takes at
+    most 0.25 s (`TIP_CHECK_MS`). Without a usable answer by then the run signs nothing either, logs
+    `waystone grant tip not checked: grants stay pending` with the reason, commits the rest, and the next run comes after
+    the pause of a retry.
+  - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not
+    measured). The memory limit of the sync container is set outside this repository and must leave room for it.
+  - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
+    the scan does not fit, and neither is the change of older grants. Without enough change that is known and proven
+    unspent, for example when it happens before the first grant is confirmed or when the change was spent, the grants
+    stay `pending`, and each full run fails after its commit with
+    `the grant reserve has more outputs than one answer takes, ...`: that is the `last_error` of `waystone.shared`, and
+    `/health` becomes `degraded`. It starts no earlier next run. The node stays available, and payments, blocks and
+    balances go on as always.
+  - What the operator does then: either set a new key with a funded address, and the grants that wait are signed from it,
+    or spend the outputs of the address together into a few that pay back to it. When they still do not fit one answer,
+    the step is repeated.
+  - Spending outputs of the reserve while the job has its key can cost grants. The job learns of that transaction only
+    from its block. A grant it signs before that, or has signed already, from an output that transaction spends is refused
+    by the producer. It becomes `failed` like after any other final refusal: it is never signed again, and that account
+    gets no grant. That no grant is `queued` when the transaction is made does not prevent this, because the job may sign
+    the next one before the block comes.
+  - The way without that loss uses the key as it is configured today. First restart the sync process without
+    `WAYSTONE_GRANT_RESERVE_KEY` and make sure that the process before it has ended: it logs
+    `waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending`, signs none, and still
+    hands out and confirms the `queued` ones; payments go on. Then wait until no row of `waystone_grant` is `queued`. Only
+    then spend the outputs together, wait until the block of that transaction is on the chain of the node, and restart
+    with the key: the job signs only after it has scanned up to the tip of the node. Grants registered meanwhile are
+    `pending` and are signed then. The same order holds for an address whose key was replaced: its outputs are free once
+    no grant signed with the old key is `queued`. A reorg that removes the block of a grant or of the transaction
+    afterwards can still lead to a refusal.
+  - The switch `waystoneWelcomeGrant` is not the way for this: while it is off, `queued` grants are not handed out either
+    and stay `queued`.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2180,7 +2252,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
   exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
   reorgs and the queue's answers work as for a payment (step 3), with slots of their own besides the payments; a
-  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+  final refusal of the producer makes the grant `failed` (logged, never signed again). Its inputs are free again for a
+  grant signed from a scan, which shows whether they are unspent. Without a scan ("A reserve with too many outputs")
+  change a failed grant named is left out: the refusal may mean that it is spent.
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when
   no scanned block is left, on whatever chain the node has then.
@@ -2203,10 +2277,19 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
   the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
   `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. The proof that a scan read an address
-  and the notifications of the open wallets need no right of the role (migration `1799561400000-WaystoneAddressScan`):
-  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which every role of the schema may
-  execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
-  registration and no account of an address. A worker role set up before that migration needs no change.
+  and the notifications of the open wallets need no right on a table (migration `1799561400000-WaystoneAddressScan`):
+  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which run
+  with the rights of their owner, and the rest are triggers; the role reads no proof, no registration and no account of
+  an address. Only roles named for it may call these functions (migration `1799578260000-WaystoneScanRights`):
+  `wallet_sync`, and each worker role that holds `DELETE` on `waystone_chain_block` when the migration runs, so a worker
+  set up before it needs no change. A worker role set up or created again after it gets, as the owner of the schema:
+
+  ```sql
+  GRANT EXECUTE ON FUNCTION waystone_scan_covered(text[]), waystone_scan_uncovered(text[]), waystone_scan_forget()
+    TO <worker role>;
+  ```
+
+  Without that right each of its full runs fails and is rolled back (`permission denied for function` in the job state).
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
@@ -2220,10 +2303,11 @@ no EVM variable is read, nothing is logged, and `/health` and `/metrics` say not
 hold (`test/evm/evm-off.spec.ts`).
 
 Per switched-on network the service holds one WebSocket to the provider, over which it is told every new block. Each block
-starts the job `evm.<network>.head` at once, at most twice a second: it compares the last checkpoint with the chain,
-stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint that is
-still on the chain is the end of it, and those above it go. A node that answers an older block than the stored one
-changes nothing; the run fails once the stored head is more than 60 s old.
+starts the job `evm.<network>.head` at once, at most twice a second: it compares the checkpoints with the chain of that
+block by the parent hashes, stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the
+newest checkpoint that is still on the chain is the end of it, and those above it go, whatever a node that is behind says
+of their heights. While the nodes do not lead from the block down to the last checkpoint, it is not stored. A node that
+answers an older block than the stored one changes nothing; the run fails once the stored head is more than 60 s old.
 
 A connection that breaks opens again by itself after 0.25 s to 2 s, and the job runs at once. The job also runs every
 15 s, as the safety net alone. What to watch:
@@ -2242,6 +2326,10 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   until the next head. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
+- `evm checkpoints not compared`: a node did not answer a header while older checkpoints were compared by the parents; the
+  next run goes on. Now and then is normal. After a gap of any length every older checkpoint is compared like this, in
+  many runs, and a restart goes on where they stood (`evm_chain_head.unlinked_height`, null once it is done). While this
+  comes with every run, a block a reorg took during the gap can still count as valid, and a payment in it stays open.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
   to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
@@ -2269,6 +2357,113 @@ Four more jobs per network keep the account data ([evm-foundation.md](evm-founda
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
+
+Three jobs per network carry the payments ([evm-foundation.md](evm-foundation.md), sections 7 and 9). They take their
+requests before everything else, each from a share of its own:
+
+- `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
+  payments, which the app waits for.
+- `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, when `follow` finds a payment no node has anymore,
+  and when a payment is due, at the latest every 60 s, hands the signed payments to a node. It is never at rest
+  while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
+  5 min, without an end, because a signed transaction does not expire. Only a definite refusal of its first start rejects
+  one (evm-foundation.md, "What a refusal needs"). A speed-up or a cancellation waits while the version before it is on
+  its way to a node: until the answer, at most 20 s.
+- `evm.<network>.follow`, after each head, after `addresses` or `index` stored something, after each batch `history`
+  stored, after each send (table below), and when a payment is due, at the latest every 60 s, finds out what became of
+  the payments. After an attempt without an answer the chain is asked for the payment, so it is `broadcast` when a node
+  shows that it waits there. A receipt counts only when it names the asked transaction, its sender, its target and a
+  success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the hashes the chain
+  itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
+  of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, or by the
+  block in which the nonce passed without any version of it, proven in the same way and read whole; until then it is being
+  checked and stays reserved. That check starts as soon as a head gives the used nonce the confirmed depth, not with the
+  timer, also when the nonce passed without a transaction and nothing else of the address moved: with each head the job
+  reads the nonce of every address with a payment that is in no block.
+
+**Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
+run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
+ends. So a node that does not answer one payment holds neither another one nor a new notification. What bounds it:
+
+| What                         | Bound                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| one request                  | 10 s, and at most 5 s before it for the budget of the second; then there is no answer                                     |
+| at once per network          | 20 sends and 50 looks, apart from each other                                                                              |
+| a payment that is worked on  | left out of every run until its work ends, and taken again when it is due                                                 |
+| a payment that finds no room | stays due in its row, and the next end of a send or of a look starts the run that takes it, the longest due first         |
+| the budget                   | sends at most 300 requests and so a third of the minute; the following leaves 3 % of it to the sends                      |
+| proofs of old blocks         | 240 requests in any minute, below the share of the balances; what is left goes on a minute later                          |
+| nonces of the payments       | 10 at once beside the looks; 120 requests at once and 4 more each second, at most 360 in any minute                       |
+| a notification, a head       | starts a run at once, which waits only for the statements of the run before, never for a request                          |
+| a stop of the service        | starts nothing new, waits for the open requests, at most their bounds above, and closes the database after the last write |
+
+So a block at the confirmed depth is decided by its own receipt, and a new payment goes out, while up to 19 other sends
+or 49 other looks get no answer at all. Only when all places are taken does the next one wait, for the first that ends.
+`test/sync/evm/evm-broadcast.spec.ts` holds one send open while a block gets its depth and while a new payment is queued.
+
+**Who wakes the follower.** Every write of the sync that can change what it follows, or what the answers of a payment
+read, wakes it right after its commit: for each batch, and also when the writer stands still or fails after that. The
+timer is only the safety net.
+
+| Write                                                                  | Who is woken                                                                      | Why                                                                       |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `head` stores a head                                                   | `follow` and `broadcast`; also `changes`, `addresses`, `index` and the dEURO jobs | a block or a used nonce can have the confirmed depth now                  |
+| `head` takes blocks back, for a new head or in a later comparison      | the same                                                                          | the payments it opened again are due at once, and one can have to be sent |
+| `addresses` stores the snapshot of an address                          | `follow`                                                                          | it has the nonce, and the transactions of the blocks with their receipts  |
+| `index` stores what a look found                                       | `follow`                                                                          | the same, for what the blocks did not show                                |
+| `history` stores a batch of a page                                     | `follow`                                                                          | after a stop a payment can stand in any batch of the gap                  |
+| `broadcast` stores the answer to a send, or that there was none        | `follow`                                                                          | a node can have the payment now                                           |
+| `follow` stores the nonce of an address, read at the head              | itself                                                                            | the chain can have used the nonce of a payment                            |
+| `follow` finds that no node has a sent payment                         | `broadcast`                                                                       | it has to be sent again                                                   |
+| `history` ends a scan                                                  | `addresses`, whose snapshot wakes `follow`                                        | the end itself stores no transaction and no nonce                         |
+| `changes` marks addresses due or notes their heights                   | `addresses`, whose snapshot wakes `follow`                                        | neither changes a nonce or a transaction                                  |
+| registration, failure and history marks of an address, a taken request | nobody                                                                            | nothing a payment reads                                                   |
+| `head` stores the fees                                                 | the open apps (`evmHead`)                                                         | the routes read them at the request; a signed version keeps its own       |
+| `estimates` completes a prepared payment                               | the app (`chain`)                                                                 | nothing is to be sent before the submit                                   |
+| wallet-api queues a submitted version                                  | `broadcast` (`NOTIFY evm_outgoing`)                                               | it has to be sent                                                         |
+| `broadcast` or `follow` writes a payment                               | itself, when the next one is due; the apps (`chain`) for a state                  | it knows the time of its next work                                        |
+
+`test/evm/evm-start-check.spec.ts` holds the writer right after the commit of each of the first five and sees the wake-up.
+
+The run that is woken takes the payment up, whatever look was planned for it. No write above asks when that is:
+
+| Write                                               | What makes the payment due                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                     |
+| a snapshot with a used nonce, or the head after it  | the note of the block that used it, at once and when that has the confirmed depth (`nonce_height`) |
+| a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce               |
+| a nonce read at a head                              | the same, also when nothing else of the address moved                                              |
+| a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`)  |
+| a roll-back                                         | the roll-back itself, for each payment a lost block said something of; it forgets all of that      |
+| a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before  |
+
+`test/sync/evm/evm-payments.db-spec.ts` has each of them with the next look a few seconds and nearly a minute away, and
+with a look that is on its way.
+
+What to watch of them:
+
+- `wallet_sync_evm_outgoing{status}`: how many payments wait for a node (`queued`) and for their confirmed block
+  (`broadcast`). The lag of the job is the age of the oldest queued one.
+- `wallet_sync_evm_estimates_total{result}` and `wallet_sync_evm_payments_total{result}`: what came out.
+- `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
+  refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
+  `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
+  the provider is in trouble. `evm nonce of a payment not read`: read again with the next head. `not every transaction of
+the block`: a node left some of a block out, and the payment waits for a whole one; if it stays, the provider counts
+  the transactions of a block in another way than it lists them. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
+  stop. `who used the nonce of a payment is not known`: its whole block names nobody, and a reorg came between that and the
+  block below; the next attempt searches anew. What can keep a payment uncertain is listed in evm-foundation.md, section 9.
+  The same payment for much longer than some minutes with `the proof of an old block goes on with the next attempt`: the
+  budget has no room for the proof, which is possible on Arbitrum.
+- `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
+- `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
+  (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
+  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a prepared or a signed payment without its
+  notification, or a look only the timer brought stored the block, the end or the replacement of a payment. All three are
+  defects of the event path. A single one of the last can be a look that came between a block and the read of its nonce;
+  many say that the nonces or the addresses are not read (`evm nonce of a payment not read`).
+
+No log line names the address or the hash of a payment, only its row (`payment`).
 
 Balances and nonces are read at the hash of the stored head, never at its height. When a reorg replaces that block during
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
@@ -2512,7 +2707,9 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   on, each with `{network}`, `wallet_sync_evm_head_height`, `wallet_sync_evm_reorgs_total`,
   `wallet_sync_evm_head_subscribed`, `wallet_sync_evm_head_event_gaps_total`,
   `wallet_sync_evm_address_event_gaps_total`, `wallet_sync_evm_sender_event_gaps_total`,
-  `wallet_sync_evm_budget_stops_total` and `wallet_sync_evm_compute_units_total`. The lag of
+  `wallet_sync_evm_budget_stops_total`, `wallet_sync_evm_compute_units_total`, `wallet_sync_evm_outgoing`,
+  `wallet_sync_evm_estimates_total`, `wallet_sync_evm_payments_total` and the three counters of event gaps of the payments
+  (section "EVM networks"). The lag of
   the job `.broadcast` is the age of the oldest queued transaction.
 
 ## Local run
@@ -2551,8 +2748,8 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
+  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and

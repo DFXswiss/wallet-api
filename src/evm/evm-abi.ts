@@ -6,6 +6,8 @@ import { Hex, bytesOf, hexOf } from './evm-hex';
 
 /** Multicall3, at the same address on all six networks (https://www.multicall3.com). */
 export const MULTICALL3: Hex = '0xca11bde05977b3631167028862be2a173976ca11';
+/** Arbitrum's own contract for its blocks: there the `BLOCKHASH` of a contract is that of Ethereum (https://docs.arbitrum.io/build-decentralized-apps/precompiles/reference#arbsys). */
+export const ARB_SYS: Hex = '0x0000000000000000000000000000000000000064';
 /** The `GasPriceOracle` every OP Stack chain has at this address. */
 export const OP_GAS_PRICE_ORACLE: Hex = '0x420000000000000000000000000000000000000f';
 

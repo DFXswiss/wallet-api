@@ -72,6 +72,8 @@ export class EvmIndexJob implements SyncJob {
       onOpened(): void;
       /** The old history of an address begins again. */
       onHistory(): void;
+      /** What a look found is stored: a payment of this wallet can be one of its transactions. */
+      onStored?(): void;
     },
   ) {
     this.name = `evm.${deps.network.id}.index`;
@@ -137,6 +139,7 @@ export class EvmIndexJob implements SyncJob {
     if (block.hash !== head.hash || !(await store.saveLook(network.id, head, registry, row, snapshot, hasNewer()))) {
       throw new EvmHeadMoved();
     }
+    this.deps.onStored?.();
     if (snapshot.toHistory) {
       this.deps.onHistory();
     }

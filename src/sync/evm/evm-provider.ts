@@ -13,11 +13,28 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** The block of a height with the hash of the one below it; null when the chain has none there. */
+  header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null>;
   /**
    * The transactions of the block of a height, with what each one sends; null when the chain has none there. The block
    * does not say which of them reverted, and not what a contract moved inside a call.
    */
   blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /**
+   * The hash of the block of this height, from the state after the block of this hash, which is at most
+   * {@link ANCESTOR_BLOCKS} above it. The chain itself keeps these, so the answer is an ancestor of that very block,
+   * whatever chain the node is on now; one it does not keep is no answer.
+   */
+  ancestor(blockHash: Hex, height: number): Promise<Hex>;
+  /**
+   * Who used this nonce of the address in the block of a height; null when the chain has none there. `user` is the
+   * transaction the address sent with it, or else the one with its authorization of that nonce (EIP-7702). The whole
+   * block is read for that, and the authorizations a page at a time: `next` is where the next one begins, null once
+   * there is none left. Only a list that is proven to be complete is an answer: each transaction names this block and its
+   * place in it, the places have no gap, and there are as many as the node counts for the hash of the block when it is
+   * asked for that alone.
+   */
+  nonceUser(height: number, address: Hex, nonce: number, skip?: number): Promise<EvmNonceRead | null>;
   /**
    * One subscription to the new blocks of the chain, also to those that replace others in a reorg. Answers how to end
    * it. It does not connect again by itself: `EvmHeadSubscription` does.
@@ -54,9 +71,17 @@ export interface EvmProvider {
    * hash (`EvmBlockUnknown` when the node does not have it), or at the newest one the node knows.
    */
   l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
-  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
-  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+  /**
+   * `known` when the node has it already; `refused` only for an answer to this very request that is one of the closed list
+   * of definite refusals (`evm-send-refusals.ts`). The wait for the
+   * budget can be long, so `mayGo` is asked after it and right before the request: `withheld` when it says no, or when
+   * the request did not start soon after its yes, and nothing was sent then. Whatever is thrown after its yes, also
+   * `EvmBudgetUsedUp`, can be about bytes that reached a node.
+   */
+  broadcast(raw: Hex, mayGo?: () => Promise<boolean>): Promise<EvmBroadcastAnswer | 'withheld'>;
 }
+
+export type EvmBroadcastAnswer = 'accepted' | 'known' | { refused: EvmRefusal };
 
 /** No definite answer of the provider. The text names the network and the request, never a key or an address. */
 export class EvmProviderUnavailable extends Error {
@@ -85,7 +110,22 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
   }
 }
 
-export type EvmBlock = { height: number; hash: Hex; time: Date };
+export type EvmBlock = {
+  height: number;
+  hash: Hex;
+  time: Date;
+  /** The block below it, as the provider named it; absent for a head that was read from the database. */
+  parentHash?: Hex;
+};
+
+/** How far below a block `ancestor` reaches: every network keeps the hashes of the 256 blocks below each one. */
+export const ANCESTOR_BLOCKS = 250;
+
+/**
+ * One page of `nonceUser`: the block that was read with the hashes of all its transactions, the one of them that used the
+ * nonce, and where the next page begins.
+ */
+export type EvmNonceRead = { hash: Hex; transactions: readonly Hex[]; user: Hex | null; next: number | null };
 
 export type EvmBlockTransactions = {
   hash: Hex;
@@ -98,6 +138,7 @@ export type EvmBlockTransactions = {
     from: Hex;
     /** Null for the creation of a contract. */
     to: Hex | null;
+    nonce: number;
     value: bigint;
     /**
      * Who signed an authorization the transaction carries (EIP-7702); absent without one. The nonce of each of them can

@@ -57,14 +57,18 @@ const groupBy = (entries: readonly EvmEntry[], key: (entry: EvmEntry) => string)
 const decimalsOf = (entries: readonly EvmEntry[]) =>
   Object.fromEntries(entries.map(({ network, decimals }) => [network, decimals]));
 
-/** The entries `1799548800000-EvmReceive` leaves without `receive`, in the order of the registry. */
-export const RECEIVE_OFF = ['BinanceSmartChain:ZCHF', 'Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF'];
+/**
+ * The entries `1799548800000-EvmReceive` leaves without `receive` and `1799580120000-EvmSend` without `send`, in the
+ * order of the registry.
+ */
+export const TRANSFERS_OFF = ['BinanceSmartChain:ZCHF', 'Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF'];
 
 /**
- * What holds for the entries of all six EVM networks together, wherever they are read from. `receive` is false for every
- * entry as their migration writes them, and true since `1799548800000-EvmReceive` for all but `RECEIVE_OFF`.
+ * What holds for the entries of all six EVM networks together, wherever they are read from. `send` and `receive` are
+ * false for every entry as their migration writes them (`isMigrated` false), and true since `1799548800000-EvmReceive`
+ * and `1799580120000-EvmSend` for all but `TRANSFERS_OFF`.
  */
-export function expectEvmAssets(entries: readonly EvmEntry[], receive: boolean): void {
+export function expectEvmAssets(entries: readonly EvmEntry[], isMigrated: boolean): void {
   const byNetwork = groupBy(entries, ({ network }) => network);
   expect(Object.fromEntries(Object.entries(byNetwork).map(([network, own]) => [network, own.length]))).toEqual({
     Ethereum: 35,
@@ -143,8 +147,9 @@ export function expectEvmAssets(entries: readonly EvmEntry[], receive: boolean):
   });
 
   expect(entries.filter(({ name }) => name !== name.trim() || name === '')).toEqual([]);
-  expect(entries.filter(({ send }) => send)).toEqual([]);
-  const received = entries.filter((entry) => entry.receive).map(({ id }) => id);
-  expect(received).toEqual(receive ? entries.map(({ id }) => id).filter((id) => !RECEIVE_OFF.includes(id)) : []);
-  expect(received).toHaveLength(receive ? 89 : 0);
+  for (const flag of ['send', 'receive'] as const) {
+    const on = entries.filter((entry) => entry[flag]).map(({ id }) => id);
+    expect(on).toEqual(isMigrated ? entries.map(({ id }) => id).filter((id) => !TRANSFERS_OFF.includes(id)) : []);
+    expect(on).toHaveLength(isMigrated ? 89 : 0);
+  }
 }
