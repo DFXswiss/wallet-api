@@ -71,18 +71,21 @@ describe('the channel payload', () => {
     }
   });
 
-  it.each(['history', 'fiat', 'portfolio', 'contacts'])('takes %s for one account only, never for all', (kind) => {
-    expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
-    for (const list of [
-      kind,
-      `chain,${kind}`,
-      `deuroFrankencoin,${kind}`,
-      `${kind},deuroFrankencoin`,
-      `${kind},${kind}`,
-    ]) {
-      expect(parseLiveNotification(`*:${list}`)).toBeUndefined();
-    }
-  });
+  it.each(['history', 'fiat', 'portfolio', 'contacts', 'balanceReload'])(
+    'takes %s for one account only, never for all',
+    (kind) => {
+      expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
+      for (const list of [
+        kind,
+        `chain,${kind}`,
+        `deuroFrankencoin,${kind}`,
+        `${kind},deuroFrankencoin`,
+        `${kind},${kind}`,
+      ]) {
+        expect(parseLiveNotification(`*:${list}`)).toBeUndefined();
+      }
+    },
+  );
 
   it('ignores anything else', () => {
     for (const payload of [

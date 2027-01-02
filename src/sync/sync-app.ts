@@ -1,3 +1,5 @@
+import { BalanceReloadSyncStore, BalanceReloads } from './balances/balance-reloads';
+import { balancesModule } from './balances/balances.module';
 import { bitcoinModule } from './bitcoin/bitcoin-module';
 import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
@@ -31,6 +33,11 @@ export type SyncContext = {
    * provider of the wrong chain. During the start a module throws instead. `startSync` always sets it.
    */
   fatal?(error: unknown): void;
+  /**
+   * The reloads of the balances accounts ask for (docs/sync-service.md, "Reload of the balances"): a module that reads
+   * balances registers each of its sources while it is built. `startSync` always sets it.
+   */
+  balanceReloads?: BalanceReloads;
 };
 
 /**
@@ -111,6 +118,7 @@ export const defaultDependencies = (): SyncDependencies => ({
     independentModule(waystoneModule()),
     evmModule(),
     openCryptoPayModule(),
+    balancesModule(),
   ],
 });
 
@@ -135,13 +143,15 @@ export async function startSync(
   const modules: SyncModule[] = [];
   let runner: JobRunner | undefined;
   let running: RunningSync | undefined = undefined;
+  const trigger = (job: string) => runner?.trigger(job);
   const context: SyncContext = {
     env,
     config,
     db,
     metrics,
     log: deps.log,
-    trigger: (job) => runner?.trigger(job),
+    trigger,
+    balanceReloads: new BalanceReloads(new BalanceReloadSyncStore(db), deps.log, trigger),
     fatal: (error) => {
       deps.log.error('sync service ends', { error });
       onFatal();
