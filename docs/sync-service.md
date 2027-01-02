@@ -1997,19 +1997,19 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
      tip `getblockchaininfo` answers then. When the node scanned at another block than the highest one of step 2, the next
      run starts at once (section "Events of the Waystone jobs"); a scan of the grant reserve at another block signs nothing.
-      An answer above 16 MiB is asked again for each half of its scripts, down to one script; a single script whose
-      outputs do not fit leaves the scan out. How the scan ended is written in the same transaction to the row
-      `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was read,
-      else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
-      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
-      writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
-      (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
-      once, also by the scan of the addresses registered since the last run. An address registered after a scan chose
-      its scripts is in no answer and gets no proof, so wallet-api answers its balance as stale until a later scan has
-      read it. The proofs of registrations that are gone are removed with a scan of all live addresses. A write of the
-      row that changes whether the last scan is current, and the first proof of an address, tell the open wallets in
-      the transaction of the run (`NOTIFY wallet_account_changed, '<account>:chain'`), so they arrive at its commit; so
-      does a write of `waystone_node_state` that changes whether the node is available.
+     An answer above 16 MiB is asked again for each half of its scripts, down to one script; a single script whose
+     outputs do not fit leaves the scan out. How the scan ended is written in the same transaction to the row
+     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was read,
+     else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
+     writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
+     (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
+     once, also by the scan of the addresses registered since the last run. An address registered after a scan chose
+     its scripts is in no answer and gets no proof, so wallet-api answers its balance as stale until a later scan has
+     read it. The proofs of registrations that are gone are removed with a scan of all live addresses. A write of the
+     row that changes whether the last scan is current, and the first proof of an address, tell the open wallets in
+     the transaction of the run (`NOTIFY wallet_account_changed, '<account>:chain'`), so they arrive at its commit; so
+     does a write of `waystone_node_state` that changes whether the node is available.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run. The next run starts after a short pause, not only with the interval. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a

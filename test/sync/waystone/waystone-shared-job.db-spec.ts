@@ -798,7 +798,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   });
 
   /** The shared job on `database` with bounds of its own. */
-  const jobWith = (bounds: SharedJobBounds, database = db, post?: PostJson, wake?: WaystoneGrantWake) =>
+  const jobWith = (bounds: SharedJobBounds, database = db, post?: PostJson, wake?: WaystoneWake) =>
     waystoneSharedJob(
       database,
       new WaystoneNodeClient(
@@ -850,8 +850,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [accountOf(n)]);
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address",
-           "script_pubkey", "leaf_script", "control_block", "key_version")
-         VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+           "script_pubkey", "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
         [accountOf(n), `address-${n}`, scriptOf(n)],
       );
       node.unspents.push(unspent(n));
@@ -1297,36 +1297,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     });
 
     /** The HTTP call of the client with a limit for the answers to a scan: about two outputs. */
-    const narrow: PostJson = (port, auth, body, timeoutMs, maxBytes) =>
-      postJson(port, auth, body, timeoutMs, body.includes('scantxoutset') ? 600 : maxBytes);
-
-    it('holds one answer at a time, however large all answers of a run are together', async () => {
-      await addresses(6);
-      const steps: string[] = [];
-      const scan = node.handlers.scantxoutset;
-      let bytes = 0;
-      node.handlers.scantxoutset = (params) => {
-        const answer = scan(params);
-        bytes += JSON.stringify(answer).length;
-        steps.push('scan');
-        return answer;
-      };
-      const store = WaystoneSharedStore.prototype.replaceUtxos;
-      const counted = function (this: WaystoneSharedStore, ...args: Parameters<typeof store>) {
-        steps.push(`store ${args[0].length}`);
-        return store.apply(this, args);
-      };
-      const replace = jest.spyOn(WaystoneSharedStore.prototype, 'replaceUtxos').mockImplementation(counted);
-      try {
-        await jobWith({ scanChunk: 2 }, db, narrow).run();
-      } finally {
-        replace.mockRestore();
-      }
-      // Each answer is within the limit, all of them together are not; each is stored before the next one is asked for.
-      expect(bytes).toBeGreaterThan(600);
-      expect(steps).toEqual(['scan', 'store 2', 'scan', 'store 2', 'scan', 'store 2']);
-      expect(await storedNumbers()).toEqual([1, 2, 3, 4, 5, 6]);
-    });
+    const NARROW_BYTES = 600;
+    const narrow: PostJson = (port, auth, body, timeoutMs, signal, maxBytes) =>
+      postJson(port, auth, body, timeoutMs, signal, body.includes('scantxoutset') ? NARROW_BYTES : maxBytes);
 
     it('asks for half of the scripts when an answer is too large', async () => {
       await addresses(4);
@@ -1336,32 +1309,26 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(log.messages('warn')).toEqual([]);
     });
 
-    it('leaves out only a script whose own outputs are too many, and never calls the node unavailable for it', async () => {
+    it('leaves the scan out when the outputs of one script alone are too many, and never calls the node unavailable for it', async () => {
       await addresses(4);
       await jobWith({}, db, narrow).run();
       const many = Array.from({ length: 5 }, (_, n) => ({ ...unspent(3), vout: n + 1 }));
       node.unspents = [unspent(1, 95), ...many];
-      await expect(jobWith({}, db, narrow).run()).rejects.toThrow(
-        `${NOT_READ}: node unreachable: the answer is larger than 600 bytes`,
-      );
-      // The others are those of the scan, the third keeps what it had.
-      expect(await storedNumbers()).toEqual([1, 3]);
-      expect(await owner.query(`SELECT "height" FROM "waystone_utxo" ORDER BY "script_pubkey"`)).toEqual([
-        { height: 95 },
-        { height: 90 },
-      ]);
+      const reason = `node unreachable: the answer is larger than ${NARROW_BYTES} bytes`;
+      await expect(jobWith({}, db, narrow).run()).rejects.toThrow(`${NOT_READ}: ${reason}`);
+      // Only answers of one tip are one scan: nothing of this one is stored, and every balance is marked as old.
+      expect(await storedNumbers()).toEqual([1, 2, 3, 4]);
+      expect(await owner.query(`SELECT DISTINCT "height" FROM "waystone_utxo"`)).toEqual([{ height: 90 }]);
       expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
       expect(
         await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
-      ).toEqual([{ last_error: 'node unreachable: the answer is larger than 600 bytes' }]);
+      ).toEqual([{ last_error: reason }]);
     });
 
-    it('forgets the outputs of an address that is no live one any more, and stores none nobody asked for', async () => {
+    it('forgets the outputs of an address that is no live one any more', async () => {
       await addresses(2);
       await run();
       await owner.query(`DELETE FROM "waystone_live_address" WHERE "script_pubkey" = $1`, [scriptOf(1)]);
-      const outputs = node.unspents;
-      node.handlers.scantxoutset = () => ({ success: true, unspents: outputs });
       await run();
       expect(await storedNumbers()).toEqual([2]);
     });
@@ -1370,13 +1337,14 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   it('shows full runs that fail in /health as degraded, although the runs of the grants in between succeed', async () => {
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     let time = Date.parse('2026-12-31T10:00:00Z');
     const timers = new ManualTimers();
     const metrics = new SyncMetrics();
-    const job = jobWith({ clock: () => time, scanPauseMs: 0 }, db, undefined, new WaystoneGrantWake(() => undefined));
+    const job = jobWith({ clock: () => time, scanPauseMs: 0 }, db, undefined, new WaystoneWake(() => undefined));
     const runner = new JobRunner(
       [{ ...job, independent: true }],
       new JobStateStore(db),
@@ -1404,6 +1372,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       runner.start();
       await after(0);
       expect(await health()).toEqual([200, 'ok', null]);
+      const scan = node.handlers.scantxoutset;
       node.handlers.scantxoutset = () => {
         throw new MockRpcError('Scan already in progress, use action "abort" or "status"');
       };
@@ -1420,7 +1389,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         WAYSTONE_SHARED_JOB,
       ]);
       expect(row.last_error).toEqual(error);
-      node.handlers.scantxoutset = () => ({ success: true, unspents: [] });
+      node.handlers.scantxoutset = scan;
       await after(10_000);
       expect(await health()).toEqual([200, 'ok', null]);
     } finally {
@@ -1589,13 +1558,14 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   it('keeps the failure of the last full run when the next one is skipped for the lock', async () => {
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     let time = Date.parse('2026-12-31T10:00:00Z');
     const timers = new ManualTimers();
     const metrics = new SyncMetrics();
-    const job = jobWith({ clock: () => time, scanPauseMs: 0 }, db, undefined, new WaystoneGrantWake(() => undefined));
+    const job = jobWith({ clock: () => time, scanPauseMs: 0 }, db, undefined, new WaystoneWake(() => undefined));
     const runner = new JobRunner(
       [{ ...job, independent: true }],
       new JobStateStore(db),

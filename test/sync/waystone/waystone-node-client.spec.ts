@@ -703,14 +703,15 @@ describe('the client of the Waystone regtest node', () => {
 
   it('takes less from a scan than from a block, both far below the memory of the service', async () => {
     const limits: number[] = [];
-    const post: PostJson = async (_port, _auth, body, _timeoutMs, maxBytes) => {
-      limits.push(maxBytes);
-      const scan = JSON.parse(body).method === 'scantxoutset';
-      return { status: 200, body: JSON.stringify({ result: scan ? { success: true, unspents: [] } : {} }) };
+    const post: PostJson = async (_port, _auth, body, _timeoutMs, _signal, maxBytes) => {
+      limits.push(maxBytes as number);
+      const { id } = JSON.parse(body);
+      return { status: 200, body: JSON.stringify({ result: 7, error: null, id }) };
     };
     const client = new WaystoneNodeClient(port, '/c', post, cookie);
-    await client.getBlock('aa');
-    await client.scanScripts(['00']);
+    // The limit is the one of the call, whatever the node answers.
+    await client.getBlockCount();
+    await failure(client.scanScripts(['00']));
     expect(limits).toEqual([NODE_ANSWER_LIMIT_BYTES, SCAN_ANSWER_LIMIT_BYTES]);
     expect(limits).toEqual([32 * 1024 * 1024, 16 * 1024 * 1024]);
   });

@@ -413,7 +413,12 @@ export class WaystoneNodeClient {
       throw new Error('scantxoutset takes only raw(<hex script>) descriptors');
     }
     const descriptors = scripts.map((script) => ({ desc: `raw(${script})` }));
-    const result = await this.call<ScanAnswer | null>('scantxoutset', ['start', descriptors], this.stop, SCAN_ANSWER_LIMIT_BYTES);
+    const result = await this.call<ScanAnswer | null>(
+      'scantxoutset',
+      ['start', descriptors],
+      this.stop,
+      SCAN_ANSWER_LIMIT_BYTES,
+    );
     if (result?.success !== true) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
@@ -464,7 +469,12 @@ export class WaystoneNodeClient {
     return wellFormed('waitfornewblock', tip as NodeTip, isHash(tip?.hash) && isHeight(tip?.height));
   }
 
-  private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal = this.stop, maxBytes = NODE_ANSWER_LIMIT_BYTES): Promise<T> {
+  private async call<T>(
+    method: WaystoneNodeMethod,
+    params: unknown[],
+    signal = this.stop,
+    maxBytes = NODE_ANSWER_LIMIT_BYTES,
+  ): Promise<T> {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }

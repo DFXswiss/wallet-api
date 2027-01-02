@@ -421,13 +421,13 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await state()).toEqual([OWN.address, false, true]);
       // Another address replaces it: no scan has read that one.
       await service.registerAddress(ACCOUNT, {
-        keyType: 'secp256k1+secp521r1',
-        publicKey: `${K1_KEY}${P521_KEY}`,
-        address: HYBRID.address,
+        keyType: TRIPLE_KEY_TYPE,
+        publicKey: TRIPLE_KEY_2,
+        address: SECOND.address,
       });
       const second = await registration();
       expect(second).not.toBe(first);
-      expect(await state()).toEqual([HYBRID.address, true, false]);
+      expect(await state()).toEqual([SECOND.address, true, false]);
       // Back to the first address: a new registration, which the proof of the earlier one does not cover.
       await register();
       expect([first, second]).not.toContain(await registration());

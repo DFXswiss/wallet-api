@@ -10,13 +10,7 @@ import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
 import { verifyP2mrInput } from '../p2mr-verify';
-import {
-  WAYSTONE_UTXO_STATE,
-  WAYSTONE_WORK_CHANNEL,
-  WaystoneMode,
-  WaystoneWorkKind,
-  workPayload,
-} from './live-config';
+import { WAYSTONE_UTXO_STATE, WAYSTONE_WORK_CHANNEL, WaystoneMode, WaystoneWorkKind, workPayload } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
