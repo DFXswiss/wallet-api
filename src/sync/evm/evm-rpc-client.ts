@@ -52,6 +52,8 @@ export type EvmRpcOptions = {
   key?: string;
   use: ComputeUse;
   budget: ComputeBudget;
+  /** Counts each request against a cap of its own at the moment it is sent, and refuses it by throwing. */
+  charge?: () => void;
   /** Told the compute units of every request that was sent, and of every event that came. */
   onUnits?: (units: number) => void;
   fetchImpl?: FetchLike;
@@ -82,9 +84,9 @@ export class EvmRpcClient {
 
   /** The result of a request, or the node's own error, for the methods where it says something. */
   async request(method: EvmMethod, params: readonly unknown[]): Promise<EvmRpcAnswer> {
-    const { network, url, key, use, budget, onUnits } = this.options;
+    const { network, url, key, use, budget, charge, onUnits } = this.options;
     const price = EVM_METHOD_COSTS[method];
-    await budget.take(network, price, use);
+    await budget.take(network, price, use, charge);
     onUnits?.(price.units);
     this.id += 1;
     let status: number;
