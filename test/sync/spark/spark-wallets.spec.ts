@@ -6292,7 +6292,10 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
 
     // Regression: before the first sync of an open ended, nothing kept the balance a quick comparison had raised, and
     // that sync, which had read before the claim, stored its lower balance over it.
-    it('is not lost again when the first sync of an open read before a quick comparison raised the balance', async () => {
+    it.each<[string, number]>([
+      ['read before', 2500],
+      ['read after', 3200],
+    ])('is not lost again when the first sync of an open %s a quick comparison raised the balance', async (_, read) => {
       const streams: ((event: OperatorEvent) => void)[] = [];
       const follow: FollowEvents = (_identity, _signal, onEvent) => new Promise(() => void streams.push(onEvent));
       const { wallets, store, sdks } = setup({
@@ -6305,7 +6308,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       await wallets.reconcile();
       await flush();
       expect(store.raiseBalance).toHaveBeenCalledWith(A, 3200);
-      // The sync read its 2500 before the claim by another wallet with the same seed.
+      // A sync that reads 2500 read before the claim by another wallet with the same seed.
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: read });
       const next = holdSync(sdk);
       synced();
       await flush();
@@ -6340,6 +6344,71 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       expect(store.raiseClaimed.mock.calls).toEqual([[A, null, 2500]]);
       expect(store.setIncoming.mock.calls.slice(written)).not.toContainEqual([A, null]);
       expect(shown(store).at(-1)).toEqual([2500, 700]);
+      synced();
+      await wallets.idle();
+    });
+
+    // Regression: the higher balance of a quick comparison may hold a transfer whose claim has begun; it stayed shown
+    // beside that balance.
+    it('whose claim has begun leaves what is shown in the statement in which a quick comparison raises the balance', async () => {
+      const { wallets, store, sdk, streams, balance, waits, clock } = await followed();
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      waits.mockResolvedValue(waiting({ t1: 700 }));
+      streams[0].say(transfer());
+      await wallets.idle();
+      clock.now += 1000;
+      waits.mockResolvedValue(waiting({ t1: 700 }, []));
+      balance.mockResolvedValue(3200);
+      store.raiseClaimed.mockResolvedValue(true);
+      const synced = holdSync(sdk);
+      running(store);
+      await wallets.requests();
+      await flush();
+      expect(store.raiseClaimed.mock.calls).toEqual([[A, null, 3200]]);
+      expect(store.raiseBalance).not.toHaveBeenCalled();
+      expect(shown(store).at(-1)).toEqual([3200, 0]);
+      synced();
+      await wallets.idle();
+    });
+
+    // Regression: the balance answered after a payment left may hold a transfer whose claim has begun; it was stored
+    // without what waits, and the transfer stayed shown beside it.
+    it('whose claim has begun leaves what is shown with the balance stored after a payment left', async () => {
+      const { wallets, store, sdk, streams, balance, waits } = await followed();
+      const synced = holdSync(sdk);
+      waits.mockResolvedValue(waiting({ t1: 700 }));
+      streams[0].say(transfer());
+      await flush();
+      waits.mockResolvedValue(waiting({ t1: 700 }, []));
+      balance.mockResolvedValue(2400);
+      streams[0].say(transfer({ kind: 'outgoing', id: 'p1', sats: 100, type: 0, status: PENDING }));
+      await flush();
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 2400]]);
+      // The question that follows is answered the same: the same balance again, which changes nothing.
+      expect(store.setBalance.mock.calls).toEqual([[A, 2400]]);
+      expect(shown(store).at(-1)).toEqual([2400, 0]);
+      synced();
+      await wallets.idle();
+    });
+
+    // Regression: the same for the balance of a quick comparison that the payments that left explain to the sat.
+    it('whose claim has begun leaves what is shown with a balance the payments that left explain', async () => {
+      const { wallets, store, sdk, streams, balance, waits } = await followed();
+      const synced = holdSync(sdk);
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      waits.mockResolvedValue(waiting({ t1: 700 }));
+      streams[0].say(transfer());
+      balance.mockRejectedValueOnce(new ClaimLeavesError('grpc-14'));
+      streams[0].say(transfer({ kind: 'outgoing', id: 'o1', sats: 600, status: PENDING }));
+      await flush();
+      waits.mockResolvedValue(waiting({ t1: 700 }, []));
+      balance.mockResolvedValue(1900);
+      running(store);
+      await wallets.requests();
+      await flush();
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 1900]]);
+      expect(store.setBalance.mock.calls).toEqual([[A, 1900]]);
+      expect(shown(store).at(-1)).toEqual([1900, 0]);
       synced();
       await wallets.idle();
     });
@@ -6379,8 +6448,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       expect(shown(store).filter(([, waitingSats]) => waitingSats > 0)).toEqual([]);
     });
 
-    // Regression: a balance was asked for with the transfers known then. An older answer named another one before that
-    // balance was stored, and it showed beside the balance, which held it.
+    // A balance is asked for with the transfers known then, and an older answer names another one before that balance
+    // is stored: it does not show beside the balance, which holds it.
     it('that an older answer names while a balance is asked for is not shown beside that balance', async () => {
       const { wallets, store, sdk, streams, balance, waits } = await followed();
       waits.mockResolvedValue(waiting({ y1: 40 }));

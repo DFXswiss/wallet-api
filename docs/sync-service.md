@@ -1222,19 +1222,19 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     payment. So a sync that ends while transfers still count as waiting asks what waits after it read its balance and
     before it stores it: those the answer names as not yet claimed stay shown beside the new balance, and the statement
     that stores the balance takes every other one out of `incoming`. When that takes one away that was shown, the
-    operators are asked again at once; one that was not shown before waits for the next check or sync. One shows again only with such an answer to a later question, and one that was claimed goes with the balance that
-    holds it. When the operators do not answer, the next check asks again. The SDK may also list a payment before its
+    operators are asked again at once; one that was not shown before waits for the next check or sync. One shows again
+    only with such an answer to a later question, and one that was claimed goes with the balance that holds it. When the operators do not answer, the next check asks again. The SDK may also list a payment before its
     balance holds the sats: a sync whose balance is below what the listed payments make of the last one stores none,
     leaves the transfer waiting beside the stored balance, and is followed by another sync, once for each transfer; the
     first sync of an open measures by the stored balance. A transfer that is not shown counts nothing in that sum, so
-    when a sync lists its payment it goes with that balance and another sync follows, once as well. A transfer that only an answer names, and no event, shows at
-    once only when no balance was stored since its question was put and the answer says that nobody has begun to claim
+    when a sync lists its payment it goes with that balance and another sync follows, once as well. A transfer that
+    only an answer names, and no event, shows at once only when no balance was stored since its question was put and the answer says that nobody has begun to claim
     it; else it shows with such an answer to a later question, or becomes a payment. Every balance the operators
     answered is stored the same way as that of a sync, after a payment left, at the end of a claim and in a quick
     comparison: a transfer that the answer about what waited after that balance does not name as not yet claimed, such
     as one an older answer named in between, leaves `incoming` in the statement that stores the balance, and is asked
-    for again. An event may also come late, after its transfer was claimed and a balance that holds it was stored by a sync, by a
-    quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds a transfer
+    for again. An event may also come late, after its transfer was claimed and a balance that holds it was stored by a
+    sync, by a quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds a transfer
     nobody named yet. So no arrival shows on the word of its event alone: with every event of a new arrival the
     operators are asked what waits (one question, answered in a fraction of a second), and the transfer shows when the
     answer says that nobody has begun to claim it. When the answer does not name it, the balance is asked for and the
@@ -1261,7 +1261,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     is asked for so that it does not hold it ("A balance is never a sum"). A transfer that higher balance may hold
     leaves `incoming` in the statement that raises the balance, and in no other: when the balance is not higher, the
     stored one stays, and the transfer goes on waiting beside it. Before the first sync of an open has ended, the
-    raised balance is kept: that sync, when it began before and reads less, stores no balance, and another one follows.
+    raised balance is kept: that sync, when it reads less (it read before the claim, or a payment left since), stores
+    no balance, and another one follows.
     When a statement that stores what waits fails, the next balance is stored together with what waits, whether or not
     that changed, so no transfer stays stored beside a balance that holds it. A transfer that waits no longer was claimed or
     went back to its sender. It stays in `incoming` until a balance that holds it is stored in the same statement, or the
