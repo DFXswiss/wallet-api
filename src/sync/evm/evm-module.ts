@@ -1,6 +1,7 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
 import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
@@ -219,6 +220,12 @@ export function evmModule(
       if (contractState !== null) {
         listener.on(RELOAD_NAMED_CHANNEL, (key) => {
           if (contractState.reloadRequested(key)) {
+            trigger(contractState.name);
+          }
+        });
+        // All that a database sends in which wallet-api has not run the migration of the channel above yet.
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (time) => {
+          if (time !== undefined && contractState.reloadRequestedAt(time)) {
             trigger(contractState.name);
           }
         });
