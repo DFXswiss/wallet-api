@@ -288,8 +288,6 @@ module.exports = {
     'src/migrations/1799561400000-WaystoneAddressScan.ts',
     // Only the roles of the sync job may call the functions of a scan.
     'src/migrations/1799578260000-WaystoneScanRights.ts',
-    // The earlier transactions of a welcome grant.
-    'src/migrations/1799578270000-WaystoneGrantEarlier.ts',
     // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',

@@ -188,42 +188,24 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
  */
 export const MAX_FACTS = 200_000;
 
-/** A transaction and the outputs it spends (`txid:vout`). */
-export type Spending = { txid: string; spends: readonly string[] };
-
 /**
- * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read,
- * whether it got down to the height it was asked for, and the transactions of its blocks in the order of the chain.
+ * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read, and
+ * whether it is at its end, so no later walk from the same tip gets further down.
  */
-export type SpentSince = { spent: ReadonlySet<string>; lowest: number; whole: boolean; transactions: Spending[] };
+export type SpentSince = { spent: ReadonlySet<string>; lowest: number; ended: boolean };
 
-/**
- * The txids of `transactions` (in the order of their chain) that spend one of the `outpoints`, and of all that descend
- * from those; the transaction `own` is none of them. Every chain that holds one of these holds a transaction other than
- * `own` that spends an outpoint, so if `own` spends all the outpoints, no chain holds both it and one of these.
- */
-export function heirsOf(
-  transactions: readonly Spending[],
-  outpoints: readonly string[],
-  own: string,
-): ReadonlySet<string> {
-  const wanted = new Set(outpoints);
-  const heirs = new Set<string>();
-  for (const { txid, spends } of transactions) {
-    if (txid !== own && spends.some((outpoint) => wanted.has(outpoint) || heirs.has(outpoint.split(':')[0]))) {
-      heirs.add(txid);
-    }
-  }
-  return heirs;
-}
+/** A block as `ChainSpends` keeps it: its height, its parent and the outputs its transactions spend (`txid:vout`). */
+type KeptBlock = { height: number; parent: NodeTip | undefined; spends: readonly string[] };
 
-/** A block as `ChainSpends` keeps it: its transactions but the coinbase, which spends nothing, and how many outputs they spend. */
-type KeptBlock = { parent: NodeTip | undefined; transactions: readonly Spending[]; spends: number };
+/** What a kept block counts for the bound of `ChainSpends`. */
+const sizeOf = ({ spends }: KeptBlock) => 1 + spends.length;
 
 /**
  * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
- * is kept over the runs, up to `limit` spends and blocks together, the blocks taken first going first; a block that is no
- * longer kept is read again.
+ * is kept over the runs. Kept are the highest blocks: as many as it takes to reach `limit` spends and blocks together,
+ * and none `KEEP_BLOCKS` below the newest one. A walk ends with the block that reaches the limit, so it never pushes out
+ * a block of its own way: each walk begins with what the ones before it read, and only a reorg can make it read a block
+ * again.
  */
 export class ChainSpends {
   private readonly blocks = new Map<string, KeptBlock>();
@@ -235,22 +217,10 @@ export class ChainSpends {
     private readonly limit = MAX_FACTS,
   ) {}
 
-  /** Takes a block the node answered for its hash. */
+  /** Takes a block the node answered for its hash, usually the next one of the chain. */
   take(block: NodeBlock): void {
-    if (this.blocks.has(block.hash)) {
-      return;
-    }
-    const transactions = block.tx.filter((tx) => tx.spends.length > 0).map(({ txid, spends }) => ({ txid, spends }));
-    const spends = transactions.reduce((sum, tx) => sum + tx.spends.length, 0);
-    this.blocks.set(block.hash, { parent: parentOf(block), transactions, spends });
-    this.size += 1 + spends;
-    for (const [hash, old] of this.blocks) {
-      if (this.size <= this.limit || hash === block.hash) {
-        break;
-      }
-      this.blocks.delete(hash);
-      this.size -= 1 + old.spends;
-    }
+    this.keep(block);
+    this.trim(block.height);
   }
 
   forget(): void {
@@ -262,35 +232,68 @@ export class ChainSpends {
    * Which of the `wanted` outputs the blocks from `tip` down to the height `first` spend. The way follows the parent each
    * block names, so it is the one chain of `tip` whatever the node does meanwhile, and an output created at `lowest` or
    * above it that is not `spent` is unspent on that chain. At most `WALK_BLOCKS` blocks are asked for, one at least, and
-   * none once `goesOn` says no; the next walk finds them kept and gets further.
+   * none once `goesOn` says no; the next walk finds them kept and gets further. What lies below the blocks that fit the
+   * limit stays unknown.
    */
   async since(tip: NodeTip, first: number, wanted: readonly string[], goesOn: () => boolean): Promise<SpentSince> {
     const open = new Set(wanted);
     const spent = new Set<string>();
-    /** The transactions of each block of the way, from the top down. */
-    const way: (readonly Spending[])[] = [];
+    const way = new Set<string>();
     let lowest = tip.height + 1;
+    let size = 0;
     let at: NodeTip | undefined = tip;
     let asked = 0;
-    while (at !== undefined && at.height >= first) {
-      if (!this.blocks.has(at.hash)) {
+    while (at !== undefined && at.height >= first && size < this.limit) {
+      let block = this.blocks.get(at.hash);
+      if (block === undefined) {
         if (asked > 0 && (asked === WALK_BLOCKS || !goesOn())) {
           break;
         }
         asked++;
-        const block = await this.node.getBlock(at.hash, at.height);
-        this.facts.block(block);
-        this.take(block);
+        const read = await this.node.getBlock(at.hash, at.height);
+        this.facts.block(read);
+        block = this.keep(read);
       }
-      const block = this.blocks.get(at.hash) as KeptBlock;
-      for (const { spends } of block.transactions) {
-        spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
-      }
-      way.push(block.transactions);
+      block.spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
+      way.add(at.hash);
+      size += sizeOf(block);
       lowest = at.height;
       at = block.parent;
     }
-    return { spent, lowest, whole: at === undefined || at.height < first, transactions: way.reverse().flat() };
+    // The blocks of a chain that was left take no room from those of the way.
+    for (const [hash, { height }] of this.blocks) {
+      if (height >= lowest && !way.has(hash)) {
+        this.drop(hash);
+      }
+    }
+    this.trim(tip.height);
+    return { spent, lowest, ended: at === undefined || at.height < first || size >= this.limit };
+  }
+
+  private keep(block: NodeBlock): KeptBlock {
+    this.drop(block.hash);
+    const kept = { height: block.height, parent: parentOf(block), spends: block.tx.flatMap((tx) => tx.spends) };
+    this.blocks.set(block.hash, kept);
+    this.size += sizeOf(kept);
+    return kept;
+  }
+
+  private drop(hash: string): void {
+    const block = this.blocks.get(hash);
+    if (block) {
+      this.blocks.delete(hash);
+      this.size -= sizeOf(block);
+    }
+  }
+
+  /** Drops the lowest blocks as long as the others reach the limit without them or they are too deep below `top`. */
+  private trim(top: number): void {
+    for (const [hash, block] of [...this.blocks].sort(([, a], [, b]) => a.height - b.height)) {
+      if (block.height > top - KEEP_BLOCKS && this.size - sizeOf(block) < this.limit) {
+        return;
+      }
+      this.drop(hash);
+    }
   }
 }
 

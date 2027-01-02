@@ -1,7 +1,7 @@
 import {
   BlockFacts,
   ChainSpends,
-  heirsOf,
+  KEEP_BLOCKS,
   PROOF_BATCH,
   SearchUnfinished,
   WALK_BLOCKS,
@@ -468,12 +468,7 @@ describe('the way from a recorded block to the chain of the node', () => {
       const first = {
         spent: new Set([A, B].map(outpoint)),
         lowest: 101,
-        whole: true,
-        // In the order of the chain, without the coinbases.
-        transactions: [
-          { txid: mockTxid('first'), spends: [outpoint(A), `${'d'.repeat(64)}:0`] },
-          { txid: mockTxid('second'), spends: [outpoint(B)] },
-        ],
+        ended: true,
       };
       expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
       expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
@@ -486,8 +481,7 @@ describe('the way from a recorded block to the chain of the node', () => {
       expect(await spends.since(at(102), 103, WANTED, always)).toEqual({
         spent: new Set(),
         lowest: 103,
-        whole: true,
-        transactions: [],
+        ended: true,
       });
     });
 
@@ -497,45 +491,82 @@ describe('the way from a recorded block to the chain of the node', () => {
       node.mineTxids([]);
       node.mineTxids([]);
       const short = await spends.since(at(103), 101, WANTED, () => false);
-      expect(short).toEqual({ spent: new Set(), lowest: 103, whole: false, transactions: [] });
+      expect(short).toEqual({ spent: new Set(), lowest: 103, ended: false });
       await spends.since(at(103), 101, WANTED, () => false);
       const last = await spends.since(at(103), 101, WANTED, () => false);
-      expect(last).toMatchObject({ spent: new Set([outpoint(A)]), lowest: 101, whole: true });
+      expect(last).toMatchObject({ spent: new Set([outpoint(A)]), lowest: 101, ended: true });
       expect(reads()).toBe(3);
       // One block more than a walk reads lies above the ones it knows.
       node.height = 104 + WALK_BLOCKS;
       const long = await spends.since(at(node.height), 101, WANTED, always);
-      expect(long).toMatchObject({ spent: new Set(), lowest: 105, whole: false });
+      expect(long).toMatchObject({ spent: new Set(), lowest: 105, ended: false });
       expect(reads()).toBe(3 + WALK_BLOCKS);
     });
 
-    it('names the transactions no chain can hold together with the own one: the spender of an input and its descendants', () => {
-      const [OWN, F, CHILD, GRANDCHILD, OTHER] = ['1', '2', '3', '4', '5'].map((digit) => digit.repeat(64));
-      const spending = (txid: string, ...spends: string[]) => ({ txid, spends });
-      const chain = [
-        // Before the spender nothing descends from it, whatever it pays to.
-        spending(OTHER, outpoint(C)),
-        spending(F, `${OTHER}:0`, outpoint(B)),
-        spending(CHILD, `${F}:3`),
-        spending(GRANDCHILD, `${OTHER}:1`, `${CHILD}:0`),
-      ];
-      expect(heirsOf(chain, [A, B].map(outpoint), OWN)).toEqual(new Set([F, CHILD, GRANDCHILD]));
-      expect(heirsOf(chain, [outpoint(A)], OWN)).toEqual(new Set());
-      // A block that holds the own transaction excludes nothing, and neither does what spends its outputs.
-      expect(heirsOf([spending(OWN, outpoint(A)), spending(CHILD, `${OWN}:1`)], [outpoint(A)], OWN)).toEqual(new Set());
+    it.each([
+      ['a walk may read', WALK_BLOCKS / 2],
+      ['two walks read', WALK_BLOCKS + 50],
+    ])(
+      'ends when it keeps as much as fits, fewer blocks than %s, and reads none of them again',
+      async (_case, limit) => {
+        const spends = new ChainSpends(client, new BlockFacts(client), limit);
+        spend('old', A);
+        node.height = 101 + 3 * WALK_BLOCKS;
+        const walkDown = () => spends.since(at(node.height), 101, WANTED, always);
+        let walked = await walkDown();
+        for (let walks = 1; !walked.ended; walks++) {
+          expect(walks).toBeLessThan(3);
+          walked = await walkDown();
+        }
+        // The spend below is not known, and the caller sees that by the lowest block.
+        expect(walked).toEqual({ spent: new Set(), lowest: node.height - limit + 1, ended: true });
+        expect(reads()).toBe(limit);
+        expect(await walkDown()).toEqual(walked);
+        // The next block takes the place of the lowest one.
+        const hash = spend('new', B);
+        spends.take(await client.getBlock(hash, node.height));
+        expect(await walkDown()).toEqual({
+          spent: new Set([outpoint(B)]),
+          lowest: node.height - limit + 2,
+          ended: true,
+        });
+        expect(reads()).toBe(limit + 1);
+      },
+    );
+
+    it('keeps no block deeper than the reorg check', async () => {
+      const spends = new ChainSpends(client, new BlockFacts(client));
+      node.height = 100 + KEEP_BLOCKS;
+      while (!(await spends.since(at(node.height), 101, WANTED, always)).ended);
+      expect(reads()).toBe(KEEP_BLOCKS);
+      spends.take(await client.getBlock(node.mineTxids([]), node.height));
+      expect(await spends.since(at(node.height), 102, WANTED, always)).toMatchObject({ lowest: 102, ended: true });
+      expect(reads()).toBe(KEEP_BLOCKS + 1);
+      await spends.since(at(node.height), 101, WANTED, always);
+      expect(reads()).toBe(KEEP_BLOCKS + 2);
     });
 
-    it('keeps a bounded number of blocks and spends', async () => {
-      const spends = new ChainSpends(client, new BlockFacts(client), 3);
+    it('gives the blocks of a chain that was left no room', async () => {
+      // Just large enough for two blocks with one spend each.
+      const spends = new ChainSpends(client, new BlockFacts(client), 4);
       spend('first', A);
       spend('second', B);
-      const all = new Set([A, B].map(outpoint));
-      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(all);
-      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(all);
-      expect(reads()).toBe(4);
+      await spends.since(at(102), 101, WANTED, always);
+      node.invalidate(102);
+      spend('third', C);
+      const walked = { spent: new Set([A, C].map(outpoint)), lowest: 101, ended: true };
+      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(walked);
+      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(walked);
+      expect(reads()).toBe(3);
+    });
+
+    it('forgets what it read', async () => {
+      const spends = new ChainSpends(client, new BlockFacts(client));
+      spend('first', A);
+      await spends.since(at(101), 101, WANTED, always);
       spends.forget();
-      await spends.since(at(102), 102, WANTED, always);
-      expect(reads()).toBe(5);
+      await spends.since(at(101), 101, WANTED, always);
+      expect(reads()).toBe(2);
     });
 
     it('counts a block it is handed twice once', async () => {

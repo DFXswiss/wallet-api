@@ -2,7 +2,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { BlockFacts, ChainSpends, KEEP_BLOCKS, SpentSince, anchorOf, heirsOf, sharedBlock } from './waystone-chain';
+import { BlockFacts, ChainSpends, KEEP_BLOCKS, anchorOf, sharedBlock } from './waystone-chain';
 import {
   GRANT_AMOUNT_SATS,
   GRANT_FEE_SATS,
@@ -10,7 +10,7 @@ import {
   GrantReserve,
   ReserveOutput,
 } from './waystone-grant-reserve';
-import { PendingGrant, WaystoneGrantStore } from './waystone-grant-store';
+import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_RUN_LIMIT_MS, nodeMismatch } from './waystone-job';
 import {
   NodeAnswerTooLargeError,
@@ -65,8 +65,6 @@ export const RESERVE_OUTPUTS = GRANTS_OPEN;
 /** Why the job fails when it could neither read the reserve nor pay the next grant from the change it knows. */
 export const RESERVE_NOT_READ =
   'the grant reserve has more outputs than one answer takes, and the known change of its grants does not cover the next one: grants stay pending';
-/** In the reason of a refusal: the consensus found an input of the transaction missing or spent, before all else of it. */
-const INPUT_GONE = 'bad-txns-inputs-missingorspent';
 /**
  * The parts of the run's time after which it begins no further block, no further call to the queue, and after which the
  * scans and the proof of their outputs end: the rest is for the writes and the commit.
@@ -118,13 +116,9 @@ type Submittable = {
   kind: 'payment' | 'grant';
   row: SharedPayment;
   submitted(tip: StoredBlock): Promise<void>;
-  /** Takes the refusal; answers whether that settled the row, or it stays queued. */
-  rejected(reason: string, scanned: StoredBlock): Promise<boolean>;
+  rejected(reason: string): Promise<void>;
   checked(): Promise<void>;
 };
-
-/** A queued grant and its transaction, which no chain can hold together with the transactions `heirs` (`heirsOf`). */
-type Excluded = PendingGrant & { txid: string; heirs: ReadonlySet<string> };
 
 /** A queued row found in a block: a payment or a grant. */
 type QueuedRow = { kind: 'payment' | 'grant'; id: string };
@@ -203,6 +197,8 @@ export type SharedJobBounds = {
   scanChunk?: number;
   scanPauseMs?: number;
   fullPauseMs?: number;
+  /** The bound of `ChainSpends`. */
+  spendsLimit?: number;
 };
 
 /**
@@ -221,7 +217,7 @@ export type SharedJobBounds = {
  *    back to the highest scanned block that still is, removes the blocks above it (with the incoming outputs recorded
  *    in them) and queues the payments and grants confirmed in them again; then it reads at most `MAX_BLOCKS_PER_RUN`
  *    new blocks, each checked against its parent, confirms every queued payment and grant whose txid is in one of
- *    them (also one refused before on another chain, and a grant by an earlier transaction of it) and records every output to a live address (`waystone_incoming`).
+ *    them (also one refused before on another chain) and records every output to a live address (`waystone_incoming`).
  *    Nothing else confirms, not the queue's `mined`;
  * 5. hands queued payments and grants to the queue: a first submission, or the identical hex again when the queue
  *    does not know it (any more): of each kind at most 10 never submitted and 10 submitted ones per run, in turns, each
@@ -230,22 +226,18 @@ export type SharedJobBounds = {
  *    a 429 of the queue (`queue-full`, `rate-limited`) no call before its `Retry-After` has passed, then the ones it did
  *    not answer for yet. A payment the queue rejected (final: the node refused it alone with a consensus reason) or whose
  *    submission it refused (400 or 413) becomes `rejected` with its reason, a grant `failed` (never signed again), but
- *    only once the scan has caught up with the node, so a transaction that is in a block not yet read is never rejected.
- *    A grant refused because an input is missing or spent (`INPUT_GONE`) never fails for it: somebody with the key of the
- *    reserve spent the output, the chain changed, or a block holds the grant already. It stays queued with its transaction,
- *    which its block confirms, and the refusal is logged. Only when a block holds another transaction that spends one of its
- *    inputs is it signed anew, from what that one paid back to the reserve (`refusedForInputs`);
+ *    only once the scan has caught up with the node, so a transaction that is in a block not yet read is never rejected;
  * 6. with the operator reserve (`reserve`, only while the welcome grant is on) and once the scan has caught up, signs
  *    pending grants (README.md, "Welcome grant"): at most `GRANT_SIGN_BATCH` per run, `GRANTS_PER_HOUR` per hour and
  *    `GRANTS_OPEN` that wait for their block, each from mature reserve outputs no other grant holds (the change is split
  *    until the reserve has `RESERVE_OUTPUTS`); a reserve too small leaves them pending (logged). A reserve with more
  *    outputs than one answer of the node takes is asked for again once per full run at most; meanwhile the grants are
  *    signed from the change of the confirmed ones, which the stored rows name (`WaystoneGrantStore.ownChange`) and the
- *    blocks since then prove unspent (`ChainSpends`), also by transactions that are no grant, and when
- *    that is not enough they stay pending and the full runs fail after their commit, at the pace of any other full run
- *    (`RESERVE_NOT_READ`). The signing comes after the answers of the queue, so what a refused grant frees is used in the
- *    same run. A grant signed in a run is handed out only by a later run, after its bytes and its reserve inputs were
- *    committed: a rollback can never leave two transactions of one grant with the producer;
+ *    blocks since then prove unspent (`ChainSpends`), also by transactions that are no grant. Change the blocks do not
+ *    prove unspent is not used. When the rest is not enough the grants stay pending and the full runs fail after their
+ *    commit, at the pace of any other full run (`RESERVE_NOT_READ`). The signing comes after the answers of the queue, so
+ *    what a refused grant frees is used in the same run. A grant signed in a run is handed out only by a later run, after
+ *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
  * 7. makes the stored UTXOs of the live addresses those of `scantxoutset` (the node's best chain, so a reorg rebuilds
  *    them), `SCAN_CHUNK` scripts per call and all calls at one tip, writes only what changed (`storeUtxos`), and writes
  *    the height the node scanned them at with them, not the one the run started with: the chain may have
@@ -316,6 +308,7 @@ export function waystoneSharedJob(
     scanChunk = SCAN_CHUNK,
     scanPauseMs = SCAN_PAUSE_MS,
     fullPauseMs = FULL_PAUSE_MS,
+    spendsLimit,
   }: SharedJobBounds = {},
   wake = new WaystoneWake(),
 ): SyncJob {
@@ -328,7 +321,7 @@ export function waystoneSharedJob(
   const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
-  const spends = new ChainSpends(scanner, facts);
+  const spends = new ChainSpends(scanner, facts, spendsLimit);
   /** Whether a walk for spent outputs may ask for another block: the scans and the writes come after it. */
   const walksOn = () => left(QUEUE_SHARE) > 0;
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429, which holds whatever becomes of the run. */
@@ -348,8 +341,6 @@ export function waystoneSharedJob(
   let reserveNotRead = false;
   /** The scripts (live ones and the reserve) whose own outputs were more than one answer takes at their last scan. */
   const oversized = new Set<string>();
-  /** The refused grants of the current run whose transaction the scanned chain excludes, with what may pay them instead. */
-  let excluded: Excluded[] = [];
   /** When the next run is full (`clock`), and the pause before it after a full run that failed. */
   let fullAt = -Infinity;
   let failedPauseMs = RETRY_MIN_MS;
@@ -651,7 +642,6 @@ export function waystoneSharedJob(
         const confirmed = [
           ...(await store.confirmedAfterAll(others, { height, hash })),
           ...(await grants.confirmedAfterAll(others, { height, hash })),
-          ...(await grants.confirmedByEarlier(others, { height, hash })),
         ];
         if (confirmed.length > 0) {
           log.warn('waystone shared chain holds refused payments after all: confirmed', {
@@ -720,8 +710,9 @@ export function waystoneSharedJob(
 
   /**
    * The change of the grants that is unspent on the chain of `tip`: every block from the one that created it up to `tip`
-   * was read, and no transaction in them spends it. What is older than `KEEP_BLOCKS`, and what the walk did not come down
-   * to, is not proven and left out; `whole` tells whether there is some of the latter, for which the next run goes on.
+   * was read, and no transaction in them spends it. Change more than `KEEP_BLOCKS` deep, and what the walk did not come
+   * down to, is not proven and left out. `ended` is false while the next run gets further down; when the walk is at its
+   * end, the rest stays unknown.
    */
   const provenChange = async (grants: WaystoneGrantStore, signer: GrantReserve, tip: StoredBlock) => {
     const change = (await grants.ownChange(signer)).filter((output) => output.height > tip.height - KEEP_BLOCKS);
@@ -729,7 +720,7 @@ export function waystoneSharedJob(
     const outpoint = (output: ReserveOutput) => `${output.txid}:${output.vout}`;
     const way = await inScanTime(() => spends.since(tip, first, change.map(outpoint), walksOn));
     const unspent = change.filter((output) => output.height >= way.lowest && !way.spent.has(outpoint(output)));
-    return { unspent, whole: way.whole };
+    return { unspent, ended: way.ended };
   };
 
   /**
@@ -739,9 +730,6 @@ export function waystoneSharedJob(
    * answer takes, they are those of `provenChange`, which are proven at `tip`, the node's tip at the start of the run. The
    * node is not asked for its tip again. When a reorg comes after that, the next run follows it: it queues the grants whose
    * blocks are gone again.
-   *
-   * Before the pending grants come the queued ones the chain excludes (`refusedForInputs`), each only from the outputs of
-   * its `heirs`. Without enough of them it stays as it is, and the next full run looks again.
    */
   const signGrants = async (
     run: WaystoneRun,
@@ -757,10 +745,6 @@ export function waystoneSharedJob(
       log.warn('waystone grant hourly budget used: grants stay pending', { perHour: GRANTS_PER_HOUR });
     }
     const open = GRANTS_OPEN - (await grants.openWithin(3600));
-    // A queued grant that is signed anew takes no further place among the open ones, and it is older than the pending ones.
-    const batch = Math.max(0, Math.min(GRANT_SIGN_BATCH, hourly));
-    const anew = excluded.slice(0, batch);
-    let pending: PendingGrant[] = [];
     if (hourly <= 0 || open <= 0) {
       // A block or a refusal that frees one of the `GRANTS_OPEN` has its own run; the end of the hour frees one as well.
       if ((await grants.pending(1)).length > 0) {
@@ -768,14 +752,14 @@ export function waystoneSharedJob(
           hourly <= 0 ? await grants.budgetFreeIn(GRANTS_PER_HOUR, 3600) : await grants.openFreeIn(GRANTS_OPEN, 3600),
         );
       }
-    } else if (batch > anew.length) {
-      pending = await grants.pending(Math.min(batch - anew.length, open));
-      run.open(
-        'grant',
-        pending.map((grant) => grant.id),
-      );
+      return;
     }
-    if (anew.length + pending.length === 0) {
+    const pending = await grants.pending(Math.min(GRANT_SIGN_BATCH, hourly, open));
+    run.open(
+      'grant',
+      pending.map((grant) => grant.id),
+    );
+    if (pending.length === 0) {
       return;
     }
     const reserveScan = await scanReserve(signer);
@@ -783,8 +767,8 @@ export function waystoneSharedJob(
     let scanned: NodeUnspent[] = [];
     let spendable: ReserveOutput[];
     let mature: number;
-    /** Whether all known change was looked at; a scan always names all outputs. */
-    let whole = true;
+    /** Whether no further run learns more of the known change at this tip; a scan always names all outputs. */
+    let ended = true;
     if (reserveScan) {
       await inScanTime(() => facts.tip(reserveScan));
       if (tipMoved(run, tip, reserveScan)) {
@@ -795,7 +779,7 @@ export function waystoneSharedJob(
       spendable = [...scanned];
     } else {
       const change = await provenChange(grants, signer, tip);
-      whole = change.whole;
+      ended = change.ended;
       mature = change.unspent.length;
       spendable = change.unspent.filter((output) => !output.held).sort(largestFirst);
       log.warn('waystone grant reserve not read: its outputs are more than one answer takes', {
@@ -806,119 +790,42 @@ export function waystoneSharedJob(
     }
     let missing = Math.max(0, RESERVE_OUTPUTS - mature);
     const need = GRANT_AMOUNT_SATS + GRANT_FEE_SATS;
-    /** The outputs for the next grant, of these transactions only where they are named; undefined when they are too little. */
-    const choose = (from?: ReadonlySet<string>): ReserveOutput[] | undefined => {
+    for (const grant of pending) {
       const chosen: ReserveOutput[] = [];
       let total = 0;
-      for (const output of spendable) {
-        if (total < need && chosen.length < GRANT_MAX_INPUTS && (!from || from.has(output.txid))) {
-          chosen.push(output);
-          total += output.amountSats;
-        }
+      while (total < need && chosen.length < GRANT_MAX_INPUTS && spendable.length > 0) {
+        const next = spendable.shift() as ReserveOutput;
+        chosen.push(next);
+        total += next.amountSats;
       }
-      if (total < need) {
-        return undefined;
-      }
-      spendable = spendable.filter((output) => !chosen.includes(output));
-      return chosen;
-    };
-    const sign = async (script: string, chosen: ReserveOutput[]) => {
-      if (reserveScan) {
-        // Only what is spent is looked up in its block: the reserve may have an output in every block.
-        const spent = scanned.filter((output) => chosen.includes(output));
-        await inScanTime(() => facts.coins(spent, reserveScan, chain));
-      }
-      const signed = signer.sign(chosen, script, missing + 1, now());
-      missing = 0;
-      // Only a later run hands it out.
-      run.again();
-      return signed;
-    };
-    for (const { id, script_pubkey, txid, heirs } of anew) {
-      const chosen = choose(heirs);
-      if (chosen) {
-        const signed = await sign(script_pubkey, chosen);
-        await grants.replaced(id, signed, chosen);
-        // The queue answered for the transaction the grant had before, and not for this one.
-        memory.asked.delete(id);
-        answers.answered = answers.answered.filter((answered) => answered !== id);
-        log.info('waystone grant signed anew', { grant: id, txid: signed.txid, earlier: txid });
-      }
-    }
-    for (const grant of pending) {
-      const chosen = choose();
-      if (!chosen && !whole) {
+      if (total < need && !ended) {
         // The blocks this run read are kept, so the next try gets further down.
         throw new ScanLeftOut('the blocks since the known change of the grants are not all read yet');
       }
-      if (!chosen) {
+      if (total < need) {
         log.warn('waystone grant reserve low: grants stay pending', {
           reserve: signer.address,
-          spendableSats: spendable.reduce((sum, output) => sum + output.amountSats, 0),
+          spendableSats: total + spendable.reduce((sum, output) => sum + output.amountSats, 0),
           pending: pending.length,
         });
         memory.lowTip = tip.hash;
         answers.reserveNotRead = !reserveScan;
         return;
       }
-      const signed = await sign(grant.script_pubkey, chosen);
+      if (reserveScan) {
+        // Only what is spent is looked up in its block: the reserve may have an output in every block.
+        const spent = scanned.filter((output) => chosen.includes(output));
+        await inScanTime(() => facts.coins(spent, reserveScan, chain));
+      }
+      const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
+      missing = 0;
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
       if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, tip))) {
         throw new Error('a pending grant changed while it was signed');
       }
       log.info('waystone grant signed', { grant: grant.id, txid: signed.txid });
-    }
-  };
-
-  /**
-   * A grant refused because an input of it is missing or spent. That alone proves nothing: the producer says the same of a
-   * transaction a block holds already, when it was handed over again because the queue had forgotten it. So the grant always
-   * stays queued with its transaction, whatever its age and whatever the chain did, and the block that holds it confirms it.
-   *
-   * At most one transaction of a grant can ever be in the chain. It gets a second one only when a scanned block holds
-   * another transaction F that spends an input of the first, and only from outputs of F or of its descendants
-   * (`heirsOf`). A chain that holds the second then holds F, and no chain holds both F and the first, because they spend
-   * the same output. No reorg and no answer of the producer changes that. Every input must be such an output, not just one:
-   * the same then holds for a third transaction and both before it, because F of the third spends an input of the second and
-   * so descends from F of the second.
-   *
-   * The start of the walk is the last block the chain shares with the one of the first signing: no output was spent there.
-   */
-  const refusedForInputs = async (
-    grants: WaystoneGrantStore,
-    grant: SharedPayment,
-    reason: string,
-    scanned: StoredBlock,
-  ): Promise<void> => {
-    const signed = await grants.signedFrom(grant.id);
-    let way: SpentSince;
-    try {
-      way = await inScanTime(async () => {
-        const shared = await sharedBlock(scanner, anchorOf(signed), scanned.height);
-        const first = shared ? shared.height + 1 : Math.max(0, scanned.height - KEEP_BLOCKS + 1);
-        return spends.since(scanned, first, signed.outpoints, walksOn);
-      });
-    } catch (error) {
-      if (!(error instanceof ScanLeftOut)) {
-        throw error;
-      }
-      memory.owed.add(grant.id);
-      return;
-    }
-    const fields = { grant: grant.id, txid: grant.txid, reason };
-    const heirs = heirsOf(way.transactions, signed.outpoints, grant.txid);
-    if (heirs.size > 0 && signed.renewable) {
-      log.warn(
-        'waystone grant refused, a block spends its reserve output: stays queued until it is signed anew',
-        fields,
-      );
-      excluded.push({ id: grant.id, script_pubkey: signed.script, txid: grant.txid, heirs });
-      memory.lowTip = null;
-    } else if (heirs.size > 0 || way.whole) {
-      log.warn('waystone grant refused for its reserve outputs: stays queued', fields);
-    } else {
-      // The next run goes on with the blocks below.
-      memory.owed.add(grant.id);
+      // Only a later run hands it out.
+      run.again();
     }
   };
 
@@ -931,11 +838,11 @@ export function waystoneSharedJob(
         memory.owed.add(payment.id);
         return;
       }
-      const settled = await item.rejected(reason, scanned);
       // While the queue is asked after a block, that block told of what the queue refused.
-      if (settled && payment.submitted_at !== null && !memory.askAll) {
+      if (payment.submitted_at !== null && !memory.askAll) {
         news.push(payment.id);
       }
+      await item.rejected(reason);
     };
     if (payment.submitted_at !== null) {
       const known = await queue.status(payment.txid);
@@ -1011,21 +918,14 @@ export function waystoneSharedJob(
       kind: 'payment' as const,
       row,
       submitted: (tip: StoredBlock) => store.submitted(row.id, tip),
-      rejected: async (reason: string) => {
-        await store.rejected(row.id, reason);
-        return true;
-      },
+      rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
     ...(grantsEnabled ? await grants.queued(memory.askAll, owed) : []).map((row) => ({
       kind: 'grant' as const,
       row,
       submitted: (tip: StoredBlock) => grants.submitted(row.id, tip),
-      rejected: async (reason: string, scanned: StoredBlock) => {
-        if (reason.includes(INPUT_GONE)) {
-          await refusedForInputs(grants, row, reason, scanned);
-          return false;
-        }
+      rejected: async (reason: string) => {
         log.warn('waystone grant refused by the block producer: failed, never paid again', {
           grant: row.id,
           txid: row.txid,
@@ -1034,7 +934,6 @@ export function waystoneSharedJob(
         await grants.failed(row.id, reason);
         // Its reserve outputs are free again, so the reserve may be large enough at this tip.
         memory.lowTip = null;
-        return true;
       },
       checked: () => grants.queueChecked(row.id),
     })),
@@ -1120,7 +1019,6 @@ export function waystoneSharedJob(
       utxosAt,
       reserveNotRead: false,
     };
-    excluded = [];
     try {
       if (!(await store.tryLock())) {
         return null;
@@ -1202,7 +1100,7 @@ export function waystoneSharedJob(
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
             answered++;
-            if (caughtUp && clear && !memory.owed.has(item.row.id)) {
+            if (caughtUp && clear) {
               answers.answered.push(item.row.id);
             }
           }
@@ -1239,8 +1137,6 @@ export function waystoneSharedJob(
       if (grantsEnabled && reserve && caughtUp && memory.lowTip !== scanned.hash) {
         const waits = await unlessLeftOut('grants', () => signGrants(run, grants, reserve, scanned, chain, answers));
         if (waits !== null) {
-          // The retry learns only from a new answer of the queue which grants the chain excludes.
-          excluded.forEach(({ id }) => memory.owed.add(id));
           run.retry();
         }
       }

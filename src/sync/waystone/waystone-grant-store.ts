@@ -16,16 +16,6 @@ export type OwnChange = ReserveOutput & { height: number; held: boolean };
 /** The reason of a pending grant whose account was deleted before it was signed. */
 export const GRANT_ACCOUNT_DELETED = 'the account was deleted before the grant was signed';
 
-/** What a refused grant was signed from: see `signedFrom`. */
-export type SignedFrom = StoredAttempt & { outpoints: string[]; script: string; renewable: boolean };
-
-/**
- * An input row `i` of the grant `g` that its current transaction spends: no earlier one does. The transactions of a grant
- * never share an input (`heirsOf`), so what an earlier one spends is no input of the current one.
- */
-const CURRENT_INPUT = `NOT EXISTS (SELECT 1 FROM "waystone_grant_earlier" e
-           WHERE e."grant_id" = g."id" AND e."txid" <> g."txid" AND i."txid" || ':' || i."vout" = ANY(e."inputs"))`;
-
 /**
  * The welcome grants of the shared mode (migration `1799270000000-WaystoneWelcomeGrant`), read and written by the sync
  * service in the one transaction of a run, which holds the advisory lock of the shared mode. Every write names the
@@ -111,15 +101,11 @@ export class WaystoneGrantStore {
     return row.n;
   }
 
-  /**
-   * The reserve outputs the current transactions of the queued and confirmed grants spend: never spent again. What only an
-   * earlier transaction of a grant spends is free: nobody hands that one out any more, and another grant that spends the
-   * same output can only keep it out of the chain.
-   */
+  /** The reserve outputs of grants whose transaction may still be (or is) in a block: never spent again. */
   async lockedOutpoints(): Promise<Set<string>> {
     const rows = await this.tx.query<{ txid: string; vout: number }>(
       `SELECT i."txid", i."vout" FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id"
-        WHERE g."status" IN ('queued', 'confirmed') AND g."rules_version" = $1 AND ${CURRENT_INPUT}`,
+        WHERE g."status" IN ('queued', 'confirmed') AND g."rules_version" = $1`,
       [WAYSTONE_RULES_VERSION],
     );
     return new Set(rows.map((row) => `${row.txid}:${row.vout}`));
@@ -140,7 +126,7 @@ export class WaystoneGrantStore {
     const inputs = await this.tx.query<{ txid: string; vout: number; held: boolean }>(
       `SELECT i."txid", i."vout", bool_and(g."status" = 'queued') AS "held"
          FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id"
-        WHERE i."txid" = ANY($1) AND g."rules_version" = $2 AND ${CURRENT_INPUT} GROUP BY i."txid", i."vout"`,
+        WHERE i."txid" = ANY($1) AND g."rules_version" = $2 GROUP BY i."txid", i."vout"`,
       [grants.map((grant) => grant.txid), WAYSTONE_RULES_VERSION],
     );
     const held = new Map(inputs.map((input) => [`${input.txid}:${input.vout}`, input.held]));
@@ -153,95 +139,8 @@ export class WaystoneGrantStore {
   }
 
   /**
-   * The outputs the current transaction of a grant spends, the script it pays, the block scanned last when the grant was
-   * signed first, up to which no output of any of its transactions was spent, and whether it may be signed anew
-   * (`replaced`): its account is still there, and its transaction is none a block brought back (`confirmedByEarlier`),
-   * because then an output of the one that replaced it may be unspent beside it.
-   */
-  async signedFrom(id: string): Promise<SignedFrom> {
-    const rows = await this.tx.query<
-      StoredAttempt & { txid: string; vout: number; script: string; renewable: boolean }
-    >(
-      `SELECT i."txid", i."vout", g."attempt_height", g."attempt_hash", g."script_pubkey" AS "script",
-           g."wallet_account_id" IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM "waystone_grant_earlier" b WHERE b."txid" = g."txid") AS "renewable"
-         FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id"
-        WHERE g."id" = $1 AND ${CURRENT_INPUT}`,
-      [id],
-    );
-    const [{ attempt_height, attempt_hash, script, renewable }] = rows;
-    return {
-      outpoints: rows.map((row) => `${row.txid}:${row.vout}`),
-      attempt_height,
-      attempt_hash,
-      script,
-      renewable,
-    };
-  }
-
-  /** Keeps the current transaction of a grant among its earlier ones, for good. */
-  private async keep(id: string): Promise<void> {
-    await this.tx.query(
-      `INSERT INTO "waystone_grant_earlier" ("txid", "grant_id", "signed_tx", "inputs")
-       SELECT g."txid", g."id", g."signed_tx", ARRAY(SELECT i."txid" || ':' || i."vout" FROM "waystone_grant_input" i
-           WHERE i."grant_id" = g."id" AND ${CURRENT_INPUT})
-         FROM "waystone_grant" g WHERE g."id" = $1
-       ON CONFLICT DO NOTHING`,
-      [id],
-    );
-  }
-
-  private async spends(id: string, inputs: readonly ReserveOutput[]): Promise<void> {
-    for (const input of inputs) {
-      await this.tx.query(
-        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats") VALUES ($1, $2, $3, $4)`,
-        [id, input.txid, input.vout, input.amountSats],
-      );
-    }
-  }
-
-  /**
-   * Gives a queued grant whose transaction another one excludes from the chain a new transaction; the caller has proven
-   * that no chain can hold both (`heirsOf`). The old one stays recorded (`confirmedByEarlier`), and so does the block of
-   * the first signing, from which the scan looks for either of them.
-   */
-  async replaced(id: string, grant: SignedGrant, inputs: readonly ReserveOutput[]): Promise<void> {
-    await this.keep(id);
-    await this.tx.query(
-      `UPDATE "waystone_grant" SET "txid" = $2, "signed_tx" = $3, "fee_sats" = $4, "signed_at" = now(),
-         "submitted_at" = NULL, "submit_count" = 0, "updated_at" = now()
-        WHERE "id" = $1 AND "status" = 'queued'`,
-      [id, grant.txid, grant.hex, grant.feeSats],
-    );
-    await this.spends(id, inputs);
-  }
-
-  /**
-   * Confirms the grants a block of the best chain pays by an earlier transaction: a reorg removed the one that excluded
-   * it. That one is the transaction of the grant again, and the one it had is kept among the earlier ones in its place.
-   * Answers their ids.
-   */
-  async confirmedByEarlier(txids: readonly string[], block: StoredBlock): Promise<string[]> {
-    const rows = await this.tx.query<{ txid: string; id: string; signed_tx: string }>(
-      `SELECT e."txid", e."signed_tx", g."id" FROM "waystone_grant_earlier" e JOIN "waystone_grant" g ON g."id" = e."grant_id"
-        WHERE e."txid" = ANY($1) AND g."status" <> 'confirmed' AND g."rules_version" = $2`,
-      [txids, WAYSTONE_RULES_VERSION],
-    );
-    for (const { txid, id, signed_tx } of rows) {
-      await this.keep(id);
-      // The fee of the earlier transaction is not recorded.
-      await this.tx.query(
-        `UPDATE "waystone_grant" SET "status" = 'confirmed', "txid" = $2, "signed_tx" = $3, "fee_sats" = NULL,
-           "block_hash" = $4, "height" = $5, "reason" = NULL, "updated_at" = now() WHERE "id" = $1`,
-        [id, txid, signed_tx, block.hash, block.height],
-      );
-    }
-    return rows.map((row) => row.id);
-  }
-
-  /**
    * Records the signed transaction of a pending grant and the reserve outputs it spends; from now on the grant pays
-   * exactly this transaction, unless the chain excludes it (`replaced`). Answers false (and records nothing) when the grant is no longer pending to that script.
+   * exactly this transaction. Answers false (and records nothing) when the grant is no longer pending to that script.
    */
   async signed(
     id: string,
@@ -261,7 +160,12 @@ export class WaystoneGrantStore {
     if (rows.length === 0) {
       return false;
     }
-    await this.spends(id, inputs);
+    for (const input of inputs) {
+      await this.tx.query(
+        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats") VALUES ($1, $2, $3, $4)`,
+        [id, input.txid, input.vout, input.amountSats],
+      );
+    }
     return true;
   }
 
@@ -284,8 +188,7 @@ export class WaystoneGrantStore {
    * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
    * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
    * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
-   * transaction, never signed again with other inputs (which could pay the account twice) unless no chain can hold both
-   * (`replaced`). `all` and `owed` as for the payments.
+   * transaction, never signed again with other inputs (which could pay the account twice). `all` and `owed` as for the payments.
    */
   queued(all: boolean, owed: readonly string[]): Promise<SharedPayment[]> {
     return submissionSlots(this.tx, 'waystone_grant', all, owed, 'AND "signed_at" < now()');

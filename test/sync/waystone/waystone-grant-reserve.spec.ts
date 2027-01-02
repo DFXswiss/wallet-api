@@ -114,24 +114,6 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     expect(reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 100_000 }], RECIPIENT).hex).toBe(signed.hex);
   });
 
-  it('locks nothing by time or height whenever it signs, and gives the same inputs another txid at another time', () => {
-    const reserve = GrantReserve.fromHex(KEY);
-    const inputs = [1, 2].map((vout) => ({ txid: 'aa'.repeat(32), vout, amountSats: 100_000 }));
-    const times = [0, 1, 2 ** 31 - 1, 2 ** 31 + 2, Date.UTC(2027, 0, 1), Date.UTC(2027, 0, 1) + 1];
-    const txids = times.map((time) => {
-      const { hex } = reserve.sign(inputs, RECIPIENT, 1, time);
-      const tx = btc.Transaction.fromRaw(fromHex(hex), { allowUnknownOutputs: true });
-      expect([tx.version, tx.lockTime, tx.inputsLength]).toEqual([2, 0, 2]);
-      for (const index of [0, 1]) {
-        // The bit that turns the relative lock of BIP 68 off.
-        expect(tx.getInput(index).sequence).toBeGreaterThanOrEqual(0x80000000);
-        expect(tx.getInput(index).sequence).toBeLessThanOrEqual(0xffffffff);
-      }
-      return tx.id;
-    });
-    expect(new Set(txids).size).toBe(times.length);
-  });
-
   it('reads the change of a signed grant back from its bytes, and none of another reserve', () => {
     const reserve = GrantReserve.fromHex(KEY);
     const { txid, hex } = reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 99_999 }], RECIPIENT, 2);

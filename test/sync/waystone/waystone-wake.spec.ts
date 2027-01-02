@@ -1388,7 +1388,7 @@ describe('the Waystone jobs on the event path', () => {
           expect(counts()).toEqual([1, GRANTS_OPEN, 0]);
           expect(queue.entries.size).toBe(GRANTS_OPEN);
           const [refused] = queue.entries.values();
-          Object.assign(refused, { status: 'rejected', reason: 'mandatory-script-verify-flag-failed' });
+          Object.assign(refused, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
           // The producer mines a block when it refuses one: the one event there is.
           wake.block(node.mineTxids([]));
           await settle();

@@ -7,7 +7,6 @@ const TABLES = [
   'waystone_payment',
   'waystone_grant',
   'waystone_grant_input',
-  'waystone_grant_earlier',
   'waystone_chain_block',
   'waystone_utxo',
   'waystone_incoming',
@@ -20,8 +19,7 @@ const TABLES = [
 export async function waystoneRows(owner: DataSource, rules?: number): Promise<Record<string, unknown[]>> {
   const rows: Record<string, unknown[]> = {};
   for (const table of TABLES) {
-    const where =
-      rules !== undefined && !table.startsWith('waystone_grant_') ? `WHERE t."rules_version" = ${rules}` : '';
+    const where = rules !== undefined && table !== 'waystone_grant_input' ? `WHERE t."rules_version" = ${rules}` : '';
     rows[table] = (
       (await owner.query(`SELECT to_jsonb(t)::text AS "row" FROM "${table}" t ${where} ORDER BY 1`)) as {
         row: string;
