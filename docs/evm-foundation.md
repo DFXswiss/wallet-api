@@ -110,7 +110,7 @@ implementation. Amounts are `bigint` in the smallest unit; addresses and hashes 
 ```ts
 export interface EvmProvider {
   chainId(): Promise<bigint>;
-  /** The newest block, or the block of a height; null when the chain has none there. */
+  /** The newest block, or the block of a height, with the hash of the one below it; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
   /** The block of a height with the hash of the one below it; null when the chain has none there. */
   header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null>;
@@ -276,7 +276,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
   10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
   the first head, which is stored only together with it. The newest one of confirmed depth
-  always stays, so a reorg has a block to end at also after the first run and after a long stop.
+  always stays, so a reorg has a block to end at also after the first run and after a long stop. Only the head job
+  writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
   of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
@@ -356,8 +357,9 @@ One set per effective network; a network that is switched off has none. Costs ar
 `eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
 
 - **`evm.<network>.head`**, on each new block the subscription tells of and on the `NOTIFY` of a request of a user,
-  together at most twice a second; at the latest every 15 s: head, comparison with the last checkpoint, fees. 30 to 80 CU
-  a run; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
+  together at most twice a second; at the latest every 15 s: head, comparison of the checkpoints with its parents
+  (section 8, "Reorg"), fees. 30 to 80 CU a run, and 20 for each block below it whose parent is not known: after a gap,
+  since the subscription names the parent of every block it tells of. A block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
   after the told one is stored, 20 CU, and 20 more when it is another one, once for all users of the network.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
@@ -385,10 +387,12 @@ One set per effective network; a network that is switched off has none. Costs ar
   (section 9), 10 at a time. At most 75 CU each. One the provider did not answer, whose asset was not read, or whose funds
   changed while the provider was asked, is estimated again after 1 s, while its 30 s last.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, after each head, when `addresses` or `index` stored something of an
-  address, and at the moment the next row is due (`next_attempt_at`); at the latest every 60 s: sends queued transactions and follows those
+  address, after each batch `history` stored
+  ([sync-service.md](sync-service.md#evm-networks), "Who wakes the broadcaster"), and at the moment the next row is due (`next_attempt_at`); at the latest every 60 s: sends queued transactions and follows those
   that are out. 40 CU per send. The block of a payment costs nothing: `addresses` reads it anyway, because the block names
-  its sender. Its receipt is asked at the confirmed depth, 20 CU, and 20 more for each block from the next checkpoint
-  above down to the one the receipt names, at most 200 in an attempt (section 9, "Proof of a block"). They are
+  its sender. Its receipt is asked at the confirmed depth, 20 CU, and 20 more for each block between the
+  head and the one the receipt names whose parent no job has read yet, at most 300 in an attempt (section 9, "Proof of a
+  block"). While the service runs that is almost none. They are
   decided 20 in a run, each attempt noted before it is made and the longest untried first, so one without an answer waits
   5 s and keeps no other back; what a run leaves starts the next one at once. Only a payment that is in no block for a
   minute is looked for, about 140 CU a minute, and sent again when no node has it. Whether another transaction replaced
@@ -733,8 +737,13 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
     for any range at once, 480 CU and at most 240 more for the look at the end.
   - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
     difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
-- **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
-  last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
+- **Reorg.** `head` compares its checkpoints with the chain of each new block by the parent hashes from that block down,
+  50 blocks in a run. What a node says of a height does not count there: one that is behind still names the block a reorg
+  took, and a checkpoint kept by its word would stay beside a head that is not above it. Where the asked nodes do not
+  lead down to the last checkpoint, the block is not stored, and the next run asks again. Over a longer way, as after a
+  stop, the heights decide first, and the runs after it compare the rest by the parents, up to 1,000 blocks; what is
+  then not on the chain is removed in the same way. The reorg ends at the last checkpoint that still holds: in one
+  transaction, `head` removes the checkpoints and the transfers above it, takes their transactions out of
   their block, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
   marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
@@ -751,7 +760,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   - **The newest 40 blocks** are known by the parent hashes from the head down, as far as the run has read them. An answer
     that names one of them has to agree with that, not only with a second answer of the same node. Where the row of
     parents stops before it, because a node does not have a block or answers from another chain, the answer is refused:
-    the address is read again with the next head.
+    the address is read again with the next head. The same holds for an older block as long as it is not at the confirmed
+    depth, where that is more than 40.
   - **The index** names no hash and can lag behind a reorg. An entry of the newest 40 blocks counts only when its
     transaction is in the block that is there now and its receipt there says the same: a token transfer needs its event
     at the same place of the block, every other one a transaction that succeeded, or the fee of one the address sent. It
@@ -884,7 +894,8 @@ below that changes a state or a block, `test/evm/evm-payments-unsent.spec.ts` th
 route, and `test/evm/evm-payment-locks.spec.ts` the locks. `test/sync/evm/evm-broadcast.spec.ts` has the starts of one
 version, each order of their answers held and released by the test. `test/sync/evm/evm-payments.db-spec.ts` has what needs a
 database and a node: what each row reserves, the events, row 7, the reorgs of 10 and 15, the table before the submit, and
-the transitions that change nothing (no definite answer, seen waiting, dropped).
+the transitions that change nothing (no definite answer, seen waiting, dropped). Both have the version a node shows
+after each answer to its send was lost.
 
 **Before the submit** (`evm_prepared_payment`). Nothing was sent, so no other version is touched.
 
@@ -923,6 +934,7 @@ before a reorg does not move the next look of a payment the reorg opened again.
 | `queued`, a start before or after it | refused                                                   | `broadcast`                                     | unchanged                                                                      |
 | `queued`                             | a sibling is still on its way to a node                   | `queued`, due when that is over                 | unchanged                                                                      |
 | `queued`                             | no definite answer                                        | `queued`, and looked for in the same run        | unchanged                                                                      |
+| `queued`                             | no definite answer, but a node shows it waiting           | `broadcast`                                     | unchanged                                                                      |
 | `broadcast`                          | seen waiting at a node                                    | `broadcast`                                     | unchanged                                                                      |
 | `broadcast`, the newest version      | dropped: no node has it, the nonce is unused              | `broadcast`, sent again                         | unchanged                                                                      |
 | `broadcast`, an older version        | dropped                                                   | `broadcast`, never sent again                   | unchanged: only the newest one is sent                                         |
@@ -935,6 +947,13 @@ before a reorg does not move the next look of a payment the reorg opened again.
 | `confirmed`, `reverted`              | deep reorg: that block is gone                            | `broadcast` in no block                         | each `replaced` one as before: `broadcast`, or `queued` when it never was sent |
 | `replaced` by another transaction    | deep reorg: that block is gone                            | `broadcast`, or `queued` when it never was sent | the same                                                                       |
 | any                                  | a reorg above the block that decided it                   | unchanged                                       | unchanged                                                                      |
+
+**Shown by a node.** The answer to a send can be lost each time although the bytes arrived. So the look for a `queued`
+version after such an attempt also counts when it finds the transaction waiting, but only the very one: its hash, sender,
+nonce, target and value are those of the version, and the stored bytes have that hash. Anything else is no answer.
+The version is `broadcast` then, the payment in state 4 or 5 instead of 3: `chain` tells every account with the address,
+the app shows the payment as on its way, and `speedUp` and `cancel` are possible. A start that is still open keeps its
+time, so a replacement goes out after it as always.
 
 **The starts of one version.** A start is the moment the bytes are about to go out. It is noted under the lock of the
 address, in the transaction that looks at all versions for the last time (`startSend`): `sends` goes up by one, which is
@@ -982,12 +1001,16 @@ the hash asked for, a transfer of a range of blocks is inside of it, and an acce
 that were sent.
 
 **Proof of a block.** "Mined", "confirmed" and "another transaction used the nonce" need such a receipt of the version, or a nonce read at the hash of a block, and the proof that this block is on the chain of the stored
-head (`src/sync/evm/evm-ancestry.ts`). Every checkpoint is on that chain. So the block is a checkpoint itself, or the
-parent hashes lead from the next checkpoint above down to it. That the provider has the same block at that height proves
-nothing: both answers can be of a fork, and no checkpoint contradicts them where the heads skipped the height. What is
-proven becomes a checkpoint, and the transaction that decides holds the head and that checkpoint. An answer that fails
-this is no answer. It decides nothing, also not that the version has no receipt, and is asked again after 5 s; a long way
-down goes on where the attempt before ended.
+head (`src/sync/evm/evm-ancestry.ts`). There is one proof: an unbroken row of parent hashes from that head down to the
+block. That the provider has the same block at that height proves nothing, because both answers can be of a fork, and a
+checkpoint proves nothing either. Which block is the parent of which is part of its hash and never becomes wrong, so the
+jobs of a network remember it together and ask for each header once; a reorg only leads to other blocks. The transaction
+that decides locks the head the proof began at: with another head stored meanwhile it writes nothing. An answer that
+fails this is no answer. It decides nothing, also not that the version has no receipt, and is asked again after 5 s; a
+long way down goes on where the attempt before ended.
+
+Everything that compares blocks near the head rests on this function: the checkpoints of the head job, the receipts and
+used nonces of payments, and what `addresses`, `index` and `history` read of a block above the confirmed depth.
 
 A payment is `PaymentUnresolved` for the next one of the account while it is `queued` and none of its versions is in a
 block. One statement over all payments of the account decides that, for `prepare`, `submit` and `unresolved` of the

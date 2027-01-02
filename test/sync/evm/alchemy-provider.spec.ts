@@ -45,6 +45,7 @@ describe('the Alchemy client against the simulator', () => {
     expect(head).toEqual({
       height: height(id),
       hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+      parentHash: hashAt(id, height(id) - 1),
       time: expect.any(Date),
     });
     expect(await rpc.block(head.height)).toEqual(head);

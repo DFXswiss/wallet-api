@@ -58,7 +58,7 @@ export class EvmStore {
     return rows.length === 0 ? null : checkpointOf(rows[0]);
   }
 
-  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg. */
+  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg and after a start or a gap. */
   async checkpoints(network: EvmNetworkId): Promise<EvmCheckpoint[]> {
     const rows = await this.db.query<CheckpointRow>(
       `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC`,
@@ -81,9 +81,9 @@ export class EvmStore {
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
-        // Waits first for everyone who holds the head (`lockHead`): a checkpoint one of them adds meanwhile is not seen by
-        // the statement that waited, and by the next one it is. From the head down, the order in which a payment holds the
-        // head and then the block that decides it, so neither waits for the other.
+        // Waits first for everyone who holds the head (`lockHead`), and deletes in a statement of its own: one that waited
+        // does not see what was added meanwhile. Nobody else holds more than the one checkpoint of its head, and this goes
+        // from the newest down, so a decision that holds it never waits for this one in turn.
         await tx.query(
           `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2 ORDER BY "height" DESC FOR UPDATE`,
           [network, change.forkHeight],

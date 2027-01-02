@@ -38,6 +38,35 @@ const switchedOn = <T>(
     work,
   );
 
+/**
+ * Pauses everything right after the commit of the first transaction with a statement like `at`: from then on neither the
+ * database nor the provider answers until `open`. `onCommit` comes before the writer goes on.
+ */
+class CommitGate {
+  at: RegExp | null = null;
+  onCommit: () => void = () => undefined;
+  open: () => void = () => undefined;
+  private isWritten = false;
+  private closed: Promise<void> | null = null;
+
+  written(sql: string): void {
+    this.isWritten ||= this.at?.test(sql) ?? false;
+  }
+
+  committed(): void {
+    if (this.isWritten && this.closed === null) {
+      this.at = null;
+      this.closed = new Promise((resolve) => (this.open = resolve));
+      this.onCommit();
+    }
+  }
+
+  /** The answer, as soon as the gate is open. */
+  pass<T>(answer: () => T): T | Promise<T> {
+    return this.closed === null ? answer() : this.closed.then(answer);
+  }
+}
+
 /** Starts the process of the sync service with the EVM module alone. */
 async function start(
   environment: WalletEnvironment,
@@ -45,13 +74,14 @@ async function start(
   fetchImpl?: FetchLike,
   answer?: (sql: string, params: readonly unknown[]) => unknown[],
   openSocket?: EvmSocketFactory,
+  gate = new CommitGate(),
 ) {
   const log = new MemoryLogger();
   let height = 0;
   /** The pending reloads of accounts without an address, named by their requests as `NOTIFY` names them. */
   const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql, params) => {
+  const rowsOf = (sql: string, params: readonly unknown[]): unknown[] => {
     const [keys] = params;
     if (sql.includes('FROM "deuro_frankencoin_reload"')) {
       return [...reloads].map((key) => ({ key, address: null }));
@@ -68,11 +98,19 @@ async function start(
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
       : (answer?.(sql, params) ?? []);
+  };
+  const db = new RecordingDb((sql, params) => {
+    gate.written(sql);
+    return gate.pass(() => rowsOf(sql, params)) as unknown[];
   });
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
-      transaction: (work: (tx: RecordingDb) => Promise<unknown>) => work(db),
+      transaction: async (work: (tx: RecordingDb) => Promise<unknown>) => {
+        const result = await work(db);
+        gate.committed();
+        return result;
+      },
     }) as unknown as SyncContext['db'];
   const proc = {
     env: {
@@ -463,6 +501,98 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => names().includes('evm.Base.addresses') && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.history', 'evm.Base.addresses']);
     } finally {
+      await running.stop();
+      await simulator.close();
+    }
+  });
+
+  // The table "Who wakes the broadcaster" of docs/sync-service.md. The writer stands right after its commit, so neither its
+  // end nor a later step of it, nor a head or an interval, can be what wakes the broadcaster.
+  it.each<[string, string, RegExp]>([
+    ['a head', 'head', /INSERT INTO "evm_chain_head"/],
+    ['the roll-back of a reorg', 'head', /DELETE FROM "evm_block" WHERE "network_id" = \$1 AND "height" > \$2/],
+    ['the read of an address', 'addresses', /UPDATE "evm_address" SET "nonce" = /],
+    ['a look at the index', 'addresses', /AS "mark"\s+FROM "evm_address"[^;]* FOR UPDATE/],
+    ['a batch of a history', 'history', /INSERT INTO "evm_transaction"/],
+  ])('wakes the broadcaster right after the commit of %s', async (name, job, at) => {
+    const { simulator, origin } = await startSimulator();
+    const chain = simulator.chain('Base');
+    const key = new TestKey(5);
+    chain.seed(key.address);
+    chain.mine(1);
+    chain.submit(key.sign('Base', { to: new TestKey(6).address, value: 5n, nonce: 0 }));
+    chain.mine(1);
+    const height = chain.height();
+    const { hash, time } = chain.block(height);
+    const isLook = name === 'a look at the index';
+    const below = { height: String(height - 1), hash: chain.block(height - 1).hash };
+    const gone = { height: String(height), hash: `0x${'ab'.repeat(32)}` };
+    const checkpoints = job === 'head' ? (name === 'a head' ? [below] : [gone, below]) : [];
+    /** What the writer of this row has to do, from the moment the start is over. */
+    let isReady = false;
+    let due: unknown[] = [];
+    let histories: { address: string }[] = [];
+    const answer = (sql: string): unknown[] => {
+      if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+        return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
+      }
+      if (sql.startsWith('SELECT "height", "hash" FROM "evm_block"')) {
+        return isReady ? checkpoints : [];
+      }
+      if (sql.includes('lower("contract_address") AS "contract"')) {
+        return [{ id: 'Base:ETH', contract: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      if (sql.includes('"history_done"') && sql.includes('FOR UPDATE')) {
+        return [{ explained_height: null, nonce_height: null, history_done: false, history_at: null }];
+      }
+      if (sql.includes('"history_done"') && sql.includes('LIMIT $3')) {
+        return due.splice(0);
+      }
+      if (sql.includes('"address" > $2')) {
+        return histories.splice(0);
+      }
+      if (sql.includes('WITH scan AS')) {
+        return [{ to: String(height), from: '0', first: true, contracts: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      return sql.includes('FOR SHARE') ? [{ hash }] : [];
+    };
+    const gate = new CommitGate();
+    const fetchImpl: FetchLike = async (url, init) => gate.pass(() => fetch(url, init));
+    const started = await switchedOn(
+      'dev',
+      () => start('dev', { [ORIGIN]: `http://localhost:${new URL(origin).port}` }, fetchImpl, answer, undefined, gate),
+      { ...allNetworks(false), Base: true },
+    );
+    const { running } = started;
+    try {
+      await settled(started);
+      const woken = jest.spyOn(running.runner, 'trigger');
+      let isCommitted = false;
+      gate.onCommit = () => {
+        isCommitted = true;
+        woken.mockClear();
+      };
+      gate.at = at;
+      const read = { synced_height: null as string | null, explained_height: null as string | null };
+      const known = { synced_height: String(height), explained_height: String(height), nonce: '0', nonce_height: '0' };
+      due =
+        job === 'addresses'
+          ? [
+              {
+                address: key.address,
+                ...(isLook ? { ...known, history_done: true, index_due: true } : read),
+                mark: '-',
+              },
+            ]
+          : [];
+      histories = job === 'history' ? [{ address: key.address }] : [];
+      isReady = true;
+      running.runner.trigger(`evm.Base.${job}`);
+      await pollUntil(() => isCommitted);
+      await pollUntil(() => woken.mock.calls.some(([woke]) => woke === 'evm.Base.broadcast'));
+      expect(running.runner.health().find((one) => one.job === 'evm.Base.broadcast').lastError).toBeNull();
+    } finally {
+      gate.open();
       await running.stop();
       await simulator.close();
     }

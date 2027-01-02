@@ -50,6 +50,7 @@ const text = ({ status, height, endedHeight, sent }: EvmFollowedVersion): string
 
 describe('the transitions of a payment', () => {
   const sent: EvmPaymentEvent = { type: 'sent', id: '0' };
+  const seen: EvmPaymentEvent = { type: 'seen', id: '0' };
   const refused: EvmPaymentEvent = { type: 'refused', id: '0' };
   const mined: EvmPaymentEvent = { type: 'mined', id: '0', height: 7 };
   const confirmed: EvmPaymentEvent = { type: 'ended', id: '0', height: 7, status: 'confirmed' };
@@ -62,6 +63,10 @@ describe('the transitions of a payment', () => {
     ['a node took the cancellation', ['broadcast', 'queued'], { ...sent, id: '1' }, ['broadcast', 'broadcast']],
     ['a node took it after its block was found', ['broadcast@7'], sent, ['broadcast@7']],
     ['a node took it after it was replaced', ['replaced<9'], sent, ['replaced<9']],
+    ['a node shows it although no answer came', ['queued~'], seen, ['broadcast']],
+    ['a node shows the payment beside a queued one', ['queued~', 'queued'], seen, ['broadcast', 'queued']],
+    ['a node shows it after its block was found', ['broadcast@7'], seen, ['broadcast@7']],
+    ['a node shows it after it was refused or ended', ['replaced<9'], seen, ['replaced<9']],
     ['refused', ['queued'], refused, ['rejected']],
     ['the speed-up refused', ['broadcast', 'queued'], { ...refused, id: '1' }, ['broadcast', 'rejected']],
     [
@@ -120,6 +125,21 @@ describe('the transitions of a payment', () => {
   ])('the answer to start %d of %d, %j, means %s', (number, sends, answer, type) => {
     const given = versions('broadcast', 'queued').map((version) => ({ ...version, sends }));
     expect(sendEvent(given, '1', { number }, answer)).toEqual({ type, id: '1' });
+  });
+
+  it('makes a speed-up and a cancellation possible once a node shows a payment without an answer', () => {
+    const possible = (all: readonly EvmFollowedVersion[]) =>
+      possibleOf(
+        all.map((version) => ({ ...version, kind: 'payment' as const })),
+        false,
+      );
+    const queued = versions('queued~');
+    const no = { possible: false, reason: 'PaymentNotBroadcast' };
+    expect(possible(queued)).toEqual({ speedUp: no, cancel: no });
+    expect(possible(afterEvent(queued, seen))).toEqual({ speedUp: { possible: true }, cancel: { possible: true } });
+    // The start without an answer can still be on its way, so what replaces the payment goes on waiting for it.
+    const [payment] = afterEvent(queued, seen);
+    expect(nextStep([payment, { ...versions('broadcast', 'queued')[1] }], '1')).toBe('wait');
   });
 
   it('is no refusal for a version that is gone', () => {

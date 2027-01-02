@@ -528,6 +528,7 @@ function parseBlock(block: Json): EvmBlock {
     height: parseSmallQuantity(block.number),
     hash: parseHash(block.hash),
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
+    parentHash: nullable(block.parentHash, parseHash) ?? undefined,
   };
 }
 

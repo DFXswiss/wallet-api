@@ -22,6 +22,7 @@ import {
   waitMs,
 } from '../../evm/evm-payment-states';
 import type { Queryable, SyncDatabase } from '../database';
+import type { EvmProvenBlock } from './evm-ancestry';
 import { lockHead } from './evm-ledger-store';
 import { EvmChange, EvmNonce, changeVersions, readVersions } from './evm-payment-versions';
 import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
@@ -72,7 +73,6 @@ export type EvmSendOutcome = { answer: EvmBroadcastAnswer; nextMs: number };
 
 /** One version, with what all versions of its payment share. */
 export type EvmVersionOf = EvmNonce & { id: string };
-export type EvmBlockRef = Pick<EvmBlock, 'height' | 'hash'>;
 
 /** How long a payment that was replaced is still looked for: a receipt of ours always wins. */
 const REPLACED_HOURS = 24;
@@ -298,31 +298,6 @@ export class EvmPaymentSyncStore {
     });
   }
 
-  /** The lowest checkpoint from this height up to the head; null once a reorg took the head. */
-  async checkpointFrom(network: EvmNetworkId, height: number, headHeight: number): Promise<EvmBlockRef | null> {
-    const [row] = await this.db.query<{ height: string; hash: Hex }>(
-      `SELECT "height"::text AS "height", "hash" FROM "evm_block"
-       WHERE "network_id" = $1 AND "height" BETWEEN $2 AND $3 ORDER BY "height" LIMIT 1`,
-      [network, height, headHeight],
-    );
-    return row === undefined ? null : { height: Number(row.height), hash: row.hash };
-  }
-
-  /** Keeps a block that is proven to be below the head as a checkpoint. False when a reorg took the head meanwhile. */
-  saveCheckpoint(network: EvmNetworkId, head: EvmBlock, block: EvmBlockRef): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
-      if (!(await lockHead(tx, network, head))) {
-        return false;
-      }
-      await tx.query(
-        `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ($1, $2, $3)
-         ON CONFLICT ("network_id", "height") DO NOTHING`,
-        [network, block.height, block.hash],
-      );
-      return true;
-    });
-  }
-
   /** Ends the versions of a payment another version of which has ended in a block. */
   async settle(network: EvmNetworkId, payment: EvmOutgoing): Promise<void> {
     await this.db.transaction((tx) =>
@@ -360,6 +335,21 @@ export class EvmPaymentSyncStore {
   }
 
   /**
+   * A node shows a queued version as waiting, whose starts had no answer: it is sent, and looked for again after
+   * `nextMs`. Its latest start stays noted: what of it is still on its way can arrive later. False when it is not queued
+   * anymore.
+   */
+  async saveSeen(network: EvmNetworkId, payment: EvmVersionOf, nextMs: number): Promise<boolean> {
+    const changed = await this.db.transaction((tx) =>
+      changeVersions(tx, network, [payment], (versions) => ({
+        versions: afterEvent(versions, { type: 'seen', id: payment.id }),
+        nextMs: (_version, isChanged) => (isChanged ? nextMs : undefined),
+      })),
+    );
+    return changed > 0;
+  }
+
+  /**
    * No definite answer to a start, or no start at all (null), which is no attempt: the version stays queued. Nothing is
    * written once a later start was made: its answer decides.
    */
@@ -389,7 +379,6 @@ export class EvmPaymentSyncStore {
       if (!(await lockHead(tx, network, head))) {
         return 0;
       }
-      await followNonces(tx, network, head.height, confirmedHeight);
       const found = await tx.query<EvmNonce & { id: string; height: string }>(
         `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce", t."height"::text AS "height"
          FROM "evm_outgoing_transaction" o
@@ -397,6 +386,14 @@ export class EvmPaymentSyncStore {
          WHERE o."network_id" = $1 AND o."next_attempt_at" IS NOT NULL AND o."height" IS NULL`,
         [network, head.height],
       );
+      const used = await usedNonces(tx, network, head.height, confirmedHeight);
+      if (found.length + used.length > 0) {
+        // All of them at once and by their ids, the one order every writer of versions locks them in.
+        await readVersions(tx, network, [...found, ...used], true);
+      }
+      if (used.length > 0) {
+        await followNonces(tx, network, head.height, confirmedHeight, used);
+      }
       if (found.length === 0) {
         return 0;
       }
@@ -414,7 +411,7 @@ export class EvmPaymentSyncStore {
   }
 
   /** Stores the block a receipt named. False when it is not, or not anymore, a block of the chain the head belongs to. */
-  saveHeight(network: EvmNetworkId, head: EvmBlock, payment: EvmVersionOf, block: EvmBlockRef): Promise<boolean> {
+  saveHeight(network: EvmNetworkId, head: EvmBlock, payment: EvmVersionOf, block: EvmProvenBlock): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       if (!(await lockBlock(tx, network, head, block))) {
         return false;
@@ -481,7 +478,7 @@ export class EvmPaymentSyncStore {
     head: EvmBlock,
     payment: EvmVersionOf,
     status: 'confirmed' | 'reverted',
-    block: EvmBlockRef,
+    block: EvmProvenBlock,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       if (!(await lockBlock(tx, network, head, block))) {
@@ -518,7 +515,7 @@ export class EvmPaymentSyncStore {
     head: EvmBlock,
     payment: EvmNonce,
     { nextMs, againMs }: { nextMs: number; againMs: number },
-    block: EvmBlockRef,
+    block: EvmProvenBlock,
   ): Promise<number | false> {
     return this.db.transaction(async (tx) => {
       if (!(await lockBlock(tx, network, head, block))) {
@@ -571,12 +568,38 @@ const DUE_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChange
 const NEVER_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChanged ? null : undefined);
 
 /**
- * {@link lockHead}, and that the block is a checkpoint, which only a block on the chain of the head is (`EvmAncestry`
- * makes it one): a block without that proof decides nothing.
+ * {@link lockHead}, for a block the parent hashes of this very head lead to (`EvmAncestry`). That never changes, so the
+ * block holds as long as the head does. A block proven below another head decides nothing, and that some checkpoint has
+ * its hash is no proof.
  */
-async function lockBlock(tx: Queryable, network: EvmNetworkId, head: EvmBlock, block: EvmBlockRef): Promise<boolean> {
-  return (await lockHead(tx, network, head)) && lockHead(tx, network, block);
+async function lockBlock(
+  tx: Queryable,
+  network: EvmNetworkId,
+  head: EvmBlock,
+  block: EvmProvenBlock,
+): Promise<boolean> {
+  return block.provenBelow === head.hash && lockHead(tx, network, head);
 }
+
+/** Of a payment whose nonce the chain counts as used, or whose note of that is to go: {@link followNonces}. */
+const NONCE_NEWS = `o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
+  AND o."next_attempt_at" IS NOT NULL
+  AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" <= $2::bigint
+  AND CASE WHEN e."nonce" > o."nonce" THEN o."nonce_height" IS NULL OR o."nonce_height" <= $3::bigint
+    ELSE o."nonce_height" IS NOT NULL END`;
+
+/** The payments {@link followNonces} has something to note of; nothing is locked yet. */
+const usedNonces = (
+  tx: Queryable,
+  network: EvmNetworkId,
+  headHeight: number,
+  confirmedHeight: number,
+): Promise<EvmVersionOf[]> =>
+  tx.query<EvmVersionOf>(
+    `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce"
+     FROM "evm_outgoing_transaction" o, "evm_address" e WHERE ${NONCE_NEWS}`,
+    [network, headHeight, confirmedHeight],
+  );
 
 /**
  * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
@@ -584,13 +607,14 @@ async function lockBlock(tx: Queryable, network: EvmNetworkId, head: EvmBlock, b
  * depth, which is when another transaction can have replaced it for good. So the head that decides it also starts the
  * check, for a queued one after its next attempt. One whose check decides nothing is due again when the head of now has
  * that depth. A reorg that takes the nonce back takes the note with it once the address is read again. What was read
- * above the head waits for the next one, as in `followBlocks`.
+ * above the head waits for the next one, as in `followBlocks`, which has locked the versions.
  */
 async function followNonces(
   tx: Queryable,
   network: EvmNetworkId,
   headHeight: number,
   confirmedHeight: number,
+  versions: readonly EvmVersionOf[],
 ): Promise<void> {
   const used = `e."nonce" > o."nonce"`;
   const at = `coalesce(o."nonce_height", e."nonce_height")`;
@@ -600,12 +624,7 @@ async function followNonces(
        "next_attempt_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
          THEN least(o."next_attempt_at", clock_timestamp()) ELSE o."next_attempt_at" END,
        "updated_at" = greatest(o."updated_at", clock_timestamp())
-     FROM "evm_address" e
-     WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-       AND o."next_attempt_at" IS NOT NULL
-       AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" <= $2::bigint
-       AND CASE WHEN ${used} THEN o."nonce_height" IS NULL OR o."nonce_height" <= $3::bigint
-         ELSE o."nonce_height" IS NOT NULL END`,
-    [network, headHeight, confirmedHeight],
+     FROM "evm_address" e WHERE ${NONCE_NEWS} AND o."id" = ANY($4::bigint[])`,
+    [network, headHeight, confirmedHeight, versions.map(({ id }) => id)],
   );
 }

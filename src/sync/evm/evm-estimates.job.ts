@@ -3,6 +3,7 @@ import { EvmBalanceUnread, availableOf, estimatePayment } from '../../evm/evm-pa
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
+import type { EvmParents } from './evm-ancestry';
 import { EvmEstimating, EvmPaymentSyncStore } from './evm-payment-store';
 import { EvmProvider, EvmProviderUnavailable } from './evm-provider';
 import type { EvmWake } from './evm-wake';
@@ -22,6 +23,8 @@ export type EvmPaymentDependencies = {
   store: EvmPaymentSyncStore;
   /** Takes the share of the payments of the budget, the whole of it. */
   provider: EvmProvider;
+  /** The same for every job of the network (`EvmParents`). */
+  parents?: EvmParents;
   isConfirmed(): boolean;
   /** Runs the job once at a later moment. */
   wake: Pick<EvmWake, 'in'>;

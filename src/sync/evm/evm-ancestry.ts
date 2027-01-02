@@ -1,59 +1,150 @@
+import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetwork } from '../../evm/evm-networks';
-import type { EvmBlockRef, EvmPaymentSyncStore } from './evm-payment-store';
 import { EvmBlock, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 
-/** Headers one proof asks for; the next one goes on where it ended. More than the blocks between two heads ever are. */
-export const ANCESTRY_STEPS = 200;
+export type EvmBlockRef = Pick<EvmBlock, 'height' | 'hash'>;
+/** Where a walk begins: a head, with its parent when the answer that told of it named one. */
+export type EvmTop = EvmBlockRef & Pick<EvmBlock, 'parentHash'>;
+
+/** A block the parent hashes of this head lead to. Only {@link EvmAncestry} makes one. */
+export type EvmProvenBlock = EvmBlockRef & { readonly provenBelow: Hex };
+
+/** Headers one walk asks for; the next one goes on where it ended. More than the confirmed depth of any network. */
+export const ANCESTRY_STEPS = 300;
+/** Headers asked for at the same time. */
+const HEADERS_AT_ONCE = 10;
+/** Parents that are remembered: an hour of the fastest network. */
+const MAX_PARENTS = 15_000;
+/** From each block whose height is a multiple of this, a walk that passed remembers the block this far below. */
+export const JUMP_BLOCKS = 200;
+const MAX_JUMPS = 5_000;
 
 /**
- * Proves that a block is on the chain of the stored head before a payment is decided by it (docs/evm-foundation.md,
- * section 9, "Broadcaster"). Two answers of the provider that agree with each other prove nothing: both can be of a fork
- * the head is not on. Every checkpoint is on the chain of the head, so the proof is one: the block is a checkpoint, or
- * the parent hashes lead from the next checkpoint above it down to it. What is proven becomes a checkpoint itself, so
- * the store can require one in the transaction that decides, and a reorg takes it away like the others.
+ * Which block is the parent of which: one for all jobs of a network, so each header is asked for once. That a block has
+ * this parent is part of its hash, so no reorg and no node that is behind ever makes it wrong; a reorg only leads to
+ * other blocks. Whatever is forgotten, or lost with a restart, is asked for again.
+ */
+export class EvmParents {
+  private readonly parents = new Map<Hex, Hex>();
+  private readonly jumps = new Map<Hex, EvmBlockRef>();
+
+  note(hash: Hex, parentHash: Hex | undefined): void {
+    if (parentHash !== undefined) {
+      remember(this.parents, hash, parentHash, MAX_PARENTS);
+    }
+  }
+
+  parentOf(hash: Hex): Hex | undefined {
+    return this.parents.get(hash);
+  }
+
+  noteJump(hash: Hex, below: EvmBlockRef): void {
+    remember(this.jumps, hash, below, MAX_JUMPS);
+  }
+
+  jumpFrom(hash: Hex): EvmBlockRef | undefined {
+    return this.jumps.get(hash);
+  }
+}
+
+/** The oldest entry goes for a new one. */
+function remember<T>(map: Map<Hex, T>, key: Hex, value: T, limit: number): void {
+  map.set(key, value);
+  if (map.size > limit) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+/** The parent hashes do not lead to a block yet, or the asked node is on another chain. It is tried again later. */
+export class EvmUnproven extends EvmProviderUnavailable {
+  constructor(network: string, reason: string) {
+    super(`${network}: a block is not proven to be below the head: ${reason}`);
+    this.name = 'EvmUnproven';
+  }
+}
+
+/**
+ * The one proof that a block is on the chain of a head (docs/evm-foundation.md, section 9, "Proof of a block"): an
+ * unbroken row of parent hashes from that head down to it. Nothing else is one. Two answers of the provider that agree
+ * with each other can both be of a fork, and a checkpoint that is stored beside the head can be of a block the head is
+ * not on. Where a parent is missing there is no answer, and never an acceptance.
  */
 export class EvmAncestry {
   constructor(
     private readonly network: EvmNetwork,
     private readonly provider: Pick<EvmProvider, 'header'>,
-    private readonly store: Pick<EvmPaymentSyncStore, 'checkpointFrom' | 'saveCheckpoint'>,
+    private readonly parents = new EvmParents(),
   ) {}
 
   /** Throws `EvmProviderUnavailable` for a block that is not proven, so nothing is decided by it and it is tried again. */
-  async prove(head: EvmBlock, block: EvmBlockRef): Promise<void> {
-    let proven = await this.store.checkpointFrom(this.network.id, block.height, head.height);
-    if (proven === null) {
-      throw this.unproven('the head is gone');
+  async prove(head: EvmTop, { height, hash }: EvmBlockRef): Promise<EvmProvenBlock> {
+    const below = await this.hashAt(head, height);
+    if (below === null) {
+      throw new EvmUnproven(this.network.id, 'it is too far below it for one attempt');
     }
-    const checkpoint = proven;
-    let failure: unknown = null;
-    for (let steps = 0; proven.height > block.height && steps < ANCESTRY_STEPS && failure === null; steps += 1) {
-      const header = await this.provider.header(proven.height).catch((error) => {
-        failure = error;
-        return null as null;
-      });
-      if (header?.hash === proven.hash) {
-        proven = { height: proven.height - 1, hash: header.parentHash };
-      } else {
-        failure ??= this.unproven('the provider has another block');
-      }
+    if (below !== hash) {
+      throw new EvmUnproven(this.network.id, 'it is on another chain');
     }
-    // Also after a failure, as when the budget had ended: the next attempt goes on here.
-    if (proven !== checkpoint && !(await this.store.saveCheckpoint(this.network.id, head, proven))) {
-      throw this.unproven('the head is gone');
-    }
-    if (failure !== null) {
-      throw failure;
-    }
-    if (proven.height > block.height) {
-      throw this.unproven('it is too far below the next checkpoint for one attempt');
-    }
-    if (proven.hash !== block.hash) {
-      throw this.unproven('it is on another chain');
-    }
+    return { height, hash, provenBelow: head.hash };
   }
 
-  private unproven(reason: string): EvmProviderUnavailable {
-    return new EvmProviderUnavailable(`${this.network.id}: a block is not proven to be below the head: ${reason}`);
+  /**
+   * The hash of the block of this height on the chain of the head; null when more than `steps` headers are missing on the
+   * way: the next call goes on there. Throws when the provider does not answer one, or is on another chain.
+   */
+  async hashAt(head: EvmTop, height: number, steps = ANCESTRY_STEPS): Promise<Hex | null> {
+    if (height > head.height) {
+      throw new EvmUnproven(this.network.id, 'it is above it');
+    }
+    this.parents.note(head.hash, head.parentHash);
+    let at: EvmBlockRef = { height: head.height, hash: head.hash };
+    let jump: EvmBlockRef | null = null;
+    let left = steps;
+    while (at.height > height) {
+      const far = this.parents.jumpFrom(at.hash);
+      if (far !== undefined && far.height >= height) {
+        [at, jump] = [far, far];
+        continue;
+      }
+      if (this.parents.parentOf(at.hash) === undefined) {
+        if (left === 0) {
+          return null;
+        }
+        left -= await this.read(at, Math.max(height + 1, at.height - Math.min(HEADERS_AT_ONCE, left) + 1));
+      }
+      if (at.height % JUMP_BLOCKS === 0) {
+        jump = at;
+      }
+      at = { height: at.height - 1, hash: this.parents.parentOf(at.hash) };
+      if (jump !== null && jump.height - at.height === JUMP_BLOCKS) {
+        this.parents.noteJump(jump.hash, at);
+      }
+    }
+    return at.hash;
+  }
+
+  /**
+   * Asks for the headers from this block down to `lowest` by their heights; answers how many. Every one is a fact of the
+   * block it names, whichever chain that is on, so only one of the block itself leads on.
+   */
+  private async read(from: EvmBlockRef, lowest: number): Promise<number> {
+    let failure: unknown = null;
+    const heights = Array.from({ length: from.height - lowest + 1 }, (_value, at) => from.height - at);
+    await Promise.all(
+      heights.map(async (height) => {
+        try {
+          const header = await this.provider.header(height);
+          if (header !== null) {
+            this.parents.note(header.hash, header.parentHash);
+          }
+        } catch (error) {
+          failure ??= error;
+        }
+      }),
+    );
+    if (this.parents.parentOf(from.hash) === undefined) {
+      throw failure ?? new EvmUnproven(this.network.id, 'the provider has another block');
+    }
+    return heights.length;
   }
 }

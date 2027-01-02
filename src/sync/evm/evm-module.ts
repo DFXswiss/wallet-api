@@ -21,6 +21,7 @@ import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob, wakeIn } from './evm-addresses.job';
+import { EvmParents } from './evm-ancestry';
 import { EvmBlocks } from './evm-blocks';
 import { EvmBroadcastJob } from './evm-broadcast.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
@@ -104,9 +105,12 @@ export function evmModule(
       const provider = providerFor('head');
       const guard = new EvmChainGuard(network.id, chainId, provider);
       const { metrics, log, trigger } = context;
+      // What one job learns of the chain of blocks holds for all of them.
+      const parents = new EvmParents();
       const heads = new EvmHeadSubscription({
         network: network.id,
         provider,
+        parents,
         wake: () => trigger(head.name),
         metrics,
         log,
@@ -129,7 +133,7 @@ export function evmModule(
           }
           throw error;
         });
-      const blocks = new EvmBlocks(providerFor('accounts'));
+      const blocks = new EvmBlocks(providerFor('accounts'), parents);
       const accounts = (use: ComputeUse) => ({
         network,
         store: accountStore,
@@ -146,6 +150,7 @@ export function evmModule(
         ...accounts('history'),
         gapProvider: providerFor('accounts'),
         onRead: readAddresses,
+        onStored: () => trigger(broadcast.name),
       });
       const index: EvmIndexJob = new EvmIndexJob({
         ...accounts('index'),
@@ -167,6 +172,7 @@ export function evmModule(
         chainId,
         store: paymentStore,
         provider: providerFor('payment'),
+        parents,
         isConfirmed: () => guard.isConfirmed,
         wake,
         metrics,
@@ -240,6 +246,7 @@ export function evmModule(
         chainId,
         provider,
         store,
+        parents,
         confirmChain,
         heads,
         onHead,

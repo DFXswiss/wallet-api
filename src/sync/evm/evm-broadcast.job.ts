@@ -1,8 +1,10 @@
+import { keccak256 } from '../../ens/keccak';
 import { evmAction } from '../../evm/actions';
+import { bytesOf, hexOf } from '../../evm/evm-hex';
 import type { EvmSendStart } from '../../evm/evm-payment-states';
 import type { JobResult, SyncJob } from '../job-runner';
 import type { EvmAccountStore } from './evm-account-store';
-import { EvmAncestry } from './evm-ancestry';
+import { EvmAncestry, EvmProvenBlock } from './evm-ancestry';
 import { EvmPaymentDependencies, PAYMENT_NOTICE_MS } from './evm-estimates.job';
 import type { EvmOutgoing } from './evm-payment-store';
 import {
@@ -11,6 +13,7 @@ import {
   EvmProvider,
   EvmProviderUnavailable,
   EvmReceipt,
+  EvmTransactionState,
   hasTransfer,
 } from './evm-provider';
 
@@ -33,6 +36,9 @@ export const REPLACED_LOOK_MS = 60 * 60_000;
 /** Payments of one kind in a run. */
 const BATCH = 20;
 
+/** A receipt with its block, which is proven to be below the head it was asked for at. */
+type EvmFoundReceipt = { receipt: EvmReceipt; block: EvmProvenBlock };
+
 /**
  * Sends the signed payments of one network and follows them to their end (docs/evm-foundation.md, section 9,
  * "Broadcaster"). Nothing is declared as ended while its transaction can still be mined: only the refusal of the very
@@ -49,7 +55,7 @@ export class EvmBroadcastJob implements SyncJob {
 
   constructor(private readonly deps: EvmPaymentDependencies & { heads: Pick<EvmAccountStore, 'head'> }) {
     this.name = `evm.${deps.network.id}.broadcast`;
-    this.ancestry = new EvmAncestry(deps.network, deps.provider, deps.store);
+    this.ancestry = new EvmAncestry(deps.network, deps.provider, deps.parents);
   }
 
   /** The connection for the notifications opened: what came before it was told to nobody. */
@@ -229,9 +235,9 @@ export class EvmBroadcastJob implements SyncJob {
   /** Decides the end of a payment by its receipt of now. */
   private async confirm(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
     const { network, store } = this.deps;
-    let receipt: EvmReceipt | 'ahead' | null;
+    let found: EvmFoundReceipt | 'ahead' | null;
     try {
-      receipt = await this.receiptOf(head, payment);
+      found = await this.receiptOf(head, payment);
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable) || error instanceof EvmBudgetUsedUp) {
         throw error;
@@ -239,12 +245,12 @@ export class EvmBroadcastJob implements SyncJob {
       this.note('evm receipt of a payment not read', payment, { error });
       return;
     }
-    if (receipt === null || receipt === 'ahead') {
+    if (found === null || found === 'ahead') {
       // A node that is behind, or ahead of the head; it is asked again. A reorg is found by the head job.
       this.note('evm receipt of a payment not read', payment);
       return;
     }
-    const block = { height: receipt.height, hash: receipt.blockHash };
+    const { receipt, block } = found;
     if (receipt.height > this.confirmedHeight(head)) {
       await store.saveHeight(network.id, head, payment, block);
       return;
@@ -272,10 +278,12 @@ export class EvmBroadcastJob implements SyncJob {
 
   /**
    * Looks for a payment that is in no block: mined, waiting, lost, or replaced by another one. Also for a queued one whose
-   * attempt had no answer; that one is sent again by its next attempt alone, after the pause it has already.
+   * attempt had no answer: when a node shows it, it is sent, and followed as that from here on; else it is sent again by
+   * its next attempt alone, after the pause it has already.
    */
-  private async look(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
-    const { network, store, provider } = this.deps;
+  private async look(head: EvmBlock, looked: EvmOutgoing): Promise<void> {
+    const { network, store } = this.deps;
+    let payment = looked;
     if ((await store.nextStep(network.id, payment)) === 'settle') {
       await store.settle(network.id, payment);
       return;
@@ -294,7 +302,14 @@ export class EvmBroadcastJob implements SyncJob {
         await this.lookAgain(payment, REPLACED_LOOK_MS);
         return;
       }
-      const known = await provider.transaction(payment.hash);
+      const known = await this.knownOf(payment);
+      if (known !== null && payment.status === 'queued') {
+        // Its answer was lost, not the payment: without this it could be neither sped up nor cancelled while it waits.
+        if (await store.saveSeen(network.id, payment, LOOK_AGAIN_MS)) {
+          this.count('broadcast');
+        }
+        payment = { ...payment, status: 'broadcast' };
+      }
       if (known !== null && known.height !== null) {
         // In a block whose receipt the node does not answer yet.
         await this.lookAgain(payment, MIN_BACKOFF_MS);
@@ -352,18 +367,17 @@ export class EvmBroadcastJob implements SyncJob {
     head: EvmBlock,
     payment: Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce' | 'callTo'>,
   ): Promise<number | 'ahead' | null> {
-    const receipt = await this.receiptOf(head, payment);
-    if (receipt === null) {
+    const found = await this.receiptOf(head, payment);
+    if (found === null) {
       return null;
     }
-    if (receipt === 'ahead') {
+    if (found === 'ahead') {
       return 'ahead';
     }
-    const block = { height: receipt.height, hash: receipt.blockHash };
-    if (!(await this.deps.store.saveHeight(this.deps.network.id, head, payment, block))) {
+    if (!(await this.deps.store.saveHeight(this.deps.network.id, head, payment, found.block))) {
       throw this.moved();
     }
-    return receipt.height;
+    return found.block.height;
   }
 
   /**
@@ -376,7 +390,7 @@ export class EvmBroadcastJob implements SyncJob {
     if (block === null || (await provider.nonce(payment.from, block.hash)) <= Number(payment.nonce)) {
       return false;
     }
-    await this.ancestry.prove(head, block);
+    const proven = await this.ancestry.prove(head, block);
     for (const version of await store.versionsOf(network.id, payment)) {
       const height = await this.minedAt(head, version);
       if (height !== null) {
@@ -386,7 +400,7 @@ export class EvmBroadcastJob implements SyncJob {
       }
     }
     const pauses = { nextMs: REPLACED_LOOK_MS, againMs: LOOK_AGAIN_MS };
-    const replaced = await store.replace(network.id, head, payment, pauses, block);
+    const replaced = await store.replace(network.id, head, payment, pauses, proven);
     if (replaced === false) {
       throw this.moved();
     }
@@ -406,7 +420,7 @@ export class EvmBroadcastJob implements SyncJob {
   private async receiptOf(
     head: EvmBlock,
     { hash, from, callTo }: Pick<EvmOutgoing, 'hash' | 'from' | 'callTo'>,
-  ): Promise<EvmReceipt | 'ahead' | null> {
+  ): Promise<EvmFoundReceipt | 'ahead' | null> {
     const { network, provider } = this.deps;
     const receipt = await provider.receipt(hash);
     if (receipt === null) {
@@ -418,8 +432,32 @@ export class EvmBroadcastJob implements SyncJob {
     if (receipt.height > head.height) {
       return 'ahead';
     }
-    await this.ancestry.prove(head, { height: receipt.height, hash: receipt.blockHash });
-    return receipt;
+    const block = await this.ancestry.prove(head, { height: receipt.height, hash: receipt.blockHash });
+    return { receipt, block };
+  }
+
+  /**
+   * What a node says of the transaction of a payment; null when it does not know it. An answer that is not the very
+   * transaction that was signed, by its hash, sender, nonce, target and value, is none, and neither is one for a stored
+   * hash that is not that of the signed bytes: it throws, so nothing is decided by it.
+   */
+  private async knownOf(payment: EvmOutgoing): Promise<EvmTransactionState | null> {
+    const { network, provider } = this.deps;
+    const { hash, raw, from, nonce, callTo, callValue } = payment;
+    const known = await provider.transaction(hash);
+    if (known === null) {
+      return null;
+    }
+    const isSame =
+      known.hash === hash &&
+      known.from === from &&
+      known.nonce === Number(nonce) &&
+      known.to === callTo &&
+      known.value === BigInt(callValue);
+    if (!isSame || hexOf(keccak256(bytesOf(raw))) !== hash) {
+      throw new EvmProviderUnavailable(`${network.id} transaction: the answer is not the signed one`);
+    }
+    return known;
   }
 
   /** A reorg took the head, or the block that was to be stored is not below it. */

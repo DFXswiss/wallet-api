@@ -94,7 +94,13 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
   }
 }
 
-export type EvmBlock = { height: number; hash: Hex; time: Date };
+export type EvmBlock = {
+  height: number;
+  hash: Hex;
+  time: Date;
+  /** The block below it, as the provider named it; absent for a head that was read from the database. */
+  parentHash?: Hex;
+};
 
 export type EvmBlockTransactions = {
   hash: Hex;

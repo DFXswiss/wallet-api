@@ -53,6 +53,8 @@ export type EvmSendStart = {
 export type EvmPaymentEvent =
   /** A node took it, or can have it. */
   | { type: 'sent'; id: string }
+  /** No answer to a start came, but a node shows it: the very transaction that was signed, waiting for a block. */
+  | { type: 'seen'; id: string }
   /** The network refused it, and no node can have it. */
   | { type: 'refused'; id: string }
   /** It is in this block. */
@@ -97,6 +99,7 @@ export function afterEvent(
     versions.map((version) => (version.id === id ? change(version) : version));
   switch (event.type) {
     case 'sent':
+    case 'seen':
       // A block found meanwhile stays, and so does an end.
       return only(event.id, (version) =>
         version.status === 'queued' ? { ...version, status: 'broadcast', sent: true } : version,
