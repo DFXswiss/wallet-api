@@ -188,7 +188,7 @@ export function leafSources(
  * What happens at the operators comes as their events, one stream per open wallet (`operator-events.ts`).
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
-  return ({ env, config, db, metrics, log, trigger }) => {
+  return ({ env, config, db, metrics, log, trigger, balanceReloads }) => {
     // The Spark switches of the switch file (`switchesOf`: the test profile of a local run, else the environment).
     const spark = readSparkSyncConfig(env, switchesOf(config), deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
@@ -245,6 +245,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         trigger(PORTFOLIO_JOB);
         trigger(MATCH_JOB);
       },
+      balanceReloads: balanceReloads?.source('spark', () => trigger(SPARK_JOBS.sessions)),
     });
     // Runs `spark.requests` the moment the time of a running refresh is over, so its end is a live event right then.
     let refreshEnds: NodeJS.Timeout | undefined;

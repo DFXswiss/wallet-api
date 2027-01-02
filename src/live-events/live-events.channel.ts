@@ -13,7 +13,10 @@ export const EVERY_ACCOUNT = '*';
 /**
  * What changed, as the client reloads it:
  * - `chain`: a transaction of an address of the account was seen, confirmed, replaced or dropped, a balance changed,
- *   an address finished its sync, or an outgoing payment was queued or changed its status;
+ *   an address finished its sync, or an outgoing payment was queued or changed its status; for an account with a live
+ *   Waystone address also what `GET /v1/wallet/waystone/regtest/live/account` answers changed: the address, a payment, the
+ *   welcome grant, a faucet request, an output, or the state or the height of the node (the triggers of the migration
+ *   `1799561961000-WaystoneRulesVersion`); for every account when that node became usable or stopped being it;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;
@@ -30,10 +33,13 @@ export const EVERY_ACCOUNT = '*';
  * - `evmHead`: an EVM network has another newest block or other fees, for every account: the confirmations of its
  *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
- *   triggers of the migration `1799561300000-ContactLiveEvents`).
+ *   triggers of the migration `1799561300000-ContactLiveEvents`);
+ * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
+ *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). A changed balance itself is the
+ *   kind `chain` or `portfolio`.
  *
- * The notifications of `spark`, of `deuroFrankencoin`, of `swapAssets` and of `contacts` name no other kind, because a
- * process that does not know a kind ignores the whole payload.
+ * The notifications of `spark`, of `deuroFrankencoin`, of `swapAssets`, of `contacts` and of `balanceReload` name no
+ * other kind, because a process that does not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
@@ -45,12 +51,16 @@ export const LIVE_EVENT_KINDS = [
   'swapAssets',
   'evmHead',
   'contacts',
+  'balanceReload',
 ] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
-/** The kinds a change that belongs to no account may name: only what is the same for every account. */
-const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets', 'evmHead'];
+/**
+ * The kinds a change that belongs to no account may name: only what is the same for every account. For `chain` that is
+ * whether the Waystone node can be used; it also reaches a wallet that could not register its address meanwhile.
+ */
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets', 'evmHead', 'chain'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -63,7 +73,7 @@ function isKind(value: string): value is LiveEventKind {
 
 /**
  * Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored, and so
- * is the whole payload of `*` when it names a kind that belongs to an account.
+ * is the whole payload of `*` when it names a kind outside `GLOBAL_KINDS`.
  */
 export function parseLiveNotification(payload: string | undefined): LiveNotification | undefined {
   const [accountId, list, ...extra] = (payload ?? '').split(':');

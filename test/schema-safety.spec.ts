@@ -52,6 +52,7 @@ const migrations = [
   'src/migrations/1799557300000-EvmLiveHeads.ts',
   'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
   'src/migrations/1799561300000-ContactLiveEvents.ts',
+  'src/migrations/1799561600000-BalanceReload.ts',
   'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   'src/migrations/1799573280000-SparkSendWait.ts',
   'src/migrations/1799573400000-SparkLiveEvents.ts',
@@ -158,6 +159,7 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_reload',
       'deuro_frankencoin_account',
       'deuro_savings_account',
+      'balance_reload',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

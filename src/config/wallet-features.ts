@@ -62,13 +62,13 @@ import type { WalletFamily } from './wallet-families';
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `spark`, `deuroFrankencoin`, `swapAssets`,
-//   `evmHead`, `contacts`), fed by the database notifications of the triggers of the migrations
+//   `evmHead`, `contacts`, `balanceReload`), fed by the database notifications of the triggers of the migrations
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
-//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents` and `1799573400000-SparkLiveEvents`
-//   through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403
-//   `WalletFeatureDisabled` and the process does not listen on the channel `wallet_account_changed`. Its triggers send
-//   their notifications whatever the switch says; nobody receives them then.
+//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`, `1799561600000-BalanceReload` and
+//   `1799573400000-SparkLiveEvents` through one `LISTEN` connection of the process (README.md, "Live events"); while
+//   off, the route answers 403 `WalletFeatureDisabled` and the process does not listen on the channel
+//   `wallet_account_changed`. Its triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -108,7 +108,7 @@ import type { WalletFamily } from './wallet-families';
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
 //   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
-//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   regtest-only P2MR experiment with the rules of the waystone.info standard (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest

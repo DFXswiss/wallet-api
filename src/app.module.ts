@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AddressesModule } from './addresses/addresses.module';
 import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
+import { BalancesModule } from './balances/balances.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
@@ -76,6 +77,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     WalletModule,
     ProxyModule,
     BitcoinModule,
+    BalancesModule,
     PricesModule,
     LnurlModule,
     EnsModule,

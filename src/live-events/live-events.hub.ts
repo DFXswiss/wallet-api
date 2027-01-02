@@ -117,7 +117,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       return;
     }
     const { accountId } = notification;
-    const kinds = notification.kinds.filter((kind) => this.serves(kind));
+    const kinds = notification.kinds.filter((kind) => this.serves(kind, accountId));
     if (kinds.length === 0) {
       return;
     }
@@ -130,9 +130,10 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Whether this service has routes that answer the kind. The sync service has switches of its own, so a kind may be
-   * notified while its routes answer 403 here.
+   * notified while its routes answer 403 here. `chain` for every account is the node of the Waystone network, gone or
+   * back; for one account it is any chain of that account.
    */
-  private serves(kind: LiveEventKind): boolean {
+  private serves(kind: LiveEventKind, accountId: string): boolean {
     switch (kind) {
       case 'deuroFrankencoin':
         return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
@@ -141,6 +142,8 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       case 'spark':
         // The Spark routes answer while the family is on and one of the two networks on the Spark wallet is.
         return this.networks.anyEffective(SPARK_WALLET_SHARED);
+      case 'chain':
+        return accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
       default:
         return true;
     }

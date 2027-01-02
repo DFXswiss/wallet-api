@@ -130,6 +130,24 @@ describe('Spark module of the sync service', () => {
     }
   });
 
+  it('reads the balances for a reload with the job of the sessions, and only while the family is on', async () => {
+    const triggered: string[] = [];
+    const source = jest.fn((_source: string, _wake: () => void) => ({ pending: () => [], answered: () => undefined }));
+    const balanceReloads = { source } as unknown as SyncContext['balanceReloads'];
+    for (const isOn of [false, true]) {
+      await sparkModule({
+        loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+        sparkEnabled: () => isOn,
+        lightningAddressEnabled: () => false,
+      })({ ...context(new RecordingDb(), triggered), balanceReloads });
+      expect(source).toHaveBeenCalledTimes(isOn ? 1 : 0);
+    }
+    const [name, wake] = source.mock.calls[0];
+    expect(name).toBe('spark');
+    wake();
+    expect(triggered).toEqual([SPARK_JOBS.sessions]);
+  });
+
   it('opens connections of its own to the Postgres storage of the SDK, for the leaf data and for the checks, and closes them when it stops', async () => {
     const opened: string[] = [];
     const close = jest.fn(async () => undefined);

@@ -40,6 +40,10 @@ const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 /** Not the time of the transaction or the statement, but of the moment the database answers. */
 const DATABASE_TIME = `SELECT ${microsecondsOf('clock_timestamp()')} AS "time"`;
 
+/**
+ * Takes the payload of a notification, a text that may be empty; `undefined` comes only from the listener itself, after a
+ * connect, so no sender of a `NOTIFY` can pass for one.
+ */
 export type NotificationHandler = (payload: string | undefined) => void;
 
 /** Ends a client; a client that never connected or is gone already may refuse, which changes nothing. */
@@ -130,7 +134,7 @@ export class DatabaseListener {
     const client = this.createClient(this.url);
     client.on('error', (error) => this.lost(client, error));
     client.on('end', () => this.lost(client));
-    client.on('notification', (message) => this.deliver(message.channel, message.payload));
+    client.on('notification', (message) => this.deliver(message.channel, message.payload ?? ''));
     let tellTime: () => void;
     try {
       tellTime = await within(this.options.pingTimeoutMs, this.listen(client));
