@@ -107,6 +107,14 @@ export class GrantReserve {
     return { txid: tx.id, hex: tx.hex, feeSats: total - GRANT_AMOUNT_SATS - changeSats, changeSats };
   }
 
+  /** The outputs a signed grant `hex` of this service paid back to the reserve: its change. */
+  changeOf(txid: string, hex: string): ReserveOutput[] {
+    const tx = btc.Transaction.fromRaw(Uint8Array.from(Buffer.from(hex, 'hex')), { allowUnknownOutputs: true });
+    return Array.from({ length: tx.outputsLength }, (_, vout) => ({ vout, output: tx.getOutput(vout) }))
+      .filter(({ output }) => Buffer.from(output.script as Uint8Array).toString('hex') === this.scriptPubKey)
+      .map(({ vout, output }) => ({ txid, vout, amountSats: Number(output.amount) }));
+  }
+
   toString(): string {
     return `GrantReserve(${this.address})`;
   }

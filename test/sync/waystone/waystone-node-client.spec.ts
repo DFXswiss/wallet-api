@@ -24,6 +24,7 @@ import {
   satsOf,
   tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
+import { WaystoneStopped } from '../../../src/sync/waystone/waystone-http';
 import { pollUntil } from '../../support/poll';
 import {
   COINBASE_INPUT,
@@ -120,6 +121,7 @@ describe('the client of the Waystone regtest node', () => {
           txid: mockTxid(`coinbase-of-${hash}`),
           coinbase: true,
           feeSats: null,
+          spends: [],
           vout: [
             { valueSats: 5_000_000_000, script: '' },
             { valueSats: 0, script: '6a24aa21a9ed' },
@@ -504,12 +506,15 @@ describe('the client of the Waystone regtest node', () => {
         hash: HASH,
         height: 1,
         previousblockhash: HASH,
-        tx: [{ txid: TXID, coinbase: true, feeSats: null, vout: [{ valueSats: 100_000_000, script: '51' }] }],
+        tx: [
+          { txid: TXID, coinbase: true, feeSats: null, spends: [], vout: [{ valueSats: 100_000_000, script: '51' }] },
+        ],
       };
       expect(await answered('getblock', block)).toEqual(read);
       // An output may have an empty script and pay nothing.
       const empty = { ...spend, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
-      const other = { txid: HASH, coinbase: false, vout: [{ valueSats: 0, script: '' }] };
+      const spends = [`${mockTxid(`input-of-${HASH}`)}:0`];
+      const other = { txid: HASH, coinbase: false, spends, vout: [{ valueSats: 0, script: '' }] };
       expect(await answered('getblock', { ...block, nTx: 2, tx: [tx, empty] })).toEqual({
         ...read,
         tx: [...read.tx, { ...other, feeSats: 1_000 }],
@@ -729,6 +734,35 @@ describe('the client of the Waystone regtest node', () => {
       [true, false],
       [false, true],
     ]);
+  });
+
+  it.each([
+    ['its own end', false],
+    ['the stop of the service', true],
+  ])('ends a call under way by %s, also where a client has both, and leaves the other clients', async (_case, all) => {
+    node.dripping.add('getblockcount');
+    const stop = new AbortController();
+    const end = new AbortController();
+    const client = new WaystoneNodeClient(
+      port,
+      '/c',
+      undefined,
+      cookie,
+      1_000,
+      WAYSTONE_SHARED_NODE_METHODS,
+      stop.signal,
+    );
+    const ended = failure(client.within(() => 1_000, end.signal).getBlockCount());
+    await pollUntil(() => node.methods().includes('getblockcount'));
+    (all ? stop : end).abort();
+    expect(await ended).toBeInstanceOf(WaystoneStopped);
+    node.dripping.clear();
+    if (!all) {
+      expect(await client.getBlockCount()).toBe(node.height);
+    }
+    const alone = new WaystoneNodeClient(port, '/c', undefined, cookie).within(() => 1_000, end.signal);
+    const answer = all ? await alone.getBlockCount() : await failure(alone.getBlockCount());
+    expect(answer instanceof WaystoneStopped).toBe(!all);
   });
 
   it('gives a call of a run at most what is left of it, and asks nothing with nothing left', async () => {
