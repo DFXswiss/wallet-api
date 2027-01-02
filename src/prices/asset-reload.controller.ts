@@ -6,6 +6,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiQuery,
+  ApiServiceUnavailableResponse,
   ApiTags,
   ApiTooManyRequestsResponse,
 } from '@nestjs/swagger';
@@ -35,6 +36,9 @@ export class AssetReloadController {
   @ApiBadRequestResponse({ description: '`CurrencyInvalid` or `PeriodInvalid`, checked before the asset.' })
   @ApiNotFoundResponse({ description: '`AssetNotFound`: no asset with this key is listed for prices.' })
   @ApiTooManyRequestsResponse({ description: '`AssetReloadRateLimited`: the account used its limit.' })
+  @ApiServiceUnavailableResponse({
+    description: '`AssetReloadBusy` with `Retry-After`: a lock of the account was not free in time; nothing changed.',
+  })
   request(
     @Req() request: AuthenticatedRequest,
     @Param('asset') asset: string,

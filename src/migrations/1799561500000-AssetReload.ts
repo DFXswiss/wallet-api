@@ -10,14 +10,20 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * and live event.
  *
  * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it. The database sets the value to
- *   the time of the request; requests of all accounts take it one after the other, so the time names the request.
+ *   the time of the request and gives every request a time of its own, so the time names the request. No account waits
+ *   for another one for it: the trigger reserves a microsecond with an advisory lock it only tries, and takes the next
+ *   one when another transaction holds it or a row has it, as the reload of the contract state does
+ *   (`1799562000000-DeuroFrankencoinReloadTime`). It gives up after `ASSET_RELOAD_TIME_TRIES` with the SQLSTATE of a
+ *   lock that is not free (55P03). A unique index guards the result.
  * - `done_at`, `result`, `reason`: null until the sync service has compared. Only the sync service may write them. The
  *   database itself clears them with every accepted request, so wallet-api needs no right on them and can never report a
  *   comparison that did not run.
  * - `accepted_at`: the times of the requests of this row accepted within the last 24 hours. Only the database writes it.
  *   An account with 10 accepted requests in 60 seconds or 100 in 24 hours, over all its rows, is refused: the trigger
- *   skips the row, so nothing changes and the statement returns no row. It counts under a lock, so the limits hold for
- *   all instances of wallet-api together, and over a restart.
+ *   skips the row, so nothing changes and the statement returns no row. It counts under an advisory lock of the account,
+ *   so the limits hold for all instances of wallet-api together, and over a restart. Only another request of the same
+ *   account can hold that lock, for the moment of its statement; the statement of wallet-api bounds the wait with a
+ *   `lock_timeout` (`AssetReloadStore`).
  *
  * A request for the currency and period a comparison that still runs was asked for joins it: the row stays as it is, and
  * the request counts for no limit. With another currency or period it takes its place.
@@ -31,8 +37,28 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 export const ASSET_RELOAD_CHANNEL = 'asset_reload';
 export const ASSET_RELOAD_ASKED_FUNCTION = 'asset_reload_asked';
 export const ASSET_RELOAD_CHANGED_FUNCTION = 'asset_reload_changed';
-/** Advisory transaction lock that lets the requests of all accounts write one after the other. */
+/**
+ * First key of the advisory transaction lock of the reload requests of one account, which counts its limits over all its
+ * rows; the second key is `hashtext(account id)`.
+ */
 export const ASSET_RELOAD_ADVISORY_LOCK = 481201060;
+export const ASSET_RELOAD_TIME_INDEX = 'UQ_asset_reload_requested_at';
+/** Microseconds a request tries before it gives up: many times the connections of wallet-api that could hold one. */
+export const ASSET_RELOAD_TIME_TRIES = 100;
+
+// Two statements, not one condition: the second one gets its snapshot only once the lock is held, so it sees the row of
+// a transaction that held the microsecond before. The keys are those of the reload of the contract state: a microsecond
+// one of the two holds is simply not free for the other.
+const RESERVE_TIME = `FOR "try" IN 1..${ASSET_RELOAD_TIME_TRIES} LOOP
+          IF pg_try_advisory_xact_lock((extract(epoch FROM "asked") * 1000000)::bigint) THEN
+            PERFORM 1 FROM "asset_reload" AS t WHERE t."requested_at" = "asked";
+            EXIT WHEN NOT FOUND;
+          END IF;
+          IF "try" = ${ASSET_RELOAD_TIME_TRIES} THEN
+            RAISE EXCEPTION 'no free time for a reload request' USING ERRCODE = 'lock_not_available';
+          END IF;
+          "asked" := greatest(clock_timestamp(), "asked" + interval '1 microsecond');
+        END LOOP;`;
 /** Reloads an account may ask for, over all its assets. */
 export const ASSET_RELOADS_PER_MINUTE = 10;
 export const ASSET_RELOADS_PER_DAY = 100;
@@ -61,6 +87,8 @@ export class AssetReload1799561500000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_asset_reload_pending" ON "asset_reload" ("part", "requested_at") WHERE "done_at" IS NULL`,
     );
+    // No two requests share a time (`RESERVE_TIME`), and the look for a taken one reads this index.
+    await queryRunner.query(`CREATE UNIQUE INDEX "${ASSET_RELOAD_TIME_INDEX}" ON "asset_reload" ("requested_at")`);
     // Before an insert as well: `INSERT … ON CONFLICT DO UPDATE` runs the trigger of the insert first, and then that of
     // the update, which decides again with what was committed meanwhile.
     await queryRunner.query(`CREATE FUNCTION "${ASSET_RELOAD_ASKED_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -69,7 +97,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
         "minute" integer;
         "day" integer;
       BEGIN
-        PERFORM pg_advisory_xact_lock(${ASSET_RELOAD_ADVISORY_LOCK}::bigint);
+        PERFORM pg_advisory_xact_lock(${ASSET_RELOAD_ADVISORY_LOCK}, hashtext(NEW."wallet_account_id"::text));
         "asked" := clock_timestamp();
         IF EXISTS (
           SELECT 1 FROM "asset_reload" AS r
@@ -90,6 +118,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
         IF "minute" >= ${ASSET_RELOADS_PER_MINUTE} OR "day" >= ${ASSET_RELOADS_PER_DAY} THEN
           RETURN NULL;
         END IF;
+        ${RESERVE_TIME}
         NEW."requested_at" := "asked";
         NEW."done_at" := NULL;
         NEW."result" := NULL;

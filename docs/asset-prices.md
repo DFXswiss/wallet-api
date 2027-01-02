@@ -499,7 +499,10 @@ Both give the same answer, with `Cache-Control: no-store`:
   - `not_stored`: the answer could not be stored.
 
 Errors: 401 `SessionRequired` and `SessionInvalid`, 400 `CurrencyInvalid` and `PeriodInvalid`, 404 `AssetNotFound`, 429
-`AssetReloadRateLimited`.
+`AssetReloadRateLimited`, and for the `POST` 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body).
+
+**Password accounts.** Both routes need a session and no key, so a password account (e-mail login) asks for a reload and
+follows it exactly as a PRF account does.
 
 **Live event.** With every accepted request and with its end the streams of the account, and of no other, get
 `changed` with the kind `assetReload` (README.md, "Live events"). It names no asset and no state: the app reads the
@@ -507,8 +510,17 @@ progress again. After `ready` it reads it too, so a lost connection loses nothin
 
 **Limits.** An account may ask 10 times in 60 seconds and 100 times in 24 hours, over all its assets. A request for the
 currency and period its running reload was asked for joins it: it changes nothing and counts for no limit. Another currency
-or period takes its place, and the end of the former is not told. The trigger of the table decides all this under a lock,
-for every instance of wallet-api together.
+or period takes its place, and the end of the former is not told. The trigger of the table decides all this under an
+advisory lock of the account, for every instance of wallet-api together.
+
+**Locks.** No request waits for another account. The time of a request names it, so the trigger gives each one a time of
+its own: it reserves a microsecond with a lock it only tries and takes the next one when that is not free, as the reload
+of the contract state does. The lock of the account can be held only by another request of the same account, for the
+moment of its statement, and its row only by the end of its reload. The request waits at most 200 ms for each
+(`lock_timeout`); then it answers 503 `AssetReloadBusy`, and nothing is written. Two such waits stay within the 500 ms of
+the endpoint (docs/response-time-rule.md). One request of an account is with the database at a time per instance: a
+further one answers the same 503 at once, so an account whose row is locked holds one connection of the pool and not all
+of them.
 
 **What is compared.** The route writes a row of `asset_reload` and nothing else (migration
 `1799561500000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<time of the request>'`, which starts the

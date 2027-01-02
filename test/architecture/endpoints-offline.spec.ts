@@ -939,19 +939,23 @@ function cases(context: Context): Case[] {
       json: () => context.pricesAtVolume(),
     },
     // Its reload is a request row. The keeper has one already, among those of 2,000 other accounts (storeAssetReloads):
-    // the progress of its reload, one more request while its window has room for one, and one that finds it full.
+    // the progress of its reload, one more request while its window has room for one, and one that finds it full. The
+    // routes need no key, so a password account (e-mail login) asks and reads the same way: its first reload, and the
+    // progress of an account that may not have asked yet.
     ...(
       [
-        ['GET', 'the progress of a reload of an asset', 10, { status: 200 }],
-        ['POST', 'the last reload of an asset of a minute', 9, { status: 202 }],
-        ['POST', 'a reload of an asset over the limit', 10, { status: 429, code: 'AssetReloadRateLimited' }],
+        ['GET', 'the progress of a reload of an asset', 'keeper', 10, { status: 200 }],
+        ['POST', 'the last reload of an asset of a minute', 'keeper', 9, { status: 202 }],
+        ['POST', 'a reload of an asset over the limit', 'keeper', 10, { status: 429, code: 'AssetReloadRateLimited' }],
+        ['GET', 'the progress of a reload of an asset of an e-mail account', 'email', 10, { status: 200 }],
+        ['POST', 'a reload of an asset of an e-mail account', 'email', 10, { status: 202 }],
       ] as const
-    ).map(([method, label, recent, answer]): Case => ({
+    ).map(([method, label, session, recent, answer]): Case => ({
       route: `${method} /v1/wallet/assets/:asset/price/reload`,
       label,
       method,
       path: `/v1/wallet/assets/BTC/price/reload${method === 'POST' ? '?currency=chf&period=all' : ''}`,
-      session: 'keeper',
+      session,
       json: () => context.assetReloadsWithin(recent),
       ...answer,
     })),
@@ -2764,6 +2768,80 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await sync.query('BEGIN');
       await sync.query(
         'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
+  });
+
+  // The name is that of a case, so scripts/response-times/measure.js sends these requests too, after the single ones: the
+  // value of the endpoint is that of the last answer of many requests that arrive together.
+  it('POST /v1/wallet/assets/:asset/price/reload (reloads of 60 accounts at once) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Of the 2,000 other accounts of storeAssetReloads, whose reload has ended now: every third one has used its budget
+    // of the minute, the others have room for one more.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "done_at" = clock_timestamp(), "result" = 'unchanged', "accepted_at" =
+         ARRAY(SELECT now() - CASE WHEN a.n % 3 > 0 AND i = 1 THEN interval '2 minutes' ELSE interval '1 second' END
+               FROM generate_series(1, 10) i)
+       FROM (SELECT n, md5('account' || n)::uuid AS id FROM generate_series(1, 60) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const sessions = await Promise.all(accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)));
+    guard.take();
+    const answers = await Promise.all(
+      sessions.map((session) =>
+        fetch(`${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=chf&period=all`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${session}` },
+        }),
+      ),
+    );
+    const statuses = answers.map(({ status }) => status);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(guard.take()).toEqual([]);
+    expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+    // Each accepted request has a time of its own, which names it.
+    const [{ times, rows }] = await dataSource.query(
+      `SELECT count(DISTINCT "requested_at")::int AS "times", count(*)::int AS "rows" FROM "asset_reload"`,
+    );
+    expect(times).toBe(rows);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/assets/:asset/price/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeAssetReloads than above, whose reload runs; the row of the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    // Another series than the one that runs, so each request is a new one and not one that joins.
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=eur&period=1d`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        `UPDATE "asset_reload" SET "done_at" = clock_timestamp(), "result" = 'unchanged'
+         WHERE "wallet_account_id" = $1`,
         [accounts[0].id],
       );
       guard.take();

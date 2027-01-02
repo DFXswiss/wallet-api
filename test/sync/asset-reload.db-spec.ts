@@ -5,12 +5,15 @@ import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
 import {
   ASSET_RELOADS_PER_DAY,
   ASSET_RELOADS_PER_MINUTE,
+  ASSET_RELOAD_ADVISORY_LOCK,
   ASSET_RELOAD_ASKED_FUNCTION,
   ASSET_RELOAD_CHANGED_FUNCTION,
   ASSET_RELOAD_CHANNEL,
+  ASSET_RELOAD_TIME_INDEX,
+  ASSET_RELOAD_TIME_TRIES,
   AssetReload1799561500000,
 } from '../../src/migrations/1799561500000-AssetReload';
-import { AssetReloadStore } from '../../src/prices/asset-reload.store';
+import { ASSET_RELOAD_LOCK_TIMEOUT_MS, AssetReloadStore } from '../../src/prices/asset-reload.store';
 import { SyncDatabase } from '../../src/sync/database';
 import {
   HISTORY_REQUESTS_PER_DAY,
@@ -197,10 +200,19 @@ describe('the reloads of an asset', () => {
       const series = (['chf', 'eur', 'usd'] as const).flatMap((currency) =>
         assets.map((asset) => ({ asset, currency })),
       );
-      const answers = await Promise.all(
-        series.map(({ asset, currency }, index) => stores[index % 2].request(PRF, asset, currency, '1d')),
+      // Two instances at the same time; each has one request of an account with the database at a time.
+      const turns = await Promise.all(
+        stores.map(async (instance, turn) => {
+          const answers: unknown[] = [];
+          for (const [index, { asset, currency }] of series.entries()) {
+            if (index % 2 === turn) {
+              answers.push(await instance.request(PRF, asset, currency, '1d'));
+            }
+          }
+          return answers;
+        }),
       );
-      expect(answers.filter((answer) => answer !== null)).toHaveLength(ASSET_RELOADS_PER_MINUTE);
+      expect(turns.flat().filter((answer) => answer !== null)).toHaveLength(ASSET_RELOADS_PER_MINUTE);
       const before = await source.query('SELECT * FROM "asset_reload" ORDER BY "asset"');
       const refused = async () => {
         for (const instance of stores) {
@@ -214,6 +226,189 @@ describe('the reloads of an asset', () => {
     } finally {
       await other.close();
     }
+  });
+
+  describe('of many accounts at once', () => {
+    const BUSY = { status: 503, response: { code: 'AssetReloadBusy', retryAfter: 1 } };
+    const COUNT = 60;
+    let accounts: string[];
+    let held: Client;
+
+    beforeEach(async () => {
+      const rows: { id: string }[] = await source.query(
+        `INSERT INTO "wallet_account" ("id", "seed_protection")
+         SELECT md5('many' || n)::uuid, 'prf' FROM generate_series(1, $1::int) n RETURNING "id"`,
+        [COUNT],
+      );
+      accounts = rows.map(({ id }) => id);
+      held = new Client({ connectionString: testDatabaseUrl() });
+      await held.connect();
+      await held.query('BEGIN');
+    });
+
+    afterEach(async () => {
+      await held.end();
+    });
+
+    /** How long the work took, with what it answered. */
+    async function timed<T>(work: () => Promise<T>): Promise<{ ms: number; answer: T }> {
+      const began = performance.now();
+      const answer = await work();
+      return { ms: performance.now() - began, answer };
+    }
+
+    it('give each request a time of its own, and none waits for another account', async () => {
+      // A request of the first account that has not committed: it holds the lock of its account, its row and its time.
+      await held.query(
+        `INSERT INTO "asset_reload" ("wallet_account_id", "asset", "part", "currency", "period", "requested_at")
+         VALUES ($1, 'ETH', 'price', 'chf', '1d', now())`,
+        [accounts[0]],
+      );
+      const others = accounts.slice(1);
+      const { ms, answer } = await timed(() =>
+        Promise.all(others.map((account) => asked.request(account, 'ETH', 'chf', '1d'))),
+      );
+      expect(answer.filter((reload) => reload !== null)).toHaveLength(others.length);
+      // All of them together, with the pool of this test, in less than one wait for a lock.
+      expect(ms).toBeLessThan(ASSET_RELOAD_LOCK_TIMEOUT_MS);
+      await held.query('COMMIT');
+      const found = await keys();
+      expect(found).toHaveLength(COUNT);
+      expect(new Set(found).size).toBe(COUNT);
+    });
+
+    describe('while the clock of the database stands still', () => {
+      /** The instant at which it stands, in microseconds: every request asks at it. */
+      const INSTANT = 1_798_675_200_000_000;
+      const CLOCK = 'clock_timestamp()';
+      /** The function as the migration leaves it. */
+      let original: string;
+
+      beforeAll(async () => {
+        await source.query('CREATE SCHEMA "stopped"');
+        await source.query('GRANT USAGE ON SCHEMA "stopped" TO PUBLIC');
+        await source.query(
+          `CREATE FUNCTION "stopped"."clock"() RETURNS timestamptz LANGUAGE sql VOLATILE
+           AS $$ SELECT timestamptz '1970-01-01 00:00:00+00' + ${INSTANT} * interval '1 microsecond' $$`,
+        );
+        const [{ text }] = await source.query('SELECT pg_get_functiondef($1::regproc) AS "text"', [
+          ASSET_RELOAD_ASKED_FUNCTION,
+        ]);
+        expect(text.split(CLOCK)).toHaveLength(3);
+        original = text;
+        await source.query(original.replaceAll(CLOCK, '"stopped"."clock"()'));
+      });
+
+      afterAll(async () => {
+        if (original) {
+          await source.query(original);
+        }
+        await source.query('DROP SCHEMA IF EXISTS "stopped" CASCADE');
+      });
+
+      /** How long after the instant the pending requests have their times, in microseconds. */
+      const after = async () => (await keys()).map((key) => Number(key) - INSTANT).sort((a, b) => a - b);
+
+      it('take the next time that no transaction holds and no row has', async () => {
+        // The first request has not committed: its transaction holds its time.
+        await held.query(
+          `INSERT INTO "asset_reload" ("wallet_account_id", "asset", "part", "currency", "period", "requested_at")
+           VALUES ($1, 'ETH', 'price', 'chf', '1d', now())`,
+          [accounts[0]],
+        );
+        expect(await asked.request(accounts[1], 'ETH', 'chf', '1d')).not.toBeNull();
+        expect(await after()).toEqual([1]);
+        await held.query('COMMIT');
+        // Now no lock holds the two times: the rows do.
+        expect(await asked.request(accounts[2], 'ETH', 'chf', '1d')).not.toBeNull();
+        expect(await after()).toEqual([0, 1, 2]);
+      });
+
+      it('take times of their own from many connections at once', async () => {
+        const other = connectAs(API_ROLE);
+        try {
+          const stores = [asked, new AssetReloadStore(other)];
+          await Promise.all(accounts.map((account, n) => stores[n % 2].request(account, 'ETH', 'chf', '1d')));
+        } finally {
+          await other.close();
+        }
+        expect(await after()).toEqual(accounts.map((_, n) => n));
+      });
+
+      it('answer busy when no time is free, and write nothing', async () => {
+        await held.query(
+          `SELECT pg_advisory_xact_lock(${INSTANT} + n) FROM generate_series(0, ${ASSET_RELOAD_TIME_TRIES - 1}) n`,
+        );
+        await expect(asked.request(accounts[0], 'ETH', 'chf', '1d')).rejects.toMatchObject(BUSY);
+        expect(await asked.newest(accounts[0], 'ETH')).toBeNull();
+        await held.query('ROLLBACK');
+        expect(await asked.request(accounts[0], 'ETH', 'chf', '1d')).not.toBeNull();
+        // The index alone refuses a second row with a time that is stored.
+        const twice = () =>
+          source.query(
+            `INSERT INTO "asset_reload"
+               ("wallet_account_id", "asset", "part", "currency", "period", "requested_at", "accepted_at")
+             SELECT $1::uuid, 'ETH', 'price', 'chf', '1d', "requested_at", '{}' FROM "asset_reload"`,
+            [accounts[1]],
+          );
+        await source.query(`ALTER TABLE "asset_reload" DISABLE TRIGGER "${ASSET_RELOAD_ASKED_FUNCTION}"`);
+        try {
+          await expect(twice()).rejects.toThrow(ASSET_RELOAD_TIME_INDEX);
+        } finally {
+          await source.query(`ALTER TABLE "asset_reload" ENABLE TRIGGER "${ASSET_RELOAD_ASKED_FUNCTION}"`);
+        }
+      });
+    });
+
+    it.each([
+      [
+        'the lock of its account',
+        () =>
+          held.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))', [
+            ASSET_RELOAD_ADVISORY_LOCK,
+            accounts[0],
+          ]),
+      ],
+      [
+        'its row, as the end of its reload does',
+        () =>
+          held.query(
+            `UPDATE "asset_reload" SET "done_at" = clock_timestamp(), "result" = 'unchanged'
+             WHERE "wallet_account_id" = $1`,
+            [accounts[0]],
+          ),
+      ],
+    ])('answer busy within the maximum of the route while %s is held, and write nothing', async (_lock, hold) => {
+      await asked.request(accounts[0], 'ETH', 'chf', '1d');
+      const before = await source.query('SELECT * FROM "asset_reload"');
+      await hold();
+      const told = await during(async () => {
+        const locked = timed(() => asked.request(accounts[0], 'ETH', 'usd', '1d').catch((error: unknown) => error));
+        // A second request of the account while the first is with the database: at once, without a connection.
+        const second = await timed(() =>
+          asked.request(accounts[0], 'BTC', 'chf', '1d').catch((error: unknown) => error),
+        );
+        expect(second.answer).toMatchObject(BUSY);
+        expect(second.ms).toBeLessThan(50);
+        // Another account is not held up.
+        const other = await timed(() => asked.request(accounts[1], 'ETH', 'chf', '1d'));
+        expect(other.answer).not.toBeNull();
+        expect(other.ms).toBeLessThan(ASSET_RELOAD_LOCK_TIMEOUT_MS);
+        const { ms, answer } = await locked;
+        expect(answer).toMatchObject(BUSY);
+        expect(ms).toBeGreaterThanOrEqual(ASSET_RELOAD_LOCK_TIMEOUT_MS - 20);
+        expect(ms).toBeLessThan(500);
+      });
+      // Only the other account's request was told.
+      expect(told).toHaveLength(2);
+      expect(told).toContain(eventOf(accounts[1]));
+      await held.query('ROLLBACK');
+      expect(await source.query('SELECT * FROM "asset_reload" WHERE "wallet_account_id" = $1', [accounts[0]])).toEqual(
+        before,
+      );
+      // Free again: the next request of the account is taken.
+      expect(await asked.request(accounts[0], 'ETH', 'usd', '1d')).toMatchObject({ currency: 'usd', doneAt: null });
+    });
   });
 
   it('are free again a minute and a day later', async () => {

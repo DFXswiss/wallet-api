@@ -498,6 +498,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many reloads. Please try again later.',
     retryable: true,
   },
+  AssetReloadBusy: {
+    userMessage: 'The reload could not be started right now. Please try again in a moment.',
+    retryable: true,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node or of the shared test network, never of a network with real value.
   WaystoneRateLimited: {
