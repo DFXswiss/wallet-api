@@ -174,6 +174,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         END IF;
       END
     $$`);
+    // The script of a registration, by its index: the planner does not know that one account has one row, and a plain join
+    // would read every address for it. `LIMIT` keeps it from making one of this.
+    const script = `CROSS JOIN LATERAL (SELECT a."script_pubkey" FROM "waystone_live_address" a
+            WHERE a."registration" = w."registration" LIMIT 1) l`;
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_state"("of_account" uuid, "rules" smallint)
       RETURNS TABLE ("account" uuid, "balance_sats" bigint, "scanned" boolean, "known_at" timestamptz)
       LANGUAGE sql STABLE ${definer} AS $$
@@ -191,16 +195,14 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
               WHERE s."registration" = w."registration") AS "scanned_at",
             (SELECT r."scanned_at" FROM "waystone_address_read" r
               WHERE r."registration" = w."registration") AS "read_at"
-          FROM "waystone_portfolio_wallets"("of_account", "rules") w
-            JOIN "waystone_live_address" l ON l."registration" = w."registration"
+          FROM "waystone_portfolio_wallets"("of_account", "rules") w ${script}
         ) b
     $$`);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_changes"("of_account" uuid, "rules" smallint)
       RETURNS TABLE ("account" uuid, "changed_at" timestamptz, "amount_sats" bigint)
       LANGUAGE sql STABLE ${definer} AS $$
         SELECT w."account", c."changed_at", c."amount_sats"
-        FROM "waystone_portfolio_wallets"("of_account", "rules") w
-          JOIN "waystone_live_address" l ON l."registration" = w."registration"
+        FROM "waystone_portfolio_wallets"("of_account", "rules") w ${script}
           JOIN "waystone_balance_change" c ON c."rules_version" = "rules" AND c."script_pubkey" = l."script_pubkey"
         WHERE c."amount_sats" <> 0
     $$`);

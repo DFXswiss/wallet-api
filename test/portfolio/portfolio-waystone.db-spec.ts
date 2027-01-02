@@ -263,8 +263,12 @@ describe('the Waystone test network in the portfolio', () => {
     // Its own outputs are too many for an answer: the scan left the address out, the others count.
     await forgetScanOf(db, [SCRIPT]);
     expect(await state()).toEqual(['stale', '21000']);
-    const [{ changed }] = await owner.query(`SELECT max("changed_at") AS "changed" FROM "waystone_balance_change"`);
-    expect((await stored(PRF)).synced_at).toEqual(changed);
+    // Known since the later of its last change (the start of that scan) and the first scan that read it (the time of the read).
+    const [{ known }] = await owner.query(
+      `SELECT greatest((SELECT max("changed_at") FROM "waystone_balance_change"),
+         (SELECT max("scanned_at") FROM "waystone_address_read")) AS "known"`,
+    );
+    expect((await stored(PRF)).synced_at).toEqual(known);
   });
 
   it('keeps a balance of 0 as stale when a later scan leaves the address out, and syncs only one never read', async () => {
