@@ -23,6 +23,7 @@ import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { networksWith } from '../../wallet-networks.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { saveReadBefore } from './support/accounts.fixtures';
 
 /**
  * Feature dEUROFrankencoin over HTTP on Postgres, for an account whose seed is protected by the PRF of its passkey and
@@ -323,10 +324,14 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     // since: the FPS may have just come in, and what it said of the block before is not said of them.
     const set = (table: string, change: string) =>
       owner.query(`UPDATE "${table}" SET ${change} WHERE "address" = $1`, [address]);
+    /** A read writes the balances, and then what it says of the address. */
+    const setRead = async (change: string) => {
+      await set('evm_balance', change);
+      await set('evm_address', '"synced_height" = 3');
+    };
     const shares = async () => (await read(session)).shares;
     const unknown = { redeemable: null as null, redeemableFrom: null as null };
-    await set('evm_balance', `"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE 1 END`);
-    await set('evm_address', '"synced_height" = 3');
+    await setRead(`"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE 1 END`);
     expect(await shares()).toMatchObject({ fps: '150', balancesCurrent: true, ...unknown });
 
     // The contract was asked at that block: its answer counts as it is.
@@ -347,8 +352,8 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     for (const [change, back, kept] of [
       // The contract of FPS did not answer at the last read: the balance is that of the read before.
       [
-        () => set('evm_balance', `"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
-        () => set('evm_balance', '"height" = 3'),
+        () => setRead(`"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
+        () => setRead('"height" = 3'),
         { fps: '150', wfps: '0' },
       ],
       // A reorg took the block of the balances back; a new chain of that height says nothing of them until they are read.
@@ -357,7 +362,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
           await set('evm_address', '"synced_height" = 2');
           await set('evm_address', '"synced_height" = 3');
         },
-        () => set('evm_balance', '"height" = 3'),
+        () => setRead('"height" = 3'),
         { fps: null, wfps: null },
       ],
     ] as const) {
@@ -472,6 +477,25 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const third = await checkpoint(102);
     await store.saveChecked('Ethereum', third, { changed: [], unchanged: [address], sent: [] });
     expect(await shares()).toEqual(answered);
+  });
+
+  it.each(KINDS)('a %s account gets no zero from an open read of a wallet-sync of before', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const address = randomAddress();
+    await registerEvmAddress(owner, id, address);
+    await addAddress(address);
+    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
+
+    // Neither FPS nor WFPS answered.
+    const first = await checkpoint(100);
+    await saveReadBefore(db, address, first, { 'Ethereum:ETH': 1n }, true);
+    await saveState(address, first);
+    expect(await shares()).toMatchObject({ fps: null, wfps: null, balancesCurrent: false, redeemable: null });
+
+    const second = await checkpoint(101);
+    await saveReadBefore(db, address, second, { 'Ethereum:ETH': 1n });
+    await saveState(address, second);
+    expect(await shares()).toMatchObject({ fps: '0', wfps: '0', balancesCurrent: true, redeemable: false });
   });
 
   it.each(KINDS)('a %s account hears of its address, which was read for another account before', async (kind) => {

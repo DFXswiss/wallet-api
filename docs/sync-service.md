@@ -166,7 +166,8 @@ history, fiat, and portfolio jobs through their rows. The jobs of the EVM networ
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
-(migration `1799561200000-DeuroFrankencoinAccount`). The history with the swaps
+(migration `1799561200000-DeuroFrankencoinAccount`), also when a reorg takes it back or a read of the balances comes
+before it (migrations `1799578800000-DeuroFrankencoinReorgEvents` and `1799579400000-DeuroFrankencoinShares`). The history with the swaps
 (`wallet_history_swap_entry`) sends the same `history` notification as `wallet_history_entry`, and the swap assets
 (`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
 `1799512000000-DfxSwap`). The Waystone jobs do it through the rows of their tables
@@ -2338,11 +2339,15 @@ wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deur
 redemption only what the contract answered at the block of the balances or later. So the triggers of the migration
 `1799579400000-DeuroFrankencoinShares` send the kind as well, also when no value changed: for each read of the balances on
 Ethereum, for a reorg that took the block of one back, for the first state after a read, and for the address of an
-account, which can have been read for another one before. A state and a read of the balances can be written at the same
-time. Each then waits for the other (`lockStates`), so the later one sees the earlier one and its trigger tells of it,
-whichever commits first. The same migration keeps in `evm_balance.taken_back` that a reorg took the block of a balance
+account, which can have been read for another one before. The sync service sends none of these itself, so they also come
+for the writes of a wallet-sync of before during a rollout. A state and a read of the balances can be written at the same
+time. The trigger on the balances holds the row of the state, so one of the two waits for the other, the later one sees
+the earlier one, and its trigger tells of it, whichever commits first. The sync service takes these locks beforehand in
+the order of the addresses (`lockStates`), so that no two writes wait for each other. The same migration keeps in
+`evm_balance.taken_back` that a reorg took the block of a balance
 back, until this balance is read again, and in `evm_address.lacks_token` that the last read did not get every token: in
-both cases wallet-api answers that the balance is not known.
+both cases wallet-api answers that the balance is not known. A wallet-sync of before does not say what a read lacks; of
+its reads only one that leaves nothing to ask again counts as complete.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |

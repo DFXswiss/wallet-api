@@ -106,9 +106,9 @@ async function replaceStoredAdjustments(
 
 /**
  * Before the balances of these addresses are written: holds what the contracts of `dEUROFrankencoin` answered of them until
- * the transaction ends. The writes of the two then come one after the other, so the later one sees the earlier one and its
- * trigger tells the open apps (`1799579400000-DeuroFrankencoinShares`), whichever commits first. In the order of the
- * addresses, which every write of these rows has, so none of them wait for each other.
+ * the transaction ends. The trigger on the balances takes the same lock for each address, so that the later of two writes
+ * sees the earlier one and tells the open apps (`1799579400000-DeuroFrankencoinShares`). Here they are taken in the order
+ * of the addresses, which the writes of the states have too, so none of them wait for each other.
  */
 export async function lockStates(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
   if (network === 'Ethereum') {

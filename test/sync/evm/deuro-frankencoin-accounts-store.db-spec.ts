@@ -49,7 +49,7 @@ import { pollUntil } from '../../support/poll';
 import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
-import { databaseStores, insertRegistry, nativeAsset } from './support/accounts.fixtures';
+import { databaseStores, insertRegistry, nativeAsset, saveReadBefore } from './support/accounts.fixtures';
 
 const UNLIMITED = 1n << 255n;
 const LARGEST = 2n ** 256n - 1n;
@@ -714,17 +714,53 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await during(() => save(A, blockAt(3)))).toEqual([]);
     });
 
-    it.each(['the balances', 'the state'] as const)(
-      'after the later commit when %s and the other of the two are written at the same time',
-      async (first) => {
+    type Held = ReturnType<typeof holding>['held'];
+    /** How each version of wallet-sync writes the two; the one of before sends nothing and locks nothing for it. */
+    const WRITERS = {
+      'of now': {
+        balances: (on: Held, block: EvmBlock): Promise<unknown> => readBalances(on, A, block),
+        state: (on: Held, block: EvmBlock): Promise<unknown> =>
+          new DeuroFrankencoinAccountsStore(on).save(block, [stateOf(A, block)]),
+      },
+      'of before': {
+        balances: (on: Held, block: EvmBlock): Promise<unknown> =>
+          saveReadBefore(on, A, block, { [registry.native]: 1n }),
+        state: (on: Held, block: EvmBlock): Promise<unknown> =>
+          on.transaction((tx) => tx.query(WRITE_WITHOUT_LOCK, written(A, block))),
+      },
+    };
+
+    it('the same of a wallet-sync of before, which sends nothing itself', async () => {
+      const ids = [await account(A, 'prf'), await account(A, 'password')];
+      const { balances, state } = WRITERS['of before'];
+      const { time } = blockAt(1);
+      const blocks = [1, 2, 3].map((height) => ({ ...blockAt(height), time }));
+      await Promise.all(blocks.map(checkpoint));
+      await state(db, blocks[0]);
+      await balanceAt(A, 1);
+      expect(changesOf(await during(() => balances(db, blocks[1])))).toEqual(eventsOf(...ids));
+      expect(await during(() => state(db, blocks[1]))).toEqual(eventsOf(...ids));
+      expect(await during(() => state(db, blocks[2]))).toEqual([]);
+    });
+
+    it.each([
+      ['the balances', 'of now'],
+      ['the state', 'of now'],
+      ['the balances', 'of before'],
+      ['the state', 'of before'],
+    ] as const)(
+      'after the later commit when %s and the other of the two are written at the same time by a wallet-sync %s',
+      async (first, version) => {
         const ids = [await account(A, 'prf'), await account(A, 'password')];
-        await save(A, blockAt(1));
-        await balanceAt(A, 1);
-        const block = blockAt(2);
+        const { time } = blockAt(1);
+        const block = { ...blockAt(2), time };
+        await checkpoint(blockAt(1));
         await checkpoint(block);
+        await WRITERS[version].state(db, { ...blockAt(1), time });
+        await balanceAt(A, 1);
         const { begun, end, held } = holding();
-        const balances = (on: typeof held) => readBalances(on, A, block);
-        const state = (on: typeof held) => new DeuroFrankencoinAccountsStore(on).save(block, [stateOf(A, block)]);
+        const balances = (on: Held) => WRITERS[version].balances(on, block);
+        const state = (on: Held) => WRITERS[version].state(on, block);
         const [one, two] = first === 'the balances' ? [balances, state] : [state, balances];
         const events = await during(async () => {
           const earlier = one(held);

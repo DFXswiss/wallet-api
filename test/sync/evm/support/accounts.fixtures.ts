@@ -15,7 +15,8 @@ import { EvmHistoryJob } from '../../../../src/sync/evm/evm-history.job';
 import { EvmIndexJob } from '../../../../src/sync/evm/evm-index.job';
 import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
 import type { EvmRegistry } from '../../../../src/sync/evm/evm-ledger';
-import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
+import { lockHead } from '../../../../src/sync/evm/evm-ledger-store';
+import type { EvmBlock, EvmProvider } from '../../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../../src/sync/metrics';
 import { startSimulator, unlimitedBudget } from '../../../evm/support/evm.fixtures';
@@ -56,6 +57,38 @@ export async function insertRegistry(source: DataSource, network: EvmNetworkId):
       [network, symbol, decimals, contract === null ? 'native' : 'token', contract],
     );
   }
+}
+
+/**
+ * How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a read on Ethereum: it takes no lock on the
+ * state of the address, sends nothing itself and writes none of the columns of that migration. `balances` are what it got;
+ * with an open look at the index the read says nowhere that a token did not answer.
+ */
+export function saveReadBefore(
+  db: Pick<SyncDatabase, 'transaction'>,
+  address: Hex,
+  block: EvmBlock,
+  balances: Readonly<Record<string, bigint>>,
+  isLookOpen = false,
+): Promise<void> {
+  return db.transaction(async (tx) => {
+    await lockHead(tx, 'Ethereum', block);
+    await tx.query(
+      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
+       SELECT 'Ethereum', $1, b."asset", b."amount", $2::bigint
+       FROM unnest($3::text[], $4::numeric[]) AS b("asset", "amount")
+       ON CONFLICT ("network_id", "address", "asset_id") DO UPDATE SET "amount" = EXCLUDED."amount",
+         "height" = EXCLUDED."height"`,
+      [address, block.height, Object.keys(balances), Object.values(balances).map(String)],
+    );
+    await tx.query(
+      `UPDATE "evm_address" SET "synced_height" = greatest("synced_height", $2), "synced_at" = now(),
+         "due_at" = CASE WHEN $3::boolean THEN now() + interval '1 minute' END,
+         "incomplete_reads" = CASE WHEN $3::boolean THEN "incomplete_reads" ELSE 0 END
+       WHERE "network_id" = 'Ethereum' AND "address" = $1`,
+      [address, block.height, isLookOpen],
+    );
+  });
 }
 
 /** A wallet account with an EVM address, asked for just now. */

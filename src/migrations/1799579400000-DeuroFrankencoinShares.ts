@@ -12,7 +12,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_balance.read_at`: when this balance was read at its block. `evm_address.synced_at` also moves when `changes` found
  *   nothing to read.
  * - `evm_address.lacks_token`: the last read did not get the balance of every token. `incomplete_reads` counts such a read
- *   only once its look at the index has ended, and a token without a row is a balance of zero only when it was read.
+ *   only once its look at the index has ended, and a token without a row is a balance of zero only when it was read. Each
+ *   read sets it until the sync service says in the same transaction what it got. The one of before says nothing of it;
+ *   then it ends with a read that leaves nothing to ask again, as the backfill takes it.
  *
  * The triggers send `NOTIFY wallet_account_changed, '<account id>:deuroFrankencoin'` in the transaction of the write:
  *
@@ -20,12 +22,15 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   the transaction that stores its first one may not have ended yet;
  * - a reorg that took the block of a balance back;
  * - a newer state of an address whose balances are of a later block than the state before. The function looks at them with
- *   a snapshot of its own, after the row of the state is locked; the write of the balances holds that row too
- *   (`lockStates` of the sync service). So the later one of the two writes sees the earlier one, whichever that is;
+ *   a snapshot of its own, after the row of the state is locked; the trigger on the row of ETH holds that row too, until
+ *   the balances are committed. So the later one of the two writes sees the earlier one, whichever that is;
  * - the address of an account, which can have been read for another account already.
  *
  * Fits the wallet-api and wallet-sync of before, which run beside it during a rollout: the columns have defaults, the
- * database sets two of them itself, and the payload is one they know. Nothing is rewritten but the rows the backfill names:
+ * payload is one they know, and all of the above is decided here, so it holds for the writes of that wallet-sync too. It
+ * writes the balances of several addresses in no order of the addresses. Should such a write and one of the states ever
+ * wait for each other, Postgres ends one of them, and the next block reads it again; the sync service of now locks in one
+ * order (`lockStates`). Nothing is rewritten but the rows the backfill names:
  * the balances on Ethereum, and the addresses there that are to be read again, of which nothing says whether their last
  * read got every token.
  */
@@ -34,6 +39,7 @@ export const READ_FUNCTION = 'evm_balance_read';
 export const TELL_ADDRESS_FUNCTION = 'deuro_frankencoin_tell_address';
 export const TELL_BEHIND_FUNCTION = 'deuro_frankencoin_tell_behind';
 export const TELL_ACCOUNT_FUNCTION = 'deuro_frankencoin_tell_account';
+export const GOT_TOKENS_FUNCTION = 'evm_address_got_tokens';
 
 const IS_ETHEREUM = `NEW."network_id" = 'Ethereum'`;
 
@@ -61,7 +67,15 @@ export const SHARES_FUNCTIONS: readonly { name: string; body: string }[] = [
       END IF;
       RETURN NULL;`,
   },
-  { name: TELL_ADDRESS_FUNCTION, body: `${TELL} RETURN NULL;` },
+  {
+    name: TELL_ADDRESS_FUNCTION,
+    body: `PERFORM 1 FROM "deuro_frankencoin_account" s WHERE s."address" = NEW."address" FOR SHARE;
+      UPDATE "evm_address" SET "lacks_token" = true
+      WHERE "network_id" = NEW."network_id" AND "address" = NEW."address" AND NOT "lacks_token";
+      ${TELL}
+      RETURN NULL;`,
+  },
+  { name: GOT_TOKENS_FUNCTION, body: `NEW."lacks_token" := false; RETURN NEW;` },
   {
     name: TELL_BEHIND_FUNCTION,
     body: `IF EXISTS (
@@ -91,6 +105,14 @@ export const SHARES_TRIGGERS: readonly { name: string; table: string; sql: strin
     table: 'evm_balance',
     sql: `AFTER INSERT OR UPDATE OF "height" ON "evm_balance" FOR EACH ROW
       WHEN (${IS_ETHEREUM} AND NEW."asset_id" = 'Ethereum:ETH') EXECUTE FUNCTION "${TELL_ADDRESS_FUNCTION}"()`,
+  },
+  {
+    // Only what the sync service stores of a read, after its balances: the mark the function above sets names one column.
+    name: 'evm_address_got_tokens',
+    table: 'evm_address',
+    sql: `BEFORE UPDATE OF "synced_height", "incomplete_reads" ON "evm_address" FOR EACH ROW
+      WHEN (${IS_ETHEREUM} AND NEW."lacks_token" AND NEW."due_at" IS NULL AND NEW."incomplete_reads" = 0)
+      EXECUTE FUNCTION "${GOT_TOKENS_FUNCTION}"()`,
   },
   {
     // Only a reorg sets the height back.
