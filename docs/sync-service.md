@@ -22,8 +22,8 @@ the sync service has these event paths: the subscriptions of the Bitcoin sync (a
 subscriptions to the new blocks of the EVM networks, and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
-signature, confirmation or refusal), the device's answer to a Spark sign request, and an EVM address that is new or
-requested. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
+requested, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -35,9 +35,10 @@ requested. The sections below describe the intervals as they are today. These pa
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
-- the history row of an internal EVM transfer (coins a contract moves inside a call), which has no automatic path yet: it
-  comes only with the user's request, while the balance follows its block. How it arrives by itself is an open decision
-  in DFXswiss/wallet-api#457 ([evm-foundation.md](evm-foundation.md), section 7);
+- the history row of an internal EVM transfer (coins a contract moves inside a call), whose source sends no
+  event to this service: the provider's index is asked for it again with later blocks, after a pause of 2 s to 2 min,
+  while the balance follows its block. Whether that stands is an open decision in DFXswiss/wallet-api#457
+  ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed.
 
 The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
@@ -107,7 +108,10 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget. Any other request gets a time of its own from it, without waiting
-for another account (migration `1799562000000-DeuroFrankencoinReloadTime`).
+for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and an ID that no other request ever gets
+(`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`). A reload of the
+balances is a request row of the same form, without that ID, in a table of its own (`balance_reload`, migration
+`1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -646,6 +650,52 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   its keys.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
+
+## Reload of the balances
+
+An account asks for a fresh comparison of its stored balances with their source (README.md, "Reload of the balances").
+No part of the service reads for it alone: each part that reads a source of balances registers it while it is built
+(`SyncContext.balanceReloads`, `src/sync/balances/balance-reloads.ts`), and the job `balance-reloads` stands between
+them and wallet-api.
+
+1. `NOTIFY balance_reload` starts the job. It takes up every row of `balance_reload` without an end and wakes the sources.
+2. Each source has its own job read the account again and says so once the answer is stored. Only a read that began after
+   the source took the reload up counts; whatever started that read is the same. A source where the account has nothing
+   answers at once.
+3. The last answer starts the job again, which writes `done_at`.
+
+| Source                 | What reads                       | Answered                                                                        |
+| ---------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
+| `bitcoin.<blockchain>` | `bitcoin.<blockchain>.addresses` | every watched address of the account is read and stored                         |
+| `evm.<network>`        | `evm.<network>.addresses`        | the address of the account is stored with the native coin and every token       |
+| `spark`                | `spark.sessions`, the wallet     | the wallet is synced and its balance stored, or the account has no live session |
+
+- **Bitcoin** reads the addresses of a reload last in a run, at most 100 per pass and in turns over the accounts
+  (`AddressReloads`); while some are left the next run follows at once. Before each of them the run reads what the server
+  has told of meanwhile, in the mempool or in a block, and what a reorg left to be read again (`readReloads`), so a
+  payment waits for one address of a reload at most. A run asks the database for the addresses of at most 25 open reloads
+  (20 that can be read, 5 that wait for the probe) and at most 101 of each, however many are open. An address in
+  quarantine is read by the probe once its time has come, and keeps the reload open until then. One refused for its long
+  history does not count.
+- **EVM** makes the address due, so it is read at the newest block, or at the next one when it was read at that already. A
+  token that does not answer keeps the reload open. An address whose reload is open for 5 min is made due once more. The
+  reload itself asks for no look at the transfer index. Its read is a read of the address like any other, so it can open
+  the look an open difference of the native coin is due for, which `evm.<network>.index` then asks.
+- **Spark** can ask the operators only through the wallet a device opened. A sync that began before the reload does not
+  answer it: when that sync has stored what it read, the next one follows at once, without a run of a job in between. A
+  session whose wallet is not open yet, or whose sync fails, keeps the reload open until a sync succeeds or the session
+  ends. Without a session nothing can be compared, and waiting for a device would leave the reload of every closed wallet
+  open for good, so the source answers.
+
+A source that cannot be read, as a server that is down or an EVM provider that is not configured while the family is on,
+never answers: the reload stays open and the other sources are stored all the same. What is answered is kept in the
+process only, so after a restart every source of an open reload is asked again. A family or network that is off registers
+no source.
+
+The interval of the job, 60 s, is only the safety net. `balance reload event missed`, with the number of reloads: a run
+ended reloads whose notification never arrived although the listener was connected. The name in the notification is the
+account and the time of the request in microseconds (`src/balances/balance-reload-key.ts`). Requests of two accounts do
+not wait for each other.
 
 ## Portfolio
 
@@ -1914,22 +1964,24 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
   event, also one that replaced another at the same height. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address.
   `wallet_sync_evm_sender_event_gaps_total` and `evm sender event gap`: the nonce of an address showed a transaction
-  whose block was read and did not name it as the sender. All three are defects of the event path.
+  whose block was read and did not name it as the sender. `wallet_sync_evm_reload_event_gaps_total` and
+  `evm reload event gap`: the head job found a waiting request of a user that no notification had told it of, and none
+  came within 5 s. All four are defects of the event path.
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
   the nonces of the addresses, and asked for again while they are among the newest 40. Now and then is normal.
 - `evm fees not stored`: for almost a second no node answered fees of the new head; the stored ones and their time stay
   until the next head. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
-  until it answers.
+- `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
+  to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
   history of the address is not complete until it is found; while the wallet is open the index is asked again after a
   growing pause of at most 5 min. Shortly after a payment that is normal; for hours it is a gap of the index.
 - `evm nonce not searched`: the provider did not answer the nonce at an older block, or lacks that block, so the
   transaction the index lacks could not be searched. If it comes every time, the provider keeps no state of old blocks.
 
-Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
+Four more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min. Before that it reads each new block once with its transactions
@@ -1938,8 +1990,13 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
-  asks the provider's index only for a user who opened or reloaded the wallet, at the end of an old history, which wakes
-  it, and while the index lacks a payment.
+  never waits for the provider's index.
+- `evm.<network>.index` asks that index for what a stored comparison of `addresses` left open, and stores what it finds by
+  itself, so a slow index holds up no balance: at the end of an old history, at once when the user opens or reloads the
+  wallet, while the index lacks a payment, and while the blocks do not explain the native balance: with the first head
+  after 2 s, once the difference is a minute old with the first head after 2 min. On Arbitrum and Optimism, where the
+  index names no internal transfer, that is only when the difference is 10 min old. Its requests have a smaller share of
+  the budget than the balances.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
@@ -1948,17 +2005,23 @@ Balances and nonces are read at the hash of the stored head, never at its height
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
-migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
+migration `1799541600000-EvmAccounts` in the transaction of the write. Those of `1799557300000-EvmLiveHeads` send it when
+a comparison a user asked for has ended, and the kind `evmHead` to every open app for every other head and for other
+fees. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
-new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
-or more. That of a new address carries the address. When the notification is lost, the next head still takes up the request of a user, but a new address waits for
-the look for new addresses, once every 60 s; that is logged as `evm address event gap`.
+new address, for each reload, for the portfolio at most once a minute, and for a stream that opens after 15 min or more.
+That of a request wakes `evm.<network>.head` too, which asks the provider for its newest block: only a head read after the
+request answers it. Each request is compared at once; only the look at the index is made at most once in ten seconds for
+an address, and one that had to wait wakes `evm.<network>.addresses` at the moment it is due. That of a new address
+carries the address. When the notification is lost, the next head or the 15 s of `evm.<network>.head` still take up the
+request of a user, which is logged as `evm reload event gap`, but a new address waits for the look for new addresses,
+once every 60 s; that is logged as `evm address event gap`.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
 the `LISTEN` connection of the EVM jobs (`src/sync/database-listener.ts`), the same that takes `evm_address_requested`,
-takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+takes `NOTIFY deuro_frankencoin_reload_named`, which a trigger of the table sends, and starts a run at once.
 A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
 next run with the end of the current one.
 
@@ -1981,10 +2044,11 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   reloads and repeated heads do not move it, a newer head stored before it ends the wait, and one stored after it does not
   take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
-  started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: the trigger of
-  the table takes the next microsecond when another request has this one, and a unique index guards it (migration
-  `1799562000000-DeuroFrankencoinReloadTime`). A notification that arrives while
+  started it. `NOTIFY deuro_frankencoin_reload_named` carries the ID of the request and its time in microseconds, and the
+  job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
+  do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
+  therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone, for a rollout (below). A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
@@ -1998,7 +2062,19 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
 than the stored one, leaves them pending for the next run. The next stored head, a further request, a new connection of
-the listener or the interval starts it, whichever comes first.
+the listener or the interval starts it, whichever comes first. A run that cannot read the pending reloads stores the
+state all the same and fails only then.
+
+The sync service runs no migrations, so during a rollout it can start before wallet-api has run
+`1799577000000-DeuroFrankencoinReloadId`. Until then the time alone names a request, and the job also listens to
+`deuro_frankencoin_reload`, the only channel that schema sends on; the statements read the ID from the row as a whole
+(`RELOAD_KEY`), so they work with and without the column. No restart is needed: the first notification that carries an ID
+ends the use of the other channel. A run that is in flight while the migration commits ends none of the requests it found
+by their times, and the run of the next stored head ends them. The job keeps each time it heard there until the request
+with exactly that time ends, also when the migration has given it an ID meanwhile. So the change of its name is no
+`evm reload event missed`, and an earlier request whose own notification was lost is still reported. The time alone names a request less well, as said above:
+before the migration, a run can end the request of an account that asked after it began, at a time another account has
+just freed.
 
 The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
@@ -2022,24 +2098,34 @@ them.
 
 - The first two run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
   wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
-- The open wallets (15 min, as `changes`): each run reads all that are not known at this head, those never read first,
-  then those whose state is the oldest. A run that ends early therefore leaves out those that were read last. An address
-  that could not be read comes after all others in the next run.
+- The open wallets (15 min, as `changes`): each run reads all that are not known at this head. The job keeps in memory
+  whose turn it is: the wallets that opened since the last run first, then those whose turn was the longest ago. A run that
+  ends early therefore leaves out those that had theirs last, and the next one goes on behind it. An address that could not
+  be read had its turn like any other: it holds up none, and comes round again with them, also while the cap ends every
+  run. No statement goes through all open wallets: one reads what was requested since the last run, 1,000 accounts at a
+  time, from the index `IDX_evm_account_address_requested`, and one asks of the next 160 addresses which ones are still
+  open and not known at the head. After a start all open wallets have their turn once.
 - The others: those never read, those whose balances `addresses` has stored anew since, and those whose state a reorg took
   back. A statement looks at 1,000 addresses, a run at no more than 10,000 and up to its first full batch of 40, which
-  starts the next run; a cursor in memory says where to go on. They take the share of the budget of the history. A closed
-  wallet of which only an allowance or its savings changed is read when it opens.
+  starts the next run; a cursor in memory says where to go on. A closed wallet of which only an allowance or its savings
+  changed is read when it opens.
 - One call of Multicall3 reads up to 40 addresses, 26 compute units, and a job has up to four of them in flight. All of
   them are read at the stored head, by its hash, so no newest block is asked for. A node that does not have the block is
   asked again after a moment.
-- **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 reads in any minute, 10,400 compute units. 20,200 of the
-  30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay for the
-  balances, however many wallets are open. The open wallets may take 320 reads, 12,800 addresses a minute, the closed ones
-  only while fewer than 200 are taken, and the reloads all. Beyond it a run ends as one without budget, and the next one
-  goes on with the longest unread. With 4,000 open wallets and five heads a minute no state is older than two heads.
+- **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 requests to the provider in any minute, 10,400 compute units.
+  20,200 of the 30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay
+  for the balances, however many wallets are open. Every request of the three jobs counts, also the question whether the
+  block is still on the chain, and it counts at the moment it is sent, after any wait for the shared budget. 40 of them,
+  1,600 addresses a minute, are for the closed wallets alone, so these are read in the end whatever the others ask for.
+  The open wallets may take 320, 12,800 addresses a minute, and the reloads 360 together with them; beyond their own 40 the
+  closed ones read only while fewer than 200 are taken. Beyond the cap a run ends as one without budget, and the next one
+  goes on where it ended. With 4,000 open wallets and five heads a minute no state is older than two heads.
 - A write holds the checkpoint of its block, as every write of account data does, so nothing is stored at a block that a
-  reorg took back. The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
-  the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. Their values
+  reorg took back. A trigger of the table takes the same lock and refuses any other write (migration
+  `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
+  The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
+  the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. It finds them in
+  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 2,000 in one. Their values
   stay until then. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
@@ -2050,8 +2136,9 @@ them.
   head was stored and no address was told of since the last complete run. That is a defect of the event path.
 - A reload (above) also reads the address of the account that asked. The job of the contract state hands the reloads it
   could end over to `…-accounts-reload` and does not wait for it, so its own state and the next head are held up by none
-  of these reads. A reload ends once this job has stored the address at a block that is not older than 60 s at that moment.
-  An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
+  of these reads. A reload ends once this job has stored the address. The statement that writes `done_at` checks by the
+  clock of the database that the stored block is still on the chain and not older than 60 s at that time, and it does so
+  only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
 A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
@@ -2188,11 +2275,12 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
-  EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
-  `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount` and
-  `1799562000000-DeuroFrankencoinReloadTime`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+  `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
+  `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a

@@ -3,6 +3,7 @@ import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -291,10 +292,10 @@ type Context = {
    */
   synced: (body?: unknown) => Promise<unknown>;
   /**
-   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds. It gives no body:
-   * the reload takes none.
+   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
+   * the contract state or in that of the balances. It gives no body: the reload takes none.
    */
-  reloadsWithin: (recent: number) => Promise<undefined>;
+  reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'balance_reload') => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
   /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
@@ -1375,6 +1376,18 @@ function cases(context: Context): Case[] {
       session: true,
       json: { input: 'alice@printer.local' },
     },
+    // A token payment of ERC-681: its contract is looked up in the asset registry.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check of an ERC-681 token payment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: {
+        input: `ethereum:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48/transfer?address=0x${'a1'.repeat(20)}&uint256=1e6`,
+      },
+    },
     // The same route with the `destinationCheck` feature switched off (its value per environment is in
     // src/config/environments/<env>.ts): refused before the session.
     {
@@ -1718,6 +1731,51 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // The EVM networks (evm family): from what storeEvmFees and storeEvmHistory store, for a passkey and for an e-mail
+    // account.
+    ...([true, 'email'] as const).flatMap((session): Case[] => [
+      {
+        route: 'GET /v1/wallet/evm/:network/account',
+        label: `address and balances on an EVM network${session === 'email' ? ', e-mail account' : ''}`,
+        status: 200,
+        method: 'GET',
+        path: '/v1/wallet/evm/Base/account',
+        session,
+      },
+      {
+        route: 'GET /v1/wallet/evm/:network/transactions',
+        label: `history on an EVM network${session === 'email' ? ', e-mail account' : ''}`,
+        status: 200,
+        method: 'GET',
+        path: '/v1/wallet/evm/Base/transactions?limit=100',
+        session,
+      },
+    ]),
+    {
+      route: 'GET /v1/wallet/evm/:network/transactions',
+      label: 'history of one asset on an EVM network',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/Base/transactions?limit=100&assetId=Base:USDC',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/Base/fees',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network, e-mail account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/BinanceSmartChain/fees',
+      session: 'email',
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
@@ -1779,6 +1837,24 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/deuro-frankencoin/reload',
       session: 'keeper',
       json: () => context.reloadsWithin(recent),
+      ...answer,
+    })),
+
+    // The reload of the balances (README.md, "Reload of the balances"): a request row of the account, no switch and no
+    // family. The keeper has a row already, as above.
+    ...(
+      [
+        ['GET', 'the progress of a reload of the balances', 4, { status: 200 }],
+        ['POST', 'the last reload of the balances of a minute', 3, { status: 202 }],
+        ['POST', 'a reload of the balances over the budget', 4, { status: 429, code: 'BalanceReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/balances/reload`,
+      label,
+      method,
+      path: '/v1/wallet/balances/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent, 'balance_reload'),
       ...answer,
     })),
 
@@ -2344,9 +2420,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return body;
     },
-    reloadsWithin: async (recent) => {
+    reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(
-        `UPDATE "deuro_frankencoin_reload" SET "accepted_at" =
+        `UPDATE "${table}" SET "accepted_at" =
            ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
                  FROM generate_series(10, 1, -1) n)
          WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
@@ -2483,6 +2559,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    await storeEvmFees(dataSource);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
@@ -2500,6 +2577,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
       })
     ).token;
+    await storeEvmHistory(dataSource);
     keeperToken = await registerPasskey(keeper);
     await storeKeeperRows(dataSource, keeper.credentialId);
     await post(
@@ -2600,6 +2678,43 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(guard.take()).toEqual([]);
     expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/deuro-frankencoin/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeReloads than above, each with room for one more; the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/deuro-frankencoin/reload`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
   });
 
   it('lists only known violations of existing cases', () => {
@@ -2895,6 +3010,54 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
   );
 }
 
+/** The fees of every EVM network, as the head job of the sync service stores them: one row per network. */
+async function storeEvmFees(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO evm_fee (network_id, base_fee, priority_slow, priority_normal, priority_fast, transfer_l1_fee, synced_at)
+     SELECT id, 1000000000, 100000000, 200000000, 400000000, 0, now() FROM wallet_network WHERE family = 'evm'`,
+  );
+}
+
+/**
+ * What the sync service stores for an address on Base: every balance of the registry, and a history that fills the
+ * largest page. Every account so far has this address, the passkey and the e-mail account of the cases among them.
+ */
+async function storeEvmHistory(dataSource: DataSource): Promise<void> {
+  const address = `0x${'ab'.repeat(20)}`;
+  await dataSource.query(
+    `INSERT INTO evm_account_address (wallet_account_id, address) SELECT id, $1 FROM wallet_account`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_chain_head (network_id, chain_id, height, hash, block_time, synced_at)
+     VALUES ('Base', 900008453, 1000, '0x' || repeat('0', 64), now(), now())`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
+     VALUES ('Base', $1, 1000, now(), now())`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
+     SELECT 'Base', $1, id, 1000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
+    [address],
+  );
+  const hash = `'0x' || lpad(to_hex(n), 64, '0')`;
+  await dataSource.query(
+    `INSERT INTO evm_transaction (network_id, hash, height, block_time, "from", success, fee, l1_fee)
+     SELECT 'Base', ${hash}, n, now() - (1000 - n) * interval '1 minute', $1, true, 21000, 10
+     FROM generate_series(1, 300) n`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_transfer (network_id, address, id, hash, asset_id, kind, amount, counterparty, height, block_time)
+     SELECT 'Base', $1, ${hash} || ':log:0', ${hash}, 'Base:USDC', 'token', -5, '0x' || repeat('c', 40), n,
+       now() - (1000 - n) * interval '1 minute'
+     FROM generate_series(1, 300) n`,
+    [address],
+  );
+}
+
 /**
  * Renews, before each case, what the service refuses once it is too old: the chain tip and the state of the Waystone
  * node (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
@@ -3110,18 +3273,21 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
  * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
  */
 async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
-  await dataSource.query(
-    `INSERT INTO deuro_frankencoin_reload (wallet_account_id, requested_at)
-     SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
-    [account],
-  );
-  await dataSource.query(
-    `UPDATE deuro_frankencoin_reload SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
-       done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
-         THEN clock_timestamp() END`,
-    [account],
-  );
-  await dataSource.query('ANALYZE deuro_frankencoin_reload');
+  // The reloads of the balances are rows of the same form in a table of their own.
+  for (const table of ['deuro_frankencoin_reload', 'balance_reload']) {
+    await dataSource.query(
+      `INSERT INTO ${table} (wallet_account_id, requested_at)
+       SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
+      [account],
+    );
+    await dataSource.query(
+      `UPDATE ${table} SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
+         done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
+           THEN clock_timestamp() END`,
+      [account],
+    );
+    await dataSource.query(`ANALYZE ${table}`);
+  }
 }
 
 /** The row of the completed buy BUY, as the sync service matches it, or of its `n`-th copy, each 8 hours older. */

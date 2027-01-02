@@ -2,7 +2,7 @@ import { Client, Pool } from 'pg';
 import { DataSource, MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
-import { RELOAD_KEY } from '../../../src/deuro-frankencoin/reload-key';
+import { RELOAD_TIME, reloadTimeOf } from '../../../src/deuro-frankencoin/reload-key';
 import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
@@ -22,8 +22,15 @@ import {
   RELOAD_TIME_INDEX,
   RELOAD_TIME_TRIES,
 } from '../../../src/migrations/1799562000000-DeuroFrankencoinReloadTime';
+import {
+  DeuroFrankencoinReloadId1799577000000,
+  RELOAD_NAMED_CHANNEL,
+  RELOAD_NAMED_FUNCTION,
+} from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { DeuroFrankencoinJob } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { startSimulator } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -225,11 +232,11 @@ describe('the tables of dEUROFrankencoin', () => {
       /** The one event of an account, of an accepted request as of the end of a reload: its row tells which. */
       const eventOf = (account: string) => [`${account}:deuroFrankencoin`];
       // Each side acts with the rights of its own role, as the deployed processes do.
-      const connectAs = (role: string, options = '', max = 5) =>
+      const connectAs = (role: string, max = 5) =>
         SyncDatabase.connect(
           testDatabaseUrl(),
           new MemoryLogger(),
-          (config) => new Pool({ ...config, max, options: `-c role=${role} ${options}` }),
+          (config) => new Pool({ ...config, max, options: `-c role=${role}` }),
         );
       const BUSY = { status: 503, response: { code: 'ContractReloadBusy', retryAfter: 1 } };
       let api: SyncDatabase;
@@ -259,6 +266,54 @@ describe('the tables of dEUROFrankencoin', () => {
 
       /** What a run of the job does with the reloads. */
       const complete = async () => store.completeReloads(await store.pendingReloads());
+
+      type Ask = (on: Queryable, account: string) => Promise<unknown>;
+      const request: Ask = (on, account) => new ReloadStore(on).request(account);
+      /**
+       * What runs beside this service during a rollout, before requests had an ID: the statement of that wallet-api, which
+       * sends the time of the request, and those of that wallet-sync, which names the requests by it.
+       */
+      const requestOfBefore: Ask = (on, account) =>
+        on.query(
+          `WITH "bound" AS MATERIALIZED (
+             SELECT set_config('lock_timeout', '200ms', true)
+           ), "asked" AS (
+             INSERT INTO "deuro_frankencoin_reload" AS "r" ("wallet_account_id", "requested_at")
+             SELECT $1::uuid, clock_timestamp() FROM "bound"
+             ON CONFLICT ("wallet_account_id") DO UPDATE SET "requested_at" = EXCLUDED."requested_at"
+             RETURNING "r"."requested_at", "r"."done_at"
+           )
+           SELECT "asked".*, pg_notify($2, ${RELOAD_TIME}) IS NULL AS "notified" FROM "asked"`,
+          [account, DEURO_FRANKENCOIN_RELOAD_CHANNEL],
+        );
+      const keysOf = (rows: { key: string }[]) => rows.map(({ key }) => key);
+      const pendingOfBefore = async () =>
+        keysOf(
+          await sync.query(`SELECT ${RELOAD_TIME} AS "key" FROM "deuro_frankencoin_reload" WHERE "done_at" IS NULL`),
+        );
+      const completeOfBefore = async (keys: readonly string[]) =>
+        keysOf(
+          await sync.query(
+            `UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp()
+             WHERE "done_at" IS NULL AND ${RELOAD_TIME} = ANY($1::text[]) RETURNING ${RELOAD_TIME} AS "key"`,
+            [keys],
+          ),
+        );
+
+      /** Does this work while the test also hears what wakes a wallet-sync, this one and the one before it. */
+      async function heardBySync(work: () => Promise<unknown>): Promise<void> {
+        const channels = [DEURO_FRANKENCOIN_RELOAD_CHANNEL, RELOAD_NAMED_CHANNEL];
+        try {
+          for (const channel of channels) {
+            await listen.query(`LISTEN "${channel}"`);
+          }
+          await work();
+        } finally {
+          for (const channel of channels) {
+            await listen.query(`UNLISTEN "${channel}"`);
+          }
+        }
+      }
 
       it('when it is done, although no value changed', async () => {
         expect(await reloads.newest(PRF)).toBeNull();
@@ -308,105 +363,150 @@ describe('the tables of dEUROFrankencoin', () => {
         expect(await reloads.newest(PRF)).toEqual(joined);
         const next = await store.pendingReloads();
         expect(next).toHaveLength(1);
-        expect(BigInt(next[0])).toBeGreaterThan(BigInt(began[0]));
+        expect(reloadTimeOf(next[0])).toBeGreaterThan(reloadTimeOf(began[0]));
         const end = async () => expect(await store.completeReloads([...began, ...next])).toEqual(next);
         expect(await during(end)).toEqual(eventOf(PRF));
         expect((await reloads.newest(PRF)).doneAt).not.toBeNull();
       });
 
-      describe('by a name of its own', () => {
-        /** The instant at which the clock of these connections stands, in microseconds: every request asks at it. */
-        const INSTANT = 1_798_675_200_000_000n;
-        const later = (microseconds: number) => String(INSTANT + BigInt(microseconds));
-        type Ask = (on: Queryable, account: string) => Promise<unknown>;
-        let stopped: SyncDatabase;
+      describe('while the clock of the database stands still', () => {
+        /** The instant at which it stands, in microseconds: every request asks at it. */
+        const INSTANT = 1_798_675_200_000_000;
+        const CLOCK = 'pg_catalog.clock_timestamp()';
+        /** The function as the migrations leave it. Its path is fixed, so only its text can name another clock. */
+        let asked: string;
 
         beforeAll(async () => {
-          // An unqualified function is looked up along the search path, which these connections begin with this schema.
           await source.query('CREATE SCHEMA "stopped"');
           await source.query('GRANT USAGE ON SCHEMA "stopped" TO PUBLIC');
           await source.query(
-            `CREATE FUNCTION "stopped"."clock_timestamp"() RETURNS timestamptz LANGUAGE sql VOLATILE
+            `CREATE FUNCTION "stopped"."clock"() RETURNS timestamptz LANGUAGE sql VOLATILE
              AS $$ SELECT timestamptz '1970-01-01 00:00:00+00' + ${INSTANT} * interval '1 microsecond' $$`,
           );
-          stopped = connectAs(API_ROLE, '-c search_path=stopped,public,pg_catalog');
+          const [{ text }] = await source.query('SELECT pg_get_functiondef($1::regproc) AS "text"', [
+            RELOAD_ASKED_FUNCTION,
+          ]);
+          expect(text.split(CLOCK)).toHaveLength(3);
+          asked = text;
+          await source.query(asked.replaceAll(CLOCK, '"stopped"."clock"()'));
         });
 
         afterAll(async () => {
-          await stopped?.close();
+          if (asked) {
+            await source.query(asked);
+          }
           await source.query('DROP SCHEMA IF EXISTS "stopped" CASCADE');
         });
 
-        const nameOf = async (account: string, from: Queryable = db) => {
+        /** How long after the instant these requests have their times, in microseconds. */
+        const after = (keys: readonly string[]) => keys.map((key) => reloadTimeOf(key) - INSTANT).sort((a, b) => a - b);
+        const timeOf = async (account: string, from: Queryable = db) => {
           const [{ key }] = await from.query<{ key: string }>(
-            `SELECT ${RELOAD_KEY} AS "key" FROM "deuro_frankencoin_reload" WHERE "wallet_account_id" = $1`,
+            `SELECT ${RELOAD_TIME} AS "key" FROM "deuro_frankencoin_reload" WHERE "wallet_account_id" = $1`,
             [account],
           );
-          return key;
+          return Number(key) - INSTANT;
         };
-        /** The statement of the wallet-api before this one, which runs beside the new one during a rollout. */
-        const requestOfBefore: Ask = (on, account) =>
-          on.query(
-            `WITH "turn" AS MATERIALIZED (
-               SELECT pg_advisory_xact_lock(481201050::bigint)
-             ), "asked" AS (
-               INSERT INTO "deuro_frankencoin_reload" AS "r" ("wallet_account_id", "requested_at")
-               SELECT $1::uuid, clock_timestamp() FROM "turn"
-               ON CONFLICT ("wallet_account_id") DO UPDATE SET "requested_at" = EXCLUDED."requested_at"
-               RETURNING "r"."requested_at", "r"."done_at"
-             )
-             SELECT "asked".*, pg_notify($2, ${RELOAD_KEY}) IS NULL AS "notified" FROM "asked"`,
-            [account, DEURO_FRANKENCOIN_RELOAD_CHANNEL],
-          );
-        const request: Ask = (on, account) => new ReloadStore(on).request(account);
 
         it.each<[string, Ask, Ask]>([
           ['two of this wallet-api', request, request],
           ['one of the wallet-api before it, then one of this', requestOfBefore, request],
           ['one of this wallet-api, then one of the one before', request, requestOfBefore],
-        ])('at the same instant, without waiting for each other: %s', async (_case, one, two) => {
-          await stopped.transaction(async (tx) => {
+        ])('each at a time of its own, without waiting for each other: %s', async (_case, one, two) => {
+          await api.transaction(async (tx) => {
             await one(tx, PRF);
-            expect(await nameOf(PRF, tx)).toBe(later(0));
+            expect(await timeOf(PRF, tx)).toBe(0);
             // The first one has not committed, and the second one is through all the same.
-            await two(stopped, PASSWORD);
-            expect(await nameOf(PASSWORD)).toBe(later(1));
+            await two(api, PASSWORD);
+            expect(await timeOf(PASSWORD)).toBe(1);
           });
           // Now both have committed, and no lock holds their times: the rows do.
-          expect((await store.pendingReloads()).sort()).toEqual([later(0), later(1)]);
           const began = await store.pendingReloads();
-          await one(stopped, PRF);
-          expect(await nameOf(PRF)).toBe(later(2));
-          // The name a request had before it was replaced is not that of the other one, which the run ends.
-          expect(await store.completeReloads(began)).toEqual([later(1)]);
-          expect(await store.pendingReloads()).toEqual([later(2)]);
+          expect(after(began)).toEqual([0, 1]);
+          await one(api, PRF);
+          expect(await timeOf(PRF)).toBe(2);
+          expect(after(await store.completeReloads(began))).toEqual([1]);
+          expect(after(await store.pendingReloads())).toEqual([2]);
         });
 
-        it('at the same instant from many connections at once', async () => {
+        it.each<[string, string, string, Ask, Ask]>([
+          ['two accounts of this wallet-api', PRF, PASSWORD, request, request],
+          ['the accounts the other way round', PASSWORD, PRF, request, request],
+          ['the first one asks again through the wallet-api before it', PRF, PASSWORD, requestOfBefore, request],
+          ['the second one asks through the wallet-api before it', PRF, PASSWORD, request, requestOfBefore],
+        ])(
+          'each by a name no other ever had, also at the time another one had before: %s',
+          async (_case, first, second, again, other) => {
+            const log = new MemoryLogger();
+            const unused = (): Promise<never> => Promise.reject(new Error('this test only ends reloads'));
+            const job = new DeuroFrankencoinJob({ provider: { read: unused }, store, confirmChain: unused, log });
+            job.listening('0');
+            // A run finds the request of the first account, whose notification arrived.
+            await request(api, first);
+            const began = await store.pendingReloads();
+            expect(after(began)).toEqual([0]);
+            job.reloadRequested(began[0]);
+            // That account asks again, which frees its time, and the second one asks at it.
+            await again(api, first);
+            await other(api, second);
+            expect([await timeOf(first), await timeOf(second)]).toEqual([1, 0]);
+            // The run began before both, so it ends neither.
+            await job.endReloads(began);
+            const pending = await store.pendingReloads();
+            expect(after(pending)).toEqual([0, 1]);
+            expect(pending).not.toContain(began[0]);
+            // The notification of the second account was lost, and those of the first one do not hide that.
+            job.reloadRequested(pending.find((key) => reloadTimeOf(key) === INSTANT + 1));
+            await job.endReloads(pending);
+            expect(await store.pendingReloads()).toEqual([]);
+            const fields = { job: job.name, reloads: 1 };
+            expect(log.entries).toEqual([{ level: 'warn', message: 'evm reload event missed', fields }]);
+          },
+        );
+
+        it('from many connections at once', async () => {
           const accounts = Array.from({ length: 50 }, (_, n) => `00000000-0000-4000-8000-0000000001${n + 10}`);
           await source.query(`INSERT INTO "wallet_account" ("id") SELECT unnest($1::uuid[])`, [accounts]);
-          const other = connectAs(API_ROLE, '-c search_path=stopped,public,pg_catalog');
+          const other = connectAs(API_ROLE);
           try {
-            await Promise.all(accounts.map((account, n) => request(n % 2 === 0 ? stopped : other, account)));
+            await Promise.all(accounts.map((account, n) => request(n % 2 === 0 ? api : other, account)));
           } finally {
             await other.close();
           }
-          expect((await store.pendingReloads()).sort()).toEqual(accounts.map((_, n) => later(n)));
+          expect(after(await store.pendingReloads())).toEqual(accounts.map((_, n) => n));
         });
 
-        it('or not at all when none is free, and then it answers that it is busy', async () => {
+        it('or not at all when no time is free, and then it answers that it is busy', async () => {
           const taken = `SELECT pg_advisory_xact_lock(${INSTANT} + n) FROM generate_series(0, ${RELOAD_TIME_TRIES - 1}) n`;
           await db.transaction(async (tx) => {
             await tx.query(taken);
-            await expect(request(stopped, PRF)).rejects.toMatchObject(BUSY);
+            await expect(request(api, PRF)).rejects.toMatchObject(BUSY);
           });
           expect(await reloads.newest(PRF)).toBeNull();
-          expect(await request(stopped, PRF)).not.toBeNull();
+          expect(await request(api, PRF)).not.toBeNull();
         });
       });
 
+      it('at the time of the database, whatever path a connection searches', async () => {
+        await source.query('CREATE SCHEMA "shadow"');
+        await source.query('GRANT USAGE ON SCHEMA "shadow" TO PUBLIC');
+        await source.query(
+          `CREATE FUNCTION "shadow"."clock_timestamp"() RETURNS timestamptz LANGUAGE sql
+           AS $$ SELECT timestamptz '2000-01-01' $$`,
+        );
+        try {
+          await api.transaction(async (tx) => {
+            await tx.query('SET LOCAL search_path = "shadow", "public", "pg_catalog"');
+            await request(tx, PRF);
+          });
+          expect((await reloads.newest(PRF)).requestedAt.getUTCFullYear()).toBeGreaterThan(2000);
+        } finally {
+          await source.query('DROP SCHEMA "shadow" CASCADE');
+        }
+      });
+
       it('and waits for a lock of its own account alone, for a bounded time', async () => {
-        const single = connectAs(API_ROLE, '', 1);
+        const single = connectAs(API_ROLE, 1);
         const one = new ReloadStore(single);
         try {
           for (const [account, other] of [
@@ -442,23 +542,34 @@ describe('the tables of dEUROFrankencoin', () => {
         });
       });
 
-      it('and tell the sync service of every request by the name it finds it pending with', async () => {
-        await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+      it.each<[string, Ask]>([
+        ['this wallet-api', request],
+        ['the wallet-api before it', requestOfBefore],
+      ])('and tell each wallet-sync of every request by the name it finds it pending with: %s', async (_case, ask) => {
         // The time zone of a connection changes nothing.
         const elsewhere = new SyncDatabase(
           new Pool({ connectionString: testDatabaseUrl(), options: '-c TimeZone=Asia/Tokyo' }),
         );
         try {
-          for (let count = 0; count < 2; count += 1) {
-            const heard = await during(() => reloads.request(PRF));
-            const pending = await store.pendingReloads();
-            expect(pending).toEqual([expect.stringMatching(/^\d{16}$/)]);
-            expect(await new DeuroFrankencoinStore(elsewhere).pendingReloads()).toEqual(pending);
-            expect(heard.sort()).toEqual([...pending, ...eventOf(PRF)].sort());
-          }
+          await heardBySync(async () => {
+            for (const end of [
+              async () => store.completeReloads(await store.pendingReloads()),
+              // The wallet-sync before this one, which runs beside it during a rollout.
+              async () => completeOfBefore(await pendingOfBefore()),
+            ]) {
+              const heard = await during(() => ask(api, PRF));
+              const [pending, before] = [await store.pendingReloads(), await pendingOfBefore()];
+              expect(pending).toEqual([expect.stringMatching(/^[0-9a-f-]{36}:\d{16}$/)]);
+              expect(before).toEqual([pending[0].split(':')[1]]);
+              expect(await new DeuroFrankencoinStore(elsewhere).pendingReloads()).toEqual(pending);
+              expect(heard.sort()).toEqual([...pending, ...before, ...eventOf(PRF)].sort());
+              // Its end wakes no wallet-sync.
+              expect(await during(async () => expect(await end()).toHaveLength(1))).toEqual(eventOf(PRF));
+              expect(await store.pendingReloads()).toEqual([]);
+            }
+          });
         } finally {
           await elsewhere.close();
-          await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
         }
       });
 
@@ -502,9 +613,11 @@ describe('the tables of dEUROFrankencoin', () => {
           const other = connectAs(API_ROLE);
           try {
             const instances = [reloads, new ReloadStore(other)];
-            const answers = await Promise.all(
-              Array.from({ length: 2 * RELOADS_PER_MINUTE }, (_, index) => instances[index % 2].request(PRF)),
-            );
+            const answers: unknown[] = [];
+            // One instance sends one request of an account at a time.
+            for (let count = 0; count < RELOADS_PER_MINUTE; count += 1) {
+              answers.push(...(await Promise.all(instances.map((instance) => instance.request(PRF)))));
+            }
             expect(answers.filter((answer) => answer !== null)).toHaveLength(RELOADS_PER_MINUTE);
             for (const instance of instances) {
               expect(await instance.request(PRF)).toBeNull();
@@ -532,12 +645,9 @@ describe('the tables of dEUROFrankencoin', () => {
           }
           const before = await rowOf(PRF);
           expect(before[0].done_at === null).toBe(!isDone);
-          await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
-          try {
+          await heardBySync(async () => {
             expect(await during(async () => expect(await reloads.request(PRF)).toBeNull())).toEqual([]);
-          } finally {
-            await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
-          }
+          });
           expect(await rowOf(PRF)).toEqual(before);
         });
 
@@ -556,7 +666,7 @@ describe('the tables of dEUROFrankencoin', () => {
           expect((await rowOf(PRF))[0].accepted_at).toHaveLength(RELOADS_PER_MINUTE);
         });
 
-        it('which neither side can write, nor the time of a request', async () => {
+        it('which neither side can write, nor the time or the ID of a request', async () => {
           await spend(PRF);
           const before = await rowOf(PRF);
           const insert = `INSERT INTO ${table} ("wallet_account_id", "requested_at", "accepted_at")`;
@@ -564,6 +674,10 @@ describe('the tables of dEUROFrankencoin', () => {
             `UPDATE ${table} SET "accepted_at" = '{}'`,
             `UPDATE ${table} SET "requested_at" = now(), "accepted_at" = '{}'`,
             `${insert} VALUES ('${PASSWORD}', now(), '{}')`,
+            `UPDATE ${table} SET "request_id" = gen_random_uuid()`,
+            `UPDATE ${table} SET "requested_at" = now(), "request_id" = gen_random_uuid()`,
+            `INSERT INTO ${table} ("wallet_account_id", "requested_at", "request_id")
+             VALUES ('${PASSWORD}', now(), gen_random_uuid())`,
           ]) {
             for (const side of [api, sync]) {
               await expect(side.query(sql)).rejects.toThrow('permission denied');
@@ -592,7 +706,7 @@ describe('the tables of dEUROFrankencoin', () => {
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "done_at" = now()', 'ok'],
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'permission denied'],
           [SYNC_ROLE, asked, 'permission denied'],
-          ...[RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION].flatMap((name) =>
+          ...[RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION, RELOAD_NAMED_FUNCTION].flatMap((name) =>
             [API_ROLE, SYNC_ROLE].map((role) => [role, `SELECT "${name}"()`, 'permission denied']),
           ),
         ]) {
@@ -614,6 +728,7 @@ describe('the tables of dEUROFrankencoin', () => {
         const [THIRD, FOURTH] = ['00000000-0000-4000-8000-0000000000e3', '00000000-0000-4000-8000-0000000000e4'];
         await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [THIRD, FOURTH]);
         const migration = new DeuroFrankencoinReloadTime1799562000000();
+        const id = new DeuroFrankencoinReloadId1799577000000();
         const runner = source.createQueryRunner();
         const same = `timestamptz '2026-01-01 00:00:00.000001+00'`;
         const pastTheTrigger = (sql: string) =>
@@ -628,6 +743,7 @@ describe('the tables of dEUROFrankencoin', () => {
              FROM ${table} ORDER BY 1`,
           );
         try {
+          await id.down(runner);
           await migration.down(runner);
           await pastTheTrigger(
             `INSERT INTO ${table} VALUES ('${PRF}', ${same}, now(), ARRAY[${same}]),
@@ -655,24 +771,121 @@ describe('the tables of dEUROFrankencoin', () => {
           }
           expect(await reloads.request(PRF)).toBeNull();
           await applied(migration, runner);
+          await applied(id, runner);
         } finally {
           await runner.release();
         }
       });
 
-      it('and go with their migrations and come back', async () => {
-        const migration = new DeuroFrankencoinReload1799555000000();
-        const time = new DeuroFrankencoinReloadTime1799562000000();
+      it('and get an ID from the migration, each row one of its own, and nobody is told', async () => {
+        const id = new DeuroFrankencoinReloadId1799577000000();
         const runner = source.createQueryRunner();
         try {
-          await time.down(runner);
+          await reloads.request(PRF);
+          await complete();
+          await reloads.request(PASSWORD);
+          const before = await pendingOfBefore();
+          await id.down(runner);
+          // Without the migration a request works as before it, and only the wallet-sync of before hears of it.
+          expect(await during(() => reloads.request(PASSWORD))).toEqual(eventOf(PASSWORD));
+          const joined = await pendingOfBefore();
+          expect(joined).not.toEqual(before);
+          await heardBySync(async () => expect(await during(() => applied(id, runner))).toEqual([]));
+          const count = 'SELECT count(DISTINCT "request_id")::int AS "ids" FROM "deuro_frankencoin_reload"';
+          expect(await runner.query(count)).toEqual([{ ids: 2 }]);
+          // The pending one is still the same request, and the next run ends it.
+          expect(await pendingOfBefore()).toEqual(joined);
+          expect(await during(complete)).toEqual(eventOf(PASSWORD));
+          // From then on only the trigger gives an ID.
+          await runner.query(`ALTER TABLE "deuro_frankencoin_reload" DISABLE TRIGGER "${RELOAD_ASKED_FUNCTION}"`);
+          await source.query('DELETE FROM "deuro_frankencoin_reload"');
+          const without = `INSERT INTO "deuro_frankencoin_reload" VALUES ('${PRF}', now(), NULL, '{}')`;
+          await expect(runner.query(without)).rejects.toThrow('"request_id"');
+        } finally {
+          await runner.query(`ALTER TABLE "deuro_frankencoin_reload" ENABLE TRIGGER "${RELOAD_ASKED_FUNCTION}"`);
+          await runner.release();
+        }
+      });
+
+      it.each<[string, Ask]>([
+        ['this wallet-api', request],
+        ['the wallet-api before it', requestOfBefore],
+      ])('and are served before the migration of their ID, and by the run after it: %s', async (_case, ask) => {
+        const id = new DeuroFrankencoinReloadId1799577000000();
+        const runner = source.createQueryRunner();
+        const { simulator, provider } = await startSimulator();
+        const [chain, ethereum] = [simulator.chain('Ethereum'), provider('Ethereum')];
+        const log = new MemoryLogger();
+        let duringRead = async (): Promise<void> => undefined;
+        const job = new DeuroFrankencoinJob({
+          provider: {
+            read: async (contract, data) => {
+              await duringRead();
+              return ethereum.read(contract, data);
+            },
+          },
+          store,
+          confirmChain: async () => undefined,
+          log,
+        });
+        /** The run of a new head, which stores the state of its block. */
+        const runForHead = async () => {
+          chain.mine();
+          job.headStored(chain.height());
+          await job.run();
+          expect((await reader.equity()).block.height).toBe(chain.height());
+        };
+        try {
+          await id.down(runner);
+          job.listening('0');
+          await heardBySync(async () => {
+            for (const account of [PRF, PASSWORD]) {
+              const heard = await during(() => ask(api, account));
+              const began = await store.pendingReloads();
+              expect(began).toEqual([expect.stringMatching(/^\d{16}$/)]);
+              expect(heard.sort()).toEqual([...began, ...eventOf(account)].sort());
+              job.reloadRequestedAt(began[0]);
+              await runForHead();
+              expect((await reloads.newest(account)).doneAt).not.toBeNull();
+            }
+          });
+          // Both ask again, and the migration commits while the run is in flight that found them by their times.
+          await ask(api, PRF);
+          await ask(api, PASSWORD);
+          (await store.pendingReloads()).forEach((time) => job.reloadRequestedAt(time));
+          duringRead = () => applied(id, runner);
+          await runForHead();
+          const named = expect.stringMatching(/^[0-9a-f-]{36}:\d{16}$/);
+          expect(await store.pendingReloads()).toEqual([named, named]);
+          // The run of the next head ends both, and only the two accounts are told.
+          duringRead = async () => undefined;
+          const told = (await during(runForHead)).filter((event) => event !== EVENT);
+          expect(told.sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)].sort());
+          expect(await store.pendingReloads()).toEqual([]);
+          expect(log.entries).toEqual([]);
+        } finally {
+          await runner.release();
+          await simulator.close();
+        }
+      });
+
+      it('and go with their migrations and come back', async () => {
+        const migration = new DeuroFrankencoinReload1799555000000();
+        const later = [new DeuroFrankencoinReloadTime1799562000000(), new DeuroFrankencoinReloadId1799577000000()];
+        const runner = source.createQueryRunner();
+        try {
+          for (const each of [...later].reverse()) {
+            await each.down(runner);
+          }
           await migration.down(runner);
           const gone = `SELECT to_regclass('deuro_frankencoin_reload') AS "table", to_regproc($1) AS "fn"`;
-          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION]) {
+          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION, RELOAD_NAMED_FUNCTION]) {
             expect(await runner.query(gone, [name])).toEqual([{ table: null, fn: null }]);
           }
           await migration.up(runner);
-          await applied(time, runner);
+          for (const each of later) {
+            await applied(each, runner);
+          }
           expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
           expect(await during(complete)).toEqual(eventOf(PRF));
         } finally {

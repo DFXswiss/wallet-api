@@ -3,6 +3,7 @@ import type { DataSource } from 'typeorm';
 import { PROFILES } from '../../../../simulators/evm/profiles';
 import type { Hex } from '../../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../../src/evm/evm-networks';
+import type { BalanceReloadSource } from '../../../../src/sync/balances/balance-reloads';
 import type { SyncDatabase } from '../../../../src/sync/database';
 import type { ComputeBudget } from '../../../../src/sync/evm/compute-budget';
 import { EvmAccountStore } from '../../../../src/sync/evm/evm-account-store';
@@ -11,6 +12,7 @@ import { EvmChangesJob } from '../../../../src/sync/evm/evm-changes.job';
 import { EvmBlocks } from '../../../../src/sync/evm/evm-blocks';
 import { EvmHeadJob } from '../../../../src/sync/evm/evm-head.job';
 import { EvmHistoryJob } from '../../../../src/sync/evm/evm-history.job';
+import { EvmIndexJob } from '../../../../src/sync/evm/evm-index.job';
 import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
 import type { EvmRegistry } from '../../../../src/sync/evm/evm-ledger';
 import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
@@ -72,18 +74,31 @@ export function accountJobs(
   network: EvmNetworkId,
   { origin }: Pick<Simulator, 'origin'>,
   stores: { store: EvmAccountStore; chainStore?: EvmStore },
-  options: { budget?: ComputeBudget; now?: () => number; wrap?: (provider: EvmProvider) => EvmProvider } = {},
+  options: {
+    budget?: ComputeBudget;
+    now?: () => number;
+    wrap?: (provider: EvmProvider) => EvmProvider;
+    balanceReloads?: BalanceReloadSource;
+  } = {},
 ) {
   const budget = options.budget ?? unlimitedBudget();
   const wrap = options.wrap ?? ((provider: EvmProvider) => provider);
   const access = { kind: 'simulator', origin } as const;
-  const provider = (use: 'head' | 'accounts' | 'history') =>
+  const provider = (use: 'head' | 'accounts' | 'index' | 'history') =>
     wrap(createEvmProvider(EVM_NETWORKS[network], access, use, budget));
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
-  const state = { confirmed: true, changed: 0, histories: 0, read: 0, waited: [] as number[] };
+  const state = {
+    confirmed: true,
+    changed: 0,
+    histories: 0,
+    looks: 0,
+    read: 0,
+    waited: [] as number[],
+    held: [] as number[],
+  };
   const blocks = new EvmBlocks(provider('accounts'));
-  const deps = (use: 'accounts' | 'history') => ({
+  const deps = (use: 'accounts' | 'index' | 'history') => ({
     network: EVM_NETWORKS[network],
     store: stores.store,
     provider: provider(use),
@@ -104,6 +119,18 @@ export function accountJobs(
   const onRead = () => {
     state.read += 1;
   };
+  const onOpened = () => {
+    state.looks += 1;
+  };
+  const index = new EvmIndexJob({ ...deps('index'), onOpened, onHistory });
+  const onHeld = (ms: number) => void state.held.push(ms);
+  const addresses = new EvmAddressesJob({
+    ...deps('accounts'),
+    index,
+    onHistory,
+    onHeld,
+    balanceReloads: options.balanceReloads,
+  });
   return {
     state,
     metrics,
@@ -118,7 +145,13 @@ export function accountJobs(
       log,
     }),
     changes: new EvmChangesJob({ ...deps('accounts'), onChanged }),
-    addresses: new EvmAddressesJob({ ...deps('accounts'), onHistory }),
+    addresses,
+    index,
+    /** The comparison, then the looks at the index it opened. */
+    async compare() {
+      await addresses.run();
+      await index.run();
+    },
     history: new EvmHistoryJob({ ...deps('history'), gapProvider: provider('accounts'), onRead }),
   };
 }

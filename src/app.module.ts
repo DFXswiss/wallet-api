@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AddressesModule } from './addresses/addresses.module';
 import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
+import { BalancesModule } from './balances/balances.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
@@ -23,6 +24,7 @@ import { PasskeyChallenge } from './entities/passkey-challenge.entity';
 import { PasskeyCredential } from './entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from './entities/passkey-diagnostic.entity';
 import { WalletAccount } from './entities/wallet-account.entity';
+import { EvmModule } from './evm/evm.module';
 import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LiveEventsModule } from './live-events/live-events.module';
@@ -75,9 +77,11 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     WalletModule,
     ProxyModule,
     BitcoinModule,
+    BalancesModule,
     PricesModule,
     LnurlModule,
     EnsModule,
+    EvmModule,
     SparkModule,
     EncryptedSecretModule,
     EmailLoginModule,

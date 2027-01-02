@@ -18,6 +18,7 @@ import { DeuroFrankencoinModule } from '../../src/deuro-frankencoin/deuro-franke
 import { DeuroFrankencoinService } from '../../src/deuro-frankencoin/deuro-frankencoin.service';
 import { ReloadStore } from '../../src/deuro-frankencoin/reload.store';
 import { EXCHANGE_RISKS } from '../../src/deuro-frankencoin/risks';
+import { pollUntil } from '../support/poll';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 
@@ -96,9 +97,14 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     const spent = new Set<string>();
     // What the database answers the request of an account with, instead of its row.
     const failures = new Map<string, Error>();
+    // What the request of an account waits for in the database, as for a lock on its row.
+    const locks = new Map<string, Promise<void>>();
     const query = jest.fn(async (sql: string, params: string[] = []) => {
       if (sql.includes('"deuro_frankencoin_reload"')) {
         const [account] = params;
+        if (sql.includes('INSERT')) {
+          await locks.get(account);
+        }
         if (sql.includes('INSERT') && failures.has(account)) {
           throw failures.get(account);
         }
@@ -144,7 +150,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     };
     const get = (path: string, token?: string | null) => send('GET', path, token);
     const post = (path: string, token?: string | null) => send('POST', path, token);
-    return { get, post, query, reloads, spent, failures, requireAccountId };
+    return { get, post, query, reloads, spent, failures, locks, requireAccountId };
   }
 
   it('is a module of the service', () => {
@@ -238,6 +244,31 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     failures.set(account, failure('23505'));
     expect((await post(RELOAD, token)).status).toBe(500);
     failures.clear();
+    expect((await post(RELOAD, token)).status).toBe(202);
+  });
+
+  it.each(Object.keys(ACCOUNTS))('takes one request of the %s account to the database at a time', async (token) => {
+    const { post, query, locks } = await start();
+    const other = Object.keys(ACCOUNTS).find((name) => name !== token);
+    let release: () => void;
+    locks.set(ACCOUNTS[token], new Promise((resolve) => (release = resolve)));
+    const answers: Awaited<ReturnType<typeof post>>[] = [];
+    const requests = Array.from({ length: 30 }, async () => answers.push(await post(RELOAD, token)));
+    // All but one are answered while that one waits, so they hold no connection of the pool.
+    await pollUntil(() => answers.length === 29);
+    for (const answer of answers) {
+      expect(answer).toMatchObject({
+        status: 503,
+        cache: 'no-store',
+        retryAfter: '1',
+        body: { code: 'ContractReloadBusy', retryAfter: 1 },
+      });
+    }
+    expect((await post(RELOAD, other)).status).toBe(202);
+    release();
+    await Promise.all(requests);
+    expect(answers.at(-1).status).toBe(202);
+    expect(query.mock.calls.map(([, params]) => params[0])).toEqual([ACCOUNTS[token], ACCOUNTS[other]]);
     expect((await post(RELOAD, token)).status).toBe(202);
   });
 

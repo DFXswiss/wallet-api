@@ -2,7 +2,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
 import { EvmAccountReader, EvmReceiptBudget } from './evm-account-reader';
 import { EvmAccountDependencies, EvmHeadMoved, isFailure, requireAnswer, untilStopped } from './evm-account-run';
-import type { EvmHistoryKind } from './evm-account-store';
+import type { EvmHistoryKind, EvmHistoryScan } from './evm-account-store';
 import { EvmMovement, EvmRegistry, EvmStoredTransaction, indexedMovement, withReceipts } from './evm-ledger';
 import type { EvmBlock, EvmIndexedTransfer, EvmProvider, IndexedTransferQuery } from './evm-provider';
 
@@ -50,8 +50,7 @@ export class EvmHistoryJob implements SyncJob {
   run(): Promise<void> {
     return untilStopped(this.deps, async () => {
       const { network, store } = this.deps;
-      const head = await store.head(network.id);
-      if (head === null) {
+      if ((await store.head(network.id)) === null) {
         return;
       }
       const registry = await store.registry(network.id);
@@ -64,8 +63,16 @@ export class EvmHistoryJob implements SyncJob {
           return;
         }
         served.add(address);
+        const scan = await store.openHistory(network.id, address, registry);
+        // After the scan and for each turn: a gap that came up in this run goes up to a newer block than the run began at,
+        // and what the index names above the head of a turn cannot be compared with the chain.
+        const head = await store.head(network.id);
+        if (scan.to > head.height) {
+          // A reorg took the head below it a moment ago: a later run reads it.
+          continue;
+        }
         try {
-          await this.turn(head, registry, address);
+          await this.turn(head, registry, address, scan);
         } catch (error) {
           if (!isFailure(error)) {
             throw error;
@@ -91,9 +98,9 @@ export class EvmHistoryJob implements SyncJob {
   }
 
   /** Ends early when `addresses` began the history anew meanwhile: that woke this job for another run already. */
-  private async turn(head: EvmBlock, registry: EvmRegistry, address: Hex): Promise<void> {
+  private async turn(head: EvmBlock, registry: EvmRegistry, address: Hex, opened: EvmHistoryScan): Promise<void> {
     const { network, store } = this.deps;
-    let scan = await store.openHistory(network.id, address, registry);
+    let scan = opened;
     const { to, from, first, contracts } = scan;
     const provider = from > 0 ? this.deps.gapProvider : this.deps.provider;
     const reader = new EvmAccountReader({ ...this.deps, provider }, head);
@@ -133,8 +140,8 @@ export class EvmHistoryJob implements SyncJob {
   }
 
   /**
-   * Stores a page, with the receipts of the transactions the address may have paid for. False when the turn has no
-   * receipts left: what was stored stays, and the page is read again.
+   * Stores a page, with the receipts of the transactions the address may have paid for and of those in the newest blocks.
+   * False when the turn has no receipts left: what was stored stays, and the page is read again.
    */
   private async store(
     { reader, head }: { reader: EvmAccountReader; head: EvmBlock },
@@ -145,7 +152,10 @@ export class EvmHistoryJob implements SyncJob {
   ): Promise<boolean> {
     const { network, store } = this.deps;
     // What is left out is found by the comparison at the end of the history.
-    const transfers = await reader.onChain(indexed);
+    const transfers = await reader.onChain(indexed, receipts);
+    if (transfers === null) {
+      return false;
+    }
     const movements = (part: readonly EvmIndexedTransfer[]) =>
       part.map((transfer) => indexedMovement(address, transfer, registry)).filter((movement) => movement !== null);
     const save = async (transactions: readonly EvmStoredTransaction[], found: readonly EvmMovement[]) => {
