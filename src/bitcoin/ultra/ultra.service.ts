@@ -433,8 +433,6 @@ export class UltraService {
     // The refusal that ended the payment: thrown below, once its end is committed.
     let ended: HttpException | undefined;
     const signedVsize = vsizeOf(raw.length, parseRawTransaction(raw).withoutWitness.length);
-    // Before the locks, as on the submit of the Bitcoin routes.
-    const relayFee = await this.send.relayFeeNow(blockchain);
     // Whether it ended is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the
     // same payment that is still queuing it must be answered with its row, never with 410.
     const queue = async (spend: SpendTransaction) => {
@@ -467,7 +465,7 @@ export class UltraService {
         throw paymentUnresolved(unresolved);
       }
       // The checks of the Bitcoin routes (coins still unspent, fee still relayed), binding under this lock.
-      const refusal = await this.sendService.unsendable(spend, network, locked, relayFee, signedVsize);
+      const refusal = await this.sendService.unsendable(spend, network, locked, signedVsize);
       if (refusal) {
         const refused = await this.sendService.endRefused(spend, locked, refusal);
         if (refused instanceof HttpException) {

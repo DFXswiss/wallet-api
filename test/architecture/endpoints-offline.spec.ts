@@ -26,7 +26,7 @@ import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { responseTimeLogger } from '../response-time-logger';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
-import { answerRelayFee } from '../support/relay-fee';
+import { storeRelayFee } from '../support/relay-fee';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
   cosign,
@@ -2609,8 +2609,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
-    // The sync service answers the question for the lowest fee rate of the node; here the database does at once.
-    await answerRelayFee(dataSource, 0.1);
+    // The lowest fee rate of the node as the sync service stores it: check and submit judge by it from the database.
+    await storeRelayFee(dataSource, 0.1);
     await storeEvmFees(dataSource);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
@@ -3118,6 +3118,7 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
+  await dataSource.query(`UPDATE btc_relay_fee SET read_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);
 }

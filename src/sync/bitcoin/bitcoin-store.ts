@@ -7,7 +7,6 @@ import {
   refusedForHistory as refused,
   requestExpired,
 } from '../../bitcoin/chain/address-request';
-import { ANSWER_RELAY_FEE, RELAY_FEE_ANSWER_CHANNEL } from '../../bitcoin/relay-fee-request';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
@@ -164,43 +163,37 @@ export class BitcoinStore {
   }
 
   /**
+   * Stores the lowest fee rate the node relays as it just answered it, in sat/vB (null: it gives no rate), with the time
+   * of the database clock. wallet-api judges by it only while it is recent (`SpendTransaction.relayFeeRate`).
+   */
+  async saveRelayFee(rate: number | null): Promise<void> {
+    await this.unlessTableMissing(
+      `INSERT INTO "btc_relay_fee" ("blockchain", "rate", "read_at") VALUES ($1, $2, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "rate" = $2, "read_at" = now()`,
+      [this.blockchain, rate],
+    );
+  }
+
+  /**
    * Takes the marks of the notifications wallet-api sent for requested addresses so far (`NOTIFY_ADDRESS_REQUEST`), each as
    * the payload its notification carries.
    */
-  takeAddressWakes(): Promise<string[]> {
-    return this.takeMarks('btc_address_wake');
+  async takeAddressWakes(): Promise<string[]> {
+    const rows = await this.unlessTableMissing<{ id: string }>(
+      `DELETE FROM "btc_address_wake" WHERE "blockchain" = $1 RETURNING "id"`,
+      [this.blockchain],
+    );
+    return rows.map((row) => `${this.blockchain}:${row.id}`);
   }
 
   /**
-   * Takes the questions for the lowest fee rate the node relays (`ASK_RELAY_FEE`), each as the payload its notification
-   * carries. Take them before the node is asked: that answer then stands for each of them ({@link answerRelayFee}).
+   * Runs the statement; no rows while its table is missing: wallet-api runs the migrations, in a container of its own, so
+   * this service can meet a database before its migration (a deploy) or after `down()` (a rollback). Every other failure is
+   * passed on.
    */
-  takeRelayFeeRequests(): Promise<string[]> {
-    return this.takeMarks('btc_relay_fee_request');
-  }
-
-  /**
-   * Stores what the node answered to these questions, in sat/vB (null: it gives no rate), and notifies wallet-api, which
-   * waits for it. The newest question names the answer; every earlier one was asked before it.
-   */
-  async answerRelayFee(rate: number | null, questions: readonly string[]): Promise<void> {
-    const ids = questions.map((question) => BigInt(question.slice(question.indexOf(':') + 1)));
-    const newest = ids.reduce((left, right) => (right > left ? right : left));
-    await this.db.query(ANSWER_RELAY_FEE, [this.blockchain, rate, newest.toString(), RELAY_FEE_ANSWER_CHANNEL]);
-  }
-
-  /**
-   * Deletes the marks of this blockchain and answers each as the payload of its notification. None while the table is
-   * missing: wallet-api runs the migrations, in a container of its own, so this service can meet a database before its
-   * migration (a deploy) or after `down()` (a rollback). Every other failure is passed on.
-   */
-  private async takeMarks(table: 'btc_address_wake' | 'btc_relay_fee_request'): Promise<string[]> {
+  private async unlessTableMissing<T = unknown>(sql: string, params: readonly unknown[]): Promise<T[]> {
     try {
-      const rows = await this.db.query<{ id: string }>(
-        `DELETE FROM "${table}" WHERE "blockchain" = $1 RETURNING "id"`,
-        [this.blockchain],
-      );
-      return rows.map((row) => `${this.blockchain}:${row.id}`);
+      return await this.db.query<T>(sql, params);
     } catch (error) {
       if ((error as { code?: unknown }).code !== UNDEFINED_TABLE) {
         throw error;

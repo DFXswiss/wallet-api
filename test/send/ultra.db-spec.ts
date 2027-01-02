@@ -24,7 +24,7 @@ import { PasskeyService } from '../../src/passkey/passkey.service';
 import { SimpleWebAuthnVerifier } from '../../src/passkey/webauthn.verifier';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { pollUntil } from '../support/poll';
-import { answerRelayFee } from '../support/relay-fee';
+import { storeRelayFee } from '../support/relay-fee';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import {
   MAINNET,
@@ -483,9 +483,9 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await owner.query(`UPDATE "btc_utxo" SET "vout" = 0 WHERE "value" = 30000`);
       await live();
       // The node's lowest fee rate rose above the 3 sat/vB of the payment.
-      await answerRelayFee(owner, 50);
+      await storeRelayFee(owner, 50);
       expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
-      await answerRelayFee(owner, 1);
+      await storeRelayFee(owner, 1);
       expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
 
       await owner.query(

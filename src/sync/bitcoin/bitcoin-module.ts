@@ -9,7 +9,6 @@ import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
 import { SwapSafetyNet, SwapSafetyNetOptions, swapSafetyNet } from '../dfx/dfx-module';
 import { ADDRESS_REQUEST_CHANNEL } from '../../bitcoin/chain/address-request';
-import { RELAY_FEE_REQUEST_CHANNEL } from '../../bitcoin/relay-fee-request';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -28,23 +27,20 @@ export type BitcoinModuleDependencies = {
   connector: Connector;
   resolve?: Resolve;
   electrumOptions: ElectrumConnectionOptions;
-  /** The `LISTEN` connection that wakes the broadcaster, the address job, and relayFee; `pg` by default. */
+  /** The `LISTEN` connection that wakes the broadcaster and the address job; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
   broadcast?: BroadcastSettings;
-  /** The clock and the timers of the two safety nets (`swapSafetyNet`), for tests. */
+  /** The clock and the timers of the safety net (`swapSafetyNet`), for tests. */
   safetyNet?: SwapSafetyNetOptions;
 };
 
 /** The log line of the requests for an address whose notification did not arrive, with their number. */
 export const ADDRESS_WAKE_MISSED = 'request for a Bitcoin address found by the address job without its notification';
 
-/** The log line of the questions for the node's lowest fee rate whose notification did not arrive, with their number. */
-export const RELAY_FEE_WAKE_MISSED = 'question for the lowest fee rate of the node found without its notification';
+export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast';
 
-export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'relayFee';
-
-/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.relayFee`. */
+/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`. */
 export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string {
   return `bitcoin.${blockchain}.${kind}`;
 }
@@ -52,11 +48,10 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 /**
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
- * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
- * relayFee (the lowest fee rate the node relays, for wallet-api), and the index and subscription checks of `/health`. One
- * database listener wakes the broadcaster of a blockchain when wallet-api queued a transaction, its address job when an
- * account asked for an address that has to be read, and relayFee when a payment is judged. No blockchain configured: no
- * jobs.
+ * probation, the jobs tip (with reorgs, the index lag, and the lowest fee rate the node relays), fees, addresses, and
+ * broadcast (the outbox of wallet-api), and the index and subscription checks of `/health`. One database listener wakes
+ * the broadcaster of a blockchain when wallet-api queued a transaction, and its address job when an account asked for an
+ * address that has to be read. No blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -151,22 +146,6 @@ export function bitcoinModule(
         }
         trigger(addressJob);
       });
-      // wallet-api judges the fee of a prepared payment and asks for the lowest rate the node relays: it is read now, for
-      // that question. Like the addresses, every run takes the questions, and the interval is only the safety net that
-      // logs one whose notification never arrived; a run without a question asks the node nothing.
-      const relayFeeJob = bitcoinJobName(blockchain, 'relayFee');
-      const relayFeeNet = swapSafetyNet(log, { ...deps.safetyNet, missedLine: RELAY_FEE_WAKE_MISSED });
-      nets.push(relayFeeNet);
-      listener.on(RELAY_FEE_REQUEST_CHANNEL, (payload) => {
-        if (payload === undefined) {
-          relayFeeNet.connected();
-        } else if (payload.startsWith(`${blockchain}:`)) {
-          relayFeeNet.notified(payload);
-        } else {
-          return;
-        }
-        trigger(relayFeeJob);
-      });
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
@@ -180,15 +159,6 @@ export function bitcoinModule(
           advancedAt: () => sync.subscriptionsAdvancedAt,
         }),
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
-        relayFeeNet.guard({
-          name: relayFeeJob,
-          intervalMs: bitcoin.feeIntervalMs,
-          run: async () => {
-            const questions = await store.takeRelayFeeRequests();
-            relayFeeNet.taken(questions, 0);
-            return sync.answerRelayFee(questions);
-          },
-        }),
       );
     }
     return {

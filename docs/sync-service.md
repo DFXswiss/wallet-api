@@ -73,9 +73,11 @@ The lowest fee rate the node relays:
   (<https://electrumx.readthedocs.io/en/latest/protocol-methods.html>). Version 1.7 adds the subscription of an outpoint
   and has the rate in `mempool.get_info` instead, which also only answers a request
   (<https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html>).
-- **Fastest way that remains:** the read at the moment a payment is judged. wallet-api asks with a `NOTIFY`, the job
-  `bitcoin.<blockchain>.relayFee` reads the node for that question and answers with a `NOTIFY`. Nothing is read at an
-  interval, and no value that was read before the question ends or passes a payment.
+- **Fastest way that remains:** the read with every run of the job `bitcoin.<blockchain>.tip`: at its start, after every
+  (re)connect to the Electrum server, with every new block header, and otherwise at the interval of that job
+  (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`, 5 seconds by default). The rate is stored with the time it was read, and
+  wallet-api reads it from the database when it judges a payment. One that was read more than 60 seconds ago
+  (`MAX_TIP_AGE_MS`) refuses no payment.
 
 The assets of the swap:
 
@@ -141,9 +143,8 @@ balances is a request row of the same form, without that ID, in a table of its o
 
 The marks of the notified address requests (`btc_address_wake`, migration `1799562480000-PreparedPaymentNoTimeLimit`) are
 inserted by wallet-api and deleted by the sync service, and neither may do the other's part
-(`test/send/bitcoin-send.store.db-spec.ts`). So are the questions for the lowest fee rate of the node
-(`btc_relay_fee_request`, same migration); their answer (`btc_relay_fee`) is written only by the sync service and read by
-wallet-api.
+(`test/send/bitcoin-send.store.db-spec.ts`). The lowest fee rate of the node (`btc_relay_fee`, same migration) is written
+only by the sync service and read by wallet-api.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -227,13 +228,13 @@ Either way each live payment gets the 10 minutes the earlier image gives a new o
 coins are free. An ended payment holds the time of its end and stays ended. An earlier image that already runs without this step is repaired by the same statement.
 
 The sync service needs no order of its own, neither at the deploy nor at the rollback. The migration also adds the tables
-`btc_address_wake`, `btc_relay_fee_request` and `btc_relay_fee`. Where they are missing, because its container started
-before the migration or still runs after `down()`, the newer sync image finds no marks and no questions and does the rest
-as usual (`BitcoinStore.takeAddressWakes`, `takeRelayFeeRequests`). The earlier sync image knows none of them and runs
-with either schema. So after `down()` both sync images are right: roll the sync service back with wallet-api, before or
-after it, or leave the newer one running. A rollback of the sync image alone needs nothing either: while it runs nobody
-answers the questions for the lowest fee, so each check and submit waits its 200 ms and refuses no payment for its fee.
-The newer image takes the questions left meanwhile with its first run.
+`btc_address_wake` and `btc_relay_fee`. Where they are missing, because its container started before the migration or
+still runs after `down()`, the newer sync image finds no marks, stores no lowest fee rate and does the rest as usual
+(`BitcoinStore.takeAddressWakes`, `saveRelayFee`). The earlier sync image knows neither of them and runs with either
+schema. So after `down()` both sync images are right: roll the sync service back with wallet-api, before or after it, or
+leave the newer one running. A rollback of the sync image alone needs nothing either: while it runs nobody stores the
+lowest fee rate, so 60 seconds after the last one was read check and submit refuse no payment for its fee. The newer
+image stores it again with its first run.
 
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
@@ -450,8 +451,8 @@ takes no change, a series keeps its past steps until they leave its period, and 
 
 ## Bitcoin
 
-Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and five jobs:
-`bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.relayFee`. The connection `chain` carries the tip,
+Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and four jobs:
+`bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip,
 the fees, the lowest fee, the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
@@ -475,7 +476,7 @@ and every round of an address run subscribes one more stage of the confirmed add
 ones an account asked for and the notified ones first, and then reads the changed addresses and those on probation.
 While some are left, the run triggers the next one. So an address requested during a start waits for one stage, not for
 all subscriptions. A run starts at once when wallet-api asks for an address that has to be read: it sends
-`NOTIFY btc_address_request, '<blockchain>'` in the transaction that writes the request, except for an address that is
+`NOTIFY btc_address_request, '<blockchain>:<id>'` in the transaction that writes the request, except for an address that is
 in step, waits for its next attempt after an error, or was refused for its long history. The interval is the safety net. While the address
 connection resubscribes, a run sends no stage and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
@@ -520,19 +521,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   It is stored whatever that switch says, and null when the server refuses the method or answers something malformed,
   so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
   request logs the warning `mempool fee histogram not read` with the method and the error's name.
-- **Lowest fee** (`.relayFee`). The lowest fee rate the node relays, `blockchain.relayfee` (BTC/kvB), is read for a
-  question of wallet-api and never at an interval (section "Process"). A check or submit of a prepared payment inserts a
-  row into `btc_relay_fee_request` and sends `NOTIFY btc_relay_fee_request, '<blockchain>:<id>'`. The job takes the
-  questions, reads the node once for all of them, stores the rate in sat/vB in `btc_relay_fee` with the newest question it
-  answers, and sends `NOTIFY btc_relay_fee_answer, '<blockchain>:<id>'`. wallet-api refuses a prepared payment whose fee
-  is below it for certain (docs/payment-lifecycle.md, "The lowest fee the node relays"). electrs reads it with its node's
-  `getnetworkinfo`, so its node login must be allowed that method. When the server does not answer, refuses the request or
-  answers no positive number, the answer is null, wallet-api refuses no payment for its fee, and the warning
-  `relay fee not read` is logged when the failure starts. It is the fixed minimum of the node (`-minrelaytxfee`); the
-  higher one of a full mempool is in no method of Electrum protocol 1.4. The job also runs every
-  `SYNC_BITCOIN_FEE_INTERVAL_SECONDS` as the safety net of the questions alone: without one it does not call the node, and
-  one whose notification did not arrive is logged as `question for the lowest fee rate of the node found without its
-notification`, as for the address requests.
+- **Lowest fee.** The lowest fee rate the node relays, `blockchain.relayfee` (BTC/kvB), is read at the end of every run of
+  the tip job, once the tip is stored (section "Process"), and stored in sat/vB in `btc_relay_fee` with the time of the
+  read. wallet-api refuses a prepared payment whose fee is below it, while it was read at most 60 seconds ago
+  (docs/payment-lifecycle.md, "The lowest fee the node relays"). electrs reads it with its node's `getnetworkinfo`, so its
+  node login must be allowed that method. A failed read (the server refuses the request or does not answer) stores
+  nothing, so the rate of before keeps its time and ends with it; the warning `relay fee not read` is logged when the
+  failure starts, and the run of the tip job succeeds all the same. An answer without a positive number is stored as null
+  with its time: the node gives no rate, and wallet-api refuses no payment for its fee. It is the fixed minimum of the node
+  (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4.
 - **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
   transaction to `btc_outgoing_transaction` (status `queued`) and sends `NOTIFY btc_outgoing, '<blockchain>'`. One
   `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job

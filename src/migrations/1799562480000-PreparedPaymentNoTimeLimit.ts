@@ -45,12 +45,10 @@ const outgoingTrigger = (when: string) =>
  * transaction was paid through one of them. The submitted ones, and the unsubmitted ones of an account, are a range of
  * their own, so neither is found by reading the others.
  *
- * `btc_relay_fee_request` holds the questions of wallet-api for the lowest fee rate the node relays, one per check or
- * submit of a prepared payment, each named by its `NOTIFY btc_relay_fee_request`. The sync service takes them, reads the
- * rate from the node (Electrum `blockchain.relayfee`), and stores it in `btc_relay_fee`, one row per blockchain: `rate`
- * in sat/vB, null when the node gives none, and `answered`, the newest question it answers. So wallet-api knows a rate
- * that was read for its own question from an older one without comparing two clocks. wallet-api writes the questions and
- * reads the answer, the sync service takes the questions and writes the answer.
+ * `btc_relay_fee` holds the lowest fee rate the node relays, one row per blockchain: `rate` in sat/vB, null when the node
+ * gives none, and `read_at`, when the sync service read it, by the database clock. The sync service reads it from the node
+ * (Electrum `blockchain.relayfee`) with every run of its tip job and alone writes it; wallet-api reads it to judge the
+ * fee of a prepared payment, and only while it is recent (docs/payment-lifecycle.md, "The lowest fee the node relays").
  *
  * The trigger `live_outgoing_update` also sends the event `chain` when the refusal of a payment for its fee begins or
  * ends: that frees or reserves its coins (`inFlightSql`, src/bitcoin/in-flight.ts) without a change of `status` or
@@ -64,7 +62,7 @@ const outgoingTrigger = (when: string) =>
  *
  * A rollback of the wallet-api image needs `down()`, or its statement that times the live payments: the service before
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
- * "Rollback condition"). The sync service runs with and without the three tables.
+ * "Rollback condition"). The sync service runs with and without the two tables.
  */
 export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterface {
   name = 'PreparedPaymentNoTimeLimit1799562480000';
@@ -91,16 +89,15 @@ export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterfa
     await queryRunner.query(outgoingTrigger(`${STATUS_CHANGED} OR ${COINS_CHANGED}`));
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
-    const numbered = '("id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "blockchain" text NOT NULL)';
-    await queryRunner.query(`CREATE TABLE "btc_address_wake" ${numbered}`);
-    await queryRunner.query(`CREATE TABLE "btc_relay_fee_request" ${numbered}`);
-    for (const table of ['btc_address_wake', 'btc_relay_fee_request']) {
-      await queryRunner.query(`GRANT SELECT, INSERT ("blockchain") ON "${table}" TO "${API_ROLE}"`);
-      await queryRunner.query(`GRANT SELECT, DELETE ON "${table}" TO "${SYNC_ROLE}"`);
-    }
+    await queryRunner.query(
+      'CREATE TABLE "btc_address_wake" ' +
+        '("id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "blockchain" text NOT NULL)',
+    );
+    await queryRunner.query(`GRANT SELECT, INSERT ("blockchain") ON "btc_address_wake" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, DELETE ON "btc_address_wake" TO "${SYNC_ROLE}"`);
     await queryRunner.query(
       `CREATE TABLE "btc_relay_fee" ("blockchain" text PRIMARY KEY, "rate" double precision NULL ` +
-        `CONSTRAINT "CHK_btc_relay_fee_rate" CHECK ("rate" > 0), "answered" bigint NOT NULL)`,
+        `CONSTRAINT "CHK_btc_relay_fee_rate" CHECK ("rate" > 0), "read_at" timestamptz NOT NULL)`,
     );
     await queryRunner.query(`GRANT SELECT ON "btc_relay_fee" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "btc_relay_fee" TO "${SYNC_ROLE}"`);
@@ -117,6 +114,6 @@ export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterfa
     );
     await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" DROP COLUMN "end_reason"`);
     await queryRunner.query(outgoingTrigger(STATUS_CHANGED));
-    await queryRunner.query(`DROP TABLE "btc_address_wake", "btc_relay_fee_request", "btc_relay_fee"`);
+    await queryRunner.query(`DROP TABLE "btc_address_wake", "btc_relay_fee"`);
   }
 }

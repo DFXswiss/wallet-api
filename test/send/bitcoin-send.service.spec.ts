@@ -1464,10 +1464,9 @@ describe('submit into the outbox', () => {
     const tooLow = { status: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
     /** A payment of its own, as a refusal ends it. 282 sat; the smallest signed size is 139 vB: 141 vB less the 8 bytes a
      * signature can be shorter by. */
-    const at = async (rate: number | undefined, overdue = false) => {
+    const at = async (rate: number | undefined, ageMs = 0) => {
       const { service, store, payment, transactionHex } = await prepared();
-      store.relay = rate === undefined ? undefined : { rate };
-      store.relayOverdue = overdue;
+      store.relay = rate === undefined ? undefined : { rate, ageMs };
       return {
         store,
         payment,
@@ -1475,9 +1474,13 @@ describe('submit into the outbox', () => {
         submit: () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
       };
     };
-    for (const rate of [2.05, 50]) {
-      expect(await refusalOf((await at(rate)).check)).toEqual(tooLow);
-      const { store, submit } = await at(rate);
+    for (const [rate, ageMs] of [
+      [2.05, 0],
+      // As old as the stored chain data may be.
+      [50, MAX_TIP_AGE_MS],
+    ]) {
+      expect(await refusalOf((await at(rate, ageMs)).check)).toEqual(tooLow);
+      const { store, submit } = await at(rate, ageMs);
       expect(await refusalOf(submit)).toEqual(tooLow);
       expect(store.outbox.size).toBe(0);
     }
@@ -1486,50 +1489,32 @@ describe('submit into the outbox', () => {
     const edge = await at(2.02);
     await expect(edge.check()).resolves.toMatchObject({ id: edge.payment.prepareId });
     expect(await refusalOf(edge.submit)).toEqual(tooLow);
-    for (const [rate, overdue] of [
-      [2, false],
-      // The request waited for its locks since the node said so, and the node gave no answer (in time): no reason. The
-      // node itself judges the payment when it is broadcast.
-      [50, true],
-      [undefined, false],
+    for (const [rate, ageMs] of [
+      [2, 0],
+      // Read too long ago, and never read or not given by the node: no reason. The node itself judges the payment when it
+      // is broadcast.
+      [50, MAX_TIP_AGE_MS + 1],
+      [undefined, 0],
     ] as const) {
-      const { payment, check, submit } = await at(rate, overdue);
+      const { payment, check, submit } = await at(rate, ageMs);
       await expect(check()).resolves.toMatchObject({ id: payment.prepareId });
       await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
     }
   });
 
-  it('asks the node for its lowest fee at every check and submit, before any lock, and judges by that answer alone', async () => {
+  it('judges the submit by the rate stored when it holds its locks, not by that of the check', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    const asks = [
-      () => service.check(ACCOUNT, REGTEST, payment.prepareId),
-      () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
-      () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ];
-    // The node asked more a moment ago: each request hears what it asks now.
-    store.relay = { rate: 50 };
-    await store.relayFeeNow(REGTEST);
-    store.relay = { rate: 1 };
-    store.relayQuestions.splice(0);
-    for (const ask of asks) {
-      await expect(ask()).resolves.toBeDefined();
-      expect(store.relayQuestions.splice(0)).toEqual([{ blockchain: REGTEST, locked: false }]);
-    }
-    expect(store.outbox.size).toBe(1);
-
-    // And the other way round: what the node relayed at the check says nothing for the submit.
-    const next = await prepared();
-    await next.service.check(ACCOUNT, REGTEST, next.payment.prepareId);
-    next.store.relay = { rate: 50 };
+    await service.check(ACCOUNT, REGTEST, payment.prepareId);
+    // The sync service stores a higher rate while the submit waits for its locks.
+    const locked = store.underSpendLock.bind(store);
+    jest.spyOn(store, 'underSpendLock').mockImplementationOnce(async (...args) => {
+      store.relay = { rate: 50 };
+      return locked(...args);
+    });
     expect(
-      await refusalOf(() =>
-        next.service.submit(ACCOUNT, REGTEST, {
-          prepareId: next.payment.prepareId,
-          transactionHex: next.transactionHex,
-        }),
-      ),
+      await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
     ).toMatchObject({ status: 410, reason: 'feeTooLow' });
-    expect(next.store.outbox.size).toBe(0);
+    expect(store.outbox.size).toBe(0);
   });
 
   // The 410 tells the customer to start a new payment. That one can spend other coins, so nothing else would keep the

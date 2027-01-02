@@ -533,56 +533,83 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       delete mock.handlers['mempool.get_fee_histogram'];
     });
 
-    it('answers a question for the relay minimum of the node in sat/vB, and null for none or an odd one', async () => {
-      let question = 0;
-      /** The answer to a question of its own. */
-      const ask = async () => {
-        await sync.answerRelayFee([`BitcoinRegtest:${++question}`]);
-        const row = await one<{ rate: number | null; answered: string }>(
-          `SELECT "rate", "answered" FROM "btc_relay_fee"`,
-        );
-        expect(row.answered).toBe(String(question));
-        return row.rate;
+    describe('the lowest fee rate the node relays', () => {
+      type Stored = { rate: number | null; readAt: Date };
+      /** The stored row after a run of the tip job. */
+      const run = async (): Promise<Stored | undefined> => {
+        await sync.syncTip();
+        return one<Stored | undefined>(`SELECT "rate", "read_at" AS "readAt" FROM "btc_relay_fee"`);
       };
       const warnings = () => log.entries.filter((entry) => entry.message === 'relay fee not read');
-      await source.query('DELETE FROM "btc_relay_fee"');
-      await connect();
-      let reads = 0;
       const gives = (answer: unknown) => {
         mock.handlers['blockchain.relayfee'] = () => {
-          reads += 1;
           if (answer instanceof Error) {
             throw answer;
           }
           return answer;
         };
       };
-      // The server refuses the method (electrs whose node user may not call `getnetworkinfo`): answered without a rate,
-      // and the failure is logged once, not for every payment.
-      gives(new Error('daemon error'));
-      expect([await ask(), await ask()]).toEqual([null, null]);
-      expect(warnings().map((entry) => entry.fields)).toEqual([
-        { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumError' },
-      ]);
-      // BTC/kvB to sat/vB.
-      gives(0.00001);
-      expect(await ask()).toBe(1);
-      gives(0.000001);
-      expect(await ask()).toBe(0.1);
-      for (const odd of ['0.00001', null, 0, -1]) {
-        gives(odd);
-        expect(await ask()).toBeNull();
-      }
-      // A failure after a good read is logged again.
-      gives(new Error('daemon error'));
-      expect(await ask()).toBeNull();
-      expect(warnings()).toHaveLength(2);
-      // Nobody asks: the node is not read, neither by this job nor with the estimates.
-      reads = 0;
-      await sync.answerRelayFee([]);
-      await sync.syncFees();
-      expect(reads).toBe(0);
-      delete mock.handlers['blockchain.relayfee'];
+
+      beforeEach(() => source.query('DELETE FROM "btc_relay_fee"'));
+
+      it('is read with every run of the tip job: at the start, with a new block header, and after a reconnect', async () => {
+        // BTC/kvB to sat/vB.
+        gives(0.00001);
+        await connect();
+        expect(triggers.splice(0)).toContain('tip');
+        const first = await run();
+        expect(first?.rate).toBe(1);
+        expect(first?.readAt.getTime()).toBeGreaterThanOrEqual(testStart.getTime());
+
+        gives(0.000001);
+        await setChain(makeChain(101, 0, 0, chain));
+        expect(triggers.splice(0)).toContain('tip');
+        expect((await run())?.rate).toBe(0.1);
+
+        gives(0.00005);
+        mock.dropAll();
+        await until(() => mock.connections === 2 && connection.connected);
+        expect(triggers).toContain('tip');
+        expect((await run())?.rate).toBe(5);
+        // The fee job does not read it.
+        const reads = () => mock.calls.filter((call) => call.method === 'blockchain.relayfee').length;
+        expect(reads()).toBe(3);
+        await sync.syncFees();
+        expect(reads()).toBe(3);
+      });
+
+      it('stays as it was read when a read fails, which is logged once and does not fail the tip', async () => {
+        await connect();
+        // The server refuses the method (electrs whose node user may not call `getnetworkinfo`), from the start on.
+        gives(new Error('daemon error'));
+        expect([await run(), await run()]).toEqual([undefined, undefined]);
+        expect(warnings().map((entry) => entry.fields)).toEqual([
+          { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumError' },
+        ]);
+        expect(await one(`SELECT "height" FROM "btc_chain_tip"`)).toEqual({ height: 100 });
+        expect(sync.indexHealth()).toMatchObject({ status: 'ok' });
+
+        gives(0.00001);
+        const good = await run();
+        expect(good?.rate).toBe(1);
+        // A failure after a good read is logged again; the rate keeps the time it was read.
+        gives(new Error('daemon error'));
+        expect(await run()).toEqual(good);
+        expect(warnings()).toHaveLength(2);
+      });
+
+      it('is stored as null with its time when the node answers without a positive number', async () => {
+        await connect();
+        for (const odd of ['0.00001', null, 0, -1]) {
+          gives(0.00001);
+          const good = (await run()) as Stored;
+          gives(odd);
+          const none = (await run()) as Stored;
+          expect(none.rate).toBeNull();
+          expect(none.readAt.getTime()).toBeGreaterThanOrEqual(good.readAt.getTime());
+        }
+        expect(warnings()).toEqual([]);
+      });
     });
 
     it('stores payments in the mempool although the histogram call fails or times out on the shared connection', async () => {

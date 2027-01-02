@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
@@ -18,8 +18,6 @@ import {
   PREPARE_RETENTION_MS,
   PREPARE_SWEEP_BATCH,
   PREPARE_SWEEP_INTERVAL_MS,
-  RELAY_FEE_VALID_MS,
-  RELAY_FEE_WAIT_MS,
   SPEND_LOCK_TIMEOUT_MS,
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
@@ -35,8 +33,6 @@ import {
 import type { MempoolAncestor } from './package-fee';
 import { forgottenPrepare, forgottenPrepareSql, nextOfKinSql, sameKinSql } from './prepare-kin';
 import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
-import { RelayFeeAnswers } from './relay-fee-answers';
-import { ASK_RELAY_FEE, READ_RELAY_FEE, RELAY_FEE_REQUEST_CHANNEL } from './relay-fee-request';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -73,12 +69,6 @@ export type ChainTip = { height: number; nodeHeight: number | null; ageMs: numbe
 
 /** The fee estimates of the sync service (target blocks to sat/vB), with their age by the database clock. */
 export type StoredFeeEstimates = { estimates: Record<string, number>; ageMs: number };
-
-/**
- * The lowest fee rate the node relays (sat/vB), read from it for one request ({@link BitcoinSendStore.relayFeeNow}).
- * `judges`: whether it still does, {@link RELAY_FEE_VALID_MS} after the question at most.
- */
-export type RelayFee = { rate: number; judges: () => boolean };
 
 export type WatchedStatus = 'pending' | 'synced' | 'error';
 
@@ -990,6 +980,22 @@ export class SpendTransaction {
   }
 
   /**
+   * The lowest fee rate the node relays (sat/vB), as the sync service last read it from the node (`btc_relay_fee`);
+   * undefined when it never did, when the node gives none, or when that read is more than `maxAgeMs` old by the database
+   * clock. By `clock_timestamp()`, like the age of the tip: `now()` is the start of the transaction, before it waited for
+   * its locks.
+   */
+  async relayFeeRate(maxAgeMs: number): Promise<number | undefined> {
+    const [row]: { rate: number }[] = await this.runner.query(
+      `SELECT "rate" FROM "btc_relay_fee"
+       WHERE "blockchain" = $1 AND "rate" IS NOT NULL
+         AND clock_timestamp() - "read_at" <= make_interval(secs => $2::double precision / 1000)`,
+      [this.blockchain, maxAgeMs],
+    );
+    return row?.rate;
+  }
+
+  /**
    * The unconfirmed transactions the transactions `txids` depend on, themselves included when they are unconfirmed:
    * every stored transaction without a block reached from them through the inputs, with its fee (the one the sync
    * service stored, else the outbox's for a payment of this wallet; null when neither knows it) and vsize. An input
@@ -1775,12 +1781,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BitcoinSendStore.name);
   private sweepTimer?: NodeJS.Timeout;
 
-  constructor(
-    private readonly dataSource: DataSource,
-    // Required by the application (BitcoinModule provides the one its listener feeds); a store built without it waits
-    // {@link relayFeeWaitMs} for every answer.
-    @Optional() private readonly relayFees: RelayFeeAnswers = new RelayFeeAnswers(),
-  ) {}
+  constructor(private readonly dataSource: DataSource) {}
 
   /** Deletes prepared payments past their retention every {@link PREPARE_SWEEP_INTERVAL_MS} in each instance. */
   onModuleInit(): void {
@@ -1832,29 +1833,6 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       [blockchain],
     );
     return row;
-  }
-
-  /** How long {@link relayFeeNow} waits for the answer; tests shorten it. */
-  relayFeeWaitMs = RELAY_FEE_WAIT_MS;
-
-  /**
-   * The lowest fee rate the node relays now: asks the sync service to read it from the node and waits for that answer,
-   * {@link relayFeeWaitMs} at most. Undefined when none came in time, or when the node gives no rate; an answer to an
-   * earlier question is never taken. Call it without a transaction and before any lock: the question leaves with its own
-   * commit, and nobody waits behind a request that waits for the node.
-   */
-  async relayFeeNow(blockchain: string): Promise<RelayFee | undefined> {
-    const askedAt = performance.now();
-    const [{ id }]: { id: string }[] = await this.dataSource.query(ASK_RELAY_FEE, [
-      RELAY_FEE_REQUEST_CHANNEL,
-      blockchain,
-    ]);
-    await this.relayFees.until(blockchain, id, this.relayFeeWaitMs);
-    const [answer]: { rate: number | null }[] = await this.dataSource.query(READ_RELAY_FEE, [blockchain, id]);
-    if (!answer || answer.rate === null) {
-      return undefined;
-    }
-    return { rate: answer.rate, judges: () => performance.now() - askedAt <= RELAY_FEE_VALID_MS };
   }
 
   /**

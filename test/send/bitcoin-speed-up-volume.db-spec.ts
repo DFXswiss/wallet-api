@@ -24,7 +24,7 @@ import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '
 import { API_ROLE } from '../../src/database/database-roles';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
-import { answerRelayFee } from '../support/relay-fee';
+import { storeRelayFee } from '../support/relay-fee';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import {
   cosign,
@@ -76,7 +76,7 @@ const BASELINE = process.env.SPEED_UP_BASELINE === '1';
  */
 const ASK_TIMEOUT_MS = 600_000;
 /**
- * The `synced_at` of the seeded chain tip and fee estimates: a day ahead, longer than any run of this test, so the
+ * The time of the seeded chain tip, fee estimates and lowest fee rate: a day ahead, longer than any run of this test, so the
  * service, which refuses them one and two minutes after they were synced, never finds them stale however slowly the
  * test runs (as test/portfolio/portfolio-http.db-spec.ts seeds a sync state in the future).
  */
@@ -368,9 +368,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
   beforeAll(async () => {
     owner = await freshSchema();
-    // No sync service runs here. Every check and submit asks for the node's lowest fee rate; the payments of this file
-    // pay more.
-    await answerRelayFee(owner, 0.1);
+    // No sync service runs here. Every check and submit judges by the stored lowest fee rate of the node; the payments
+    // of this file pay more.
+    await storeRelayFee(owner, 0.1, SYNCED_AHEAD);
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     store = new BitcoinSendStore(api);

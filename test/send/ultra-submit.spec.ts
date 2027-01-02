@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { vsizeOf } from '../../src/bitcoin/bitcoin-cancel';
 import { CHECK_LOCK_TIMEOUT_MS, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
-import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendService, MAX_TIP_AGE_MS } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { leastVsize } from '../../src/bitcoin/coin-selection';
 import { RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
@@ -377,10 +377,19 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     await expect(check()).resolves.toMatchObject({ id: row.id });
     expect(await walletCodeAsync(submit)).toEqual({ status: 410, code: 'PrepareExpired' });
     expect(store.outbox.size).toBe(0);
-    // Each asked the node itself, before its locks.
-    const question = { blockchain: REGTEST, locked: false };
-    expect(store.relayQuestions).toEqual([question, question]);
     stored(10 * signedVsize);
     await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+  });
+
+  it.each([
+    ['too old', { rate: 50, ageMs: MAX_TIP_AGE_MS + 1 }],
+    ['missing', undefined],
+  ])('leaves the fee to the node while the stored lowest rate is %s', async (_, relay) => {
+    const { store, submit, check, stored, row } = setup({}, false);
+    stored(1_000);
+    store.relay = relay;
+    await expect(check()).resolves.toMatchObject({ id: row.id });
+    await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+    expect(store.outbox.size).toBe(1);
   });
 });

@@ -43,16 +43,16 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
 
   it('adds the columns with their checks, for the roles that read and write them, and the indexes', async () => {
     const [grants] = await source.query(
-      `SELECT has_column_privilege($1, 'btc_relay_fee_request', 'blockchain', 'INSERT') AS "ask",
-              has_table_privilege($2, 'btc_relay_fee_request', 'DELETE') AS "take",
+      `SELECT has_column_privilege($1, 'btc_address_wake', 'blockchain', 'INSERT') AS "wake",
+              has_table_privilege($2, 'btc_address_wake', 'DELETE') AS "take",
               has_table_privilege($2, 'btc_relay_fee', 'INSERT') AND has_table_privilege($2, 'btc_relay_fee', 'UPDATE')
-                AS "answer",
+                AS "write",
               has_table_privilege($1, 'btc_relay_fee', 'SELECT') AS "read",
               has_table_privilege($1, 'btc_relay_fee', 'INSERT, UPDATE, DELETE') AS "readerWrites",
               has_column_privilege($1, 'bitcoin_prepared_payment', 'end_reason', 'UPDATE') AS "end"`,
       [API_ROLE, SYNC_ROLE],
     );
-    expect(grants).toEqual({ ask: true, take: true, answer: true, read: true, readerWrites: false, end: true });
+    expect(grants).toEqual({ wake: true, take: true, write: true, read: true, readerWrites: false, end: true });
     expect(
       await source.query(
         `SELECT "indexdef" FROM pg_indexes WHERE "indexname" IN ('IDX_bitcoin_prepared_payment_unsubmitted_account',
@@ -78,8 +78,11 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
       await source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = $1`, [reason]);
     }
     await expect(
-      source.query(`INSERT INTO "btc_relay_fee" ("blockchain", "rate", "answered") VALUES ('BitcoinRegtest', 0, 1)`),
+      source.query(`INSERT INTO "btc_relay_fee" ("blockchain", "rate", "read_at") VALUES ('BitcoinRegtest', 0, now())`),
     ).rejects.toThrow('CHK_btc_relay_fee_rate');
+    await expect(
+      source.query(`INSERT INTO "btc_relay_fee" ("blockchain", "rate") VALUES ('BitcoinRegtest', 1)`),
+    ).rejects.toThrow('"read_at"');
     await source.query('DELETE FROM "bitcoin_prepared_payment"');
   });
 
@@ -205,10 +208,14 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
     try {
       await migration.down(runner);
       await expect(store.takeAddressWakes()).resolves.toEqual([]);
-      await expect(store.takeRelayFeeRequests()).resolves.toEqual([]);
+      await expect(store.saveRelayFee(1.5)).resolves.toBeUndefined();
       await migration.up(runner);
-      await source.query(`INSERT INTO "btc_relay_fee_request" ("blockchain") VALUES ('BitcoinRegtest')`);
-      await expect(store.takeRelayFeeRequests()).resolves.toEqual(['BitcoinRegtest:1']);
+      await source.query(`INSERT INTO "btc_address_wake" ("blockchain") VALUES ('BitcoinRegtest')`);
+      await expect(store.takeAddressWakes()).resolves.toEqual(['BitcoinRegtest:1']);
+      await store.saveRelayFee(1.5);
+      expect(await source.query(`SELECT "blockchain", "rate" FROM "btc_relay_fee"`)).toEqual([
+        { blockchain: 'BitcoinRegtest', rate: 1.5 },
+      ]);
     } finally {
       await database.close();
       await runner.release();

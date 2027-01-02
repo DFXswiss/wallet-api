@@ -26,11 +26,8 @@ import {
   LOCK_ACCOUNT_REQUESTS,
 } from '../../src/bitcoin/chain/address-request';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
-import { RelayFeeAnswers } from '../../src/bitcoin/relay-fee-answers';
-import { RelayFeeEvents } from '../../src/bitcoin/relay-fee-events';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { LiveConnectionSource, poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
@@ -39,7 +36,6 @@ import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
-import { allFamiliesOn } from '../wallet-families.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const OTHER = '00000000-0000-4000-8000-0000000000c2';
@@ -1767,88 +1763,48 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
-  it('asks the sync service for the lowest fee rate of the node and takes the answer to that question alone', async () => {
+  it('reads the lowest fee rate the sync service stored, while it was read recently by the database clock', async () => {
     const sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     const node = new BitcoinStore(sync, REGTEST);
-    // What the sync service does between the question and its answer; the wait itself: relay-fee.spec.ts.
-    let answers: () => Promise<void> = async () => undefined;
-    const asking = new BitcoinSendStore(api, { until: () => answers() } as unknown as RelayFeeAnswers);
-    const answerWith = (rate: number | null) => async () => {
-      const questions = await node.takeRelayFeeRequests();
-      expect(questions).toEqual([expect.stringMatching(/^BitcoinRegtest:\d+$/)]);
-      await node.answerRelayFee(rate, questions);
-    };
+    // The bound lies beyond the end of the test, so no time of the test decides.
+    const HOUR = 3_600_000;
+    const read = (blockchain = REGTEST) => store.underReadSnapshot(blockchain, (tx) => tx.relayFeeRate(HOUR));
     try {
-      answers = answerWith(1.5);
-      await expect(asking.relayFeeNow(REGTEST)).resolves.toMatchObject({ rate: 1.5 });
-      // Nobody answers in time: the rate stored a moment ago was read before this question.
-      answers = async () => undefined;
-      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
-      // The late answer stands for both questions and is none to the next one.
-      const late = await node.takeRelayFeeRequests();
-      await node.answerRelayFee(50, late);
-      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
-      await node.takeRelayFeeRequests();
-      answers = answerWith(null);
-      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
-      // A question that commits after a younger one was answered leaves the younger one answered.
-      await owner.query(`DELETE FROM "btc_relay_fee"`);
-      await node.answerRelayFee(2, [`${REGTEST}:9`, `${REGTEST}:10`]);
-      await node.answerRelayFee(3, [`${REGTEST}:8`]);
-      expect(await owner.query(`SELECT "blockchain", "rate", "answered" FROM "btc_relay_fee"`)).toEqual([
-        { blockchain: REGTEST, rate: 3, answered: '10' },
-      ]);
-      // Each side writes only its own part.
-      for (const [role, sql] of [
-        [API_ROLE, 'DELETE FROM "btc_relay_fee_request"'],
-        [API_ROLE, 'UPDATE "btc_relay_fee" SET "rate" = 1'],
-        [SYNC_ROLE, `INSERT INTO "btc_relay_fee_request" ("blockchain") VALUES ('${REGTEST}')`],
-      ]) {
-        expect(await asRole(owner, role, sql)).toContain('permission denied');
+      await owner.query('DELETE FROM "btc_relay_fee"');
+      await expect(read()).resolves.toBeUndefined();
+      await node.saveRelayFee(50);
+      await node.saveRelayFee(1.5);
+      await expect(read()).resolves.toBe(1.5);
+      await expect(read('BitcoinTestnet4')).resolves.toBeUndefined();
+      await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.relayFeeRate(HOUR))).resolves.toBe(1.5);
+      await owner.query(`UPDATE "btc_relay_fee" SET "read_at" = clock_timestamp() - interval '1 hour'`);
+      await expect(read()).resolves.toBeUndefined();
+      // The next run reads it again; then the node gives none.
+      await node.saveRelayFee(2);
+      await expect(read()).resolves.toBe(2);
+      await node.saveRelayFee(null);
+      await expect(read()).resolves.toBeUndefined();
+      // Only the sync service writes it.
+      for (const sql of ['UPDATE "btc_relay_fee" SET "rate" = 1', 'DELETE FROM "btc_relay_fee"']) {
+        expect(await asRole(owner, API_ROLE, sql)).toContain('permission denied');
       }
     } finally {
       await sync.close();
     }
   });
 
-  it('wakes the waiting request over the listener of the process, also after its connection was ended', async () => {
-    const sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
-    const node = new BitcoinStore(sync, REGTEST);
-    const answers = new RelayFeeAnswers();
-    const log = { log: jest.fn(), warn: jest.fn() };
-    const pool = poolConnectionSource(api);
-    let processId = 0;
-    const connections: LiveConnectionSource = {
-      open: async () => {
-        const connection = await pool.open();
-        processId = (connection.client as unknown as { processID: number }).processID;
-        return connection;
-      },
-    };
-    const events = new RelayFeeEvents(allFamiliesOn(), connections, answers, log);
-    const asking = new BitcoinSendStore(api, answers);
-    // Only the notification can end the wait: its bound lies beyond the end of the test.
-    asking.relayFeeWaitMs = 3_600_000;
-    const answeredWith = async (rate: number) => {
-      const asked = asking.relayFeeNow(REGTEST);
-      let questions: string[] = [];
-      await pollUntil(async () => (questions = await node.takeRelayFeeRequests()).length > 0);
-      await node.answerRelayFee(rate, questions);
-      await expect(asked).resolves.toMatchObject({ rate });
-    };
-    try {
-      await owner.query('DELETE FROM "btc_relay_fee_request"');
-      await owner.query('DELETE FROM "btc_relay_fee"');
-      events.onModuleInit();
-      await pollUntil(() => events.listening);
-      await answeredWith(1.5);
-      await owner.query('SELECT pg_terminate_backend($1)', [processId]);
-      await pollUntil(() => log.warn.mock.calls.length > 0 && events.listening);
-      await answeredWith(2.5);
-    } finally {
-      events.onModuleDestroy();
-      await sync.close();
-    }
+  it('counts the age of that rate to the moment of the read, not to the start of the transaction', async () => {
+    await owner.query(
+      `INSERT INTO "btc_relay_fee" ("blockchain", "rate", "read_at") VALUES ($1, 1, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "rate" = 1`,
+      [REGTEST],
+    );
+    // A submit that began and then waited for its locks: the rate was read after its start and is older than 0 ms now.
+    const rate = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      await owner.query(`UPDATE "btc_relay_fee" SET "read_at" = clock_timestamp()`);
+      return tx.relayFeeRate(0);
+    });
+    expect(rate).toBeUndefined();
   });
 
   // A transaction begins before it waits for its locks, so `now()` lies before what ended meanwhile. Here the other

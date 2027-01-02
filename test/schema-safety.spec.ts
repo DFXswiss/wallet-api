@@ -110,7 +110,6 @@ describe('wallet schema safety', () => {
       'btc_address_request',
       'btc_address_owner',
       'btc_address_wake',
-      'btc_relay_fee_request',
       'btc_relay_fee',
       'btc_probe_turn',
       'price_quote',

@@ -36,7 +36,6 @@ import {
   OutState,
   ParentTransaction,
   PreparedRow,
-  RelayFee,
   SpendTransaction,
   WatchedStatus,
 } from './bitcoin-send.store';
@@ -940,16 +939,12 @@ export class BitcoinSendService {
    * payment there ({@link endRefused}), as at submit: the device may have signed it before, for a submit that is still on
    * its way, which must not send it after the customer was told to start another one. Locks that are not free within
    * {@link CHECK_LOCK_TIMEOUT_MS} each answer 503 `SpendLockBusy`.
-   *
-   * The lowest fee the node relays is read from the node for this check, before it reads anything else
-   * (`BitcoinSendStore.relayFeeNow`).
    */
   async check(walletAccountId: string, blockchain: string, prepareId: string): Promise<PreparedRow> {
     const network = chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');
     }
-    const relayFee = await this.store.relayFeeNow(blockchain);
     let record: PreparedRow | undefined;
     const checked = async (spend: SpendTransaction, locked: boolean) => {
       const read = await spend.readPrepared(prepareId, walletAccountId);
@@ -959,7 +954,7 @@ export class BitcoinSendService {
         throw walletError(409, 'PrepareAlreadySubmitted');
       }
       record = read;
-      return this.checkOn(spend, network, walletAccountId, record, relayFee, locked);
+      return this.checkOn(spend, network, walletAccountId, record, locked);
     };
     return this.askingForSync(
       walletAccountId,
@@ -1083,7 +1078,6 @@ export class BitcoinSendService {
     network: BitcoinNetwork,
     walletAccountId: string,
     record: PreparedRow | undefined,
-    relayFee: RelayFee | undefined,
     locked: boolean,
   ): Promise<PreparedRow | HttpException> {
     if (!record) {
@@ -1108,7 +1102,7 @@ export class BitcoinSendService {
     if (unresolved) {
       throw paymentUnresolved(unresolved);
     }
-    const refusal = await this.unsendable(spend, network, record, relayFee);
+    const refusal = await this.unsendable(spend, network, record);
     if (refusal) {
       const out = locked
         ? await this.endRefused(spend, record, refusal)
@@ -1179,8 +1173,7 @@ export class BitcoinSendService {
   }
 
   /**
-   * Why a live, unsubmitted prepared payment can no longer be sent, from what this database holds and the `relayFee` the
-   * node was asked for just before (`BitcoinSendStore.relayFeeNow`), or null: the checks
+   * Why a live, unsubmitted prepared payment can no longer be sent, from what this database holds, or null: the checks
    * of {@link submit} (under the spend lock, with the `signedVsize` of the signed transaction; it locks the row of the
    * payment a replacement replaces) and of {@link check} (without). No clock refuses here (docs/payment-lifecycle.md,
    * "What ends a prepared payment").
@@ -1210,7 +1203,6 @@ export class BitcoinSendService {
     spend: SpendTransaction,
     network: BitcoinNetwork,
     record: PreparedRow,
-    relayFee: RelayFee | undefined,
     signedVsize?: number,
   ): Promise<HttpException | null> {
     let replacedFee = 0;
@@ -1281,21 +1273,20 @@ export class BitcoinSendService {
       return coins === 'spent' ? prepareEnded('inputsSpent', record) : walletError(409, 'AccountSyncPending');
     }
     const fee = Number(record.fee);
-    return fee <= replacedFee || this.belowNodeMinimum(network, record, fee, relayFee, signedVsize)
+    return fee <= replacedFee || (await this.belowNodeMinimum(spend, network, record, fee, signedVsize))
       ? prepareEnded('feeTooLow', record)
       : null;
   }
 
   /**
-   * Whether the fee is with certainty below the lowest one the node relays (`blockchain.relayfee`), by the rate the sync
-   * service read from the node for this request:
+   * Whether the fee is below the lowest one the node relays (`blockchain.relayfee`), by the rate the sync service stored
+   * with the last runs of its tip job (`SpendTransaction.relayFeeRate`, read on `spend` like everything that judges here):
    *
-   * - It still judges: true for a fee below it, counted for the size of the signed transaction at submit, and before
-   *   there is one for the smallest size it can have.
-   * - The request waited too long for its locks since (`RELAY_FEE_VALID_MS`): false. The node may ask less by now,
-   *   so refusing could end a payment it takes.
-   * - None came in time, or the node gives none (the login of electrs may not call `getnetworkinfo`): false. A rate that
-   *   was read for an earlier request is never used instead.
+   * - Read at most {@link MAX_TIP_AGE_MS} ago, the age the chain tip may have here ({@link chainSyncStale}, checked
+   *   before): true for a fee below it, counted for the size of the signed transaction at submit, and before there is one
+   *   for the smallest size it can have.
+   * - Older: false. The node may ask less by now, so refusing could end a payment it takes.
+   * - None stored, or the node gives none (the login of electrs may not call `getnetworkinfo`): false.
    *
    * No other bound can stand in for a missing value: 0.1 sat/vB (`MIN_RELAY_FEE_RATE_SAT_PER_VB`) is the lowest rate this
    * service prepares at, so it refuses nothing, and every higher one could refuse a payment the node takes. The backstop
@@ -1303,24 +1294,25 @@ export class BitcoinSendService {
    * `feeTooLow`, its coins are free), as it does one its full mempool asks more for. One it had taken before stays
    * `broadcast`, and its coins are free for a payment that outbids it (`inFlightSql`).
    */
-  private belowNodeMinimum(
+  private async belowNodeMinimum(
+    spend: SpendTransaction,
     network: BitcoinNetwork,
     record: PreparedRow,
     fee: number,
-    relay: RelayFee | undefined,
     signedVsize?: number,
-  ): boolean {
-    if (!relay?.judges()) {
+  ): Promise<boolean> {
+    const rate = await spend.relayFeeRate(MAX_TIP_AGE_MS);
+    if (rate === undefined) {
       return false;
     }
     if (signedVsize !== undefined) {
-      return belowRelayFee(fee, relay.rate, signedVsize);
+      return belowRelayFee(fee, rate, signedVsize);
     }
     const scripts = record.outputs.map((output) => decodeDestination(network, output.address).script.length);
     const vsize = record.multisig
       ? leastVsize(record.inputs.length, scripts, P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES)
       : leastVsize(record.inputs.length, scripts, P2WPKH_SPEND, 1);
-    return belowRelayFee(fee, relay.rate, vsize);
+    return belowRelayFee(fee, rate, vsize);
   }
 
   /**
@@ -1418,8 +1410,6 @@ export class BitcoinSendService {
     // The refusal that ended the payment: thrown below, once its end is committed.
     let ended: HttpException | undefined;
     const signedVsize = vsizeOf(raw.length, tx.withoutWitness.length);
-    // Before the locks: nobody waits behind this request while the sync service asks the node.
-    const relayFee = await this.store.relayFeeNow(blockchain);
     const queue = async (spend: SpendTransaction) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
@@ -1456,7 +1446,7 @@ export class BitcoinSendService {
       }
       // What the device may have asked before it signed, now binding: every queue of the blockchain holds this lock, so of
       // two prepared payments with a common coin only one is ever queued.
-      const refusal = await this.unsendable(spend, network, locked, relayFee, signedVsize);
+      const refusal = await this.unsendable(spend, network, locked, signedVsize);
       if (refusal) {
         const refused = await this.endRefused(spend, locked, refusal);
         if (refused instanceof HttpException) {

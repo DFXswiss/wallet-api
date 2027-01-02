@@ -23,7 +23,6 @@ import {
   ParentTransaction,
   PreparedRecord,
   PreparedRow,
-  RelayFee,
   SpendableOutput,
   SpendTransaction,
   StoredFeeEstimates,
@@ -103,14 +102,8 @@ export class MemorySendStore {
   now = () => Date.now();
   tip: ChainTip | undefined = { height: 105, nodeHeight: 105, ageMs: 1_000 };
   fees: StoredFeeEstimates | undefined = { estimates: { '1': 3, '6': 2, '144': 1 }, ageMs: 1_000 };
-  /** The lowest fee rate the node relays now; undefined: it does not answer in time, or gives none. */
-  relay: { rate: number } | undefined = { rate: 0.1 };
-  /** Set by a test: the request waited so long for its locks that the answer of the node judges no more. */
-  relayOverdue = false;
-  /** Every question to the node for that rate, with whether the request held the spend lock meanwhile. */
-  readonly relayQuestions: Array<{ blockchain: string; locked: boolean }> = [];
-  /** How many spend locks are held right now. */
-  private locksHeld = 0;
+  /** `btc_relay_fee`: the stored lowest fee rate of the node and its age (absent: just read); undefined: no row or rate. */
+  relay: { rate: number; ageMs?: number } | undefined = { rate: 0.1 };
   /** Watched addresses and their status; unknown ones are added as `pending`. */
   readonly watched = new Map<string, WatchedStatus>();
   readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
@@ -174,12 +167,6 @@ export class MemorySendStore {
 
   async feeEstimates(): Promise<StoredFeeEstimates | undefined> {
     return this.fees;
-  }
-
-  /** Like the store: the rate at the moment of the question, whatever the node says later. */
-  async relayFeeNow(blockchain: string): Promise<RelayFee | undefined> {
-    this.relayQuestions.push({ blockchain, locked: this.locksHeld > 0 });
-    return this.relay && { rate: this.relay.rate, judges: () => !this.relayOverdue };
   }
 
   /** Set by a test: the next watch finds the account at its cap of requested addresses. */
@@ -333,7 +320,6 @@ export class MemorySendStore {
     // Like the database transaction: when the work fails, the prepares it ended and the confirmations it used roll back.
     const ends = new Map([...this.prepared].map(([id, { expiresAt, endReason }]) => [id, { expiresAt, endReason }]));
     const confirmations = new Map(this.confirmations);
-    this.locksHeld += 1;
     try {
       return await work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
     } catch (error) {
@@ -346,8 +332,6 @@ export class MemorySendStore {
       this.confirmations.clear();
       confirmations.forEach((value, key) => this.confirmations.set(key, value));
       throw error;
-    } finally {
-      this.locksHeld -= 1;
     }
   }
 
@@ -780,6 +764,12 @@ class MemorySpendTransaction {
 
   async chainTip(): Promise<ChainTip | undefined> {
     return this.store.tip;
+  }
+
+  /** Like the SQL: the stored rate, unless it was read more than `maxAgeMs` ago. */
+  async relayFeeRate(maxAgeMs: number): Promise<number | undefined> {
+    const { relay } = this.store;
+    return relay && (relay.ageMs ?? 0) <= maxAgeMs ? relay.rate : undefined;
   }
 
   /**

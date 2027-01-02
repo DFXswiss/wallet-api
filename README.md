@@ -574,9 +574,8 @@ The switches:
 - `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
   events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
   holds no `LISTEN` connection for the channel `wallet_account_changed`; the database triggers send the notifications
-  of this channel whatever the switch says, and nobody receives them. The connections for `spark_send_wait` (section
-  "Waiting for a change") and `btc_relay_fee_answer` (docs/payment-lifecycle.md, "The lowest fee the node relays") do not
-  depend on this switch.
+  of this channel whatever the switch says, and nobody receives them. The connection for `spark_send_wait` does not
+  depend on this switch (section "Waiting for a change").
 - `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
   "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
   the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram

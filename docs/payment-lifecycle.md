@@ -212,26 +212,24 @@ holds the same spend lock and reads whether its coins are spent, `queued` paymen
 
 ### The lowest fee the node relays
 
-The node sends no event when its lowest fee rate changes ([sync-service.md](sync-service.md#process)), so no stored value
-is trusted: each of the three checks asks for the rate anew. The request writes a question (`btc_relay_fee_request`) and
-wakes the sync service with a `NOTIFY`; that reads the rate from its node, stores it with the newest question it answers
-(`btc_relay_fee`), and wakes the waiting request with a `NOTIFY` of its own. Each process of wallet-api holds one
-`LISTEN` connection for these answers while the family `bitcoin` is on (`RelayFeeEvents`); one that is silent is found
-by its own ping within 3 seconds and opened again. An answer whose notification was lost meanwhile is read at the end of
-the wait. The request asks before it takes any lock,
-waits at most 200 ms (`RELAY_FEE_WAIT_MS`), and takes only an answer to its own question or a later one
-(`BitcoinSendStore.relayFeeNow`). What the three checks do with it:
+The sync service reads this rate from its node and stores it with the time of the read (`btc_relay_fee`). The node sends
+no event when the rate changes, so it is read with every run of the tip job: at the start, after every (re)connect to
+the Electrum server, with every new block header, and otherwise every 5 seconds (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`;
+[sync-service.md](sync-service.md#process)). The three checks read the stored row in the transaction that judges the
+payment (`SpendTransaction.relayFeeRate`): they ask nobody and wait for nothing. What they do with it:
 
-| The answer                                       | How it comes about                                                         | What the checks do                                                                                                                                                        |
-| ------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| is there                                         | the normal case                                                            | 410 `feeTooLow` when the fee is certainly below it: `submit` counts it for the size of the signed transaction, the two checks before it for the smallest size it can have |
-| is more than 1 second old (`RELAY_FEE_VALID_MS`) | the request waited that long for its locks after it asked                  | refuse nothing for the fee: the node may ask less by now                                                                                                                  |
-| did not come in time                             | the sync service is down or older, or the node or electrs is slow or down  | refuse nothing for the fee; an answer to an earlier question is never used                                                                                                |
-| names no rate                                    | the node login of electrs may not call `getnetworkinfo`, or electrs failed | refuse nothing for the fee                                                                                                                                                |
+- It was read at most 60 seconds ago (`MAX_TIP_AGE_MS`), the normal case: 410 `feeTooLow` when the fee is below it.
+  `submit` counts it for the size of the signed transaction, the two checks before it for the smallest size that
+  transaction can have. So a fee at the edge can pass the check before the signature and be refused by the submit.
+- It is older, because the reads have failed since: they refuse nothing for the fee, as the node may ask less by now.
+- There is none: the sync service never read one (an older image, or electrs whose node login may not call
+  `getnetworkinfo`), or the node gives none (`rate` is null). They refuse nothing for the fee.
 
-So a fee at the edge can pass the check before the signature and be refused by the submit.
+The age is counted by the database clock to the moment of the read, also after a wait for locks. The bound is the one of
+the chain tip, which the three checks apply before this one (503 `ChainSyncStale`, above). So a rate that refuses a
+payment is never older than 60 seconds, and normally not older than one interval of the tip job.
 
-The backstop, in the last three rows and when a full mempool asks for more than that rate (no source of the sync service
+The backstop, without such a rate and when a full mempool asks for more than it (no source of the sync service
 reports that), is the node itself:
 
 - It never took the payment before: it refuses it at the broadcast without sending it. The answer is 422
