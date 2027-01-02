@@ -1,5 +1,0 @@
-f787d1f3,2026-12-30T16:34:40.616Z,0.3,,GET /v1/wallet/config
-f787d1f3,2026-12-30T16:34:18.692Z,35.8,,GET /v1/wallet/contacts
-f787d1f3,2026-12-30T16:34:23.801Z,5.1,,POST /v1/wallet/contacts
-f787d1f3,2026-12-30T16:34:29.148Z,7.6,,POST /v1/wallet/contacts/{id}
-f787d1f3,2026-12-30T16:34:35.211Z,3.7,,POST /v1/wallet/contacts/{id}/delete

@@ -1,0 +1,40 @@
+v26.13.1
+== tsc
+== eslint
+
+/workspace/repos/dfxswiss/wallet-api/jest.sync.config.js
+  0:0  error  Parsing error: "parserOptions.project" has been provided for @typescript-eslint/parser.
+The file was not found in any of the provided project(s): jest.sync.config.js
+
+✖ 1 problem (1 error, 0 warnings)
+
+ESLINT-RED
+== prettier
+Checking formatting...
+All matched files use Prettier code style!
+== jest light
+PASS test/evm/evm-start-check.spec.ts (14.634 s)
+PASS test/sync/spark/sync-hermetic.spec.ts
+PASS test/live-events/live-events-hub.spec.ts
+[32m[Nest] 2630  - [39m01/02/2027, 5:04:34 AM [32m    LOG[39m [38;5;3m[LiveEvents] [39m[32mlive events listener connected[39m
+[33m[Nest] 2630  - [39m01/02/2027, 5:04:34 AM [33m   WARN[39m [38;5;3m[LiveEvents] [39m[33mlive events listener lost: connection ended[39m
+[32m[Nest] 2630  - [39m01/02/2027, 5:04:35 AM [32m    LOG[39m [38;5;3m[LiveEvents] [39m[32mlive events listener connected[39m
+PASS test/schema-safety.spec.ts
+
+Test Suites: 4 passed, 4 total
+Tests:       69 passed, 69 total
+Snapshots:   0 total
+Time:        16.363 s
+Ran all test suites matching /test\/evm\/evm-start-check.spec.ts|test\/live-events\/live-events-hub.spec.ts|test\/schema-safety.spec.ts|test\/sync\/spark\/sync-hermetic.spec.ts/i.
+== db spec
+PASS test/sync/asset-reload.db-spec.ts (9.933 s)
+  the reloads of an asset
+    of many accounts at once
+      while the clock of the database stands still
+
+Test Suites: 1 passed, 1 total
+Tests:       27 passed, 27 total
+Snapshots:   0 total
+Time:        10.046 s
+Ran all test suites matching /test\/sync\/asset-reload.db-spec.ts/i.
+== rc 1

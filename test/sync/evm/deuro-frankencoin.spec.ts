@@ -463,6 +463,102 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toEqual([missed(1), missed(1)]);
   });
 
+  it('store the state also while the pending reloads cannot be read, and end them once they can', async () => {
+    const { store } = job['deps'];
+    const { pendingReloads } = store;
+    const save = jest.spyOn(store, 'save');
+    store.pendingReloads = () => Promise.reject(new Error('column "request_id" does not exist'));
+    ask('a', '1');
+    for (const height of [101, 102]) {
+      job.headStored(height);
+      stored = { ...stored, height };
+      await expect(job.run()).rejects.toThrow('"request_id"');
+    }
+    expect([save.mock.calls.length, completed]).toEqual([2, []]);
+    store.pendingReloads = pendingReloads;
+    await job.run();
+    expect([completed, pending, log.entries]).toEqual([[['1']], {}, []]);
+  });
+
+  it('serve the reloads of a database without their IDs, and go on when the migration gives them one', async () => {
+    await job.run();
+    const askBefore = (account: string, time: string) => {
+      pending[account] = time;
+      expect(job.reloadRequestedAt(time)).toBe(true);
+    };
+    askBefore('a', '1');
+    await job.run();
+    expect([completed, pending]).toEqual([[['1']], {}]);
+    askBefore('b', '3');
+    askBefore('a', '2');
+    // The migration commits while the run is in flight that found both by their times.
+    duringSave = () => (pending = { a: 'a1:2', b: 'b1:3' });
+    await job.run();
+    expect(pending).toEqual({ a: 'a1:2', b: 'b1:3' });
+    duringSave = () => undefined;
+    await job.run();
+    expect(completed).toEqual([['1'], ['2', '3'], ['a1:2', 'b1:3']].map((keys) => expect.arrayContaining(keys)));
+    expect([pending, log.entries]).toEqual([{}, []]);
+    // From now on a request names itself, and its time alone neither starts a run nor hides the loss of another one.
+    pending.b = 'b2:4';
+    ask('a', 'a2:5');
+    expect(job.reloadRequestedAt('5')).toBe(false);
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([missed(1)]);
+  });
+
+  it('report a reload that no notification told of also while the database gives none an ID', async () => {
+    await job.run();
+    job.reloadRequestedAt('1');
+    pending.a = '2';
+    await job.run();
+    expect(log.entries).toEqual([missed(1)]);
+  });
+
+  it.each([
+    ['before the migration of their IDs', false],
+    ['across it', true],
+  ])('report the lost one of two reloads also when the later one is heard, %s', async (_case, isMigrated) => {
+    await job.run();
+    // The notification of a is lost, that of b arrives.
+    Object.assign(pending, { a: '1', b: '2' });
+    job.reloadRequestedAt('2');
+    if (isMigrated) {
+      // The migration commits while the run is in flight that found both by their times, so it ends none.
+      duringSave = () => (pending = { a: 'a1:1', b: 'b1:2' });
+      await job.run();
+      expect([Object.keys(pending), log.entries]).toEqual([['a', 'b'], []]);
+      duringSave = () => undefined;
+    }
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+    expect(job['announced'].size).toBe(0);
+  });
+
+  it('let the time of a reload tell of no other one once its ID is heard too', async () => {
+    await job.run();
+    // After the migration a request sends both, here the time first.
+    pending.a = 'a1:5';
+    job.reloadRequestedAt('5');
+    job.reloadRequested('a1:5');
+    // It asks again, which frees its time, and b gets that one; nobody hears of b.
+    ask('a', 'a2:6');
+    pending.b = 'b1:5';
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+  });
+
+  it('start for a notification without a time, and go on judging the others', async () => {
+    await job.run();
+    expect(job.reloadRequestedAt('soon')).toBe(true);
+    expect(job.reloadRequested('a1:soon')).toBe(true);
+    expect(job['announced'].size).toBe(0);
+    pending.a = '1';
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+  });
+
   it('keep a limited number of names, and judge no request as old as a forgotten one', async () => {
     for (let key = 1; key <= ANNOUNCED_MAX; key += 1) {
       job.reloadRequested(String(key));

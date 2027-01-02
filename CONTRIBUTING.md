@@ -62,8 +62,9 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address or for
 the contract state of the feature `dEUROFrankencoin`, while the family `evm` is on. The exception there is the history
-row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
-user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
+row of an internal transfer (coins a contract moves inside a call): its source sends no event to this service, so the
+sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
+in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
 no notification, and only three kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
@@ -72,7 +73,10 @@ reload of the price and the price history of an asset ([docs/asset-prices.md](do
 times a minute for one account and within a limit of requests a day for all. The
 reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
-for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
+([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again,
+and its Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat
+balances. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
@@ -303,12 +307,13 @@ locally:
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
-  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  its node, and the migrations `1799240000000-WaystoneRegtest` and `1799561961000-WaystoneRulesVersion`),
+  of the destination check (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
   `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-  `1799557300000-EvmLiveHeads`), of the exchange of ZCHF, FPS
+  `1799557300000-EvmLiveHeads`), of the reload of the balances (its routes, the job that ends
+  it, and the migration `1799561600000-BalanceReload`), of the exchange of ZCHF, FPS
   and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
