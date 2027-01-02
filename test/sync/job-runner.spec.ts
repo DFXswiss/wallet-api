@@ -53,6 +53,19 @@ describe('JobRunner', () => {
     expect(timers.size).toBe(0);
   });
 
+  it('shows how many series a run left out, and that a later one left none', async () => {
+    let leftOut = 5;
+    const run = async () => ({ leftOut });
+    const { runner, metrics, timers } = setup([{ name: 'history', intervalMs: 100, run }]);
+    runner.start();
+    await timers.fire();
+    expect(metrics.get('wallet_sync_job_left_out_series', { job: 'history' })).toBe(5);
+    leftOut = 0;
+    await timers.fire();
+    expect(metrics.get('wallet_sync_job_left_out_series', { job: 'history' })).toBe(0);
+    await runner.stop();
+  });
+
   it('records a failure and keeps running', async () => {
     let calls = 0;
     const { runner, db, metrics, log, timers } = setup([
@@ -81,6 +94,24 @@ describe('JobRunner', () => {
     expect(runner.health()[0].lastError).toBeNull();
     expect(db.calls[db.calls.length - 1].params).toEqual(['fees', null]);
     expect(metrics.get('wallet_sync_job_runs_total', { job: 'fees', result: 'error' })).toBe(2);
+    await runner.stop();
+  });
+
+  it('runs and records a job that is not part of the health like every other', async () => {
+    const run = async () => {
+      throw new Error('source down');
+    };
+    const { runner, db, metrics, log, timers, advance } = setup([
+      { name: 'main', intervalMs: 100, run: async () => undefined },
+      { name: 'beside', intervalMs: 100, inHealth: false, run },
+    ]);
+    runner.start();
+    await timers.fire();
+    advance(1000);
+    expect(runner.health().map(({ job, healthy }) => [job, healthy])).toEqual([['main', true]]);
+    expect(db.calls.map((call) => call.params)).toContainEqual(['beside', 'Error: source down']);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'beside', result: 'error' })).toBe(1);
+    expect(log.messages('error')).toEqual(['sync job failed']);
     await runner.stop();
   });
 
@@ -173,6 +204,23 @@ describe('JobRunner', () => {
     await stopped;
     runner.trigger('addresses');
     expect(timers.size).toBe(0);
+  });
+
+  it('tells a job of each trigger with its event, also during a run, and of none while it is stopped', async () => {
+    const triggered = jest.fn();
+    const { runner, timers } = setup([{ name: 'derived', intervalMs: 100, triggered, run: async () => undefined }]);
+    const event = (at: number) => ({ name: 'state', at });
+    runner.trigger('derived', event(1));
+    runner.start();
+    await timers.fire();
+    // The start and the interval are no event.
+    expect(triggered).not.toHaveBeenCalled();
+    runner.trigger('derived', event(2));
+    runner.trigger('derived');
+    expect(triggered.mock.calls).toEqual([[event(2)], [undefined]]);
+    await runner.stop();
+    runner.trigger('derived', event(3));
+    expect(triggered).toHaveBeenCalledTimes(2);
   });
 
   it('waits for a running job when stopping and schedules nothing after', async () => {
