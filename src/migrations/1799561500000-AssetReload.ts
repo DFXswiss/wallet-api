@@ -1,7 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
-import { microsecondsOf } from '../database/microseconds';
 import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
+import { assetReloadKey } from '../prices/asset-reload-key';
 
 /**
  * The reload of an asset (docs/asset-prices.md, "Reload"): one row per account, asset and part that the account asked a
@@ -10,11 +10,15 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * and live event.
  *
  * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it. The database sets the value to
- *   the time of the request and gives every request a time of its own, so the time names the request. No account waits
+ *   the time of the request and gives every current request a time of its own. No account waits
  *   for another one for it: the trigger reserves a microsecond with an advisory lock it only tries, and takes the next
  *   one when another transaction holds it or a row has it, as the reload of the contract state does
  *   (`1799562000000-DeuroFrankencoinReloadTime`). It gives up after `ASSET_RELOAD_TIME_TRIES` with the SQLSTATE of a
  *   lock that is not free (55P03). A unique index guards the result.
+ * - `request_id`: a random UUID the trigger sets with every accepted request, never one a request had before. It names
+ *   the request, as in `1799577000000-DeuroFrankencoinReloadId`: the time cannot, because the time a row had before its
+ *   account asked again is free, and another request may get it where the clock of the database stands or repeats. A run
+ *   that began before would then end that other request with the result of the first. Neither role may write the column.
  * - `done_at`, `result`, `reason`: null until the sync service has compared. Only the sync service may write them. The
  *   database itself clears them with every accepted request, so wallet-api needs no right on them and can never report a
  *   comparison that did not run.
@@ -28,7 +32,8 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * A request for the currency and period a comparison that still runs was asked for joins it: the row stays as it is, and
  * the request counts for no limit. With another currency or period it takes its place.
  *
- * Every accepted request sends `NOTIFY asset_reload, '<part>:<time of the request>'`, which wakes the sync service. Every
+ * Every accepted request sends `NOTIFY asset_reload, '<part>:<request_id>:<time of the request in microseconds>'`, which
+ * wakes the sync service and names the request to it (`assetReloadKey`). Every
  * accepted request and every end send `NOTIFY wallet_account_changed, '<account id>:assetReload'` (README.md, "Live
  * events"), to the account that asked. The event names no state: the route of the reload tells it.
  *
@@ -74,6 +79,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
       "currency" text CHECK ("currency" IN ('chf', 'eur', 'usd')),
       "period" text CHECK ("period" IN ('1d', '1w', '1m', '1y', 'all')),
       "requested_at" timestamptz NOT NULL,
+      "request_id" uuid NOT NULL,
       "done_at" timestamptz,
       "result" text CHECK ("result" IN ('unchanged', 'changed', 'failed')),
       "reason" text CHECK ("reason" ~ '^[a-z_]{1,32}$'),
@@ -83,7 +89,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
       CHECK (("done_at" IS NULL) = ("result" IS NULL)),
       CHECK (("result" IS NOT DISTINCT FROM 'failed') = ("reason" IS NOT NULL))
     )`);
-    // Every run of the sync job looks for the pending requests, and ends them by their time.
+    // Every run of the sync job looks for the pending requests, in the order of their times, and ends them by their name.
     await queryRunner.query(
       `CREATE INDEX "IDX_asset_reload_pending" ON "asset_reload" ("part", "requested_at") WHERE "done_at" IS NULL`,
     );
@@ -109,6 +115,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
             RETURN OLD;
           END IF;
           NEW."requested_at" := "asked";
+          NEW."request_id" := gen_random_uuid();
           NEW."accepted_at" := ARRAY["asked"];
           RETURN NEW;
         END IF;
@@ -120,6 +127,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
         END IF;
         ${RESERVE_TIME}
         NEW."requested_at" := "asked";
+        NEW."request_id" := gen_random_uuid();
         NEW."done_at" := NULL;
         NEW."result" := NULL;
         NEW."reason" := NULL;
@@ -142,7 +150,7 @@ export class AssetReload1799561500000 implements MigrationInterface {
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', NEW."wallet_account_id"::text || ':assetReload');
         IF NEW."done_at" IS NULL THEN
-          PERFORM pg_notify('${ASSET_RELOAD_CHANNEL}', NEW."part" || ':' || ${microsecondsOf('NEW."requested_at"')});
+          PERFORM pg_notify('${ASSET_RELOAD_CHANNEL}', NEW."part" || ':' || ${assetReloadKey('NEW')});
         END IF;
         RETURN NULL;
       END

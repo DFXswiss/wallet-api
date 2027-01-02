@@ -533,8 +533,7 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
       const stored = (syncedAt: Date) =>
         trigger(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
       const reload = reloadJob({ config: prices, client, writer, budget: reloadBudget(writer), contracts }, stored);
-      const answered = (body: unknown) => reload.answered(body);
-      const jobs = priceJobs(prices, client, writer, { ...tools, stored, answered, budget: historyBudget(writer) });
+      const jobs = priceJobs(prices, client, writer, { ...tools, stored, budget: historyBudget(writer) });
       return moduleOf([...jobs, contractPriceJob(contracts.store, contracts.writer, log)], reload);
     }
     if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {

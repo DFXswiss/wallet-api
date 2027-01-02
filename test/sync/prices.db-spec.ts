@@ -16,7 +16,7 @@ import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { AssetStateStore } from '../../src/prices/asset-states';
 import { PriceStore } from '../../src/prices/price.store';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
-import { ContractPriceStore, contractPriceJob } from '../../src/sync/prices/contract-prices';
+import { ContractPriceStore, contractPriceJob, deriveContractPrice } from '../../src/sync/prices/contract-prices';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
@@ -978,6 +978,58 @@ describe('price tables (step 4)', () => {
       }
     });
 
+    it('lets no derivation that read earlier store over that of a newer state, whichever ends first', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const state = (price: string, height: number, seconds: number) =>
+        source.query(
+          `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, $1, $2, to_timestamp($3::bigint)) ON CONFLICT ("id")
+           DO UPDATE SET "price" = EXCLUDED."price", "height" = EXCLUDED."height", "block_time" = EXCLUDED."block_time"`,
+          [price, height, seconds],
+        );
+      const store = new ContractPriceStore(db, false);
+      const writer = new PriceWriter(db);
+      const zchf = (price: number, seconds: number) =>
+        writer.saveQuotes([
+          { asset: 'ZCHF', quotes: [{ currency: 'chf', price }], sourceTime: new Date((now - seconds) * 1000) },
+        ]);
+      const inFrancs = async () =>
+        (await source.query(`SELECT "price", "source_time" FROM "price_quote" WHERE "asset" = 'FPS'`))[0];
+      const inZchf = async () => {
+        const rows: { price: string }[] = await source.query(
+          `SELECT "price"::text AS "price" FROM "price_contract_quote"`,
+        );
+        return rows.map((row) => row.price);
+      };
+      try {
+        // The market price has the older time of the two sources, so every price derived with it has that time.
+        await zchf(1, 120);
+        await state('1300000000000000000000', 2, now - 60);
+        const earlier = (await store.read())!;
+        await state('1400000000000000000000', 3, now - 30);
+        const later = (await store.read())!;
+        // The later read ends first. What the earlier one derived is of a state that is stored no more.
+        expect(await deriveContractPrice(store, writer, later)).toBe('stored');
+        expect(await deriveContractPrice(store, writer, earlier)).toBe('replaced');
+        expect(await inFrancs()).toEqual({ price: 1400, source_time: new Date((now - 120) * 1000) });
+        expect(await inZchf()).toEqual(['1400']);
+        // A stored state that went back to the earlier block: the answer of the later block stays, in both.
+        await state('1300000000000000000000', 2, now - 60);
+        expect(await deriveContractPrice(store, writer, (await store.read())!)).toBe('older');
+        expect(await inFrancs()).toMatchObject({ price: 1400 });
+        expect(await inZchf()).toEqual(['1400']);
+        // Another market price replaces what a derivation read as well.
+        await state('1400000000000000000000', 3, now - 30);
+        const before = (await store.read())!;
+        await zchf(2, 100);
+        expect(await deriveContractPrice(store, writer, before)).toBe('replaced');
+        expect(await inFrancs()).toMatchObject({ price: 1400 });
+        expect(await deriveContractPrice(store, writer, (await store.read())!)).toBe('stored');
+        expect(await inFrancs()).toEqual({ price: 2800, source_time: new Date((now - 100) * 1000) });
+      } finally {
+        await source.query(`DELETE FROM "frankencoin_state"; DELETE FROM "price_contract_quote"`);
+      }
+    });
+
     it('names the history that is filled, extended by a price, marked or dropped, and nothing for no change', async () => {
       expect(await notified(() => fill('ETH'))).toEqual(['asset:history:ETH']);
       expect(await notified(() => fill('ETH'))).toEqual([]);
@@ -1186,5 +1238,54 @@ describe('price tables (step 4)', () => {
     ).toEqual([{ q: null, p: null, t: null }]);
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_quote"')).toBe('ok');
+  });
+
+  // After the migrations above: the tables are empty.
+  it.each([
+    ['long before the time it named', 50 * 60_000, 20],
+    ['after the clock has passed the time it named', 1000, 1200],
+  ])('stores an answer that was ahead of the clock for its first write again, %s', async (_case, aheadMs, waitMs) => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      const save = (price: number, sourceTime: Date) =>
+        writer.saveQuotes([{ asset: 'btc', quotes: [{ currency: 'usd', price }], sourceTime }]);
+      const quote = async () => {
+        const [row] = await source.query(
+          `SELECT "price", "source_time", "ahead_source_time", "ahead_stored_time" FROM "price_quote"
+           WHERE "asset" = 'btc' AND "currency" = 'usd'`,
+        );
+        return row;
+      };
+      const ticks = () =>
+        source.query(
+          `SELECT "time", "price" FROM "price_tick" WHERE "asset" = 'btc' AND "currency" = 'usd' ORDER BY "time"`,
+        );
+      await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_tick"`);
+      // The source names a time ahead of the clock: its price is stored for the time of this write.
+      const named = new Date(Date.now() + aheadMs);
+      await save(100, named);
+      const first = await quote();
+      expect(first).toMatchObject({ price: 100, ahead_source_time: named, ahead_stored_time: first.source_time });
+      expect(first.source_time.getTime()).toBeLessThan(named.getTime());
+      // A newer price with a time that has come.
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      const newer = new Date(first.source_time.getTime() + 5);
+      await save(200, newer);
+      const kept = { ahead_source_time: named, ahead_stored_time: first.source_time };
+      const current = { price: 200, source_time: newer, ...kept };
+      expect(await quote()).toEqual(current);
+      // The first answer once more, as a reload or a second instance stores it: it is still the older one, so the price
+      // stays and it leaves no tick of its own.
+      await save(100, named);
+      expect(await quote()).toEqual(current);
+      expect(await ticks()).toEqual([
+        { time: first.source_time, price: 100 },
+        { time: newer, price: 200 },
+      ]);
+    } finally {
+      await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_tick"`);
+      await db.close();
+    }
   });
 });

@@ -58,6 +58,8 @@ describe('a start that never reaches a job of the prices', () => {
       } else if ((params[0] as string[]).includes('FPS')) {
         rows.derived += 1;
       }
+    } else if (sql.includes('INSERT INTO "price_contract_quote"')) {
+      return [{ older: false }];
     } else if (sql.includes('FROM "frankencoin_state"')) {
       if (!rows.block) {
         return [];

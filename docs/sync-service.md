@@ -118,7 +118,7 @@ balances is a request row of the same form, without that ID, in a table of its o
 `1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
 The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
 `test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
-`reason`, and the trigger the rest.
+`reason`, and the trigger the rest, also the `request_id` that names a request to the job.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,

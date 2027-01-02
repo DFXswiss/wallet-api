@@ -4,9 +4,13 @@
  */
 export const ANNOUNCED_MAX = 100_000;
 
+/** The time in the name of a request, in microseconds since 1970. */
+const timeOf = (name: string): number => Number(name.slice(name.lastIndexOf(':') + 1));
+
 /**
  * The requests of wallet-api that notifications named to a job whose interval is only the safety net. It tells which of
- * the requests a run ended came without their notification. A request is named by its time as `microsecondsOf` writes it.
+ * the requests a run ended came without their notification. The name of a request ends with its time as
+ * `microsecondsOf` writes it, after the last colon where it has an ID before it (`<id>:<time>`).
  */
 export class AnnouncedRequests {
   /** The least recently named first. */
@@ -33,7 +37,7 @@ export class AnnouncedRequests {
       const [oldest] = this.names;
       this.names.delete(oldest);
       // What is forgotten cannot be judged any more, nor can an older request.
-      this.judgedAfter = Math.max(this.judgedAfter, Number(oldest));
+      this.judgedAfter = Math.max(this.judgedAfter, timeOf(oldest));
     }
   }
 
@@ -48,6 +52,6 @@ export class AnnouncedRequests {
 
   /** How many of these ended requests no notification named although the listener would have heard it. */
   takeMissed(ended: readonly string[]): number {
-    return ended.filter((name) => !this.names.delete(name) && Number(name) > this.judgedAfter).length;
+    return ended.filter((name) => !this.names.delete(name) && timeOf(name) > this.judgedAfter).length;
   }
 }

@@ -583,6 +583,7 @@ describe('PriceWriter', () => {
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(verbs(tx.calls)).toEqual([
       'SELECT now()',
+      'SELECT "asset",',
       'INSERT INTO',
       'INSERT INTO',
       'SELECT k."asset",',
@@ -595,25 +596,29 @@ describe('PriceWriter', () => {
       [1, 2],
       [sourceTime, sourceTime],
     ];
-    expect(tx.calls[1].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
-    expect(tx.calls[1].params).toEqual([...current, false]);
+    // The times of an answer that was ahead of the clock are read under a lock of the rows, before the write.
+    expect(tx.calls[1].sql).toContain('"ahead_source_time" IS NOT NULL');
+    expect(tx.calls[1].sql).toContain('FOR UPDATE');
+    expect(tx.calls[1].params).toEqual(current.slice(0, 2));
+    expect(tx.calls[2].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
+    expect(tx.calls[2].params).toEqual([...current, false, [null, null]]);
     // Every current price of Bitcoin is kept for good at its source time; a source time already stored stays.
-    expect(tx.calls[2].sql).toContain('INSERT INTO "price_tick"');
-    expect(tx.calls[2].sql).toContain('WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (');
-    expect(tx.calls[2].sql).toContain('ON CONFLICT ("asset", "currency", "time") DO NOTHING');
-    expect(tx.calls[2].params).toEqual([...current, 'btc', false]);
-    expect(tx.calls[3].params).toEqual([
+    expect(tx.calls[3].sql).toContain('INSERT INTO "price_tick"');
+    expect(tx.calls[3].sql).toContain('WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (');
+    expect(tx.calls[3].sql).toContain('ON CONFLICT ("asset", "currency", "time") DO NOTHING');
+    expect(tx.calls[3].params).toEqual([...current, 'btc', false]);
+    expect(tx.calls[4].params).toEqual([
       ['btc', 'btc'],
       ['chf', 'usd'],
       ['1d', '1w', '1m', '1y', 'all'],
     ]);
     // chf 1d: the newest point is in the same step and gives way; 1w has a newer point and stays; a series without a
     // point (chf all, usd but 1d) is left to the history job.
-    expect(tx.calls[4].params).toEqual([['btc'], ['chf'], ['1d'], [T + 60]]);
+    expect(tx.calls[5].params).toEqual([['btc'], ['chf'], ['1d'], [T + 60]]);
     // A point at a source time it already holds keeps its price, like price_quote and price_tick.
-    expect(tx.calls[5].sql).toContain('DO UPDATE SET "synced_at" = EXCLUDED."synced_at"');
-    expect(tx.calls[5].sql).not.toContain('"price" = EXCLUDED."price"');
-    expect(tx.calls[5].params).toEqual([
+    expect(tx.calls[6].sql).toContain('DO UPDATE SET "synced_at" = EXCLUDED."synced_at"');
+    expect(tx.calls[6].sql).not.toContain('"price" = EXCLUDED."price"');
+    expect(tx.calls[6].params).toEqual([
       Array(4).fill('btc'),
       ['chf', 'chf', 'chf', 'usd'],
       ['1d', '1m', '1y', '1d'],
@@ -667,8 +672,8 @@ describe('PriceWriter', () => {
     const { writer, tx } = writerWith(undefined, undefined, true);
     const sourceTime = new Date(T * 1000);
     await writer.saveQuotes([{ currency: 'chf', price: 1 }], sourceTime);
-    expect(tx.calls[1].sql).toContain('INSERT INTO "price_quote"');
-    expect(tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [sourceTime], true]);
+    expect(tx.calls[2].sql).toContain('INSERT INTO "price_quote"');
+    expect(tx.calls[2].params).toEqual([['btc'], ['chf'], [1], [sourceTime], true, [null]]);
   });
 
   it('stores each asset with its own source time', async () => {
@@ -678,7 +683,7 @@ describe('PriceWriter', () => {
       { asset: 'btc', quotes: [{ currency: 'chf', price: 1 }], sourceTime: first },
       { asset: 'ETH', quotes: [{ currency: 'usd', price: 2 }], sourceTime: second },
     ]);
-    expect(tx.calls[1].params).toEqual([['btc', 'ETH'], ['chf', 'usd'], [1, 2], [first, second], false]);
+    expect(tx.calls[2].params).toEqual([['btc', 'ETH'], ['chf', 'usd'], [1, 2], [first, second], false, [null, null]]);
   });
 
   it('reads the prices to keep, those of contracts only for the simulator', async () => {
@@ -730,15 +735,35 @@ describe('PriceWriter', () => {
       new Date(T * 1000 + 500),
     );
     await writer.saveQuotes([{ currency: 'chf', price: 1 }], new Date((T + 3600) * 1000));
-    expect(tx.calls[1].params[3]).toEqual([new Date(T * 1000 + 500)]);
     expect(tx.calls[2].params[3]).toEqual([new Date(T * 1000 + 500)]);
-    expect(tx.calls[4].params[3]).toEqual([T]);
+    // The source time the answer named is kept with it, so the same answer is known at its next write.
+    expect(tx.calls[2].params[5]).toEqual([new Date((T + 3600) * 1000)]);
+    expect(tx.calls[3].params[3]).toEqual([new Date(T * 1000 + 500)]);
+    expect(tx.calls[5].params[3]).toEqual([T]);
+  });
+
+  it('gives an answer that was ahead of the clock the time of its first write again', async () => {
+    const named = new Date((T + 3600) * 1000);
+    const first = new Date(T * 1000);
+    const kept = [{ asset: 'btc', currency: 'chf', named: named.toISOString(), stored: first.toISOString() }];
+    const isKept = (sql: string) => sql.includes('"ahead_source_time" IS NOT NULL');
+    // 20 minutes after the first write, and after the time the answer named.
+    for (const clock of [T + 1200, T + 7200]) {
+      const { writer, tx } = writerWith((sql) => (isKept(sql) ? kept : []), new Date(clock * 1000));
+      await writer.saveQuotes([{ currency: 'chf', price: 1 }], named);
+      expect(tx.calls[2].params.slice(3)).toEqual([[first], false, [null]]);
+      expect(tx.calls[3].params[3]).toEqual([first]);
+    }
+    // Another answer is none of that: it has its own time.
+    const { writer, tx } = writerWith((sql) => (isKept(sql) ? kept : []), new Date((T + 1200) * 1000));
+    await writer.saveQuotes([{ currency: 'chf', price: 2 }], new Date((T + 600) * 1000));
+    expect(tx.calls[2].params.slice(3)).toEqual([[new Date((T + 600) * 1000)], false, [null]]);
   });
 
   it('takes the clock as a string, as a driver may give it', async () => {
     const { writer, tx } = writerWith(() => [], new Date(T * 1000).toISOString());
     await writer.saveQuotes([{ currency: 'chf', price: 1 }], new Date((T + 60) * 1000));
-    expect(tx.calls[1].params[3]).toEqual([new Date(T * 1000)]);
+    expect(tx.calls[2].params[3]).toEqual([new Date(T * 1000)]);
   });
 
   it('writes no series point when every series has a newer one', async () => {
@@ -753,7 +778,13 @@ describe('PriceWriter', () => {
         : [],
     );
     await writer.saveQuotes([{ currency: 'eur', price: 3 }], new Date(T * 1000));
-    expect(verbs(tx.calls)).toEqual(['SELECT now()', 'INSERT INTO', 'INSERT INTO', 'SELECT k."asset",']);
+    expect(verbs(tx.calls)).toEqual([
+      'SELECT now()',
+      'SELECT "asset",',
+      'INSERT INTO',
+      'INSERT INTO',
+      'SELECT k."asset",',
+    ]);
   });
 
   it('reads a series oldest first as numbers', async () => {

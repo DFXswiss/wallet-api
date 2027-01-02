@@ -1,11 +1,14 @@
 import { CONTRACTS } from '../../src/deuro-frankencoin/contracts';
 import { PRICE_CURRENCIES, SOURCE_OUTDATED_MS } from '../../src/prices/price-periods';
+import type { Queryable } from '../../src/sync/database';
 import {
+  CONTRACT_PRICE_ADVISORY_LOCK,
   CONTRACT_PRICE_INTERVAL_MS,
   CONTRACT_PRICE_JOB,
   CONTRACT_STATE_EVENT,
   ContractPrice,
   ContractPriceStore,
+  ContractWrite,
   MARKET_PRICES_EVENT,
   contractPriceJob,
   toDecimal,
@@ -71,20 +74,74 @@ describe('ContractPriceStore', () => {
     await expect(read([]).answer).resolves.toBeNull();
   });
 
-  it.each([false, true])('stores the exact price of a newer block, simulated: %s', async (simulated) => {
-    const db = new RecordingDb();
-    await new ContractPriceStore(db, simulated).save({ asset: 'FPS', price: EXACT, time: ago(0), rates: [] });
-    expect(db.calls[0].params).toEqual(['FPS', EXACT, ago(0), simulated]);
-    expect(db.calls[0].sql).toContain('WHERE c."source_time" < EXCLUDED."source_time"');
+  describe('accepting what was derived', () => {
+    const none = { currency: null, rate: null, source_time: null, synced_at: null };
+    const known: ContractPrice = { asset: 'FPS', price: EXACT, time: ago(MINUTE), rates: [] };
+    /** Accepts `contract` in a transaction that reads `rows` as the stored state, and `older` from the write. */
+    const accept = (simulated: boolean, rows: unknown[], contract = known, older = false) => {
+      const tx = new RecordingDb((sql) => {
+        if (sql.includes('FROM "frankencoin_state"')) {
+          return rows;
+        }
+        return sql.includes('INSERT INTO "price_contract_quote"') ? [{ older }] : [];
+      });
+      return { tx, answer: new ContractPriceStore(new RecordingDb(), simulated).accept(tx, contract) };
+    };
+
+    it.each([false, true])('stores the exact price of the block under the lock, simulated: %s', async (simulated) => {
+      const { tx, answer } = accept(simulated, [{ ...state, ...none }]);
+      await expect(answer).resolves.toBe('stored');
+      // The lock, the stored state read again, the write: all in the transaction of the derived prices.
+      expect(tx.calls.map((call) => call.params)).toEqual([
+        [CONTRACT_PRICE_ADVISORY_LOCK],
+        [CONTRACTS.fps.address, PRICE_CURRENCIES, SOURCE_OUTDATED_MS],
+        ['FPS', EXACT, ago(MINUTE), simulated],
+      ]);
+      expect(tx.calls[0].sql).toContain('pg_advisory_xact_lock');
+      expect(tx.calls[2].sql).toContain('WHERE c."source_time" < EXCLUDED."source_time"');
+    });
+
+    it.each<[string, unknown[]]>([
+      ['the state is of a later block', [{ ...state, ...none, time: ago(0).toISOString() }]],
+      ['the contract answers another price', [{ ...state, ...none, price: '1' }]],
+      ['a market price is there that was not read', [{ ...state, currency: 'chf', rate: 1, ...times }]],
+      ['no state is stored any more', []],
+    ])('stores nothing once %s', async (_case, rows) => {
+      const { tx, answer } = accept(false, rows);
+      await expect(answer).resolves.toBe('replaced');
+      expect(tx.calls).toHaveLength(2);
+    });
+
+    it.each<[string, Partial<typeof times & { rate: number }>]>([
+      ['price', { rate: 1.003 }],
+      ['source time', { source_time: ago(20_000).toISOString() }],
+      ['sync time', { synced_at: ago(0).toISOString() }],
+    ])('stores nothing once a market price has another %s than the one read', async (_case, change) => {
+      const rate = { currency: 'chf' as const, price: 1.002, sourceTime: ago(30_000), syncedAt: ago(10_000) };
+      const stored = { ...state, currency: 'chf', rate: 1.002, ...times };
+      const contract = { ...known, rates: [rate] };
+      await expect(accept(false, [stored], contract).answer).resolves.toBe('stored');
+      await expect(accept(false, [{ ...stored, ...change }], contract).answer).resolves.toBe('replaced');
+    });
+
+    it('says when the stored answer of the contract is of a later block than the state', async () => {
+      await expect(accept(false, [{ ...state, ...none }], known, true).answer).resolves.toBe('older');
+    });
   });
 });
 
 describe('the job of the contract prices', () => {
   function setup(contract: ContractPrice | null) {
     const state = { contract, now: NOW };
-    const store = { read: jest.fn(async () => state.contract), save: jest.fn(async () => undefined) };
+    const store = {
+      read: jest.fn(async () => state.contract),
+      accept: jest.fn(async (_tx: Queryable, _read: ContractPrice): Promise<ContractWrite> => 'stored'),
+    };
+    const tx = new RecordingDb();
     const writer = {
-      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[], _sync?: Date) => new Date(NOW)),
+      saveGuarded: jest.fn(
+        async (_prices: readonly AssetQuotes[], _sync: Date, guard: (tx: Queryable) => Promise<boolean>) => guard(tx),
+      ),
       prune: jest.fn(async () => undefined),
     };
     const log = new MemoryLogger();
@@ -103,8 +160,8 @@ describe('the job of the contract prices', () => {
   it('derives a price only in the currencies ZCHF has one in, each with the older of its two times', async () => {
     const { job, store, writer } = setup(contract);
     await expect(job.run()).resolves.toEqual({ lagSeconds: 20 });
-    expect(store.save).toHaveBeenCalledWith(contract);
-    expect(writer.saveQuotes.mock.calls).toEqual([
+    expect(store.accept.mock.calls).toEqual([[expect.anything(), contract]]);
+    expect(writer.saveGuarded.mock.calls).toEqual([
       [
         [
           { asset: 'FPS', quotes: [{ currency: 'chf', price: 1350 * 1.002 }], sourceTime: ago(30_000) },
@@ -112,6 +169,7 @@ describe('the job of the contract prices', () => {
         ],
         // The oldest of the block and every sync of a market price it rests on.
         ago(25_000),
+        expect.any(Function),
       ],
     ]);
   });
@@ -119,22 +177,32 @@ describe('the job of the contract prices', () => {
   it('lets the price grow old with the state of the contract, when that is read no longer', async () => {
     const { job, writer } = setup({ ...contract, time: ago(20 * MINUTE) });
     await job.run();
-    expect(writer.saveQuotes.mock.calls[0][1]).toEqual(ago(20 * MINUTE));
+    expect(writer.saveGuarded.mock.calls[0][1]).toEqual(ago(20 * MINUTE));
   });
 
   it('stores the price in ZCHF alone while ZCHF has no market price, never one ZCHF as one franc', async () => {
     const { job, store, writer } = setup({ ...contract, rates: [] });
     await job.run();
-    expect(store.save).toHaveBeenCalledTimes(1);
-    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    expect(store.accept).toHaveBeenCalledTimes(1);
+    expect(writer.saveGuarded.mock.calls[0][0]).toEqual([]);
   });
 
   it('does nothing while no state is stored', async () => {
     const { job, store, writer } = setup(null);
     await expect(job.run()).resolves.toBeUndefined();
-    expect(store.save).not.toHaveBeenCalled();
+    expect(store.accept).not.toHaveBeenCalled();
     expect(writer.prune).not.toHaveBeenCalled();
   });
+
+  it.each<ContractWrite>(['replaced', 'older'])(
+    'ends its run when what it read was %s, and leaves the price to the run of what is stored',
+    async (written) => {
+      const { job, store, writer } = setup(contract);
+      store.accept.mockResolvedValue(written);
+      await expect(job.run()).resolves.toEqual({ lagSeconds: 20 });
+      await expect(writer.saveGuarded.mock.results[0].value).resolves.toBe(false);
+    },
+  );
 
   it('drops what is older than its period every ten minutes, not with every price', async () => {
     const { job, writer, state } = setup(contract);
@@ -214,6 +282,9 @@ describe('the contract prices in the sync service', () => {
       if (sql.includes('SELECT now()')) {
         return [{ now: time }];
       }
+      if (sql.includes('INSERT INTO "price_contract_quote"')) {
+        return [{ older: false }];
+      }
       return sql.includes('FROM "price_source"')
         ? [{ asset: 'ZCHF', market_id: 'frankencoin', simulated_usd: 1.25 }]
         : [];
@@ -270,10 +341,10 @@ describe('the contract prices in the sync service', () => {
     const writer = new PriceWriter(Object.assign(db, { transaction }) as never);
     const quotes = [{ currency: 'chf' as const, price: 1350 }];
     await writer.saveQuotes([{ asset: 'FPS', quotes, sourceTime: ago(MINUTE) }], ago(5_000));
-    const [, quote, , , points] = db.calls;
+    const [, , quote, , , points] = db.calls;
     expect(quote.sql).toContain('EXCLUDED."source_time" >= "price_quote"."source_time"');
-    expect(quote.sql).toContain('least(now(), $6::timestamptz)');
-    expect(quote.params).toEqual([['FPS'], ['chf'], [1350], [ago(MINUTE)], false, ago(5_000)]);
+    expect(quote.sql).toContain('least(now(), $7::timestamptz)');
+    expect(quote.params).toEqual([['FPS'], ['chf'], [1350], [ago(MINUTE)], false, [null], ago(5_000)]);
     expect(points.sql).toContain('least(now(), $7::timestamptz)');
     expect(points.sql).toContain('"price" = EXCLUDED."price"');
     expect(points.params).toEqual([

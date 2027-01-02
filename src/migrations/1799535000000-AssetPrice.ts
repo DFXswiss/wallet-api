@@ -167,6 +167,11 @@ const updatedFunction = (name: string, key: readonly string[], shown: readonly s
  * so on every environment with a price source, and simulated where that is. The rows of the assets `eur` and `chf`,
  * which are derived from Bitcoin, are never marked.
  *
+ * `price_quote.ahead_source_time` and `ahead_stored_time` keep the last source time of a price that was ahead of the
+ * clock of the database, and the time it was stored for at its first write. The writer gives the same answer that time
+ * again at every later write (`PriceWriter.saveQuotes`), so an answer stored twice never counts as a newer one. Both are
+ * null until such an answer comes.
+ *
  * The triggers `asset_event_*` on `price_quote`, `price_point` and `price_contract_quote` send a notification on the
  * channel of the live events in the transaction that stores a price, one per asset and change; Postgres folds equal ones
  * of a transaction into one. Triggers, as in `1799210000000-LiveAccountEvents`, so no writer can forget one. They run with the rights of the writer.
@@ -215,6 +220,10 @@ export class AssetPrice1799535000000 implements MigrationInterface {
       "recent" timestamptz[] NOT NULL DEFAULT '{}'
     )`);
     await queryRunner.query(`ALTER TABLE "price_point" ADD COLUMN "simulated" boolean NOT NULL DEFAULT false`);
+    // No statement of a build before these columns names them, and the grants of `price_quote` cover them.
+    await queryRunner.query(`ALTER TABLE "price_quote"
+      ADD COLUMN "ahead_source_time" timestamptz, ADD COLUMN "ahead_stored_time" timestamptz,
+      ADD CONSTRAINT "CHK_price_quote_ahead" CHECK (("ahead_source_time" IS NULL) = ("ahead_stored_time" IS NULL))`);
     await queryRunner.query(`UPDATE "price_point" SET "simulated" = true WHERE "asset" = 'btc'
       AND EXISTS (SELECT 1 FROM "price_quote" WHERE "asset" = 'btc' AND "simulated")`);
     await queryRunner.query(`GRANT SELECT ON "price_source" TO "${API_ROLE}", "${SYNC_ROLE}"`);
@@ -275,6 +284,10 @@ export class AssetPrice1799535000000 implements MigrationInterface {
         SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);
     }
     await queryRunner.query(`ALTER TABLE "price_point" DROP COLUMN "simulated"`);
+    await queryRunner.query(
+      `ALTER TABLE "price_quote" DROP CONSTRAINT "CHK_price_quote_ahead", DROP COLUMN "ahead_source_time",
+         DROP COLUMN "ahead_stored_time"`,
+    );
     await queryRunner.query(`DROP TABLE "price_request_day"`);
     await queryRunner.query(`DROP TABLE "price_contract_quote"`);
     await queryRunner.query(`DROP TABLE "price_source"`);

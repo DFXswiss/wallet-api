@@ -82,6 +82,13 @@ networks"). The job `price-contracts` derives the price from that row, without a
   when its answer was true, which is the age a reader wants to know. The time of the read is not stored, and would make
   the answer of a node that hangs behind look fresh. So the price goes `stale` after 15 minutes and `outdated` after 24
   hours when either is no longer read.
+- The answer in ZCHF and the prices derived from it are stored in one transaction, under one database lock
+  (`ContractPriceStore.accept`), and only while the contract state and the market prices are still the ones the
+  derivation read. Two derivations can run at once, the job and a reload or two instances of the sync service, and the
+  one that read earlier may end last. Its prices are of a state that is stored no more, and they can have the same source
+  time as the newer ones, that of the market price, so the source time alone would not keep them out. It stores nothing;
+  the event of what replaced its inputs starts the run that derives from them. Nor is anything stored once the stored
+  state is of an earlier block than the answer in `price_contract_quote`.
 - The history begins with the first derived price, in every period: no source has an earlier one. After a stop it goes on
   with the next price, and the gap stays.
 - WFPS wraps FPS one to one, which its contract guarantees in both directions (README.md, "Exchange of ZCHF, FPS and
@@ -161,6 +168,12 @@ that of Bitcoin included. So is one whose time lies before the first block of Bi
 hour ahead of the clock; a time less far ahead is taken as now. The time of the request never stands in for a missing
 one: it would make an old price look current, and `stale` and `outdated` below would never show.
 
+"Now" is the time of the first write of such an answer, once. `price_quote` keeps the source time the answer named and
+the time it was stored for (`ahead_source_time`, `ahead_stored_time`), and the same answer gets that time again whenever
+it is written again: by the next run of the job while the source has nothing newer, by a reload, or by a second instance.
+Taken as the now of each write, it would count as newer than a price stored between two of its writes, replace that one
+and leave a tick of its own in `price_tick`.
+
 A point of a history is malformed without a positive finite price, or with a time out of the same range, for example one
 in seconds instead of milliseconds. Its place would be 1970, and `all` would keep it for good.
 
@@ -206,7 +219,7 @@ which have a fixed limit of their own for all customers together.
   the current prices. They are counted in `price_request_day` under the same lock (`count` has all, `reloads` theirs) and
   take nothing of the 360. They do not wait for the limit of a minute, but count for it, so a history request of the job
   waits instead. One reload costs at most two requests, and the same thing is not asked again within 60 s, the cache of
-  the proxy ("Reload").
+  the proxy: a reload within that pause ends as `failed` with `limit` ("Reload").
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
@@ -495,7 +508,9 @@ Both give the same answer, with `Cache-Control: no-store`:
   - `source_failed`: the source did not answer, or not with a valid answer, or the stored state of the contract is older
     than 15 minutes.
   - `no_price`: the source has no price of the asset in this currency, or no history of it.
-  - `limit`: the requests to the source for reloads are used up until 00:00 UTC ("Request budget").
+  - `limit`: the source was not asked, so nothing was compared. Either the same thing was compared less than 60 s ago,
+    the time the proxy answers from its cache ("What is compared"), or the requests to the source for reloads are used
+    up until 00:00 UTC ("Request budget"). A reload never ends as `unchanged` from an answer that was read before.
   - `not_stored`: the answer could not be stored.
 
 Errors: 401 `SessionRequired` and `SessionInvalid`, 400 `CurrencyInvalid` and `PeriodInvalid`, 404 `AssetNotFound`, 429
@@ -513,9 +528,14 @@ currency and period its running reload was asked for joins it: it changes nothin
 or period takes its place, and the end of the former is not told. The trigger of the table decides all this under an
 advisory lock of the account, for every instance of wallet-api together.
 
-**Locks.** No request waits for another account. The time of a request names it, so the trigger gives each one a time of
-its own: it reserves a microsecond with a lock it only tries and takes the next one when that is not free, as the reload
-of the contract state does. The lock of the account can be held only by another request of the same account, for the
+**Name of a request.** The trigger gives every accepted request a random ID (`request_id`) that no other request ever
+has, and the job finds and ends a request by it. The time alone cannot name one: the time a row had before its account
+asked again is free, and where the clock of the database stands or repeats another request gets it. A run that read the
+first one would then end the other with its result.
+
+**Locks.** No request waits for another account. The trigger also gives each request a time of its own, by which the
+job orders them and judges a missed notification: it reserves a microsecond with a lock it only tries and takes the next
+one when that is not free, as the reload of the contract state does. The lock of the account can be held only by another request of the same account, for the
 moment of its statement, and its row only by the end of its reload. The request waits at most 200 ms for each
 (`lock_timeout`); then it answers 503 `AssetReloadBusy`, and nothing is written. Two such waits stay within the 500 ms of
 the endpoint (docs/response-time-rule.md). One request of an account is with the database at a time per instance: a
@@ -523,18 +543,22 @@ further one answers the same 503 at once, so an account whose row is locked hold
 of them.
 
 **What is compared.** The route writes a row of `asset_reload` and nothing else (migration
-`1799561500000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<time of the request>'`, which starts the
-job `price-reload`:
+`1799561500000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<request_id>:<time of the request>'`, which
+starts the job `price-reload`:
 
-- A market price: one request for the current prices, the same `price-quotes` sends, and one for the history. Each is sent
-  at most once within 60 s, whoever asks: the proxy would answer the same from its cache, and the answer just stored
-  stands. When the limit of the day has no request for the current prices left, the last answer of `price-quotes` takes
-  its place if it is not older than that. An answer that is stored again, by a reload that sent no request, keeps the
-  time it was read at as its sync time: only an answer of the source renews the time by which a route judges a price as
-  fresh, and a reload whose request fails writes nothing.
+- A market price: one request for the current prices, the same `price-quotes` sends, and one for the history of the
+  series. The reloads of one run share the request for the current prices.
+- The pause: each of the two is sent at most once within 60 s, because the proxy would answer from its cache whatever the
+  source says now. A reload that falls into the pause is not compared for that part: it stores nothing and ends as
+  `failed` with the reason `limit`, as one does that the budget of the day has no request left for. No answer read before
+  stands in for the request, neither that of an earlier reload nor that of `price-quotes`. So `unchanged` always says
+  that the source was asked for this reload and had nothing new, and a reload never renews the time by which a route
+  judges a price as fresh without an answer of the source. After a failed request the next reload asks again at once.
 - FPS and WFPS: the market price of ZCHF is compared like that, and their price derived anew from the stored contract
-  state, which the EVM jobs keep with every block. No source has a history of them.
-- On the simulator the same runs without a limit of the day.
+  state, which the EVM jobs keep with every block ("Contract": a derivation stores only while what it read is still
+  stored; the reload then reads and derives again, up to three times, and else ends as `not_stored`). No source has a
+  history of them.
+- On the simulator the same runs without a limit of the day; the pause holds there too.
 
 Reloads of the same series share one comparison, and three series are compared at a time. A request ends only when its
 comparison is stored. One that a restart or a database error cuts off stays pending and is compared again, by the next

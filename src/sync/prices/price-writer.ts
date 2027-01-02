@@ -134,151 +134,182 @@ export class PriceWriter {
    * refreshes its sync time), for good as the price at their source time (`price_tick`; a source time already stored
    * stays as it is), and into the series of every period that has a point (`headWrite`), in one database transaction.
    * `price_tick` takes every price of Bitcoin, which the receipts read, and the first real price of each hour of the
-   * other assets: it has no mark for a simulated one and nothing is ever deleted there. A source time ahead of the
-   * database's clock is taken as its now, the sync time of the rows: a price is never stored for a time it was not yet
-   * known at, and `price_quote`, which takes only a newer source time, is not held by a time in the future. `simulated`
-   * always goes with the price it describes: it changes only when the price does.
+   * other assets: it has no mark for a simulated one and nothing is ever deleted there. `simulated` always goes with the
+   * price it describes: it changes only when the price does.
+   *
+   * A source time ahead of the database's clock is taken as its now, the sync time of the rows: a price is never stored
+   * for a time it was not yet known at, and `price_quote`, which takes only a newer source time, is not held by a time in
+   * the future. That is decided once, at the first write of the answer: `price_quote` keeps the source time the answer
+   * named and the time it was stored for (`ahead_source_time`, `ahead_stored_time`), and the same answer gets that time
+   * again at every later write. Taken as the now of each write it would count as newer than a price stored between two
+   * of its writes, replace that one and leave a tick of its own.
    *
    * `derivedSync` is set for prices derived from a contract (`contract-prices.ts`): the sync time of what they are
    * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
    * then replaces the stored one, also as the newest point. No history of it can be asked for: its series start with it.
    *
-   * `readAgoMs` is set for an answer of the source that is stored again later than it was read (a reload that made no
-   * request of its own, `price-reload.ts`): so many milliseconds ago it was read. The rows then get that time as their
-   * sync time, and a row with a later one keeps it: only an answer of the source renews the time by which a route judges
-   * a price as fresh, never a second write of the same answer.
-   *
-   * Answers the time of the write, which is the sync time of the rows unless `derivedSync` is set, or the time the answer
-   * was read where `readAgoMs` is.
+   * Answers the time of the write, which is the sync time of the rows unless `derivedSync` is set.
    */
-  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date, readAgoMs?: number): Promise<Date> {
-    const derived = derivedSync !== undefined;
-    const aged = !derived && readAgoMs !== undefined;
-    const ago = aged ? Math.max(0, readAgoMs) : 0;
-    const sync = derived ? [derivedSync] : aged ? [ago] : [];
-    /** The sync time of the rows, where `derivedSync` or `readAgoMs` is the parameter `index`. */
-    const syncedAt = (index: number) => {
-      if (derived) {
-        return `least(now(), $${index}::timestamptz)`;
-      }
-      return aged ? `now() - $${index}::double precision * interval '1 millisecond'` : 'now()';
-    };
-    /** The sync time a stored row of `table` gets. */
-    const keptSync = (table: string) =>
-      aged ? `greatest("${table}"."synced_at", EXCLUDED."synced_at")` : 'EXCLUDED."synced_at"';
-    const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+    return this.db.transaction((tx) => this.write(tx, prices, derivedSync));
+  }
+
+  /**
+   * `saveQuotes` of derived prices in the transaction of `guard`, which runs first: when it answers false nothing is
+   * stored, and the answer is false. For what must only be written while what it was derived from still stands.
+   */
+  async saveGuarded(
+    prices: readonly AssetQuotes[],
+    derivedSync: Date,
+    guard: (tx: Queryable) => Promise<boolean>,
+  ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
-      const now = new Date(clock.now).getTime();
-      const rows = prices.flatMap(({ asset, quotes, sourceTime }) => {
-        const stored = new Date(Math.min(sourceTime.getTime(), now));
-        return quotes.map(({ currency, price }) => ({ asset, currency, price, stored }));
-      });
-      const assets = rows.map((row) => row.asset);
-      const currencies = rows.map((row) => row.currency);
-      const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
-      await tx.query(
-        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
-         SELECT q."asset", q."currency", q."price", q."time", ${syncedAt(6)}, $5
-         FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
-           AS q("asset", "currency", "price", "time")
-         ON CONFLICT ("asset", "currency") DO UPDATE SET
-           "price" = CASE WHEN ${isNewer} THEN EXCLUDED."price" ELSE "price_quote"."price" END,
-           "simulated" = CASE WHEN ${isNewer} THEN EXCLUDED."simulated" ELSE "price_quote"."simulated" END,
-           "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
-           "synced_at" = ${keptSync('price_quote')}`,
-        [...current, this.simulated, ...sync],
-      );
-      await tx.query(
-        `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")
-         SELECT q."asset", q."currency", q."time", q."price", now()
-         FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
-           AS q("asset", "currency", "price", "time")
-         WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (
-           SELECT 1 FROM "price_tick" AS t
-           WHERE t."asset" = q."asset" AND t."currency" = q."currency"
-             AND t."time" >= date_bin('1 hour', q."time", 'epoch')
-             AND t."time" < date_bin('1 hour', q."time", 'epoch') + interval '1 hour'
-         ))
-         ON CONFLICT ("asset", "currency", "time") DO NOTHING`,
-        [...current, PRICE_ASSET, this.simulated],
-      );
-      // One lookup of the primary key per series, never a scan of the points.
-      const heads: SeriesHead[] = await tx.query(
-        `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time", p."simulated"
-         FROM unnest($1::text[], $2::text[]) AS k("asset", "currency")
-         CROSS JOIN unnest($3::text[]) AS r("resolution")
-         CROSS JOIN LATERAL (
-           SELECT h."time", h."simulated" FROM "price_point" AS h
-           WHERE h."asset" = k."asset" AND h."currency" = k."currency" AND h."resolution" = r."resolution"
-           ORDER BY h."time" DESC LIMIT 1
-         ) AS p`,
-        [assets, currencies, PRICE_PERIODS],
-      );
-      // The newest point tells the source of the whole series of an asset other than Bitcoin.
-      const isOther = (head: SeriesHead) => head.asset !== PRICE_ASSET && head.simulated !== this.simulated;
-      const others = heads.filter(isOther);
-      if (others.length > 0) {
-        await tx.query(
-          `DELETE FROM "price_point" AS p
-           USING unnest($1::text[], $2::text[], $3::text[]) AS s("asset", "currency", "resolution")
-           WHERE p."asset" = s."asset" AND p."currency" = s."currency" AND p."resolution" = s."resolution"`,
-          [
-            others.map((head) => head.asset),
-            others.map((head) => head.currency),
-            others.map((head) => head.resolution),
-          ],
-        );
+      if (!(await guard(tx))) {
+        return false;
       }
-      const newest = new Map(
-        heads
-          .filter((head) => !isOther(head))
-          .map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
-      );
-      const removals: SeriesKey[] = [];
-      const writes: (SeriesKey & { price: number })[] = [];
-      for (const { asset, currency, price, stored } of rows) {
-        const time = Math.floor(stored.getTime() / 1000);
-        for (const resolution of PRICE_PERIODS) {
-          const write = headWrite(
-            newest.get(`${asset}/${currency}/${resolution}`),
-            time,
-            PERIOD_STEP_SECONDS[resolution],
-            derived,
-          );
-          if (!write) {
-            continue;
-          }
-          if (write.remove !== null) {
-            removals.push({ asset, currency, resolution, time: write.remove });
-          }
-          writes.push({ asset, currency, resolution, time, price });
-        }
+      if (prices.length > 0) {
+        await this.write(tx, prices, derivedSync);
       }
-      if (removals.length > 0) {
-        await tx.query(
-          `DELETE FROM "price_point" AS p
-           USING unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
-             AS r("asset", "currency", "resolution", "time")
-           WHERE p."asset" = r."asset" AND p."currency" = r."currency" AND p."resolution" = r."resolution"
-             AND p."time" = to_timestamp(r."time")`,
-          columns(removals),
-        );
-      }
-      if (writes.length > 0) {
-        await tx.query(
-          `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at", "simulated")
-           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", ${syncedAt(7)}, $6::boolean
-           FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
-             AS w("asset", "currency", "resolution", "time", "price")
-           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = ${keptSync('price_point')}${
-             derived ? ', "price" = EXCLUDED."price"' : ''
-           }`,
-          [...columns(writes), writes.map((write) => write.price), this.simulated, ...sync],
-        );
-      }
-      return new Date(now - ago);
+      return true;
     });
+  }
+
+  /** What `saveQuotes` does, in the transaction `tx`. */
+  private async write(tx: Queryable, prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+    const derived = derivedSync !== undefined;
+    const sync = derived ? [derivedSync] : [];
+    /** The sync time of the rows, where `derivedSync` is the parameter `index`. */
+    const syncedAt = (index: number) => (derived ? `least(now(), $${index}::timestamptz)` : 'now()');
+    const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
+    const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
+    const now = new Date(clock.now).getTime();
+    const named = prices.flatMap(({ asset, quotes, sourceTime }) =>
+      quotes.map(({ currency, price }) => ({ asset, currency, price, named: sourceTime.getTime() })),
+    );
+    // A row that is there stays locked until the write below: two writes of its answer never both take it as new.
+    const capped: { asset: string; currency: string; named: Date; stored: Date }[] = await tx.query(
+      `SELECT "asset", "currency", "ahead_source_time" AS "named", "ahead_stored_time" AS "stored"
+       FROM "price_quote"
+       WHERE ("asset", "currency") IN (SELECT * FROM unnest($1::text[], $2::text[]))
+         AND "ahead_source_time" IS NOT NULL
+       ORDER BY "asset", "currency" FOR UPDATE`,
+      [named.map((row) => row.asset), named.map((row) => row.currency)],
+    );
+    const known = new Map(capped.map((row) => [`${row.asset}/${row.currency}`, row]));
+    const rows = named.map((row) => {
+      const before = known.get(`${row.asset}/${row.currency}`);
+      if (before && new Date(before.named).getTime() === row.named) {
+        // The answer that was ahead of the clock, again: it keeps the time of its first write.
+        return { ...row, stored: new Date(before.stored), ahead: null };
+      }
+      const isAhead = row.named > now;
+      return { ...row, stored: new Date(Math.min(row.named, now)), ahead: isAhead ? new Date(row.named) : null };
+    });
+    const assets = rows.map((row) => row.asset);
+    const currencies = rows.map((row) => row.currency);
+    const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
+    const aheads = rows.map((row) => row.ahead);
+    await tx.query(
+      `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated",
+         "ahead_source_time", "ahead_stored_time")
+       SELECT q."asset", q."currency", q."price", q."time", ${syncedAt(7)}, $5,
+         q."ahead", CASE WHEN q."ahead" IS NOT NULL THEN q."time" END
+       FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[], $6::timestamptz[])
+         AS q("asset", "currency", "price", "time", "ahead")
+       ON CONFLICT ("asset", "currency") DO UPDATE SET
+         "price" = CASE WHEN ${isNewer} THEN EXCLUDED."price" ELSE "price_quote"."price" END,
+         "simulated" = CASE WHEN ${isNewer} THEN EXCLUDED."simulated" ELSE "price_quote"."simulated" END,
+         "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
+         "synced_at" = EXCLUDED."synced_at",
+         "ahead_source_time" = coalesce(EXCLUDED."ahead_source_time", "price_quote"."ahead_source_time"),
+         "ahead_stored_time" = coalesce(EXCLUDED."ahead_stored_time", "price_quote"."ahead_stored_time")`,
+      [...current, this.simulated, aheads, ...sync],
+    );
+    await tx.query(
+      `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")
+       SELECT q."asset", q."currency", q."time", q."price", now()
+       FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
+         AS q("asset", "currency", "price", "time")
+       WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (
+         SELECT 1 FROM "price_tick" AS t
+         WHERE t."asset" = q."asset" AND t."currency" = q."currency"
+           AND t."time" >= date_bin('1 hour', q."time", 'epoch')
+           AND t."time" < date_bin('1 hour', q."time", 'epoch') + interval '1 hour'
+       ))
+       ON CONFLICT ("asset", "currency", "time") DO NOTHING`,
+      [...current, PRICE_ASSET, this.simulated],
+    );
+    // One lookup of the primary key per series, never a scan of the points.
+    const heads: SeriesHead[] = await tx.query(
+      `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time", p."simulated"
+       FROM unnest($1::text[], $2::text[]) AS k("asset", "currency")
+       CROSS JOIN unnest($3::text[]) AS r("resolution")
+       CROSS JOIN LATERAL (
+         SELECT h."time", h."simulated" FROM "price_point" AS h
+         WHERE h."asset" = k."asset" AND h."currency" = k."currency" AND h."resolution" = r."resolution"
+         ORDER BY h."time" DESC LIMIT 1
+       ) AS p`,
+      [assets, currencies, PRICE_PERIODS],
+    );
+    // The newest point tells the source of the whole series of an asset other than Bitcoin.
+    const isOther = (head: SeriesHead) => head.asset !== PRICE_ASSET && head.simulated !== this.simulated;
+    const others = heads.filter(isOther);
+    if (others.length > 0) {
+      await tx.query(
+        `DELETE FROM "price_point" AS p
+         USING unnest($1::text[], $2::text[], $3::text[]) AS s("asset", "currency", "resolution")
+         WHERE p."asset" = s."asset" AND p."currency" = s."currency" AND p."resolution" = s."resolution"`,
+        [others.map((head) => head.asset), others.map((head) => head.currency), others.map((head) => head.resolution)],
+      );
+    }
+    const newest = new Map(
+      heads
+        .filter((head) => !isOther(head))
+        .map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
+    );
+    const removals: SeriesKey[] = [];
+    const writes: (SeriesKey & { price: number })[] = [];
+    for (const { asset, currency, price, stored } of rows) {
+      const time = Math.floor(stored.getTime() / 1000);
+      for (const resolution of PRICE_PERIODS) {
+        const write = headWrite(
+          newest.get(`${asset}/${currency}/${resolution}`),
+          time,
+          PERIOD_STEP_SECONDS[resolution],
+          derived,
+        );
+        if (!write) {
+          continue;
+        }
+        if (write.remove !== null) {
+          removals.push({ asset, currency, resolution, time: write.remove });
+        }
+        writes.push({ asset, currency, resolution, time, price });
+      }
+    }
+    if (removals.length > 0) {
+      await tx.query(
+        `DELETE FROM "price_point" AS p
+         USING unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+           AS r("asset", "currency", "resolution", "time")
+         WHERE p."asset" = r."asset" AND p."currency" = r."currency" AND p."resolution" = r."resolution"
+           AND p."time" = to_timestamp(r."time")`,
+        columns(removals),
+      );
+    }
+    if (writes.length > 0) {
+      await tx.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at", "simulated")
+         SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", ${syncedAt(7)}, $6::boolean
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
+           AS w("asset", "currency", "resolution", "time", "price")
+         ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"${
+           derived ? ', "price" = EXCLUDED."price"' : ''
+         }`,
+        [...columns(writes), writes.map((write) => write.price), this.simulated, ...sync],
+      );
+    }
+    return new Date(now);
   }
 
   /** The stored series of (asset, currency, period), oldest first. */

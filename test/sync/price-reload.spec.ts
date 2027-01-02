@@ -1,4 +1,6 @@
 import { ASSET_RELOAD_CHANNEL } from '../../src/migrations/1799561500000-AssetReload';
+import type { Queryable } from '../../src/sync/database';
+import type { ContractWrite } from '../../src/sync/prices/contract-prices';
 import { UNLIMITED_RELOADS, reloadBudget } from '../../src/sync/prices/history-budget';
 import { CoinNotFoundError } from '../../src/sync/prices/http-json';
 import { PriceSyncConfig, readPriceSyncConfig } from '../../src/sync/prices/price-config';
@@ -89,9 +91,17 @@ describe('the job of the reloads', () => {
     };
     const rate = { currency: 'chf' as const, price: 2, sourceTime: new Date(NOW), syncedAt: new Date(NOW) };
     const contract = { asset: 'FPS', price: '1300', time: new Date(NOW - 60_000), rates: [rate] };
+    const tx = { query: jest.fn() };
     const contracts = {
-      store: { read: jest.fn(async () => contract), save: jest.fn(async () => undefined) },
-      writer: { saveQuotes: jest.fn(async () => new Date(NOW)) },
+      store: {
+        read: jest.fn(async () => contract),
+        accept: jest.fn(async (_tx: Queryable, _read: unknown): Promise<ContractWrite> => 'stored'),
+      },
+      writer: {
+        saveGuarded: jest.fn(async (_prices: unknown, _sync: Date, guard: (tx: Queryable) => Promise<boolean>) =>
+          guard(tx),
+        ),
+      },
     };
     const writer = {
       sources: jest.fn(async () => SOURCES),
@@ -184,8 +194,9 @@ describe('the job of the reloads', () => {
 
   it('takes no point from before the period, which would be dropped again, but any of `all`', async () => {
     const chart = () => ({ prices: [[(NOW_S - 86_400) * 1000, 1]] });
-    const { reload, writer } = setup({ chart });
+    const { reload, writer, pass } = setup({ chart });
     expect(await reload(eth('1'))).toEqual([['1', 'unchanged', null]]);
+    pass(SOURCE_CACHE_MS);
     expect(await reload(eth('2', { period: 'all' }))).toEqual([['2', 'changed', null]]);
     expect(writer.addPoints.mock.calls.map(([, , , points]: unknown[]) => points)).toEqual([
       [],
@@ -195,47 +206,66 @@ describe('the job of the reloads', () => {
 
   it('does not wake the contract prices for Bitcoin, whose answer has to be whole', async () => {
     const chart = jest.fn(() => CHART as { prices: unknown[] });
-    const { reload, stored, log } = setup({ chart });
+    const { reload, stored, log, pass } = setup({ chart });
     expect(await reload(btc('1'))).toEqual([['1', 'changed', null]]);
     expect(stored).not.toHaveBeenCalled();
     chart.mockReturnValue({ prices: [...CHART.prices, [1, 1]] });
+    pass(SOURCE_CACHE_MS);
     expect(await reload(btc('2', { period: '1w' }))).toEqual([['2', 'failed', 'source_failed']]);
     expect(reasons(log)).toEqual([['source_failed', 'malformed price history']]);
   });
 
-  it('asks for the same thing once within the cache of the proxy, whoever asks, and again after it', async () => {
-    const { reload, asked, pass } = setup();
-    await reload(eth('1'));
+  it('ends as failed with `limit` within the cache of the proxy, and compares again after it', async () => {
+    const { reload, asked, pass, writer, log } = setup();
+    expect(await reload(eth('1'))).toEqual([['1', 'changed', null]]);
     pass(SOURCE_CACHE_MS - 1);
-    expect(await reload(eth('2'))).toEqual([['2', 'unchanged', null]]);
-    // Another series of the same answer of current prices.
-    await reload(btc('3'));
+    // The same series: neither its current price nor its history is compared, and nothing is stored.
+    expect(await reload(eth('2'))).toEqual([['2', 'failed', 'limit']]);
+    expect(reasons(log)).toEqual([
+      ['limit', 'the current prices were compared less than 60 s ago'],
+      ['limit', 'the history of ETH/chf/1d was compared less than 60 s ago'],
+    ]);
+    // Another series: its history is compared, its current price is not.
+    expect(await reload(btc('3'))).toEqual([['3', 'failed', 'limit']]);
     expect(asked()).toHaveLength(3);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
+    expect(writer.addPoints).toHaveBeenCalledTimes(2);
     pass(1);
-    await reload(eth('4'));
+    expect(await reload(eth('4'))).toEqual([['4', 'changed', null]]);
     expect(asked().slice(3)).toEqual([QUOTES_ASKED, CHART_ASKED]);
   });
 
-  it('stores an answer it did not ask the source for with the time it was read, which renews no sync time', async () => {
+  it('never ends as unchanged from an answer read before, also while the source is down', async () => {
     const quotes = jest.fn(async () => QUOTES as unknown);
-    const { reload, writer, pass } = setup({ quotes });
-    // Both waited for the answer of the one request: it is stored as read now.
-    await reload(eth('1'), btc('2'));
+    const chart = jest.fn(async () => CHART as unknown);
+    const { reload, writer, pass } = setup({ quotes, chart });
+    writer.series.mockResolvedValue([
+      { time: NOW_S - 900, price: 1 },
+      { time: NOW_S - 600, price: 2 },
+    ] as never);
+    // Both waited for the answer of the one request of their run.
+    const first = await reload(eth('1'), btc('2'));
+    expect(first).toHaveLength(2);
+    expect(first).toEqual(
+      expect.arrayContaining([
+        ['1', 'unchanged', null],
+        ['2', 'unchanged', null],
+      ]),
+    );
     expect(writer.saveQuotes.mock.calls.map((call) => call.length)).toEqual([1, 1]);
-    // The provider is down, and a reload inside the pause of the cache asks it for nothing.
+    // The provider is down, and a reload inside the pause asks it for nothing: it says so.
     quotes.mockRejectedValue(new Error('503'));
+    chart.mockRejectedValue(new Error('503'));
     pass(59_000);
-    expect(await reload(btc('3'))).toEqual([['3', 'unchanged', null]]);
-    expect(quotes).toHaveBeenCalledTimes(1);
-    expect(writer.saveQuotes.mock.calls[2].slice(1)).toEqual([undefined, 59_000]);
-    // Neither does the answer of the quote job, which stands in without the budget.
-    const budget = { quotes: async () => false, history: async () => true };
-    const limited = setup({ budget });
-    limited.job.answered(QUOTES);
-    limited.pass(20_000);
-    await limited.reload(btc('1'));
-    expect(limited.getJson.mock.calls.map(([url]) => url.pathname.endsWith('market_chart'))).toEqual([true]);
-    expect(limited.writer.saveQuotes.mock.calls[0].slice(1)).toEqual([undefined, 20_000]);
+    expect(await reload(btc('3'))).toEqual([['3', 'failed', 'limit']]);
+    expect([quotes.mock.calls.length, chart.mock.calls.length]).toEqual([1, 2]);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(2);
+    // After the pause the source is asked, and its failure is the result.
+    pass(1000);
+    expect(await reload(btc('4'))).toEqual([['4', 'failed', 'source_failed']]);
+    expect(quotes).toHaveBeenCalledTimes(2);
+    expect(chart.mock.calls.length).toBeGreaterThan(2);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(2);
   });
 
   it('shares one request for the current prices between the series it compares at once', async () => {
@@ -277,13 +307,15 @@ describe('the job of the reloads', () => {
 
   it('asks again at once after a failure, also one that several series met', async () => {
     const quotes = jest.fn(() => Promise.reject(new Error('502')) as Promise<unknown>);
-    const { reload, log } = setup({ quotes });
+    const { reload, log, writer } = setup({ quotes, isNew: true });
     expect(await reload(eth('1'), btc('2'))).toHaveLength(2);
     expect(quotes).toHaveBeenCalledTimes(1);
     expect(log.entries).toHaveLength(2);
     quotes.mockResolvedValue(QUOTES);
-    expect(await reload(eth('3'))).toEqual([['3', 'unchanged', null]]);
+    // Another period: the history of the first one was compared just now.
+    expect(await reload(eth('3', { period: '1w' }))).toEqual([['3', 'changed', null]]);
     expect(quotes).toHaveBeenCalledTimes(2);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
   });
 
   it('tells the first reason when both the price and the history fail', async () => {
@@ -294,26 +326,26 @@ describe('the job of the reloads', () => {
 
   it('ends as failed with `limit` once the requests of the day are used up', async () => {
     const budget = { quotes: jest.fn(async () => true), history: jest.fn(async () => false) };
-    const { reload, asked, job, pass } = setup({ budget });
+    const { reload, asked, pass, writer, log } = setup({ budget });
     expect(await reload(eth('1'))).toEqual([['1', 'failed', 'limit']]);
     expect(asked()).toEqual([QUOTES_ASKED]);
     budget.quotes.mockResolvedValue(false);
     budget.history.mockResolvedValue(true);
     pass(SOURCE_CACHE_MS);
-    expect(await reload(eth('2'))).toEqual([['2', 'failed', 'limit']]);
-    // The last answer of the quote job takes the place of a request of its own, as long as the proxy would repeat it.
-    job.answered(QUOTES);
-    expect(await reload(btc('3'))).toEqual([['3', 'changed', null]]);
-    pass(SOURCE_CACHE_MS);
-    expect(await reload(btc('4'))).toEqual([['4', 'failed', 'limit']]);
+    // No answer stands in for the request the budget refuses: the history alone is compared.
+    expect(await reload(btc('2'))).toEqual([['2', 'failed', 'limit']]);
+    const usedUp = 'the requests for reloads of this day are used up';
+    expect(reasons(log).map(([, error]) => error)).toEqual([usedUp, usedUp]);
     expect(asked().filter((url) => url === QUOTES_ASKED)).toHaveLength(1);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
   });
 
   it('ends as failed with `not_stored` when the database refuses what is new', async () => {
-    const { reload, writer, log } = setup();
+    const { reload, writer, log, pass } = setup();
     writer.saveQuotes.mockRejectedValueOnce(new Error('refused'));
     expect(await reload(eth('1'))).toEqual([['1', 'failed', 'not_stored']]);
     writer.addPoints.mockRejectedValueOnce(new Error('refused'));
+    pass(SOURCE_CACHE_MS);
     expect(await reload(btc('2'))).toEqual([['2', 'failed', 'not_stored']]);
     expect(reasons(log)).toEqual([
       ['not_stored', 'refused'],
@@ -365,16 +397,37 @@ describe('the job of the reloads', () => {
 
   describe('of an asset with the price of a contract', () => {
     it('compares the market price it is converted with and derives it anew', async () => {
-      const { reload, asked, writer, contracts } = setup();
+      const { reload, asked, writer, contracts, contract } = setup();
       writer.quoteState.mockResolvedValueOnce('before');
       expect(await reload(fps('1'))).toEqual([['1', 'changed', null]]);
       expect(asked()).toEqual([QUOTES_ASKED]);
       expect(writer.saveQuotes.mock.calls).toEqual([[[expect.objectContaining({ asset: 'ZCHF' })]]]);
-      expect(contracts.store.save).toHaveBeenCalledTimes(1);
+      expect(contracts.store.accept.mock.calls).toEqual([[expect.anything(), contract]]);
       const quotes = [{ currency: 'chf', price: 2600 }];
       const derived = { asset: 'FPS', quotes, sourceTime: new Date(NOW - 60_000) };
-      expect(contracts.writer.saveQuotes.mock.calls).toEqual([[[derived], new Date(NOW - 60_000)]]);
+      expect(contracts.writer.saveGuarded.mock.calls).toEqual([
+        [[derived], new Date(NOW - 60_000), expect.any(Function)],
+      ]);
       expect(writer.quoteState.mock.calls).toEqual([['FPS'], ['FPS']]);
+    });
+
+    it('derives again when the state was replaced before it stored, and gives up as `not_stored`', async () => {
+      const { reload, contracts, contract, log, pass } = setup();
+      const newer = { ...contract, price: '1400', time: new Date(NOW - 30_000) };
+      contracts.store.read.mockResolvedValueOnce(contract).mockResolvedValue(newer);
+      contracts.store.accept.mockResolvedValueOnce('replaced');
+      expect(await reload(fps('1'))).toEqual([['1', 'unchanged', null]]);
+      expect(contracts.store.accept.mock.calls.map(([, read]) => read)).toEqual([contract, newer]);
+      // A state that went back is left as it is stored, and the reload judges the one it read.
+      contracts.store.accept.mockResolvedValue('older');
+      pass(SOURCE_CACHE_MS);
+      expect(await reload(fps('2'))).toEqual([['2', 'unchanged', null]]);
+      expect(contracts.store.read).toHaveBeenCalledTimes(3);
+      contracts.store.accept.mockResolvedValue('replaced');
+      pass(SOURCE_CACHE_MS);
+      expect(await reload(fps('3'))).toEqual([['3', 'failed', 'not_stored']]);
+      expect(contracts.store.read).toHaveBeenCalledTimes(6);
+      expect(reasons(log)).toEqual([['not_stored', 'the state of the contract of FPS changed with every read']]);
     });
 
     it.each<[string, object | null, string]>([
@@ -390,7 +443,7 @@ describe('the job of the reloads', () => {
 
     it('ends as failed with `not_stored` when the derived price is refused', async () => {
       const { reload, contracts } = setup();
-      contracts.store.save.mockRejectedValue(new Error('refused'));
+      contracts.store.accept.mockRejectedValue(new Error('refused'));
       expect(await reload(fps('1'))).toEqual([['1', 'failed', 'not_stored']]);
     });
   });
@@ -417,7 +470,7 @@ describe('the job of the reloads', () => {
 });
 
 describe('the requests in the database', () => {
-  it('are read with the source of their asset, and ended by their time', async () => {
+  it('are read with the source of their asset, and ended by their name, the ID with the time', async () => {
     const db = new RecordingDb((sql) => (sql.startsWith('UPDATE') ? [{ key: '1' }] : [eth('1')]));
     const store = new PriceReloadStore(db);
     await expect(store.pending()).resolves.toEqual([eth('1')]);

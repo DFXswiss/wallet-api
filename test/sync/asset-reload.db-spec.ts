@@ -141,7 +141,8 @@ describe('the reloads of an asset', () => {
     const pending = await store.pending();
     expect(pending).toEqual([
       {
-        key: expect.stringMatching(/^\d{16}$/),
+        // The ID of the request, which no other one ever has, and its time.
+        key: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d{16}$/),
         currency: 'chf',
         period: '1w',
         priceAsset: 'ETH',
@@ -316,7 +317,33 @@ describe('the reloads of an asset', () => {
       });
 
       /** How long after the instant the pending requests have their times, in microseconds. */
-      const after = async () => (await keys()).map((key) => Number(key) - INSTANT).sort((a, b) => a - b);
+      const after = async () =>
+        (await keys()).map((key) => Number(key.slice(key.lastIndexOf(':') + 1)) - INSTANT).sort((a, b) => a - b);
+
+      it('never end a request that got the time of one that was replaced, with the result of that one', async () => {
+        await asked.request(accounts[0], 'ETH', 'chf', '1d');
+        // A run of the job reads the request of the first account, which has the instant.
+        const read = await keys();
+        expect(await after()).toEqual([0]);
+        // The account asks for another series: that request takes the next time, and the instant is free.
+        await asked.request(accounts[0], 'ETH', 'usd', '1d');
+        expect(await after()).toEqual([1]);
+        // The request of another account gets the instant.
+        await asked.request(accounts[1], 'ETH', 'eur', '1w');
+        expect(await after()).toEqual([0, 1]);
+        // The run ends what it read. That request is gone, and the one with its time is another.
+        expect(await store.end(read, { result: 'failed', reason: 'limit' })).toEqual([]);
+        for (const [account, currency] of [
+          [accounts[0], 'usd'],
+          [accounts[1], 'eur'],
+        ]) {
+          expect(await asked.newest(account, 'ETH')).toMatchObject({ currency, doneAt: null, result: null });
+        }
+        // No request has the ID of another, nor the one its row had before.
+        const ids = (await keys()).map((key) => key.slice(0, key.lastIndexOf(':')));
+        expect(new Set([...ids, read[0].slice(0, read[0].lastIndexOf(':'))]).size).toBe(3);
+        expect(await endAll()).toHaveLength(2);
+      });
 
       it('take the next time that no transaction holds and no row has', async () => {
         // The first request has not committed: its transaction holds its time.
@@ -356,8 +383,8 @@ describe('the reloads of an asset', () => {
         const twice = () =>
           source.query(
             `INSERT INTO "asset_reload"
-               ("wallet_account_id", "asset", "part", "currency", "period", "requested_at", "accepted_at")
-             SELECT $1::uuid, 'ETH', 'price', 'chf', '1d', "requested_at", '{}' FROM "asset_reload"`,
+               ("wallet_account_id", "asset", "part", "currency", "period", "requested_at", "request_id", "accepted_at")
+             SELECT $1::uuid, 'ETH', 'price', 'chf', '1d', "requested_at", gen_random_uuid(), '{}' FROM "asset_reload"`,
             [accounts[1]],
           );
         await source.query(`ALTER TABLE "asset_reload" DISABLE TRIGGER "${ASSET_RELOAD_ASKED_FUNCTION}"`);
@@ -450,7 +477,10 @@ describe('the reloads of an asset', () => {
       [API_ROLE, insert('', ''), 'ok'],
       [API_ROLE, insert(', "done_at", "result"', `, now(), 'changed'`), 'permission denied'],
       [API_ROLE, insert(', "accepted_at"', `, '{}'`), 'permission denied'],
+      [API_ROLE, insert(', "request_id"', ', gen_random_uuid()'), 'permission denied'],
       [API_ROLE, `UPDATE "asset_reload" SET "period" = '1w'`, 'ok'],
+      [API_ROLE, 'UPDATE "asset_reload" SET "request_id" = gen_random_uuid()', 'permission denied'],
+      [SYNC_ROLE, 'UPDATE "asset_reload" SET "request_id" = gen_random_uuid()', 'permission denied'],
       [API_ROLE, `UPDATE "asset_reload" SET "done_at" = now(), "result" = 'changed'`, 'permission denied'],
       [API_ROLE, `UPDATE "asset_reload" SET "accepted_at" = '{}'`, 'permission denied'],
       [API_ROLE, 'DELETE FROM "asset_reload"', 'permission denied'],
@@ -530,7 +560,7 @@ describe('the reloads of an asset', () => {
     expect(await writer.quoteState('ETH')).not.toBe(before);
   });
 
-  it('renew no sync time without an answer of the source: the Bitcoin price route answers as without them', async () => {
+  it('write nothing inside the pause of the source: the Bitcoin price route answers as without them', async () => {
     const writer = new PriceWriter(sync);
     const route = new PricesService(new PriceStore(source));
     const started = Date.now();
@@ -557,14 +587,14 @@ describe('the reloads of an asset', () => {
         'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
       WALLET_PRICE_HOSTS: 'prices.example',
     });
-    const contracts = { store: { read: async () => null, save: async () => undefined }, writer };
-    const ended: string[] = [];
+    const contracts = { store: { read: async () => null, accept: async () => 'stored' }, writer };
+    const ended: unknown[] = [];
     const job = new PriceReloadJob({
       reloads: {
         pending: async () => pending,
-        end: async (keys, { result }) => {
+        end: async (keys, { result, reason }) => {
           pending = [];
-          ended.push(result);
+          ended.push([result, reason]);
           return [...keys];
         },
       },
@@ -612,39 +642,26 @@ describe('the reloads of an asset', () => {
       const without = await route.prices(at110);
       expect(without.stale).toBe(true);
       expect(without.ageSeconds).toBeGreaterThanOrEqual(110);
-      expect((await points()).length).toBeGreaterThan(0);
-      // A reload inside the pause of the cache asks the source for nothing, and renews nothing: the route says what it
-      // said. The clock of the database went on for the moments of this test, which is all the sync time may differ by.
+      const stored = await points();
+      expect(stored.length).toBeGreaterThan(0);
+      // A reload inside the pause asks the source for nothing and says so. It stores nothing, not a row and not a sync
+      // time: the route says exactly what it said.
       await reload('2');
       expect(getJson).toHaveBeenCalledTimes(2);
-      const withReload = await route.prices(at110);
-      expect(withReload).toEqual({ ...without, syncedAt: withReload.syncedAt, ageSeconds: withReload.ageSeconds });
-      expect(Date.parse(withReload.syncedAt) - Date.parse(without.syncedAt)).toBeLessThan(30_000);
-      expect(withReload.ageSeconds).toBeGreaterThan(80);
-      // Nor is a point of the history fresher than the answer it came with.
-      const newest = Math.max(...(await points()).map((point) => new Date(point.synced_at).getTime()));
-      expect(newest).toBeLessThan(Date.now() - 30_000);
+      expect(ended).toEqual([
+        ['changed', null],
+        ['failed', 'limit'],
+      ]);
+      expect(await route.prices(at110)).toEqual(without);
+      expect(await points()).toEqual(stored);
       // One after the pause asks, fails, and writes nothing.
       await pass(1_000);
       const after = await route.prices(at110);
       await reload('3');
       expect(getJson.mock.calls.length).toBeGreaterThan(2);
-      expect(ended).toEqual(['changed', 'unchanged', 'failed']);
+      expect(ended[2]).toEqual(['failed', 'source_failed']);
       expect(await route.prices(at110)).toEqual(after);
-      // A later sync time stays: an answer read earlier never takes a row back.
-      const sourceTime = new Date(second * 1000);
-      const quotes = [{ currency: 'chf' as const, price: 71_000 }];
-      const synced = async (): Promise<number> => {
-        const [row] = await source.query(
-          `SELECT "synced_at" FROM "price_quote" WHERE "asset" = 'btc' AND "currency" = 'chf'`,
-        );
-        return new Date(row.synced_at).getTime();
-      };
-      await writer.saveQuotes([{ asset: 'btc', quotes, sourceTime }]);
-      const fresh = await synced();
-      expect(fresh).toBeGreaterThan(Date.parse(after.syncedAt) + 30_000);
-      await writer.saveQuotes([{ asset: 'btc', quotes, sourceTime }], undefined, 40_000);
-      expect(await synced()).toBe(fresh);
+      expect(await points()).toEqual(stored.map((point) => ({ ...point, synced_at: expect.any(Date) })));
     } finally {
       await clear();
     }

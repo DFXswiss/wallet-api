@@ -15,6 +15,18 @@ describe('the announced requests', () => {
     expect(requests.takeMissed(['21'])).toBe(1);
   });
 
+  it('judge a request named by an ID and its time by the time, and tell two of one time apart', () => {
+    const requests = new AnnouncedRequests(1);
+    requests.listening('20');
+    requests.announce('a:21');
+    // Another request that got the same time was not named.
+    expect(requests.takeMissed(['b:21', 'a:21', 'c:20'])).toBe(1);
+    requests.announce('a:30');
+    requests.announce('b:31');
+    // The forgotten one is of 30: nothing up to it is judged any more.
+    expect(requests.takeMissed(['c:30', 'd:32'])).toBe(1);
+  });
+
   it('forget what is no longer pending, but nothing that was named while the pending ones were read', async () => {
     const requests = new AnnouncedRequests();
     requests.listening('0');
