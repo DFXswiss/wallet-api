@@ -781,8 +781,10 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   ("Failed runs of the woken jobs"), also when the transaction that held the row rolls back and no event follows. It ends no prepared
   payment: that is the work of `.releases`, which goes by `account_key_address` and needs no `key_id`. Until then
   wallet-api answers a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such
-  an address on its own for the account view, and derives nothing in the request. An address its descriptor does not
-  derive keeps no key, and the run fails after it filled the others.
+  an address on its own for the account view, and derives nothing in the request. Nothing bounds the rows of these
+  addresses, so the view reads at most 10,000 coins and transactions of them (`MAX_ROWS_BY_ADDRESS`); with more it answers
+  them `syncing` with their balance, and the transaction that writes the public key notifies the account. An address its
+  descriptor does not derive keeps no key, and the run fails after it filled the others.
 - **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
   the transaction that brings an address its first transaction the account sees, or takes its last one away (a shorter
   gap may fit under the cap that stopped the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job,

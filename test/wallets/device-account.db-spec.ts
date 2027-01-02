@@ -12,7 +12,7 @@ import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
-import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
+import { ChainStore, MAX_ROWS_BY_ADDRESS, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
 import { RELEASE_BATCH, keyProofMessage } from '../../src/bitcoin/chain/device-account';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
@@ -2542,6 +2542,50 @@ describe('the device account (Postgres, role wallet_api)', () => {
           ]);
         }
       });
+
+      it.each([
+        ['as many rows by address as one request reads', 0],
+        ['one more', 1],
+      ])(
+        'answers every balance while an address waits for its key with %s',
+        async (_name, more) => {
+          const { id, all } = await coins();
+          const waits = deviceAddress(0, 0);
+          const spent = '2'.padStart(64, '0');
+          // The transaction of the other address spends from the one that waits, whose transactions reach the bound then.
+          await owner.query(
+            `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+           SELECT $1, $2, $3, 0, 5000, 91
+           UNION ALL SELECT $1, $2, 'aa' || lpad(n::text, 62, '0'), 1, 0, 50 FROM generate_series(1, $4::int) n`,
+            [REGTEST, waits, spent, MAX_ROWS_BY_ADDRESS - 2 + more],
+          );
+          await owner.query(
+            `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "vsize", "status", "synced_at")
+           SELECT "blockchain", "txid", '00', 50, 1, 'confirmed', now() FROM "btc_address_transaction"
+           WHERE "txid" LIKE 'aa%'`,
+          );
+          const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit: 1 });
+          const syncing = more === 1;
+          expect(view.balance.total).toBe(all.reduce((sum, { value }) => sum + value, 0));
+          expect(view.addresses.find(({ address }) => address === waits)).toMatchObject({
+            total: 1_700,
+            used: true,
+            syncing,
+          });
+          expect([view.complete, view.syncedAt === null]).toEqual([!syncing, syncing]);
+          expect(view.utxos.filter(({ address }) => address === waits)).toHaveLength(syncing ? 0 : 3);
+          expect(view.utxos).toHaveLength(syncing ? 8 : 11);
+          const listedAll = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit: 100 });
+          // What the transaction changed counts the address that waits as well.
+          expect(listedAll.history.find(({ txid }) => txid === spent)?.netAmount).toBe(1_000 - 5_000);
+          // The job gives the key, and the same request answers everything.
+          await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+          const after = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit: 100 });
+          expect([after.complete, after.utxos.length, after.balance]).toEqual([true, 11, view.balance]);
+          expect(after.history.find(({ txid }) => txid === spent)?.netAmount).toBe(1_000 - 5_000);
+        },
+        60_000,
+      );
 
       it('refuses a limit and a cursor that are none', async () => {
         const { id } = await device();

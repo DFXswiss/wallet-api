@@ -2875,7 +2875,10 @@ the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
-- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used, syncing }`.
+- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used, syncing }`. An address of an `xpub` wallet can
+  be `syncing` with its balance: while its stored outputs wait for the id of the wallet's key and such addresses together
+  have more than 10,000 outputs or transactions, its outputs, and the transactions of such addresses alone, are not
+  listed yet. `balance` counts it, `complete` is `false`, and the live event `chain` reports when the key is stored.
 - `syncedAt`: once every address is synced, the time the sync service last confirmed the chain tip (ISO); null while
   an address is not synced yet. A synced address stays current through its Electrum subscription: the sync service
   reads it again when a payment changes it, not at every block.

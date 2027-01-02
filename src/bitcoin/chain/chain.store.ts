@@ -8,7 +8,7 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
-import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
+import { LOCK_ACCOUNT_REQUESTS, requestExpired, rowsMarked } from './address-request';
 import { DescriptorScriptType, accountKeyId, descriptorScriptType } from './wallet-descriptor';
 
 /**
@@ -366,8 +366,22 @@ const ofWallet = (address: string) => `CROSS JOIN LATERAL (
   SELECT 1 FROM "account_wallet_address" f WHERE f."wallet_id" = $3 AND f."address" = ${address} AND ${readByKey('f')}
   LIMIT 1) own_address`;
 
+/**
+ * The outputs and the transactions of the addresses of an `xpub` wallet that wait for their key which a request still reads
+ * by address ({@link ChainStore.xpubReads}): that read costs as much as they have rows, and nothing bounds these.
+ */
+export const MAX_ROWS_BY_ADDRESS = 10_000;
+
 /** SQL: above the height of every block (the largest value of the column). */
 const MAX_HEIGHT = 2_147_483_647;
+
+const addressRow = (row: Record<string, unknown>): AddressRow => ({
+  address: row.address as string,
+  status: row.status as AddressRow['status'],
+  confirmedBalance: number(row.confirmed_balance),
+  unconfirmedBalance: number(row.unconfirmed_balance),
+  txCount: number(row.tx_count),
+});
 
 const utxoRow = (row: Record<string, unknown>): UtxoRow => ({
   txid: row.txid as string,
@@ -557,13 +571,7 @@ export class ChainStore {
        FROM "btc_watched_address" w WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])`,
       [blockchain, addresses],
     );
-    return rows.map((row: Record<string, unknown>) => ({
-      address: row.address as string,
-      status: row.status as AddressRow['status'],
-      confirmedBalance: number(row.confirmed_balance),
-      unconfirmedBalance: number(row.unconfirmed_balance),
-      txCount: number(row.tx_count),
-    }));
+    return rows.map(addressRow);
   }
 
   /**
@@ -695,6 +703,11 @@ export class ChainStore {
    * (`requestWatchedAddresses`); so are those a sync wrote while the job `.keys` has not stored it with every wallet yet
    * (`wallets_left`): the balance stored with this one may be older than the coins. Their requests are not renewed: they
    * do not expire while the wallet exists.
+   *
+   * With more than {@link MAX_ROWS_BY_ADDRESS} rows these addresses are not read by address. They keep their balance and are
+   * answered as not synced until the job `.keys` is done with them, which the account hears of (the trigger
+   * `wallet_view_address_changed`); until then their outputs and the transactions of them alone are missing, and what a
+   * transaction changed still counts every address of the wallet.
    */
   async xpubReads(walletAccountId: string, wallet: XpubWallet): Promise<WalletReads> {
     const { blockchain } = wallet;
@@ -721,7 +734,8 @@ export class ChainStore {
             [blockchain, walletAccountId, others],
           );
     const seen = waiting.map((row) => row.address);
-    const also = <T>(read: () => Promise<T[]>): Promise<T[]> => (seen.length === 0 ? Promise.resolve([]) : read());
+    const few = seen.length === 0 || (await this.fewRows(blockchain, seen));
+    const also = <T>(read: () => Promise<T[]>): Promise<T[]> => (few && seen.length > 0 ? read() : Promise.resolve([]));
     const rows = stored
       .filter((row) => row.byKey)
       .map((row) => ({
@@ -731,11 +745,16 @@ export class ChainStore {
         unconfirmedBalance: number(row.unconfirmed_balance),
         txCount: number(row.tx_count),
       }));
-    const key = [blockchain, wallet.keyId, wallet.id, late];
+    // Where the others are too many, the coins of a late address come by its key, next to the balance of its watch row.
+    const visible = new Set(seen);
+    const key = [blockchain, wallet.keyId, wallet.id, few ? late : late.filter((address) => !visible.has(address))];
     const byKey = rows.map((row) => row.address);
     return {
       addresses: stored.map((row) => row.address),
-      rows: [...rows, ...(await also(() => this.addresses(blockchain, seen)))],
+      rows: [
+        ...rows,
+        ...(few ? await also(() => this.addresses(blockchain, seen)) : await this.unreadAddresses(wallet, seen)),
+      ],
       utxos: async (page) => {
         // `IDX_btc_utxo_key` holds the coins of the key in the order of the page, the confirmed ones and the others each in a
         // section of its own. From each section come the coins of the value the page before ended with, behind its last one,
@@ -769,7 +788,11 @@ export class ChainStore {
         // the index: the next without a height, else the next of the same block, else the first of a lower one. That is at
         // most three looks per transaction, up to the limit, whatever the number of transactions and of their rows. Before
         // the first block the height is the highest there is. The sums come from the rows of each of these transactions
-        // (`IDX_btc_address_transaction_txid`); `OFFSET 0` keeps the planner from reading every one of the key for each.
+        // (`IDX_btc_address_transaction_txid`); `OFFSET 0` keeps the planner from reading every one of the key for each. They
+        // are those read by the key, or of every address the account sees when the others are not read on their own.
+        const counted = few
+          ? `${ofWallet('r."address"')} WHERE r."key_id" = $2 AND r."address" <> ALL($4::text[])`
+          : `WHERE r."address" = ANY($6::text[])`;
         const next = (section: 0 | 1, behind: string) => `(
              SELECT ${section} AS "section", a."block_height", a."txid" FROM "btc_address_transaction" a
              ${ofWallet('a."address"')}
@@ -795,13 +818,12 @@ export class ChainStore {
              SELECT sum(r."received") AS "received", sum(r."sent") AS "sent" FROM (
                SELECT x."address", x."received", x."sent", x."key_id" FROM "btc_address_transaction" x
                WHERE x."blockchain" = $1 AND x."txid" = n."txid" OFFSET 0) r
-             ${ofWallet('r."address"')}
-             WHERE r."key_id" = $2 AND r."address" <> ALL($4::text[])) a
+             ${counted}) a
            CROSS JOIN LATERAL (
              SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
              WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
            WHERE n."place" > 0`,
-          [...key, limit],
+          [...key, limit, ...(few ? [] : [[...byKey, ...seen]])],
         );
         return [...own.map(historyRow), ...(await also(() => this.history(blockchain, seen, limit)))];
       },
@@ -814,11 +836,45 @@ export class ChainStore {
            WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
              AND a."block_height" IS NOT NULL
            GROUP BY a."block_time"`,
-          key,
+          [blockchain, wallet.keyId, wallet.id, late],
         );
-        return [...own.map(netRow), ...(await also(() => this.confirmedNets(blockchain, seen)))];
+        // Every transaction counts for the balance of an earlier day, so here the others are read whatever their number.
+        const others = seen.length === 0 ? [] : await this.confirmedNets(blockchain, seen);
+        return [...own.map(netRow), ...others];
       },
     };
+  }
+
+  /** Whether the addresses have at most {@link MAX_ROWS_BY_ADDRESS} outputs and as many transactions; reads no more. */
+  private async fewRows(blockchain: string, addresses: readonly string[]): Promise<boolean> {
+    const rowsOf = (table: string) => `(SELECT count(*) FROM (
+      SELECT 1 FROM unnest($2::text[]) AS s("address") CROSS JOIN LATERAL (
+        SELECT 1 FROM "${table}" x WHERE x."blockchain" = $1 AND x."address" = s."address" LIMIT $3) y
+      LIMIT $3) z)`;
+    const [row]: { most: unknown }[] = await this.db.query(
+      `SELECT GREATEST(${rowsOf('btc_address_transaction')}, ${rowsOf('btc_utxo')}) AS "most"`,
+      [blockchain, addresses, MAX_ROWS_BY_ADDRESS + 1],
+    );
+    return number(row.most) <= MAX_ROWS_BY_ADDRESS;
+  }
+
+  /**
+   * The rows of addresses of the wallet whose coins and transactions are not read by address, from their watch rows, which
+   * hold the current balance. Only one whose coins all carry the key, and come by it, counts as synced. The number of
+   * transactions is the one the last sync counted, and at least 1 where there is any.
+   */
+  private async unreadAddresses({ id, blockchain }: XpubWallet, addresses: readonly string[]): Promise<AddressRow[]> {
+    const rows: Record<string, unknown>[] = await this.db.query(
+      `SELECT w."address", CASE WHEN ${readByKey('f')} AND ${rowsMarked('w')} THEN w."status" ELSE 'pending' END AS "status",
+         w."confirmed_balance", w."unconfirmed_balance", GREATEST(w."rows_tx_count", (EXISTS (
+           SELECT 1 FROM "btc_address_transaction" a
+           WHERE a."blockchain" = w."blockchain" AND a."address" = w."address"))::int) AS "tx_count"
+       FROM "account_wallet_address" f
+       JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
+       WHERE f."wallet_id" = $1 AND f."blockchain" = $2 AND f."address" = ANY($3::text[])`,
+      [id, blockchain, addresses],
+    );
+    return rows.map(addressRow);
   }
 
   /**
