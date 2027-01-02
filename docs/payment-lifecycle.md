@@ -24,7 +24,8 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
 - `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
   `PaymentNotSubmitted` and ended it (see "Lost answers"), or it was cancelled (`POST prepare/:prepareId/cancel`), or
   a new prepare of the account from one of its input addresses replaced it (a single-key payment only, whichever
-  coins that prepare selects; README, `POST prepare`), or its imported seed was deleted. Its inputs are free again. A
+  coins that prepare selects; README, `POST prepare`), or its imported seed was deleted, or another wallet account
+  proved the key of one of its input addresses (README, "Hardware wallets"). Its inputs are free again. A
   submit answers 410 `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404
   `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
@@ -76,7 +77,8 @@ The queued payment may belong to any wallet of the account: the DFX Web Wallet's
 whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is
 account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
 only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
-while `outgoing` lists the payments of the wallet the view answers.
+while `outgoing` lists the payments of the wallet the view answers (for a bound device account also the live prepared
+ones, `status` `prepared`; they block nothing).
 
 Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
 never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not

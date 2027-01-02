@@ -155,6 +155,50 @@ describe('DatabaseListener', () => {
     await instance.stop();
   });
 
+  it('catches up with what was committed: what arrives with the notification to itself is delivered by then', async () => {
+    const client = new FakeListenClient();
+    const { instance, log } = listener([client, new FakeListenClient()]);
+    const wakes: Array<string | undefined> = [];
+    instance.on('btc_outgoing', (payload) => wakes.push(payload));
+    // Nothing to ask while no connection listens.
+    await instance.caughtUp();
+    instance.start();
+    await until(() => instance.listening);
+    const query = client.query.bind(client);
+    client.query = async (sql) => {
+      client.emit('notification', { channel: 'btc_outgoing', payload: 'on its way' });
+      client.emit('notification', { channel: 'wallet_sync_caught_up', payload: '' });
+      return query(sql);
+    };
+    await instance.caughtUp();
+    expect(client.queries.slice(1)).toEqual(['LISTEN "wallet_sync_caught_up"; NOTIFY "wallet_sync_caught_up"']);
+    expect(wakes).toEqual([undefined, 'on its way']);
+    // A connection that fails is lost, and opened again.
+    client.query = () => Promise.reject(new Error('connection reset'));
+    await instance.caughtUp();
+    expect([instance.listening, log.messages('warn')]).toEqual([false, ['database listener lost']]);
+    await until(() => instance.listening);
+    await instance.stop();
+  });
+
+  it('waits for a connect under way before it has caught up, whose handlers ran then', async () => {
+    const client = new FakeListenClient();
+    let open: () => void = () => undefined;
+    client.connect = () => new Promise<void>((resolve) => (open = resolve));
+    const { instance } = listener([client]);
+    const wakes: Array<string | undefined> = [];
+    instance.on('btc_outgoing', (payload) => wakes.push(payload));
+    instance.start();
+    let caughtUp = false;
+    const waiting = instance.caughtUp().then(() => (caughtUp = true));
+    await new Promise(setImmediate);
+    expect([caughtUp, wakes]).toEqual([false, []]);
+    open();
+    await waiting;
+    expect(wakes).toEqual([undefined]);
+    await instance.stop();
+  });
+
   it('keeps no process alive with the time it gives an answer', async () => {
     const client = new FakeListenClient();
     const { instance } = listener([client]);
