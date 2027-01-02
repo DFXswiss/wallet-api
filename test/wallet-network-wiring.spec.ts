@@ -14,6 +14,7 @@ import { WalletConfigController } from '../src/config/wallet-config.controller';
 import { WalletNetworkGuard } from '../src/config/wallet-network.guard';
 import { ContactsController } from '../src/contacts/contacts.controller';
 import { DeuroFrankencoinController } from '../src/deuro-frankencoin/deuro-frankencoin.controller';
+import { DfxProofController } from '../src/dfx-proof/dfx-proof.controller';
 import { EmailLoginController } from '../src/email-login/email-login.controller';
 import { ImportedSeedController } from '../src/encrypted-secret/imported-seed.controller';
 import { WalletSeedController } from '../src/encrypted-secret/wallet-seed.controller';
@@ -55,6 +56,8 @@ describe('wiring of the network switches', () => {
     ['WalletConfigController', WalletConfigController],
     // The contact book lists every contact and says of each address whether its network is on.
     ['ContactsController', ContactsController],
+    // The statement for the DFX login says whose an address is, not what a network may do.
+    ['DfxProofController', DfxProofController],
   ])('leaves %s to no network', (_name, controller) => {
     expect(guardsOf(controller).filter((guard) => NETWORK_GUARDS.includes(guard as never))).toEqual([]);
   });

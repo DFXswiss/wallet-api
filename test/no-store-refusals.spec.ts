@@ -12,6 +12,7 @@ import { BitcoinReceiptService } from '../src/bitcoin/receipt/bitcoin-receipt.se
 import { ReceiptLimiter } from '../src/bitcoin/receipt/receipt-limiter';
 import { BusinessReceiptController, HistoryFeatureGuard } from '../src/business-receipts/business-receipt.controller';
 import { BusinessReceiptService } from '../src/business-receipts/business-receipt.service';
+import { ClientKeyService } from '../src/common/client-key.service';
 import { walletError } from '../src/common/wallet-error';
 import { WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -19,6 +20,9 @@ import { WALLET_FEATURES, WalletFeatures } from '../src/config/wallet-features';
 import { ContactsController } from '../src/contacts/contacts.controller';
 import { ContactsLimiter } from '../src/contacts/contacts.limiter';
 import { ContactsService } from '../src/contacts/contacts.service';
+import { DfxProofController } from '../src/dfx-proof/dfx-proof.controller';
+import { DfxProofLimiter } from '../src/dfx-proof/dfx-proof.limiter';
+import { DfxProofService } from '../src/dfx-proof/dfx-proof.service';
 import { EvmAddressRequests } from '../src/evm/evm-address-requests';
 import { PortfolioLimiter } from '../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../src/portfolio/portfolio.controller';
@@ -81,8 +85,10 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
 ];
 // The activity signal belongs to no switch (SEC-260): its refusals are the session's only.
 const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
-// Nor does the contact book.
-const CONTACTS = [
+// Nor do the contact book and the statement for the DFX login.
+const NO_SWITCH = [
+  { method: 'POST', path: '/v1/wallet/dfx-proof' },
+  { method: 'POST', path: '/v1/wallet/dfx-proof/challenge' },
   { method: 'GET', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts/00000000-0000-4000-8000-0000000000c1' },
@@ -107,6 +113,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       SessionReloadController,
       WalletSettingsController,
       ContactsController,
+      DfxProofController,
     ],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
@@ -126,6 +133,9 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: WalletSettingsLimiter, useValue: {} },
       { provide: ContactsService, useValue: {} },
       { provide: ContactsLimiter, useValue: {} },
+      { provide: DfxProofService, useValue: {} },
+      { provide: DfxProofLimiter, useValue: {} },
+      { provide: ClientKeyService, useValue: {} },
       WalletFeatureGuard,
       SessionGuard,
       BitcoinFamilyGuard,
@@ -206,7 +216,7 @@ describe('refusals of the no-store routes carry Cache-Control: no-store', () => 
     });
   });
 
-  it.each(CONTACTS)('$method $path: no switch, 401 only, also with all off', async (route) => {
+  it.each(NO_SWITCH)('$method $path: no switch, 401 only, also with all off', async (route) => {
     const accounts = {
       requireAccountId: jest.fn(async () => {
         throw walletError(401, 'SessionInvalid');

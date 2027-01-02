@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
@@ -42,6 +42,7 @@ import {
 import { allFeaturesOn } from '../wallet-features.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 import { BUY } from '../business-receipts/business-receipt.fixtures';
+import { bitcoinKey } from '../dfx-proof/address-keys.fixtures';
 import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
 import { fromHex, p2mrAddress } from '../../src/waystone/p2mr';
 import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
@@ -160,6 +161,9 @@ const KEEPER_INCOMING = spendableUtxo(100_000, '3', KEEPER_ADDRESS, false);
 /** The key whose payment of eight inputs, the most one payment has, is signed in the vectors of the Waystone tests. */
 const KEEPER_WAYSTONE = waystoneRegistration(largestPayment.publicKey);
 const KEEPER_WATCHED_ADDRESS = p2wpkh(6, REGTEST_PARAMS);
+/** An address the sync service derived from the keeper's descriptor. */
+const KEEPER_DERIVED_KEY = 7;
+const KEEPER_DERIVED_ADDRESS = p2wpkh(KEEPER_DERIVED_KEY, MAINNET_PARAMS);
 /** The key OpenCryptoPay pays from, on BitcoinRegtest as on every `loc`, and its two outputs: one to spend, one spent. */
 const KEEPER_PAY_KEY = 12;
 const KEEPER_PAY_ADDRESS = p2wpkh(KEEPER_PAY_KEY, REGTEST_PARAMS);
@@ -255,6 +259,9 @@ const UPSTREAMS = {
     'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
   // The sync service's public key, so linking a DFX account runs its whole logic (seal, store) offline.
   WALLET_DFX_CREDENTIAL_PUBLIC_KEY: generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x as string,
+  // The key and the message of the statement for the DFX login, so its route signs.
+  WALLET_DFX_PROOF_PRIVATE_KEY: randomBytes(32).toString('hex'),
+  WALLET_DFX_PROOF_MESSAGE: 'Test_message_of_the_statement:_',
 };
 
 type Case = {
@@ -357,6 +364,11 @@ type Context = {
   openCryptoPayBody: (step: 'prepare' | 'submit' | 'recover/prepare' | 'recover/submit') => Promise<unknown>;
   /** Leaves the account of `session` with this one EVM payment, or with none, and gives `body`. */
   evmPayment: (session: keyof typeof EVM_PAYMENTS, state: EvmPaymentFixture, body?: unknown) => Promise<unknown>;
+  /**
+   * The body of a challenge or of a statement for the DFX login, after the rows of storeDerivedAddresses were stored;
+   * the statement with a fresh challenge the key of the address signed.
+   */
+  dfxProofBody: (step: 'challenge' | 'statement') => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
@@ -2507,6 +2519,25 @@ function successCases(context: Context): Case[] {
       path: `/v1/wallet/history/${KEEPER_HISTORY_ID}/receipt?currency=chf`,
       session: 'keeper',
     },
+    // The statement for the DFX login. Last, because it stores the addresses of many accounts first.
+    {
+      route: 'POST /v1/wallet/dfx-proof/challenge',
+      label: 'challenge for an address of the account',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/dfx-proof/challenge',
+      session: 'keeper',
+      json: () => context.dfxProofBody('challenge'),
+    },
+    {
+      route: 'POST /v1/wallet/dfx-proof',
+      label: 'statement about an address of the account',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/dfx-proof',
+      session: 'keeper',
+      json: () => context.dfxProofBody('statement'),
+    },
   ];
 }
 
@@ -2524,6 +2555,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let keeperToken: string;
   /** The submit a case sent ahead of its own (`waystoneSubmitBody`). */
   let waystoneAhead: Promise<unknown> | undefined;
+  /** Whether the rows of storeDerivedAddresses are stored. */
+  let derivedStored = false;
   let submitBody: unknown;
   // Four software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, one
   // signs the step-up of the password change (the revoke cases revoke the second one), and one is the account's of the
@@ -2792,6 +2825,18 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const { sub } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sub: string };
       await storeEvmPayment(app.get(DataSource), sub, EVM_PAYMENTS[session], state);
       return body;
+    },
+    dfxProofBody: async (step) => {
+      if (!derivedStored) {
+        await storeDerivedAddresses(app.get(DataSource), keeper.credentialId);
+        derivedStored = true;
+      }
+      const body = { address: KEEPER_DERIVED_ADDRESS };
+      if (step === 'challenge') {
+        return body;
+      }
+      const { challenge, message } = await post('/v1/wallet/dfx-proof/challenge', body, keeperToken);
+      return { ...body, challenge, signature: bitcoinKey(KEEPER_DERIVED_KEY)(message) };
     },
   });
 
@@ -3730,6 +3775,44 @@ async function storeAssetReloads(dataSource: DataSource, account: string): Promi
     [account],
   );
   await dataSource.query('ANALYZE asset_reload');
+}
+
+/**
+ * The tables the two routes of the statement for the DFX login use at the size many customers make: for the account of
+ * the passkey `credentialId` and each of the 2,000 other accounts of storeContacts a registered address, a descriptor on
+ * mainnet with 100 derived addresses, and a live challenge.
+ */
+async function storeDerivedAddresses(dataSource: DataSource, credentialId: string): Promise<void> {
+  const [{ id: account }] = await dataSource.query(
+    `SELECT wallet_account_id AS id FROM passkey_credential WHERE credential_id = $1`,
+    [credentialId],
+  );
+  const accounts = `(SELECT $1::uuid AS id UNION ALL SELECT md5('account' || n)::uuid FROM generate_series(1, 2000) n) a`;
+  await dataSource.query(
+    `INSERT INTO passkey_address (wallet_account_id, chain, address) SELECT id, 'bitcoin', 'bc1q' || md5(id::text)
+     FROM ${accounts} ON CONFLICT DO NOTHING`,
+    [account],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_wallet_descriptor (blockchain, wallet_account_id, descriptor, account_key)
+     SELECT 'Bitcoin', id, 'wpkh(derived ' || id || ')', left(repeat(md5('derived ' || id), 5), 130) FROM ${accounts}`,
+    [account],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_watched_address (blockchain, address, descriptor_id, chain, derivation_index)
+     SELECT 'Bitcoin', CASE WHEN d.wallet_account_id = $1 AND n = 0 THEN $2 ELSE 'bc1q' || md5(d.id::text || n) END,
+       d.id, 0, n
+     FROM btc_wallet_descriptor d, generate_series(0, 99) n WHERE d.descriptor LIKE 'wpkh(derived %'`,
+    [account, KEEPER_DERIVED_ADDRESS],
+  );
+  await dataSource.query(
+    `INSERT INTO passkey_challenge (wallet_account_id, challenge, purpose, session_key, client_key, client_network_key,
+       expires_at)
+     SELECT id, md5(id::text) || md5('challenge ' || id), 'address-proof', md5(id::text), md5('client ' || id),
+       md5('network ' || id), now() + interval '5 minutes' FROM ${accounts}`,
+    [account],
+  );
+  await dataSource.query('ANALYZE passkey_address, btc_wallet_descriptor, btc_watched_address, passkey_challenge');
 }
 
 /**
