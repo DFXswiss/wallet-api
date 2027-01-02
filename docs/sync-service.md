@@ -1221,13 +1221,19 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     nobody has begun to claim it (`SENDER_KEY_TWEAKED`). The SDK's balance may hold a transfer before its list names the
     payment. So a sync that ends while transfers still count as waiting asks what waits after it read its balance and
     before it stores it: those the answer names as not yet claimed stay shown beside the new balance, and the statement
-    that stores the balance takes every other one out of `incoming`. For those the operators are asked again at once;
-    one shows again only with such an answer to a later question, and one that was claimed goes with the balance that
+    that stores the balance takes every other one out of `incoming`. When that takes one away that was shown, the
+    operators are asked again at once; one that was not shown before waits for the next check or sync. One shows again only with such an answer to a later question, and one that was claimed goes with the balance that
     holds it. When the operators do not answer, the next check asks again. The SDK may also list a payment before its
     balance holds the sats: a sync whose balance is below what the listed payments make of the last one stores none,
-    leaves the transfer waiting beside the stored balance, and is followed by another sync, once for each transfer. A
-    transfer that only an answer names, and no event, shows at once only when no balance was stored since its question
-    was put; else it shows with the answer to a later one. An event may also come late, after its transfer was claimed and a balance that holds it was stored by a sync, by a
+    leaves the transfer waiting beside the stored balance, and is followed by another sync, once for each transfer; the
+    first sync of an open measures by the stored balance. A transfer that is not shown counts nothing in that sum, so
+    when a sync lists its payment it goes with that balance and another sync follows, once as well. A transfer that only an answer names, and no event, shows at
+    once only when no balance was stored since its question was put and the answer says that nobody has begun to claim
+    it; else it shows with such an answer to a later question, or becomes a payment. Every balance the operators
+    answered is stored the same way as that of a sync, after a payment left, at the end of a claim and in a quick
+    comparison: a transfer that the answer about what waited after that balance does not name as not yet claimed, such
+    as one an older answer named in between, leaves `incoming` in the statement that stores the balance, and is asked
+    for again. An event may also come late, after its transfer was claimed and a balance that holds it was stored by a sync, by a
     quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds a transfer
     nobody named yet. So no arrival shows on the word of its event alone: with every event of a new arrival the
     operators are asked what waits (one question, answered in a fraction of a second), and the transfer shows when the
@@ -1329,9 +1335,12 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   - **Operator session.** The questions need the operator session the SDK keeps, valid for at least 35 seconds more
     (with an expired one the operators answer that nothing waits). In the last seconds of each session, about 15
     minutes long, a payment that leaves still shows at once, and its balance with the sync. An arrival named in those
-    seconds gets no answer whether it still waits, so it is not shown yet: the event starts a sync, with which the SDK
-    logs in again, and the question is put again the moment the SDK prepares the claim of that transfer, before the
-    device is asked to sign. It shows with that answer, and else with the end of the sync.
+    seconds gets no answer whether it still waits, so it is not shown yet. The event starts a sync, and the question is
+    put again the moment the SDK prepares the claim of that transfer, before the device is asked to sign: when the
+    session had expired, the SDK has logged in again by then, and the arrival shows with that answer. While the SDK
+    still works with a session of less than 35 seconds, which it does not renew, that second question is not answered
+    either, and the arrival shows with the end of the sync. Not measured against the real SDK: the unit test stands for
+    the first case.
   - **Without a stream.** With a directory as `SPARK_STORAGE` there is no stream, and every change is found by
     `spark.sync`: a defect against the event rule, since the operators offer the events. The stream needs the operator
     session of the wallet, and with a directory SDK 0.28.3 writes it nowhere: its directory storage has no session store,

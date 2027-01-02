@@ -5129,7 +5129,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
 
       it('does not list a transfer as waiting that was claimed since the question', async () => {
         const { wallets, store, claim } = await reconnected({
-          waiting: { ids: ['w1', 'w2'], sats: new Map([['w2', 40]]), more: false },
+          waiting: { ids: ['w1', 'w2'], sats: new Map([['w2', 40]]), claimable: new Set(['w2']), more: false },
           sats: 2500,
         });
         store.finalPaymentIds.mockResolvedValue(new Set(['w1']));
@@ -5264,9 +5264,9 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
         ['w1', 205],
         ['w2', 40],
       ]);
-      waiting.mockResolvedValue({ ids: ['t1', 'w1', 'w2'], sats, more: false });
+      waiting.mockResolvedValue({ ids: ['t1', 'w1', 'w2'], sats, claimable: new Set(['t1', 'w1']), more: false });
       if (answers) {
-        answer.resolve({ ids: ['w1', 'w2'], sats, more: false });
+        answer.resolve({ ids: ['w1', 'w2'], sats, claimable: new Set(['w1', 'w2']), more: false });
       } else {
         answer.reject(new ClaimLeavesError('grpc-14'));
       }
@@ -6238,6 +6238,94 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       await wallets.idle();
       const incoming = { count: 1, sats: 700 };
       expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500, incoming });
+    });
+
+    // Regression: a transfer that is not shown counts nothing in what the payments explain, so a balance without its sats
+    // was stored with its payment and no sync followed.
+    it('that is not shown and whose payment a sync lists is followed by another sync, once', async () => {
+      const { wallets, store, sdk, streams, waits } = await followed();
+      waits.mockRejectedValue(new ClaimLeavesError('grpc-14'));
+      const synced = holdSync(sdk);
+      streams[0].say(transfer());
+      await flush();
+      store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
+      synced();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
+
+    // Regression: the first sync of an open had no balance of its own to measure by, so it took the transfer away beside
+    // the stored balance, which lacked its sats.
+    it('whose payment the first sync of an open lists beside a balance that lacks its sats stays waiting', async () => {
+      const streams: ((event: OperatorEvent) => void)[] = [];
+      const follow: FollowEvents = (_identity, _signal, onEvent) => new Promise(() => void streams.push(onEvent));
+      const { wallets, store, sdks } = setup({
+        events: {
+          follow,
+          balance: async () => 2500,
+          waiting: async () => waiting({ t1: 700 }),
+          recent: async () => [],
+        },
+      });
+      const sdk = sdks.get(ID_A) as FakeSdk;
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      const synced = holdSync(sdk);
+      await wallets.reconcile();
+      await flush();
+      expect(store.setIncoming).toHaveBeenLastCalledWith(A, { count: 1, sats: 700 });
+      // The SDK lists the payment; its balance is still the one from before the claim.
+      store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
+      const next = holdSync(sdk);
+      synced();
+      await flush();
+      const incoming = { count: 1, sats: 700 };
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', incoming });
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3200 });
+      next();
+      await wallets.idle();
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 3200 });
+    });
+
+    // Regression: an answer named a transfer whose claim had begun, and it was shown although a balance may hold it.
+    it('that a check names after its claim has begun is not shown until it is a payment', async () => {
+      const found = waiting({ t1: 700 }, []);
+      const { wallets, store, waits, clock } = await followed({ waiting: async () => found });
+      waits.mockImplementation(async () => found);
+      clock.now += 60_000;
+      await wallets.checkIncoming();
+      await flush();
+      await wallets.idle();
+      expect(shown(store).filter(([, waitingSats]) => waitingSats > 0)).toEqual([]);
+    });
+
+    // Regression: a balance was asked for with the transfers known then. An older answer named another one before that
+    // balance was stored, and it showed beside the balance, which held it.
+    it('that an older answer names while a balance is asked for is not shown beside that balance', async () => {
+      const { wallets, store, sdk, streams, balance, waits } = await followed();
+      waits.mockResolvedValue(waiting({ y1: 40 }));
+      streams[0].say(transfer({ id: 'y1', sats: 40 }));
+      await wallets.idle();
+      const synced = holdSync(sdk);
+      const late = deferred<WaitingTransfers>();
+      waits.mockImplementationOnce(() => late.promise);
+      running(store);
+      await wallets.requests();
+      await flush();
+      // 600 leave: 2500 - 600 + the 700 of `x1`, which another wallet with the same seed has claimed meanwhile.
+      balance.mockResolvedValue(2600);
+      const after = deferred<WaitingTransfers>();
+      waits.mockImplementationOnce(() => after.promise);
+      streams[0].say(transfer({ kind: 'outgoing', id: 'p1', sats: 600, type: 0, status: PENDING }));
+      await flush();
+      late.resolve(waiting({ x1: 700, y1: 40 }));
+      await flush();
+      after.resolve(waiting({ y1: 40 }));
+      await flush();
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 2600 });
+      synced();
+      await wallets.idle();
+      expect(shown(store).filter(([balanceSats, waitingSats]) => balanceSats === 2600 && waitingSats > 40)).toEqual([]);
+      expect(shown(store).at(-1)).toEqual([2600, 40]);
     });
 
     // Regression: it was taken away with the end of a sync that stored no balance, before any balance held it.
