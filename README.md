@@ -1872,7 +1872,8 @@ The quote is the same for every account and says nothing about the holding time 
 (`dEUROFrankencoin` off), 401 without a live session, 400 `ExchangeRouteInvalid`, 400 `ExchangeAmountInvalid` (missing,
 repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `ExchangeSlippageInvalid` (no integer from
 10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet, also for the moment
-after a reorg replaced its block until it is read again, 503 `ContractStateStale`
+after a reorg replaced its block until it is read again, and while it is one that a wallet-sync of before
+`1799579400000-DeuroFrankencoinShares` stored, which does not say of which block it is, 503 `ContractStateStale`
 while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
 
 **The hard rule on events** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
@@ -6404,7 +6405,8 @@ They name the EVM address of the row, `<address>:deuroFrankencoin`, and wallet-a
 stream have it. That look comes after the commit, so an account that registers the address at the same time is found, or
 its own registration comes later and tells it: a trigger on `evm_account_address` names the account. Neither transaction
 waits for the other. One look is for at most 1,000 addresses, and the next one follows it. A look that fails is made once
-more; when that fails too, every open stream gets the kind. A reorg that takes states back sends `*:deuroFrankencoin` once. An address never reaches a stream. Those of the
+more; when that fails too, every open stream gets the kind. A reorg that takes states back sends `*:deuroFrankencoin` once,
+and so do a wallet-sync of before that writes over a known state of the contracts and the read that makes it known again. An address never reaches a stream. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

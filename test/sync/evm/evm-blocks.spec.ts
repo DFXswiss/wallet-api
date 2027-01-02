@@ -56,6 +56,21 @@ describe('the newest blocks of a network', () => {
     ]);
   });
 
+  it('have hashes that are known without a request, as far down as the parents are', async () => {
+    const { read, blocks, downTo } = node();
+    const head = { height: 100, hash: hashOf(100) };
+    expect(blocks.knownHashes(head, 5)).toEqual([hashOf(100)]);
+    expect(read).toEqual([]);
+    await downTo(98, 100);
+    read.length = 0;
+    expect(blocks.knownHashes(head, 2)).toEqual([hashOf(100), hashOf(99)]);
+    expect(blocks.knownHashes(head, 5)).toEqual([hashOf(100), hashOf(99), hashOf(98), hashOf(97)]);
+    // Nothing is below the first block of a chain, whose parent hash names no block.
+    blocks.parents.note(hashOf(0), hashOf(0, 9));
+    expect(blocks.knownHashes({ height: 0, hash: hashOf(0) }, 5)).toEqual([hashOf(0)]);
+    expect(read).toEqual([]);
+  });
+
   it('end above a block that is missing, which the next look asks for again', async () => {
     const { read, state, downTo } = node();
     await downTo(100, 100);

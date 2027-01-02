@@ -961,6 +961,7 @@ describe('the state per address of dEUROFrankencoin', () => {
       await databaseStores(sync).chainStore.saveHead('Ethereum', 900_000_001n, head, change);
     };
     const reloadsJobOf = (own: AccountStatesDependencies) => new DeuroFrankencoinReloadsJob({ ...own, endReloads });
+    const endReorgs = () => source.query(`UPDATE "deuro_frankencoin_reorg" SET "is_done" = true`);
     /** Of these accounts, those whose reload is done. */
     const done = async (ids: readonly string[]) => {
       const rows: { id: string }[] = await source.query(
@@ -1010,7 +1011,8 @@ describe('the state per address of dEUROFrankencoin', () => {
     it('with the block that changed it, before the round of all open wallets comes to it', async () => {
       await account(A, 'password');
       await account(B, 'prf', 60);
-      const changed = new DeuroFrankencoinChangedAccountsJob({ ...deps, blocks: new EvmBlocks(deps.provider) });
+      const blocks = new EvmBlocks(deps.provider);
+      const changed = new DeuroFrankencoinChangedAccountsJob({ ...deps, blocks });
       const chain = started.simulator.chain('Ethereum');
       await storeHead();
       await changed.run();
@@ -1135,11 +1137,16 @@ describe('the state per address of dEUROFrankencoin', () => {
         expect(await states.completeReloads(keys, compared)).toEqual([]);
         await compareAt({ ...compared, time: new Date(Date.now() - 62_000) });
         expect(await states.completeReloads(keys, compared)).toEqual([]);
-        // A wallet-sync of before writes above the last valid block of a reorg that is not finished.
-        await recordReorg(db, 100);
-        await source.query(`UPDATE "frankencoin_state" SET "height" = 101, "block_time" = now()`);
-        expect(await states.completeReloads(keys, compared)).toEqual([]);
-        await source.query(`UPDATE "deuro_frankencoin_reorg" SET "is_done" = true`);
+        // A wallet-sync of before writes a fresh one, at the compared height or above it, whether a reorg is unfinished,
+        // finished or none came.
+        for (const reorg of [async () => undefined, () => recordReorg(db, 100), () => endReorgs()]) {
+          await reorg();
+          for (const height of [100, 101]) {
+            await compareAt(compared);
+            await source.query(`UPDATE "frankencoin_state" SET "height" = $1, "block_time" = now()`, [height]);
+            expect(await states.completeReloads(keys, compared)).toEqual([]);
+          }
+        }
         // The state of a later block of the same chain is as good.
         await checkpoint(later);
         await compareAt(later);

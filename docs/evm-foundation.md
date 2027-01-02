@@ -284,7 +284,8 @@ alarm.
 ## 6. Tables
 
 Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.unexplained`, `evm_transfer.amount`)
-`numeric(79,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service writes every table unless it says otherwise, and wallet-api reads every table but `evm_block`. Every table with
+`numeric(79,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service writes every table unless it says otherwise, and wallet-api reads every table; `evm_block` only for the state of the
+contracts of `dEUROFrankencoin` (`isContractStateValid`, `src/deuro-frankencoin/known-state.ts`). Every table with
 `wallet_account_id` cascades with the account.
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`, `checked_at` (when
@@ -298,7 +299,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   confirmed depth below that one stays too, or the lowest there is: after a stop the first of the two is the last head of
   before, and a reorg can have replaced it. While
   `unlinked_height` is set none is removed, whatever its age: the one removed could be the last that is on the chain, and
-  a reorg would have no block to end at. Only the head job writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
+  a reorg would have no block to end at. On Ethereum the one of the stored contract state of `dEUROFrankencoin` stays as
+  well, because that state is known by it. Only the head job writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
   of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored

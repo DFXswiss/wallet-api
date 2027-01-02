@@ -217,6 +217,8 @@ const passphraseSlot = (id: string) => ({
 const EVM_KEY = new TestKey(11);
 /** The address the case of the address route registers for the test account in the place of that one. */
 const NEW_EVM_ADDRESS = `0x${'ab'.repeat(20)}`;
+/** The hash of the block the state of the contracts of dEUROFrankencoin and of each address is stored at. */
+const CONTRACTS_BLOCK_HASH = `0x${'de'.repeat(32)}`;
 /** What `storeDeuroFrankencoinAccounts` stores of each address: FPS and WFPS, and its savings in each contract. */
 const STORED_SHARES = '2000000000000000000';
 const STORED_SAVINGS = '24998243000000000000';
@@ -2722,14 +2724,17 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     );
     // The contract state of dEUROFrankencoin as the sync service writes it: about that of Ethereum mainnet.
     await dataSource.query(
-      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time)
-       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now())`,
+      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time, block_hash)
+       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now(),
+         'locked:${CONTRACTS_BLOCK_HASH}')`,
     );
     await dataSource.query(
       `INSERT INTO deuro_savings_state (version, current_rate_ppm, next_rate_ppm, next_change, apply_change_fails,
-         current_ticks, deuro_equity, height, block_time)
-       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now()),
-              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now())`,
+         current_ticks, deuro_equity, height, block_time, block_hash)
+       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now(),
+                'locked:${CONTRACTS_BLOCK_HASH}'),
+              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now(),
+                'locked:${CONTRACTS_BLOCK_HASH}')`,
     );
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
@@ -3298,7 +3303,7 @@ async function storeEvmPayment(
  */
 async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
   const height = 26744281;
-  const hash = `0x${'de'.repeat(32)}`;
+  const hash = CONTRACTS_BLOCK_HASH;
   const addresses = `SELECT unnest(ARRAY['${EVM_KEY.address}', '${NEW_EVM_ADDRESS}']) AS address
     UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`;
   await dataSource.query(`INSERT INTO evm_block (network_id, height, hash) VALUES ('Ethereum', $1, $2)`, [
@@ -3340,8 +3345,8 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
-  await dataSource.query(`UPDATE frankencoin_state SET block_time = now()`);
-  await dataSource.query(`UPDATE deuro_savings_state SET block_time = now()`);
+  await dataSource.query(`UPDATE frankencoin_state SET block_time = now(), block_hash = 'locked:' || block_hash`);
+  await dataSource.query(`UPDATE deuro_savings_state SET block_time = now(), block_hash = 'locked:' || block_hash`);
   await dataSource.query(`UPDATE evm_chain_head SET synced_at = now()`);
   await dataSource.query(`UPDATE evm_fee SET synced_at = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);

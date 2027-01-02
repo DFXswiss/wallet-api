@@ -719,7 +719,8 @@ describe('the start check with the wallet family evm on', () => {
     const isState = (call: { sql: string }) =>
       /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload|deuro_(frankencoin|savings)_account)"/.test(
         call.sql,
-      );
+        // The pruning of the checkpoints of Ethereum keeps the one of a stored state, whether the feature is on or off.
+      ) && !call.sql.startsWith('WITH aged');
     try {
       const stored = atHeadOf(simulator.chain('Ethereum'));
       const begin = () => start('stg', variables, undefined, stored);

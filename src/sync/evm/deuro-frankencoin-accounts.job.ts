@@ -233,7 +233,8 @@ const CHANGED_BY = (['fps', 'wfps', 'savingsV2', 'savingsV3'] as const).map(
  *
  * Every address an event names is looked up in the database, and only those of open wallets are read. What a run could not
  * read stays in memory, up to `CHANGED_MAX` addresses, and comes first in the next one; a block whose events could not be read is asked for again while it
- * is one of the newest. After a start, a gap or a reorg, the events of the newest `CHANGED_BLOCKS` blocks are read. The
+ * is one of the newest. After a start, a gap or a reorg, the events of the newest `CHANGED_BLOCKS` blocks are read, as far
+ * as the parent hashes are known: the head job learns them for every block between two heads (`EvmParents`). The
  * round reads every open wallet as well, so an address that is missed here is behind by its turn and no more.
  */
 export class DeuroFrankencoinChangedAccountsJob extends AccountStatesJob<AccountStatesDependencies> {
@@ -274,9 +275,8 @@ export class DeuroFrankencoinChangedAccountsJob extends AccountStatesJob<Account
   }
 
   private async noteEvents(head: EvmBlock): Promise<void> {
-    // The job `changes` reads the same blocks: whoever needs one first asks for it, for both.
-    const blocks = await this.deps.blocks.downTo(head.height - CHANGED_BLOCKS + 1, head);
-    const hashes = new Set([head.hash, ...blocks.map(({ hash }) => hash)]);
+    // Only what the other jobs have learned of the chain: a block asked for here would be a request beside the cap.
+    const hashes = new Set(this.deps.blocks.knownHashes(head, CHANGED_BLOCKS));
     this.noted = new Set([...this.noted].filter((hash) => hashes.has(hash)));
     const open = [...hashes].filter((hash) => !this.noted.has(hash));
     await this.allOrFailure(

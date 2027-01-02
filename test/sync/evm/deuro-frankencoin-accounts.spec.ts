@@ -26,6 +26,7 @@ import {
   readAccountStates,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { NODE_BEHIND_PAUSES_MS } from '../../../src/sync/evm/evm-account-run';
+import { EvmBlocks } from '../../../src/sync/evm/evm-blocks';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { JobRunner } from '../../../src/sync/job-runner';
@@ -243,8 +244,8 @@ describe('the jobs of the state per address', () => {
       provider: Object.assign(provider, { eventAddresses }),
       headProvider: { block: async () => chain },
       blocks: {
-        downTo: async (from: number, { height }: EvmBlock) =>
-          Array.from({ length: height - from + 1 }, (_, below) => (below === 0 ? head : blockAt(height - below))),
+        knownHashes: ({ height, hash }: EvmBlock, count: number) =>
+          Array.from({ length: count }, (_, below) => (below === 0 ? hash : blockAt(height - below).hash)),
       },
       isConfirmed: () => confirmed,
       metrics,
@@ -1003,6 +1004,33 @@ describe('the jobs of the state per address', () => {
       expect(counted).toBeLessThanOrEqual(ACCOUNT_READS_PER_MINUTE);
       expect(most(60_000, { eth_call: 26, eth_getBlockByNumber: 20, eth_getLogs: 60 })).toBeLessThanOrEqual(10_400);
       expect(slept).toBeGreaterThan(0);
+    });
+
+    it('start no read of a block for what it changed, with an empty store of blocks and with a cap that is used up', async () => {
+      // The blocks all jobs of the network share: their provider knows nothing of the cap.
+      const blockTransactions = jest.fn(async () => null);
+      const blocks = new EvmBlocks({ blockTransactions });
+      const job = new DeuroFrankencoinChangedAccountsJob({ ...forUse('changed'), blocks });
+      open = [A];
+      await job.run();
+      // Nothing is known below the head: its events alone are asked for, and the wallet they name is read.
+      expect(sent.map(({ method }) => method)).toEqual(['eth_getLogs', 'eth_call']);
+      for (let taken = 4; taken < 360; taken += 1) {
+        cap.take('changed');
+      }
+      nextHead();
+      await job.run();
+      expect(sent).toHaveLength(2);
+      expect(metrics.render()).toContain('wallet_sync_evm_budget_stops_total');
+      // A minute later what the other jobs learned of the parents leads to the blocks below, each request in the cap.
+      now += 60_000;
+      nextHead();
+      [102, 101, 100].forEach((height) => blocks.parents.note(blockAt(height).hash, blockAt(height - 1).hash));
+      sent = [];
+      await job.run();
+      expect(sent.map(({ method }) => method)).toEqual([...Array(4).fill('eth_getLogs'), 'eth_call']);
+      expect(stored.get(A)).toEqual(head);
+      expect(blockTransactions).not.toHaveBeenCalled();
     });
 
     it('count the question whether the block is still on the chain, and end the run where there is no room for it', async () => {

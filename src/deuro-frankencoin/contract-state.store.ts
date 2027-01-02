@@ -17,8 +17,8 @@ const blockOf = (row: BlockRow): StateBlock => ({ height: Number(row.height), ti
 
 /**
  * Reads the contract state the sync service keeps in `frankencoin_state` and `deuro_savings_state` (migration
- * `1799553700000-DeuroFrankencoinState`); the database role `wallet_api` may not write them. While a reorg is unfinished
- * a row above its last valid block counts as not stored (`isContractStateValid`).
+ * `1799553700000-DeuroFrankencoinState`); the database role `wallet_api` may not write them. A row that is not known to be
+ * of a block on the chain counts as not stored (`isContractStateValid`).
  */
 @Injectable()
 export class ContractStateStore {

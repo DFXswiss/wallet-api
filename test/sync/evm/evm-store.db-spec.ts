@@ -136,6 +136,32 @@ describe('the EVM chain tables', () => {
     await store.pruneCheckpoints('Polygon', 30);
   });
 
+  it('keeps the checkpoint of the stored contract state of Ethereum, however old, and no other one for it', async () => {
+    await source.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
+       SELECT network, n, '0x' || lpad(to_hex(n), 64, '0'), now() - interval '2 days' + n * interval '1 second'
+       FROM unnest(ARRAY['Ethereum', 'Base']) network, generate_series(1, 200) n`,
+    );
+    await source.query(`INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 77, now() - interval '2 days')`);
+    const left = async (network: string) =>
+      (
+        await source.query(
+          `SELECT "height"::integer AS "h" FROM "evm_block" WHERE "network_id" = $1 AND "height" < 130`,
+          [network],
+        )
+      )
+        .map(({ h }: { h: number }) => h)
+        .sort((a: number, b: number) => a - b);
+    try {
+      await store.pruneCheckpoints('Ethereum', 64);
+      await store.pruneCheckpoints('Base', 64);
+      expect(await left('Ethereum')).toEqual([72, 77]);
+      expect(await left('Base')).toEqual([72]);
+    } finally {
+      await source.query('TRUNCATE "frankencoin_state", "evm_block"');
+    }
+  });
+
   it('keeps from which checkpoint on they are not compared with the chain yet', async () => {
     const change = { forkHeight: null as null, anchor: null as null };
     await store.saveHead('Base', 8453n, block(1_000), { ...change, unlinkedTo: 30 });
@@ -252,12 +278,13 @@ describe('the EVM chain tables', () => {
     await expect(insert(`'', 1, '${hash(1)}'`)).rejects.toThrow('check constraint');
   });
 
-  it('lets the sync service write, and wallet-api read only the head and the fees', async () => {
+  it('lets the sync service write, and wallet-api only read the head, the checkpoints and the fees', async () => {
     for (const table of EVM_CHAIN_TABLES) {
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
       expect(await asRole(SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
       expect(await asRole(API_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
-      const readable = (EVM_CHAIN_API_READS as readonly string[]).includes(table);
+      // The checkpoints since `1799579400000-DeuroFrankencoinShares`: by them wallet-api knows the contract state.
+      const readable = ['evm_block', ...EVM_CHAIN_API_READS].includes(table);
       expect(await asRole(API_ROLE, `SELECT * FROM "${table}"`)).toContain(readable ? 'ok' : 'permission denied');
     }
     for (const table of EVM_SYNC_REGISTRY_READS) {

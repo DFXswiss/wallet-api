@@ -17,6 +17,12 @@ const CHECKPOINT_HOURS = 24;
 const DENSE_MINUTES = 10;
 const THIN_SECONDS = 15;
 
+/**
+ * SQL: not the checkpoint the state of the contracts of `dEUROFrankencoin` is known by (`isContractStateValid`): while they
+ * are not read again, wallet-api answers that state with its age, however old it is.
+ */
+const NOT_OF_CONTRACTS = `AND NOT EXISTS (SELECT 1 FROM "frankencoin_state" f WHERE f."height" = b."height")`;
+
 type CheckpointRow = { height: string; hash: Hex };
 
 const checkpointOf = (row: CheckpointRow): EvmCheckpoint => ({ height: Number(row.height), hash: row.hash });
@@ -164,6 +170,7 @@ export class EvmStore {
    * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. That one counts
    * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before. After a stop it
    * is the last head of before, so the newest one of confirmed depth below it stays as well, or the lowest there is.
+   * On Ethereum so does that of the stored contract state.
    */
   async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
@@ -186,7 +193,8 @@ export class EvmStore {
        )
        DELETE FROM "evm_block" b USING aged, confirmed, below
        WHERE b."network_id" = $1 AND b."height" = aged."height" AND (aged."expired" OR aged."followed")
-         AND b."height" < confirmed."height" AND b."height" <> below."height"`,
+         AND b."height" < confirmed."height" AND b."height" <> below."height"
+         ${network === 'Ethereum' ? NOT_OF_CONTRACTS : ''}`,
       [network, CHECKPOINT_HOURS, confirmations],
     );
   }

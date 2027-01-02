@@ -28,6 +28,10 @@ import {
   RELOAD_NAMED_CHANNEL,
   RELOAD_NAMED_FUNCTION,
 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
+import {
+  CONTRACT_BLOCK_FUNCTION,
+  DeuroFrankencoinShares1799579400000,
+} from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore, StoredBlock } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { DeuroFrankencoinJob, readContractState } from '../../../src/sync/evm/deuro-frankencoin.job';
@@ -181,17 +185,57 @@ describe('the tables of dEUROFrankencoin', () => {
     expect((await reader.equity()).state.equity).toBe(7n);
   });
 
-  it('take the place of one a wallet-sync of before read above every block of the chain', async () => {
+  /** What is stored and what wallet-api answers of it. */
+  const unknownAt = async (height: number) => {
+    expect(
+      await source.query(`SELECT "height"::integer AS "h", "block_hash" AS "hash" FROM "frankencoin_state"`),
+    ).toEqual([{ h: height, hash: null }]);
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+  };
+
+  it.each([
+    ['above every block of the chain', 105],
+    ['at a block between', 102],
+    ['at the same height', 101],
+  ])('are no answer once a wallet-sync of before wrote over them %s, until the next read', async (_case, height) => {
     await store.save(stateAt(101));
-    await saveBefore(105);
-    expect(await heights()).toEqual([105, 105, 105]);
-    expect(await store.save(stateAt(102))).toEqual(storedAt(102));
-    expect(await heights()).toEqual([102, 102, 102]);
-    // While its block is not above the chain it is newer, as any other.
-    await saveBefore(104);
-    await store.save({ ...stateAt(105), block: { ...stateAt(105).block, hash: hashOf(7) } });
-    await saveBefore(105, 9);
-    expect(await store.save(stateAt(103))).toEqual({ height: 105, time: expect.any(Date) });
+    await store.save({ ...stateAt(101), block: stateAt(101).block });
+    expect(await heights()).toEqual([101, 101, 101]);
+    await saveBefore(height);
+    await unknownAt(height);
+    // Whatever its height, it gives way, also to a lower block of the chain.
+    expect(await store.save(stateAt(100))).toEqual(storedAt(100));
+    expect(await heights()).toEqual([100, 100, 100]);
+  });
+
+  it('are known only by a writer that held the block: no other value of the hash stays', async () => {
+    await store.save(stateAt(101));
+    for (const given of [`"block_hash"`, `'${hashOf(101)}'`, 'NULL']) {
+      await source.query(`UPDATE "frankencoin_state" SET "block_hash" = ${given}`);
+      await source.query(`UPDATE "deuro_savings_state" SET "block_hash" = ${given}`);
+      await unknownAt(101);
+    }
+    await store.save(stateAt(101));
+    expect(await heights()).toEqual([101, 101, 101]);
+    // Its checkpoint decides too, also when a wallet-sync of before replaces it and removes no state.
+    await source.query(`UPDATE "evm_block" SET "hash" = $1`, [hashOf(7)]);
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+  });
+
+  it('are read by wallet-api with the rights of its role', async () => {
+    await store.save(stateAt(101));
+    const api = SyncDatabase.connect(
+      testDatabaseUrl(),
+      new MemoryLogger(),
+      (config) => new Pool({ ...config, options: `-c role=${API_ROLE}` }),
+    );
+    try {
+      const own = new ContractStateStore(api);
+      expect((await own.equity()).block.height).toBe(101);
+      expect(await own.savingsRates()).toHaveLength(2);
+    } finally {
+      await api.close();
+    }
   });
 
   /**
@@ -245,6 +289,7 @@ describe('the tables of dEUROFrankencoin', () => {
       // A wallet-sync of before takes the answer of that node. The run that reaches the new chain replaces it, though its
       // block is the lower one.
       await saveBefore(fork + 3);
+      await unknownAt(fork + 3);
       behind = 2;
       save.mockClear();
       await job.run();
@@ -372,13 +417,13 @@ describe('the tables of dEUROFrankencoin', () => {
           parts += 1;
           if (parts === 2) {
             await db.transaction((tx) => saveBefore(103, 1, tx));
-            // It is stored and no answer: its block is above the last valid one of the reorg, which is not finished.
+            // It is stored and no answer.
             expect(await source.query(`SELECT "height" FROM "frankencoin_state"`)).toEqual([{ height: '103' }]);
             expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
-            // One at the last valid block is.
+            // Nor is one at the last valid block: it does not say which block it was read at.
             await source.query('TRUNCATE "frankencoin_state", "deuro_savings_state"');
             await db.transaction((tx) => saveBefore(100, 1, tx));
-            expect(await heights()).toEqual([100, 100, 100]);
+            await unknownAt(100);
             await db.transaction((tx) => saveBefore(103, 1, tx));
           }
           return db.transaction(work);
@@ -392,6 +437,16 @@ describe('the tables of dEUROFrankencoin', () => {
       expect([heard, await reader.equity()]).toEqual([[EVENT, EVENT, EVENT, EVENT], null]);
       // A reorg that finds no state in its second part tells nobody again.
       expect((await during(reorg(db))).filter((event) => event === EVENT)).toEqual([EVENT]);
+    });
+
+    it('of a state a wallet-sync of before wrote over, and of the same values once they are an answer again', async () => {
+      await store.save(aged(101, 0));
+      const over = () => db.transaction((tx) => saveBefore(101, 5, tx));
+      expect(await during(over)).toEqual([EVENT]);
+      // It writes again: there was no answer before either.
+      expect(await during(over)).toEqual([]);
+      expect(await sent(aged(101, 0))).toEqual([EVENT]);
+      expect(await sent(aged(102, 0))).toEqual([]);
     });
 
     it('of nothing when the write is rolled back', async () => {
@@ -1073,6 +1128,7 @@ describe('the tables of dEUROFrankencoin', () => {
     it('through a function neither role may call', async () => {
       for (const role of [API_ROLE, SYNC_ROLE]) {
         expect(await asRole(role, `SELECT "${CONTRACT_STATE_FUNCTION}"()`)).toContain('permission denied');
+        expect(await asRole(role, `SELECT "${CONTRACT_BLOCK_FUNCTION}"()`)).toContain('permission denied');
       }
       // The trigger itself needs no right of the writer.
       const write = `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 1, now())`;
@@ -1082,8 +1138,20 @@ describe('the tables of dEUROFrankencoin', () => {
 
   it('go with the migration and come back', async () => {
     const migration = new DeuroFrankencoinState1799553700000();
+    // It adds a column and triggers to these tables: it goes before them and comes back after them.
+    const shares = new DeuroFrankencoinShares1799579400000();
     const runner = source.createQueryRunner();
     try {
+      await shares.down(runner);
+      // Without the column the same service stores on, and nothing of it is known once the column is there.
+      await store.save(stateAt(3));
+      await store.save(stateAt(2));
+      expect(await runner.query('SELECT "height" FROM "frankencoin_state"')).toEqual([{ height: '3' }]);
+      await shares.up(runner);
+      await unknownAt(3);
+      await store.save(stateAt(2));
+      expect(await heights()).toEqual([2, 2, 2]);
+      await shares.down(runner);
       await migration.down(runner);
       for (const table of DEURO_FRANKENCOIN_TABLES) {
         expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
@@ -1091,6 +1159,7 @@ describe('the tables of dEUROFrankencoin', () => {
       const functions = await runner.query('SELECT to_regproc($1) AS "fn"', [CONTRACT_STATE_FUNCTION]);
       expect(functions).toEqual([{ fn: null }]);
       await migration.up(runner);
+      await shares.up(runner);
       await store.save(stateAt(1));
       expect(await heights()).toEqual([1, 1, 1]);
     } finally {

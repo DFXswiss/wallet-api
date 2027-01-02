@@ -1,6 +1,8 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+import { LOCKED_BLOCK } from '../deuro-frankencoin/known-state';
 import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
+import { DEURO_FRANKENCOIN_TABLES } from './1799553700000-DeuroFrankencoinState';
 import { ACCOUNT_STATE_FUNCTION } from './1799561200000-DeuroFrankencoinAccount';
 
 /**
@@ -21,39 +23,50 @@ import { ACCOUNT_STATE_FUNCTION } from './1799561200000-DeuroFrankencoinAccount'
  * so the open apps hear of it after milliseconds however many states there are. There are a few a day at most, and each
  * lookup is by the key. wallet-api reads the table, only the sync service writes it.
  *
+ * `block_hash` of `frankencoin_state` and `deuro_savings_state` is the hash of the block the contracts were read at, and a
+ * row is an answer only while the checkpoint of its height has it (`isContractStateValid`); wallet-api may read `evm_block`
+ * for that. Only a writer that holds the checkpoint gives it, with `LOCKED_BLOCK` before it. The trigger
+ * `<table>_block` takes that off and every other hash away, so an update by a wallet-sync of before, which does not know
+ * the column, keeps none. Its rows are no answer, nor are those of before this migration, until this version reads again.
+ *
  * Live events (README.md, "Live events"): the function of `1799561200000-DeuroFrankencoinAccount` names the address of the
  * row instead of the accounts that have it. wallet-api looks them up once the notification has reached it, which is after
  * the commit. An account that registers the address at the same time is found then, or its registration commits later and
- * tells the account itself. No transaction waits for another one for that. Four triggers join those of that migration:
+ * tells the account itself. No transaction waits for another one for that. These triggers join those of that migration:
  *
  * - a row that is known again or no longer, another balance, and the first write of a row after a reorg, which can have
  *   taken it back;
  * - the record of a reorg sends `*:deuroFrankencoin`, one notification to every open app;
- * - so does a wallet-sync of before, which sets the height of the rows its reorg takes back to 0;
+ * - so does a wallet-sync of before, which sets the height of the rows its reorg takes back to 0, or writes over the state
+ *   of the contracts, which is no answer then;
  * - the address of an account, which can have been read for another account already.
  *
  * Fits the wallet-api and wallet-sync of before, which run beside it during a rollout: the columns are nullable, the
  * triggers see the writes of either version, and a wallet-api of before, which has no route that answers this state,
- * ignores a payload with an address. No column has a default that rewrites a row. It locks the state first and
- * `evm_account_address` last: no transaction holds a lock that stops one of them and waits for the other.
+ * ignores a payload with an address. No column has a default that rewrites a row. It locks the state per address first,
+ * then that of the contracts, and `evm_account_address` last: no transaction holds a lock that stops one of them and waits for the other.
  *
  * It goes only while no reorg is unfinished (`REFUSE_UNFINISHED`).
  */
 export const REORG_TABLE = 'deuro_frankencoin_reorg';
 export const STATE_COLUMNS = ['fps_balance', 'wfps_balance', 'balances_hash', 'reorgs'] as const;
+export const CONTRACT_BLOCK_FUNCTION = 'deuro_frankencoin_contract_block';
 export const TELL_ALL_FUNCTION = 'deuro_frankencoin_tell_all';
 export const TELL_ACCOUNT_FUNCTION = 'deuro_frankencoin_tell_account';
 
 const notify = (recipient: string) =>
   `PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', ${recipient} || ':deuroFrankencoin');`;
 
-const functionSql = (name: string, body: string) =>
+const functionSql = (name: string, body: string, result: 'NULL' | 'NEW' = 'NULL') =>
   `CREATE OR REPLACE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$
    BEGIN
      ${body}
-     RETURN NULL;
+     RETURN ${result};
    END
    $$`;
+
+const KEEP_LOCKED_BLOCK = `NEW."block_hash" := CASE WHEN starts_with(NEW."block_hash", '${LOCKED_BLOCK}')
+       THEN substr(NEW."block_hash", ${LOCKED_BLOCK.length + 1}) END;`;
 
 /** Runs this for the row that was written or deleted. */
 const ofRow = (body: (row: 'OLD' | 'NEW') => string) => `IF TG_OP = 'DELETE' THEN
@@ -92,6 +105,19 @@ export const STATE_TRIGGERS: readonly { name: string; table: string; sql: string
     table: 'evm_account_address',
     sql: `AFTER INSERT ON "evm_account_address" FOR EACH ROW EXECUTE FUNCTION "${TELL_ACCOUNT_FUNCTION}"()`,
   },
+  ...DEURO_FRANKENCOIN_TABLES.flatMap((table) => [
+    {
+      name: `${table}_block`,
+      table,
+      sql: `BEFORE INSERT OR UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION "${CONTRACT_BLOCK_FUNCTION}"()`,
+    },
+    {
+      name: `${table}_unknown`,
+      table,
+      sql: `AFTER UPDATE ON "${table}" FOR EACH ROW
+      WHEN (OLD."block_hash" IS NOT NULL AND NEW."block_hash" IS NULL) EXECUTE FUNCTION "${TELL_ALL_FUNCTION}"()`,
+    },
+  ]),
 ];
 
 /**
@@ -101,7 +127,8 @@ export const STATE_TRIGGERS: readonly { name: string; table: string; sql: string
  */
 const REFUSE_UNFINISHED = `DO $$
   BEGIN
-    LOCK TABLE "evm_account_address", "deuro_frankencoin_account", "${REORG_TABLE}" IN ACCESS EXCLUSIVE MODE;
+    LOCK TABLE "evm_account_address", "deuro_frankencoin_account", "${REORG_TABLE}",
+      ${DEURO_FRANKENCOIN_TABLES.map((table) => `"${table}"`).join(', ')} IN ACCESS EXCLUSIVE MODE;
     IF EXISTS (SELECT 1 FROM "${REORG_TABLE}" WHERE NOT "is_done") THEN
       RAISE EXCEPTION 'A reorg of Ethereum is unfinished: wallet-sync ends it with its next head, then this can go';
     END IF;
@@ -127,6 +154,12 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
       ADD COLUMN "wfps_balance" numeric(78,0) CHECK ("wfps_balance" >= 0),
       ADD COLUMN "balances_hash" text CHECK ("balances_hash" ~ '^0x[0-9a-f]{64}$'),
       ADD COLUMN "reorgs" bigint NOT NULL DEFAULT 0`);
+    for (const table of DEURO_FRANKENCOIN_TABLES) {
+      await queryRunner.query(
+        `ALTER TABLE "${table}" ADD COLUMN "block_hash" text CHECK ("block_hash" ~ '^0x[0-9a-f]{64}$')`,
+      );
+    }
+    await queryRunner.query(`GRANT SELECT ON "evm_block" TO "${API_ROLE}"`);
     await queryRunner.query(
       functionSql(
         ACCOUNT_STATE_FUNCTION,
@@ -140,7 +173,11 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
       await queryRunner.query(functionSql(name, notify(recipient)));
       await queryRunner.query(`REVOKE ALL ON FUNCTION "${name}"() FROM PUBLIC`);
     }
-    for (const { name, sql } of STATE_TRIGGERS) {
+    await queryRunner.query(functionSql(CONTRACT_BLOCK_FUNCTION, KEEP_LOCKED_BLOCK, 'NEW'));
+    await queryRunner.query(`REVOKE ALL ON FUNCTION "${CONTRACT_BLOCK_FUNCTION}"() FROM PUBLIC`);
+    // That of `evm_account_address` last, in the order of the locks.
+    const isLast = ({ table }: (typeof STATE_TRIGGERS)[number]) => Number(table === 'evm_account_address');
+    for (const { name, sql } of [...STATE_TRIGGERS].sort((a, b) => isLast(a) - isLast(b))) {
       await queryRunner.query(`CREATE TRIGGER "${name}" ${sql}`);
     }
   }
@@ -150,7 +187,7 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
     for (const { name, table } of STATE_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${name}" ON "${table}"`);
     }
-    for (const name of [TELL_ALL_FUNCTION, TELL_ACCOUNT_FUNCTION]) {
+    for (const name of [TELL_ALL_FUNCTION, TELL_ACCOUNT_FUNCTION, CONTRACT_BLOCK_FUNCTION]) {
       await queryRunner.query(`DROP FUNCTION "${name}"()`);
     }
     const tellAccounts = (row: 'OLD' | 'NEW') =>
@@ -160,6 +197,10 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
     await queryRunner.query(
       `ALTER TABLE "deuro_frankencoin_account" ${STATE_COLUMNS.map((name) => `DROP COLUMN "${name}"`).join(', ')}`,
     );
+    await queryRunner.query(`REVOKE SELECT ON "evm_block" FROM "${API_ROLE}"`);
+    for (const table of DEURO_FRANKENCOIN_TABLES) {
+      await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "block_hash"`);
+    }
     await queryRunner.query(`DROP TABLE "${REORG_TABLE}"`);
   }
 }

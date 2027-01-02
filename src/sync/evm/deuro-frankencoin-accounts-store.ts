@@ -149,7 +149,7 @@ export class DeuroFrankencoinAccountsStore {
    * Marks those of these reloads as done for which both parts hold at the time written to `done_at`:
    *
    * - the contracts: the block they were `compared` at is still on the chain the head job knows, and their state is stored,
-   *   of that block or a later one, not older than 60 s and not above an unfinished reorg;
+   *   of that block or a later one on that chain and not older than 60 s;
    * - the account: it has no address, or its address has a state, its balances included, at a block that is still on that
    *   chain and not older than 60 s.
    *
@@ -157,7 +157,8 @@ export class DeuroFrankencoinAccountsStore {
    * it ended.
    *
    * The rows are locked first, in a statement of its own: the second one then looks at the states and at the time only
-   * once nothing holds up its write any more.
+   * once nothing holds up its write any more. It names the state of the account before that of the contracts, as the
+   * migration `1799579400000-DeuroFrankencoinShares` locks them, so neither waits for the other in turn.
    */
   completeReloads(keys: readonly string[], compared: Pick<EvmBlock, 'height' | 'hash'>): Promise<string[]> {
     return this.db.transaction(async (tx) => {
@@ -173,18 +174,18 @@ export class DeuroFrankencoinAccountsStore {
       );
       const rows = await tx.query<{ key: string }>(
         `UPDATE "deuro_frankencoin_reload" SET "done_at" = statement_timestamp()
-         WHERE ${isAsked} AND EXISTS (
-           SELECT 1 FROM "evm_block" c JOIN "frankencoin_state" f ON f."height" >= c."height"
-           WHERE c."network_id" = 'Ethereum' AND c."height" = $3 AND c."hash" = $4
-             AND ${isFresh('f')}${isShared ? ` AND ${isContractStateValid('f')}` : ''}
-         ) AND (NOT EXISTS (
+         WHERE ${isAsked} AND (NOT EXISTS (
            SELECT 1 FROM "evm_account_address" a WHERE ${isOfAccount}
          ) OR EXISTS (
            SELECT 1 FROM "evm_account_address" a
            JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
            JOIN "evm_block" b ON b."network_id" = 'Ethereum' AND b."height" = s."height" AND b."hash" = s."block_hash"
            WHERE ${isOfAccount} AND ${isFresh('s')} AND ${known}
-         ))
+         )) AND EXISTS (
+           SELECT 1 FROM "evm_block" c JOIN "frankencoin_state" f ON f."height" >= c."height"
+           WHERE c."network_id" = 'Ethereum' AND c."height" = $3 AND c."hash" = $4
+             AND ${isFresh('f')}${isShared ? ` AND ${isContractStateValid('f')}` : ''}
+         )
          RETURNING ${RELOAD_KEY} AS "key"`,
         [keys, STATE_MAX_AGE_MS / 1000, compared.height, compared.hash],
       );

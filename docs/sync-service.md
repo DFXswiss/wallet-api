@@ -97,7 +97,8 @@ README.md "Assets") is written by migrations only: `wallet_api` may only read it
 contracts of the EVM networks, without `wallet_asset_identity` (migration `1799531400000-EvmChain`).
 
 The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
-read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
+read by wallet-api; so are its checkpoints (`evm_block`), which say whether the contract state of `dEUROFrankencoin` is of a
+block on the chain (migration `1799579400000-DeuroFrankencoinShares`, `test/sync/evm/evm-store.db-spec.ts`).
 So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
 reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
@@ -2516,11 +2517,14 @@ written in one transaction. A value that is missing or out of its range, and a `
 reserve, fail the run and store nothing; an older block than the stored one changes nothing. A reorg removes the rows above
 the last valid block in the short transaction that records it (below), so the state of a shorter chain is taken at once; until
 then wallet-api answers as before the first read. The write holds the checkpoint of the block that was read, and nothing
-is stored once that one is gone, so a read from before the reorg does not come back. A wallet-sync of before, beside it
-during a rollout, checks less: what it stored above every known checkpoint gives way to the next run of this one, and what
-the second transaction of a reorg still finds of it is removed with `*:deuroFrankencoin`. Between the two wallet-api does not
-answer it: while a reorg is unfinished, a row above its last valid block counts as not stored, for the quote, the rates and
-the account (`isContractStateValid`, `src/deuro-frankencoin/known-state.ts`). A run also fails while the
+is stored once that one is gone, so a read from before the reorg does not come back. Each row says by `block_hash` which
+block that was, and it is an answer only while the checkpoint of its height has that hash: for the quote, the rates, the
+account and the end of a reload (`isContractStateValid`, `src/deuro-frankencoin/known-state.ts`). A wallet-sync of before,
+beside it during a rollout, looks no block up and does not know the column: a trigger takes the hash away with each of its
+writes (migration `1799579400000-DeuroFrankencoinShares`), at whatever height and moment it comes. So wallet-api answers
+none of them, every open app is told, and the next run of this version writes over it. While only a wallet-sync of before
+runs on that schema, these routes answer 503 `ContractStateNotSynced`. The pruning of the checkpoints keeps the one of the
+stored state, so a state that is not read again for long is still answered with its age. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
 kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
@@ -2541,7 +2545,8 @@ two are never combined.
   that block never answers that nothing happened. Every address an event names is looked up, and those of open wallets
   not known at the head are read at once. The run collects them over all it looked up, so every read but its last one is
   full. After a start, a gap or a reorg it asks for the newest 5 blocks
-  (`CHANGED_BLOCKS`); what is older is left to the round. What a run had no budget for comes first in the next one. It keeps
+  (`CHANGED_BLOCKS`), as far as the other jobs have learned their hashes (`EvmBlocks.knownHashes`): it starts no read of a
+  block, which the cap below would not count. What is older or not known yet is left to the round. What a run had no budget for comes first in the next one. It keeps
   at most 4,000 addresses for that (`CHANGED_MAX`): beyond them the ones named the longest ago are left to the round as
   well, which reads each open wallet not known at the head in its turn, and `evm changed accounts left to the round` says
   how many.
