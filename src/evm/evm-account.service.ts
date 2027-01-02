@@ -6,6 +6,7 @@ import { checksumAddress } from './evm-address';
 import { EvmAddressRequests } from './evm-address-requests';
 import type { EvmAccount, EvmTransactionPage } from './evm-api.types';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
+import { EvmPayments } from './evm-payments';
 import { EvmMovementPosition, EvmReadStore } from './evm-read.store';
 
 export const EVM_PAGE_DEFAULT = 50;
@@ -46,6 +47,7 @@ export class EvmAccountService {
   constructor(
     private readonly store: EvmReadStore,
     private readonly requests: EvmAddressRequests,
+    private readonly payments: EvmPayments,
     config: ConfigService,
   ) {
     this.environment = parseEnvironment(config.get('ENVIRONMENT'));
@@ -65,6 +67,7 @@ export class EvmAccountService {
     if (stored === null) {
       throw walletError(409, 'AddressNotRegistered');
     }
+    const outgoing = await this.payments.outgoing(walletAccountId, network);
     return {
       network,
       address: checksumAddress(stored.address),
@@ -73,8 +76,9 @@ export class EvmAccountService {
       complete: stored.complete,
       refreshing: stored.refreshing,
       balances: stored.balances,
-      outgoing: [],
-      unresolved: false,
+      outgoing,
+      // Over all payments: `outgoing` has the newest only.
+      unresolved: await this.payments.unresolved(walletAccountId, network),
     };
   }
 

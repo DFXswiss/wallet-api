@@ -693,7 +693,8 @@ describe('the jobs of the state per address', () => {
     /** What the jobs of this use have in the service: both providers count every request at the moment it is sent. */
     const forUse = (use: AccountReadUse): AccountStatesDependencies => {
       const fetchImpl = async (_url: string, init: RequestInit) => {
-        const { method, params } = JSON.parse(String(init.body));
+        const { id, method, params } = JSON.parse(String(init.body));
+        const reply = (outcome: object) => new Response(JSON.stringify({ jsonrpc: '2.0', id, ...outcome }));
         sent.push({ at: now, method });
         if (method === 'eth_getBlockByNumber') {
           const { height, hash, time } = head;
@@ -702,13 +703,13 @@ describe('the jobs of the state per address', () => {
             hash,
             timestamp: `0x${(time.getTime() / 1000).toString(16)}`,
           };
-          return new Response(JSON.stringify({ result: block }));
+          return reply({ result: block });
         }
         if (sent.filter((request) => request.method === 'eth_call').length % behindEvery === 0) {
-          return new Response(JSON.stringify({ error: { code: -32_000, message: 'header not found' } }));
+          return reply({ error: { code: -32_000, message: 'header not found' } });
         }
         const result = encodeAggregate3Results(askedIn(params[0].data).flatMap(() => NOTHING.map(answered)));
-        return new Response(JSON.stringify({ result }));
+        return reply({ result });
       };
       const providerFor = (share: 'accounts' | 'head') =>
         createEvmProvider(EVM_NETWORKS.Ethereum, { kind: 'simulator', origin: 'http://simulator' }, share, budget, {
