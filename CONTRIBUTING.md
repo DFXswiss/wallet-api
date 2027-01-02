@@ -66,11 +66,13 @@ row of an internal transfer (coins a contract moves inside a call): its source s
 sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
 in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and only four kinds of routes let the user ask for a comparison with the source (reload, point 4).
+no notification, and only five kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
 chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
 reload of the price and the price history of an asset ([docs/asset-prices.md](docs/asset-prices.md#reload)) runs at most ten
-times a minute for one account and within a limit of requests a day for all. The
+times a minute for one account and within a limit of requests a day for all. The reload of the current market prices
+([README.md](README.md#reload-of-the-current-prices)) asks the price source anew, at most four times a minute for
+one account and for all together. The
 reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
