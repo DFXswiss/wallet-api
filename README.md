@@ -4117,17 +4117,17 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
-removes both. The app's asset list on the home reads `holdings` and follows the rule.
+**Known deviations** (app `develop` ca62b9b2). The app's home takes every amount of an asset from `holdings`, on Mainnet and
+on Testnet; a network without an answer shows a notice without an amount. While the asset list is off, the home says
+"Assets not available" and names no amount of an asset. What is left:
 
-- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
-  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
-  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
-  can show one row once the sync service stores the balance as a holding.
-- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
-  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
-  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
-  leaves the asset list out.
+- While the feature `portfolioHistory` is off, this service answers no total over the assets. The app's home then shows
+  the value of the Bitcoin account as the total, with its chart, but only where that account is the whole asset: while
+  Lightning is off and no other network of the same asset is offered (`partOfAsset` in
+  `src/components/home/wallet/passkey-desk.tsx`). Otherwise it shows neither.
+- `holdings` has no balance of Waystone yet: it is answered only by `GET /v1/wallet/waystone/regtest/live/account`. Its
+  asset is stated in the registry (`test:BTC`). The app adds nothing itself: while the wallet holds coins there, its
+  Testnet home says that some test coins are not in the list yet.
 
 ### `GET portfolio`
 
