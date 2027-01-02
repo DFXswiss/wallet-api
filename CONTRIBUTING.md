@@ -1649,9 +1649,10 @@ A missing configuration does not pass:
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
   `walletLookups`, a `walletLookups.lnurl` that is not a boolean, or a `walletLookups.ens` that is not `false`, stops
   boot;
-- `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
-  its sections, for a section that a file does not set, for a value that is not a boolean, for a key or type that
-  differs from `prd.ts`, and for a value of `stg.ts` that differs from `prd.ts`.
+- `test/environment-configs.spec.ts` (part of `npm test`) fails for a section that a file does not set, for a value that
+  is not a boolean, for a key or type that differs from `prd.ts`, and for a value of `stg.ts` that differs from
+  `prd.ts`. An optional key of `EnvironmentConfig` or of one of its sections is a type error in the same file, which
+  `npm run lint` finds and `npm test` does not.
 
 ### Staging equals Production
 
