@@ -62,15 +62,34 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address or for
 the contract state of the feature `dEUROFrankencoin`, while the family `evm` is on. The exception there is the history
-row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
-user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
+row of an internal transfer (coins a contract moves inside a call): its source sends no event to this service, so the
+sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
+in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)):
-its reload compares that state with Ethereum, at most ten times a minute for one account and once a second for all, and
-nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+no notification, and only three kinds of routes let the user ask for a comparison with the source (reload, point 4).
+`GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
+chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
+reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
+for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
+([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again,
+and its Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat
+balances. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
-[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
+writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
+account once the link job stores them wake the matching with a `NOTIFY` in the transaction of the write, and the
+interval of the matching is only their safety net, which logs every such write whose notification does not arrive
+(beyond the newest 100 writes of one account between two of its matches it logs their number as not judged).
+
+One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
+sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
+the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
+server-sent event stream, one WebSocket for the payment link devices
+(`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`), and no webhook of an asset
+(`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`). The fastest way that remains is the read every
+five minutes, which logs each change it finds; from the stored list on the change is an event, the kind `swapAssets` of
+the live stream ([docs/sync-service.md](docs/sync-service.md#process) and its section "Swap assets").
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
@@ -271,24 +290,29 @@ locally:
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
-  CoinTracking export, of the wallets of an account
+  CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
+  `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
+  builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
+  the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes and the migration
-  `1799492160000-WalletContacts`), of the opaque ids of the history (the migration
+  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes, the migration
+  `1799492160000-WalletContacts`, and its live event with the migration `1799561300000-ContactLiveEvents`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
-  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  its node, and the migrations `1799240000000-WaystoneRegtest` and `1799561961000-WaystoneRulesVersion`),
+  of the destination check (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
-  start check, the head job, the account data with its jobs, the simulator, and the migrations
-  `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
-  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
+  start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
+  `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`), of the reload of the balances (its routes, the job that ends
+  it, and the migration `1799561600000-BalanceReload`), of the exchange of ZCHF, FPS
+  and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -297,7 +321,8 @@ locally:
   migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799240000000-SparkLightningAddress`,
   `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
-  `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
+  `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`,
+  `1799573280000-SparkSendWait`).
 
 ### Heavy test runs
 
@@ -330,9 +355,6 @@ Only here:
   A change touches a run by its test files and the code of its topic. It also touches one that is new in
   `test/heavy-runs.json`, or whose `command`, `check` or `needs` differs there from the commit the branch left its base
   at; when the runs of that commit cannot be read, the check fails.
-- Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
-  of DFXswiss/app for the release into `main` (section "Test and review protocol"). It judges the runs the app names in
-  its `scripts/test-runs/runs.json` and only names a row whose run is gone, as the app's own check does.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
@@ -650,8 +672,8 @@ The protocol is defined in the A38 method, section
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test, Result lists).
-- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs"),
-  and of every run `e2e/…` in the list of DFXswiss/app. The CI judges the rows and starts no heavy run.
+- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs").
+  The CI judges the rows and starts no heavy run.
 - Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
   the person who merges checks the same conditions on the head.
 
@@ -671,16 +693,19 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 1. the light checks of `Wallet API CI` succeeded;
 2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
-3. every run `e2e/…` that DFXswiss/app names has a row in its `docs/test-results.csv`, read from its `develop`, that is
-   green and at most 72 hours old, or ignored there for now;
-4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
+3. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
-5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
+4. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
    protocol above);
-6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
+5. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
-A new head needs 1, 4 and 5 again (the security review only for the added commits); 2 and 6 are judged on its files, 3
-on those of the app.
+A new head needs 1, 3 and 4 again (the security review only for the added commits); 2 and 5 are judged on its files. The
+release into `staging` judges the lists of 2 and 5 by the same scripts (stage 2).
+
+Joint tests with the app: a dependency between two repositories goes one way only. DFXswiss/app starts this service, the
+backend and front-api in its joint tests (the full-stack E2E), so it depends on them, and DFXswiss/app alone judges the
+results, at its own releases. No check and no release of this repository reads anything of DFXswiss/app. So this
+repository can be released without a fresh joint run.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") is an ordinary check of the release pull request:
 it judges when that pull request is opened, reopened or gets a commit, and when a person re-runs it. Nothing else starts
@@ -691,10 +716,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | ------------------------------------------- | ---------------------------------------- |
 | `release gate / light checks`               | 1: `Wallet API CI`                       |
 | `release gate / heavy test runs`            | 2: `docs/test-results.csv`               |
-| `release gate / Full-stack E2E`             | 3: the rows `e2e/…` of DFXswiss/app      |
-| `release gate / release review`             | 4: the release-review record             |
-| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
-| `release gate / response times`             | 6: `docs/response-times.csv`             |
+| `release gate / release review`             | 3: the release-review record             |
+| `release gate / Cloudflare security review` | 4: the cloudflare-security-review record |
+| `release gate / response times`             | 5: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded, its rows hold or its
@@ -714,12 +738,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the run's `success`, which every job of it decides, and by name that of Format, Lint, Build and Test. Only runs of this repository (`head_repository`) count, and only
   `push` (the push to `staging`) and `workflow_dispatch` runs. A `pull_request` run at the same head SHA runs the
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
-- 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
-  `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
-  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read,
-  a row that stands twice in the list and a run without a name; a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
-  `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
-- 4 and 5: a release record in a comment on the pull request. One line per record:
+- 3 and 4: a release record in a comment on the pull request. One line per record:
 
   ```text
   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex head SHA>","result":"pass"} -->
@@ -754,7 +773,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 3 and 4: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks), so an older successful run of the same
@@ -763,7 +782,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   re-run changes a `success` only with the next run of the gate. An edit within the same second as the comment's
   creation is invisible (`updated_at` equals `created_at`).
 
-- 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
+- 2 and 5: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
@@ -797,8 +816,6 @@ merge commit, whose head can only be `staging`, where every change was reviewed.
 
 Limits:
 
-- The app's rows: the gate follows the list of DFXswiss/app and the names in its `scripts/test-runs/runs.json`. When the
-  app renames either, the item is a `failure` until `scripts/heavy-runs/app-e2e.js` follows it.
 - Forged statuses: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
   status with the expected source "GitHub Actions" does not tell them apart, and as long as the gate posts from
@@ -1497,7 +1514,9 @@ and where it stands:
    need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
    `test/deuro-frankencoin/config-feature.spec.ts`, `test/deuro-frankencoin/deuro-frankencoin-http.spec.ts` and
    `test/evm/evm-start-check.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
-   effect, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
+   effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
+   `test/sync/dfx/swap-assets.spec.ts`, `test/dfx-history/swap-history-view.spec.ts` and
+   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
    `test/sync/open-crypto-pay/open-crypto-pay-module.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
    `test/sync/lnurl/lnurl-module.spec.ts`, `test/destination/destination.spec.ts` and
    `test/spark/spark-send-lookup.spec.ts` for `openCryptoPay`). Deviation:
@@ -1555,8 +1574,12 @@ and where it stands:
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
-   field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `customFeeRate` refuses no route and no
+   field. The same holds for the field `swap` of `POST prepare` and `POST /v1/wallet/spark/send` (`dfxSwap`): while it
+   is off, a request with it is refused after what the route does before its service runs and before every check of the
+   service, and nothing is stored (README.md, "Swap"). A payment of a swap stored while `dfxSwap` was on is sent and
+   followed to its end while it is off, and shows as an ordinary payment as soon as it is off. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it, and switching the feature off must not stop a payment
+   already made. Deviation: `customFeeRate` refuses no route and no
    field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
@@ -1674,7 +1697,7 @@ Interpretation (the owner may correct it):
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
   service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
   its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
-- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+- The DFX API of the same environment (the DFX history, the fiat balances and the swap assets, `SYNC_DFX_API_URL`) is an internal service
   of the environment, not an external provider: on Develop and Staging this service talks to that environment's
   instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
   under the same rule. The test suites of this repository keep stubbing it.
@@ -1722,8 +1745,10 @@ request that added this section changed no behaviour):
   step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
-  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
-  or Staging. Recommendation: refuse the production origin outside `prd`.
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin for that job
+  on Develop or Staging. Recommendation: refuse the production origin outside `prd`, as the job of the swap assets does
+  (while `dfxSwap` is on, `src/sync/dfx/dfx-swap.module.ts`): it needs only `SYNC_DFX_API_URL`, and without it, or with
+  the production origin outside `prd`, the service warns and has no such job.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.

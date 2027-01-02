@@ -112,7 +112,14 @@
     },
     {
       "name": "wallets and settings",
-      "paths": ["test/wallets", "test/wallet-settings", "test/contacts", "test/encrypted-secret", "test/assets"],
+      "paths": [
+        "test/wallets",
+        "test/wallet-settings",
+        "test/contacts",
+        "test/encrypted-secret",
+        "test/assets",
+        "test/swap"
+      ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
       "code": [
@@ -121,7 +128,8 @@
         "src/wallet-settings",
         "src/contacts",
         "src/encrypted-secret",
-        "src/assets"
+        "src/assets",
+        "src/swap"
       ]
     },
     {
@@ -202,6 +210,7 @@
         "test/sync/bitcoin-cancel-migration.db-spec.ts",
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",
+        "test/sync/dfx-swap-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
         "test/sync/ultra-multisig-migration.db-spec.ts"
@@ -219,10 +228,17 @@
     },
     {
       "name": "portfolio and prices",
-      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts"],
+      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts", "test/balance-reload.db-spec.ts"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/portfolio", "src/prices", "src/sync/portfolio", "src/sync/prices"]
+      "code": [
+        "src/portfolio",
+        "src/prices",
+        "src/balances",
+        "src/sync/portfolio",
+        "src/sync/prices",
+        "src/sync/balances"
+      ]
     },
     {
       "name": "spark routes",
@@ -287,20 +303,14 @@
       "paths": ["test/waystone", "test/sync/waystone"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": [
-        "src/waystone",
-        "src/sync/waystone",
-        "src/waystone/live",
-        "src/waystone/p2mr.ts",
-        "src/waystone/p2mr-transaction.ts"
-      ]
+      "code": ["src/waystone", "src/sync/waystone"]
     },
     {
       "name": "waystone acceptance",
       "paths": ["test/sync/regtest/waystone-shared.regtest-spec.ts"],
       "command": "npx jest -c jest.regtest.config.js --runInBand --json --outputFile='{dir}/acceptance.json'",
       "needs": "waystone",
-      "code": ["src/waystone/live", "src/waystone/p2mr.ts", "src/waystone/p2mr-transaction.ts", "src/sync/waystone"],
+      "code": ["src/waystone", "src/sync/waystone"],
       "check": "node scripts/waystone-acceptance-check.mjs '{dir}/acceptance.json'"
     },
     {

@@ -1,7 +1,7 @@
 /**
- * The SQL of the LNURL lookup routes: it reads and writes only `lnurl_lookup` (migration 1799400000000-LnurlLookup) and
- * notifies the sync service; nothing here reaches an LNURL server. Writes name only the columns the `wallet_api` role
- * may write.
+ * The SQL of the LNURL lookup routes: it writes only `lnurl_lookup` (migration 1799400000000-LnurlLookup), reads it and
+ * the payment of a lookup in `open_crypto_pay_payment`, and notifies the sync service; nothing here reaches an LNURL
+ * server. Writes name only the columns the `wallet_api` role may write.
  */
 import { LNURL_LOOKUP_CHANNEL } from '../migrations/1799400000000-LnurlLookup';
 import type { LnurlFailure, ScanToPayOffer } from './lnurl-offer';
@@ -109,5 +109,14 @@ export class LnurlLookupStore {
       [id, accountId],
     );
     return row ? toLookup(row) : undefined;
+  }
+
+  /** The OpenCryptoPay payment of the account that names the lookup as its own; undefined when none does. */
+  async paymentOfLookup(accountId: string, id: string): Promise<string | undefined> {
+    const [row] = await this.db.query(
+      `SELECT "id" FROM "open_crypto_pay_payment" WHERE "wallet_account_id" = $2 AND "lookup_id" = $1`,
+      [id, accountId],
+    );
+    return row?.id;
   }
 }

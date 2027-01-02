@@ -63,6 +63,15 @@ class WalletFeaturesDto {
   contacts: true;
 
   @ApiProperty({
+    enum: [true],
+    description:
+      'Every change of the contact book is sent as the kind `contacts` of GET /v1/wallet/events. A signal, not a ' +
+      'switch: always true on a service that sends it, and absent on an older one',
+    example: true,
+  })
+  contactEvents: true;
+
+  @ApiProperty({
     description:
       'Bounds of a custom fee rate (custom of GET /v1/wallet/bitcoin/:blockchain/fees) and their check in prepare',
     example: false,
@@ -88,6 +97,12 @@ class WalletFeaturesDto {
     example: false,
   })
   dfxHistory: boolean;
+
+  @ApiProperty({
+    description: 'Swap of one asset of the wallet into another through DFX: the swap page of the app',
+    example: false,
+  })
+  dfxSwap: boolean;
 
   @ApiProperty({
     description:
@@ -196,7 +211,7 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
+      'Regtest-only P2MR experiment with the rules of the waystone.info standard: the prepare and verify routes and the live ' +
       'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
       'regtest node and else reaches only the shared regtest test network, never one with real value',
     example: false,

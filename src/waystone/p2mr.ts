@@ -3,16 +3,16 @@ import { schnorr } from '@noble/curves/secp256k1';
 import { bech32m } from '@scure/base';
 
 /**
- * P2MR (Pay to Merkle Root, BIP-360) output construction, as BIP-360 0.13.0 (bitcoin/bips@01b72c1d) defines it: a
- * witness version 2 output whose 32-byte program is the Merkle root of a BIP-341 script tree, with no internal key and
- * no tweak. Pure computation in the process (README.md, "Waystone regtest experiment").
+ * P2MR (Pay to Merkle Root) output construction of the Waystone draft (drafts.ts): a witness version 2 output whose
+ * 32-byte program is the Merkle root of a BIP-341 script tree, with no internal key and no tweak. Pure computation in the
+ * process (README.md, "Waystone regtest experiment").
  */
 
-/** The tapscript leaf version (BIP-342), the only one the experiment judges. */
-export const TAPSCRIPT_LEAF_VERSION = 0xc0;
+/** The leaf version of Wayscript, the only one the drafts define. */
+export const WAYSCRIPT_LEAF_VERSION = 0xc2;
 /** The witness version of a P2MR output. */
 export const P2MR_WITNESS_VERSION = 2;
-/** The longest Merkle path a control block may carry (BIP-341, BIP-360). */
+/** The longest Merkle path a control block may carry. */
 export const MAX_TREE_DEPTH = 128;
 
 export type Bytes = Uint8Array;
@@ -110,14 +110,14 @@ export function buildTree(tree: ScriptTree): { merkleRoot: Bytes; leaves: BuiltL
       script: leaf.script,
       leafVersion: leaf.leafVersion,
       leafHash: leafHashValue,
-      // P2MR has no internal key, so the parity bit of P2TR is unused and always 1 (BIP-360, "Script Validation").
-      controlBlock: concatBytes(new Uint8Array([leaf.leafVersion | 1]), ...path),
+      // P2MR has no internal key and no parity bit: the first byte is the whole leaf version.
+      controlBlock: concatBytes(new Uint8Array([leaf.leafVersion]), ...path),
     })),
   };
 }
 
 /**
- * A P2MR output from what a construction names: a script tree and nothing else. BIP-360 has no internal key, so a
+ * A P2MR output from what a construction names: a script tree and nothing else. P2MR has no internal key, so a
  * construction that names one is refused, and so is one without a tree.
  */
 export function p2mrOutput(given: { internalPubkey?: unknown; scriptTree?: ScriptTree | null }): {

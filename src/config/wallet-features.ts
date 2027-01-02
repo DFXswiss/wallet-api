@@ -30,6 +30,11 @@ import type { WalletFamily } from './wallet-families';
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
+//   depend on `evm`. It is `GET /v1/wallet/swap/assets` with its sync job (`dfx.swap-assets`), the request field `swap`
+//   of `POST /v1/wallet/bitcoin/:blockchain/prepare` and `POST /v1/wallet/spark/send` with its answers, and the `swap`
+//   entries of the merged history (README.md, "Swap"); while off, the route and the field answer 403
+//   `WalletFeatureDisabled` and everything else is as without the feature.
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
 //   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
 //   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
@@ -56,10 +61,15 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`), fed by the database
-//   notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
-//   `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
-//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `evmHead`,
+//   `contacts`, `balanceReload`), fed by the database notifications of the triggers of the migrations
+//   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
+//   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
+//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents` and
+//   `1799561600000-BalanceReload` through one `LISTEN` connection of
+//   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
+//   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
+//   says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -99,7 +109,7 @@ import type { WalletFamily } from './wallet-families';
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
 //   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
-//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   regtest-only P2MR experiment with the rules of the waystone.info standard (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
@@ -130,6 +140,7 @@ export const WALLET_FEATURES = [
   'dEUROFrankencoin',
   'destinationCheck',
   'dfxHistory',
+  'dfxSwap',
   'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',
@@ -159,8 +170,11 @@ export type WalletFeature = (typeof WALLET_FEATURES)[number];
  * environment. They are signals, no switches: a constant of the code that no environment file and no variable changes,
  * so a client can tell this service from an older one that lacks the routes (an absent key counts as off).
  * - `contacts`: `/v1/wallet/contacts`, the contact book of the account (README.md, "Contacts").
+ * - `contactEvents`: every change of the contact book is sent as the kind `contacts` of `GET /v1/wallet/events` (the
+ *   migration `1799561300000-ContactLiveEvents`; README.md, "Live events"). A client that reads it as off has to read
+ *   the contact book again by itself. The stream itself follows the switch `liveUpdates`.
  */
-export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true } as const);
+export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true, contactEvents: true } as const);
 
 export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
 

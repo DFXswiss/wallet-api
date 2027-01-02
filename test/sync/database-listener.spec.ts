@@ -50,7 +50,8 @@ describe('DatabaseListener', () => {
     client.emit('notification', { channel: 'lookup' });
     client.emit('notification', { channel: 'unknown', payload: 'x' });
     expect(outgoing).toEqual([undefined, 'Bitcoin']);
-    expect(lookups).toEqual([undefined, undefined]);
+    // Without a payload the listener itself called, after its connect; a notification always has one.
+    expect(lookups).toEqual([undefined, '']);
     await instance.stop();
     expect(client.ended).toBe(true);
     expect(instance.listening).toBe(false);
@@ -150,6 +151,7 @@ describe('DatabaseListener', () => {
     await until(() => instance.listening);
     expect(calls).toEqual(['1798675200000001', undefined, '1798675200000002', undefined]);
     expect(log.messages('warn')).toEqual(['database listener lost', 'database listener connect failed']);
+    expect(log.entries.at(-2).fields).toEqual({ error: new Error('the database did not tell its time') });
     await instance.stop();
   });
 

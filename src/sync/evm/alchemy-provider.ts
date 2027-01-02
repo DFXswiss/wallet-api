@@ -11,6 +11,7 @@ import {
   encodeAggregate3,
   encodeCall,
 } from '../../evm/evm-abi';
+import { authorityOf } from '../../evm/evm-authorization';
 import {
   Hex,
   parseAddress,
@@ -54,12 +55,15 @@ export const ALCHEMY_URLS: Readonly<Record<EvmNetworkId, string>> = {
 
 /** Alchemy has no index of internal transfers on Arbitrum and Optimism. */
 const INTERNAL_INDEXED: readonly EvmNetworkId[] = ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Base'];
+export const hasInternalIndex = (network: EvmNetworkId): boolean => INTERNAL_INDEXED.includes(network);
 
 /** Calls of one Multicall3 request. */
 const CALLS_PER_REQUEST = 500;
 /** The longest range of `recentTokenTransfers`. */
 export const MAX_RECENT_BLOCKS = 500;
 const TRANSFERS_PER_PAGE = 1_000;
+/** Authorizations of one block whose signers are recovered; for one beyond it the nonce is what tells. */
+export const MAX_AUTHORIZATIONS_PER_BLOCK = 200;
 const FEE_BLOCKS = 20;
 const FEE_PERCENTILES = [10, 50, 90];
 
@@ -128,14 +132,33 @@ export class AlchemyProvider implements EvmProvider {
         hash: parseHash(block.hash),
         parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
-        transactions: (block.transactions as Json[]).map((transaction) => ({
-          hash: parseHash(transaction.hash),
-          from: parseAddress(transaction.from),
-          to: nullable(transaction.to, parseAddress),
-          value: parseQuantity(transaction.value),
-        })),
+        ...this.withAuthorities(block.transactions as Json[]),
       })),
     );
+  }
+
+  /**
+   * Each recovery takes about a millisecond, so a block full of authorizations is read up to a bound, and says that it
+   * holds more.
+   */
+  private withAuthorities(listed: readonly Json[]): Pick<EvmBlockTransactions, 'transactions' | 'hasMoreAuthorities'> {
+    let left = MAX_AUTHORIZATIONS_PER_BLOCK;
+    let hasMore = false;
+    const transactions = listed.map((transaction) => {
+      const parsed = {
+        hash: parseHash(transaction.hash),
+        from: parseAddress(transaction.from),
+        to: nullable(transaction.to, parseAddress),
+        value: parseQuantity(transaction.value),
+      };
+      const all = (transaction.authorizationList ?? []) as Json[];
+      const read = all.slice(0, left);
+      left -= read.length;
+      hasMore ||= read.length < all.length;
+      const authorities = read.map(parseAuthority).filter((address) => address !== null);
+      return authorities.length === 0 ? parsed : { ...parsed, authorities };
+    });
+    return hasMore ? { transactions, hasMoreAuthorities: true } : { transactions };
   }
 
   /** `newHeads` exists on all six networks; each event holds the hash (https://www.alchemy.com/docs/reference/newheads). */
@@ -146,7 +169,7 @@ export class AlchemyProvider implements EvmProvider {
   async fees(): Promise<EvmFeeData> {
     if (this.network.transactionType === 'legacy') {
       const price = await this.ask('eth_gasPrice', [], parseQuantity);
-      return { baseFee: 0n, slow: price, normal: (price * 110n) / 100n, fast: (price * 125n) / 100n };
+      return { baseFee: 0n, slow: price, normal: (price * 110n) / 100n, fast: (price * 125n) / 100n, height: null };
     }
     const params = [toQuantity(FEE_BLOCKS), 'latest', FEE_PERCENTILES];
     return this.ask('eth_feeHistory', params, (value: Json) => {
@@ -158,7 +181,8 @@ export class AlchemyProvider implements EvmProvider {
         const median = fees.length === 0 ? 0n : fees[fees.length >> 1];
         return median > this.network.minPriorityFee ? median : this.network.minPriorityFee;
       });
-      return { baseFee, slow, normal, fast };
+      const height = parseSmallQuantity(value.oldestBlock) + value.gasUsedRatio.length - 1;
+      return { baseFee, slow, normal, fast, height };
     });
   }
 
@@ -240,7 +264,7 @@ export class AlchemyProvider implements EvmProvider {
         maxCount: toQuantity(TRANSFERS_PER_PAGE),
         ...(query.kind === 'token'
           ? { category: ['erc20'], contractAddresses: query.contracts }
-          : { category: INTERNAL_INDEXED.includes(this.network.id) ? ['external', 'internal'] : ['external'] }),
+          : { category: hasInternalIndex(this.network.id) ? ['external', 'internal'] : ['external'] }),
         ...(query.page ? { pageKey: query.page } : {}),
       },
     ];
@@ -315,8 +339,8 @@ export class AlchemyProvider implements EvmProvider {
     throw this.rpc.unavailable('eth_estimateGas', `error ${answer.error.code}`);
   }
 
-  async read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }> {
-    const block = await this.block('latest');
+  async read(contract: Hex, data: Hex, at?: EvmBlock): Promise<{ result: Hex; block: EvmBlock }> {
+    const block = at ?? (await this.block('latest'));
     if (block === null) {
       throw this.rpc.unavailable('eth_getBlockByNumber', 'no newest block');
     }
@@ -324,7 +348,7 @@ export class AlchemyProvider implements EvmProvider {
     return { result, block };
   }
 
-  async l1DataFee(unsignedBytes: number, gas: bigint): Promise<bigint> {
+  async l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint> {
     if (!this.network.l1DataFee) {
       return 0n;
     }
@@ -332,7 +356,7 @@ export class AlchemyProvider implements EvmProvider {
       [encodeCall('getL1FeeUpperBound(uint256)', [unsignedBytes]), encodeCall('getOperatorFee(uint256)', [gas])].map(
         (data) => ({ target: OP_GAS_PRICE_ORACLE, data }),
       ),
-      'latest',
+      blockHash === undefined ? 'latest' : atBlock(blockHash),
     );
     return this.required(results[0]) + this.required(results[1]);
   }
@@ -435,6 +459,22 @@ function parseBlock(block: Json): EvmBlock {
     hash: parseHash(block.hash),
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
   };
+}
+
+/** Who signed an authorization; null for a malformed one, which must not cost the block. */
+function parseAuthority(entry: Json): Hex | null {
+  try {
+    return authorityOf({
+      chainId: parseQuantity(entry.chainId),
+      address: parseAddress(entry.address),
+      nonce: parseQuantity(entry.nonce),
+      yParity: parseQuantity(entry.yParity),
+      r: parseQuantity(entry.r),
+      s: parseQuantity(entry.s),
+    });
+  } catch {
+    return null;
+  }
 }
 
 function parseTransferLog(log: Json): EvmTransferEvent[] {

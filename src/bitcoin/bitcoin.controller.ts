@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, Optional, Param, Post, Req, UseGuards 
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { HistoryIds } from '../dfx-history/history-ids';
+import { historyWithSwaps } from '../swap/payment-swap';
 import { AccountLimiter } from './account-limiter';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
@@ -69,13 +70,17 @@ export class BitcoinController {
         parents: await this.send.speedUpParents(blockchain, read, db),
         // The sales of the account's sent transactions (README.md "Sales"), on the same snapshot (not answered).
         sales: await this.send.sales(walletAccountId, blockchain, db),
+        // Feature `dfxSwap`: the swaps they pay (README.md "Swap"), in the same way.
+        swaps: await this.send.swaps(walletAccountId, blockchain, db),
       }),
     );
-    const { reserved, parents, sales, ...extra } = alongside as NonNullable<typeof alongside>;
+    const { reserved, parents, sales, swaps, ...extra } = alongside as NonNullable<typeof alongside>;
     // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
     const spedUp = this.send.historyWithSpeedUp(view, extra.outgoing, reserved, parents);
     // A row of a sale names its sale, so the wallet never shows it as a payment to a recipient (no feature switch).
-    const plain = { ...spedUp, history: historyWithSales(spedUp.history, sales), ...extra };
+    // A row of a swap names its swap in the same way, while the feature `dfxSwap` is on.
+    const history = historyWithSwaps(historyWithSales(spedUp.history, sales), swaps);
+    const plain = { ...spedUp, history, ...extra };
     // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.
     const answer = this.historyIds ? await this.historyIds.withAccountIds(walletAccountId, blockchain, plain) : plain;
     if (!receive) {

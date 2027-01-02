@@ -2,6 +2,7 @@ import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@ne
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -109,7 +110,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       return;
     }
     const { accountId } = notification;
-    const kinds = notification.kinds.filter((kind) => this.serves(kind));
+    const kinds = notification.kinds.filter((kind) => this.serves(kind, accountId));
     if (kinds.length === 0) {
       return;
     }
@@ -122,13 +123,20 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Whether this service has routes that answer the kind. The sync service has switches of its own, so a kind may be
-   * notified while its routes answer 403 here.
+   * notified while its routes answer 403 here. `chain` for every account is the node of the Waystone network, gone or
+   * back; for one account it is any chain of that account.
    */
-  private serves(kind: LiveEventKind): boolean {
-    return (
-      kind !== 'deuroFrankencoin' ||
-      (this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum'))
-    );
+  private serves(kind: LiveEventKind, accountId: string): boolean {
+    switch (kind) {
+      case 'deuroFrankencoin':
+        return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+      case 'evmHead':
+        return this.networks.anyEffective(EVM_NETWORK_IDS);
+      case 'chain':
+        return accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
+      default:
+        return true;
+    }
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {

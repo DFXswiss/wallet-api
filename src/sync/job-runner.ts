@@ -2,8 +2,12 @@ import { JobStateStore } from './job-state.store';
 import { SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 
-/** What a run reports: the lag of the data it keeps, in seconds, when the job knows it. */
-export type JobResult = { lagSeconds?: number } | void;
+/**
+ * What a run reports: the lag of the data it keeps, in seconds, when the job knows it. `partial` is a run that did only
+ * a part of the job's work, between two whole ones: it is no success of the job, so the last success, the last error and
+ * the health stay those of the last whole run.
+ */
+export type JobResult = { lagSeconds?: number; partial?: boolean } | void;
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
@@ -32,7 +36,7 @@ export type JobHealth = {
   independent?: true;
 };
 
-type Timers = {
+export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 };
@@ -46,7 +50,8 @@ type JobSlot = {
   lastError: string | null;
 };
 
-const realTimers: Timers = {
+/** Timers that never keep the process alive. */
+export const realTimers: Timers = {
   setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
   clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };
@@ -152,6 +157,13 @@ export class JobRunner {
     await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
     try {
       const result = await slot.job.run();
+      if (result && result.partial) {
+        this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', {
+          job: name,
+          result: 'partial',
+        });
+        return;
+      }
       const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
       slot.lastSuccessAt = this.now();
       slot.lastError = null;

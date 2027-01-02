@@ -24,14 +24,48 @@ export const WAYSTONE_NODE_HOST = '127.0.0.1';
 /** The environments where the shared mode may run: every one there is; anything else is refused. */
 export const SHARED_ENVIRONMENTS: readonly string[] = ['prd', 'stg', 'dev', 'loc'];
 
+/** The one explorer URL of the shared mode. */
+export const SHARED_EXPLORER_URL = 'https://waystone.info/';
+
 /**
- * The channel of the `NOTIFY` that wakes the shared job of the sync service, sent by wallet-api in the transaction that
- * creates a welcome grant.
+ * The database channel that wakes the Waystone job of the sync service. wallet-api notifies it in the transaction that
+ * stores work for the job, once for each new row (`workPayload`).
  */
 export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
 
-/** The one explorer URL of the shared mode. */
-export const SHARED_EXPLORER_URL = 'https://waystone.info/';
+/** The kinds of that work: a new live address, named by its script, and the rows named by their id. */
+export const WAYSTONE_WORK_KINDS = ['address', 'grant', 'faucet request', 'payment'] as const;
+
+export type WaystoneWorkKind = (typeof WAYSTONE_WORK_KINDS)[number];
+
+/** The payload that names one piece of work: `<kind>:<id>`, nothing of the account. */
+export function workPayload(kind: WaystoneWorkKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+const ROW_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** The form of the id of each kind: an address by its script, `OP_2 <32 bytes>` in lower-case hex, a row by its uuid. */
+const WORK_ID: Readonly<Record<WaystoneWorkKind, RegExp>> = {
+  address: /^5220[0-9a-f]{64}$/,
+  grant: ROW_ID,
+  'faucet request': ROW_ID,
+  payment: ROW_ID,
+};
+
+/** The work a payload names, or undefined when it names none: an unknown kind, or an id that has not the form of its kind. */
+export function workOf(payload: string): { kind: WaystoneWorkKind; id: string } | undefined {
+  const [, name, id] = /^([^:]+):([^:]+)$/.exec(payload) ?? [];
+  const kind = WAYSTONE_WORK_KINDS.find((known) => known === name);
+  return kind && WORK_ID[kind].test(id) ? { kind, id } : undefined;
+}
+
+/**
+ * The row of `sync_job_state` in which the sync service records how its last scan of all live addresses ended: the time
+ * of the last one that got through, and the reason while the last one was missed. wallet-api answers from it whether the
+ * balance of an account is current. It is no job of its own.
+ */
+export const WAYSTONE_UTXO_STATE = 'waystone.utxos';
 
 /** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */
 const ISOLATED_EXPLORER_URL = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/$/;

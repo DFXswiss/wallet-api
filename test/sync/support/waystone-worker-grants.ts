@@ -11,9 +11,14 @@
  * the live addresses, and the reserve inputs of the grants. `SELECT` of a column is there because a statement reads it
  * (a `WHERE`, `ORDER BY`, `RETURNING`, `SET x = x + 1`, `COALESCE` with the old value or a conflict target).
  *
- * The one exception is `sync_job_state`: its statements need only `SELECT ("job")` (the conflict target), `INSERT` of
- * the six columns and `UPDATE` of the five besides `job`, but the worker's existing role already holds `SELECT`,
- * `INSERT` and `UPDATE` of all six, so the test grants exactly that, as the role has it.
+ * The one exception is `sync_job_state` (the state of the job and, in a row of its own, how the last scan of the live
+ * addresses ended, `recordUtxoScan`): its statements need no `UPDATE` of `job`, but the worker's existing role already
+ * holds `SELECT`, `INSERT` and `UPDATE` of all six columns, so the test grants exactly that, as the role has it.
+ *
+ * The proof that a scan read a live address and the notifications of the open wallets need no right here: the job calls
+ * the two functions of the migration `1799561400000-WaystoneAddressScan`, which every role of the schema may execute and
+ * which run with the rights of their owner, and the rest are triggers. The role reads no proof, no registration and no
+ * account of an address.
  */
 export function waystoneWorkerGrants(role: string): string[] {
   const to = `TO "${role}"`;
@@ -22,10 +27,12 @@ export function waystoneWorkerGrants(role: string): string[] {
   return [
     `GRANT USAGE ON SCHEMA public ${to}`,
     `GRANT SELECT (${jobState}), INSERT (${jobState}), UPDATE (${jobState}) ON "sync_job_state" ${to}`,
-    `GRANT SELECT (${columns('id', 'height')}), INSERT (${columns('id', 'status', 'height', 'reason', 'checked_at')}), ` +
-      `UPDATE (${columns('status', 'height', 'reason', 'checked_at')}) ON "waystone_node_state" ${to}`,
-    `GRANT SELECT (${columns('script_pubkey')}) ON "waystone_live_address" ${to}`,
-    `GRANT SELECT (${columns('status')}), UPDATE (${columns('status', 'reason', 'updated_at')}) ` +
+    `GRANT SELECT (${columns('id', 'height', 'checked_at', 'rules_checked_at', 'rules_version')}), ` +
+      `INSERT (${columns('id', 'status', 'height', 'reason', 'checked_at', 'rules_checked_at', 'rules_version')}), ` +
+      `UPDATE (${columns('status', 'height', 'reason', 'checked_at', 'rules_checked_at', 'rules_version')}) ` +
+      `ON "waystone_node_state" ${to}`,
+    `GRANT SELECT (${columns('script_pubkey', 'rules_version')}) ON "waystone_live_address" ${to}`,
+    `GRANT SELECT (${columns('status', 'rules_version')}), UPDATE (${columns('status', 'reason', 'updated_at')}) ` +
       `ON "waystone_faucet_request" ${to}`,
     `GRANT SELECT (${columns(
       'id',
@@ -34,26 +41,32 @@ export function waystoneWorkerGrants(role: string): string[] {
       'status',
       'height',
       'attempt_height',
+      'attempt_hash',
       'submitted_at',
       'submit_count',
       'queue_checked_at',
       'created_at',
+      'rules_version',
     )}), UPDATE (${columns(
       'status',
       'block_hash',
       'height',
       'reason',
       'attempt_height',
+      'attempt_hash',
       'submitted_at',
       'submit_count',
       'queue_checked_at',
       'updated_at',
     )}) ON "waystone_payment" ${to}`,
-    `GRANT INSERT, DELETE ON "waystone_utxo" ${to}`,
-    `GRANT SELECT (${columns('height', 'hash')}), INSERT (${columns('height', 'hash')}), DELETE ` +
-      `ON "waystone_chain_block" ${to}`,
-    `GRANT SELECT (${columns('txid', 'vout', 'height')}), ` +
-      `INSERT (${columns('txid', 'vout', 'script_pubkey', 'amount_sats', 'block_hash', 'height')}), DELETE ` +
+    // Every column: the scan is compared with the stored outputs, so only what changed is written.
+    `GRANT SELECT (${columns('txid', 'vout', 'script_pubkey', 'amount_sats', 'height', 'coinbase', 'rules_version')}), ` +
+      `INSERT, DELETE ON "waystone_utxo" ${to}`,
+    `GRANT SELECT (${columns('height', 'hash', 'rules_version')}), ` +
+      `INSERT (${columns('height', 'hash', 'rules_version')}), DELETE ON "waystone_chain_block" ${to}`,
+    `GRANT SELECT (${columns('txid', 'vout', 'height', 'rules_version')}), ` +
+      `INSERT (${columns('txid', 'vout', 'script_pubkey', 'amount_sats', 'block_hash', 'height', 'rules_version')}), ` +
+      `DELETE ` +
       `ON "waystone_incoming" ${to}`,
     `GRANT SELECT (${columns(
       'id',
@@ -64,11 +77,13 @@ export function waystoneWorkerGrants(role: string): string[] {
       'signed_tx',
       'height',
       'attempt_height',
+      'attempt_hash',
       'submitted_at',
       'submit_count',
       'queue_checked_at',
       'signed_at',
       'created_at',
+      'rules_version',
     )}), UPDATE (${columns(
       'status',
       'txid',
@@ -78,6 +93,7 @@ export function waystoneWorkerGrants(role: string): string[] {
       'height',
       'reason',
       'attempt_height',
+      'attempt_hash',
       'submitted_at',
       'submit_count',
       'queue_checked_at',

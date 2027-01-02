@@ -1,3 +1,4 @@
+import { REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
@@ -32,6 +33,23 @@ export class EvmStore {
     return rows[0]?.synced_at ?? null;
   }
 
+  /**
+   * The time of the database, with its microseconds, and whether a request of a user waits that no head answers yet:
+   * only one the provider is asked for after the request does (`takeRequests`).
+   */
+  async waitingRequests(network: EvmNetworkId): Promise<{ now: string; isWaiting: boolean }> {
+    const [row] = await this.db.query<{ now: string; waiting: boolean }>(
+      `SELECT clock_timestamp()::text AS "now", EXISTS (
+         SELECT 1 FROM "evm_account_address" a
+         LEFT JOIN "evm_address" e ON e."network_id" = $1 AND e."address" = a."address"
+         LEFT JOIN "evm_chain_head" h ON h."network_id" = $1
+         WHERE ${REQUEST_OPEN} AND a."asked_at" > coalesce(h."checked_at", '-infinity')
+       ) AS "waiting"`,
+      [network],
+    );
+    return { now: row.now, isWaiting: row.waiting };
+  }
+
   async newestCheckpoint(network: EvmNetworkId): Promise<EvmCheckpoint | null> {
     const rows = await this.db.query<CheckpointRow>(
       `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC LIMIT 1`,
@@ -52,13 +70,14 @@ export class EvmStore {
   /**
    * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
-   * below the first head.
+   * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
+   * null for a block it only told.
    */
   async saveHead(
     network: EvmNetworkId,
     chainId: bigint,
     head: EvmBlock,
-    change: { forkHeight: number | null; anchor: EvmBlock | null },
+    change: { forkHeight: number | null; anchor: EvmBlock | null; checkedAt?: string | null },
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
@@ -76,11 +95,13 @@ export class EvmStore {
         );
       }
       await tx.query(
-        `INSERT INTO "evm_chain_head" ("network_id", "chain_id", "height", "hash", "block_time", "synced_at")
-         VALUES ($1, $2, $3, $4, $5, now())
+        `INSERT INTO "evm_chain_head" AS h ("network_id", "chain_id", "height", "hash", "block_time", "synced_at",
+           "checked_at")
+         VALUES ($1, $2, $3, $4, $5, now(), $6::timestamptz)
          ON CONFLICT ("network_id") DO UPDATE SET "chain_id" = EXCLUDED."chain_id", "height" = EXCLUDED."height",
-           "hash" = EXCLUDED."hash", "block_time" = EXCLUDED."block_time", "synced_at" = EXCLUDED."synced_at"`,
-        [network, chainId.toString(), head.height, head.hash, head.time],
+           "hash" = EXCLUDED."hash", "block_time" = EXCLUDED."block_time", "synced_at" = EXCLUDED."synced_at",
+           "checked_at" = greatest(EXCLUDED."checked_at", h."checked_at")`,
+        [network, chainId.toString(), head.height, head.hash, head.time, change.checkedAt ?? null],
       );
     });
   }
@@ -110,7 +131,7 @@ export class EvmStore {
   }
 
   /** `transferL1Fee`: the fee of the L1 data of a plain transfer, 0n where the network charges none. */
-  async saveFees(network: EvmNetworkId, fees: EvmFeeData, transferL1Fee: bigint): Promise<void> {
+  async saveFees(network: EvmNetworkId, fees: Omit<EvmFeeData, 'height'>, transferL1Fee: bigint): Promise<void> {
     await this.db.query(
       `INSERT INTO "evm_fee" ("network_id", "base_fee", "priority_slow", "priority_normal", "priority_fast",
          "transfer_l1_fee", "synced_at")

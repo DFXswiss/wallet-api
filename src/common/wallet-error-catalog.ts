@@ -335,6 +335,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The details of this sale are not valid. Please start the sale again.',
     retryable: false,
   },
+  SwapInvalid: {
+    userMessage: 'The details of this swap are not valid. Please start the swap again.',
+    retryable: false,
+  },
   AddressInvalid: {
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,
@@ -369,6 +373,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   EsploraNotConfigured: {
     userMessage: 'This Bitcoin network is not available.',
+    retryable: false,
+  },
+  // The routes of the EVM networks (`/v1/wallet/evm/:network/`).
+  EvmNetworkUnknown: {
+    userMessage: 'This network is not available.',
+    retryable: false,
+  },
+  AddressNotRegistered: {
+    userMessage: 'This wallet has no address on this network yet.',
     retryable: false,
   },
   // Wait for the sync service, the lock or the limit.
@@ -472,6 +485,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This contact does not exist any more.',
     retryable: false,
   },
+  ContactChanged: {
+    userMessage: 'This contact was changed in the meantime. Please check it and try again.',
+    retryable: false,
+  },
   ContactsRateLimited: {
     userMessage: 'Too many requests for your contacts. Please try again later.',
     retryable: true,
@@ -513,15 +530,18 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   WaystoneKeyTypeRetired: {
-    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    userMessage: 'This key type is no longer used on the test network. Please update the app.',
     retryable: false,
   },
   WaystoneStableAddressRequired: {
     userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
     retryable: false,
   },
+  // Prepared from an earlier address of the wallet, or its coins were spent or taken by another payment meanwhile, or
+  // one is a coinbase output that lost its 100 confirmations in a reorg.
   WaystonePrepareStale: {
-    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
+    userMessage:
+      'This payment is out of date: its address or its coins are no longer usable. Please start a new payment.',
     retryable: false,
   },
   WaystoneFaucetUnavailable: {
@@ -574,9 +594,27 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
- * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
+ * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10).
  */
 export const WALLET_ERROR_REASONS = {
+  notAPayment: {
+    userMessage: 'This request asks for something other than a simple payment. The wallet cannot carry it out.',
+    retryable: false,
+  },
+  nameNotSupported: {
+    userMessage: 'The wallet cannot send to a name yet. Please ask the recipient for the address.',
+    retryable: false,
+  },
+  assetNotListed: {
+    userMessage: 'This request asks for a token the wallet does not support.',
+    retryable: false,
+  },
+  evmAddressInvalid: {
+    userMessage: 'This address is not valid. Please check what you scanned or entered.',
+    retryable: false,
+  },
   hostNotAllowed: {
     userMessage:
       'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',

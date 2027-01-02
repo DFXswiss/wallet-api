@@ -1,8 +1,10 @@
 import { secp256k1 } from '@noble/curves/secp256k1';
+import type { AuthorizationEntry } from '../../../simulators/evm/chain';
 import { EvmSimulator, SimulatorOptions } from '../../../simulators/evm/server';
 import { UnsignedTransaction, addressOf, signTransaction } from '../../../simulators/evm/transaction';
 import { encodeCall } from '../../../src/evm/evm-abi';
-import type { Hex } from '../../../src/evm/evm-hex';
+import { authorizationDigest } from '../../../src/evm/evm-authorization';
+import { Hex, toQuantity } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
@@ -52,6 +54,22 @@ export class TestKey {
       },
       this.key,
     );
+  }
+
+  /** An authorization (EIP-7702) of this address, as a node answers it. */
+  authorize(network: EvmNetworkId, nonce: number): AuthorizationEntry {
+    const chainId = EVM_NETWORKS[network].simulatedChainId;
+    const address: Hex = `0x${'7c'.repeat(20)}`;
+    const digest = authorizationDigest({ chainId, address, nonce: BigInt(nonce) });
+    const { r, s, recovery } = secp256k1.sign(digest, this.key);
+    return {
+      chainId: toQuantity(chainId),
+      address,
+      nonce: toQuantity(nonce),
+      yParity: toQuantity(recovery),
+      r: toQuantity(r),
+      s: toQuantity(s),
+    };
   }
 }
 

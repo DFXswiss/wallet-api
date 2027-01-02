@@ -1,15 +1,34 @@
-# BIP-360 reference vectors
+# Vectors of the Waystone experiment
 
-The test vectors of BIP-360 (P2MR) 0.13.0, copied unchanged from the bitcoin/bips repository at commit
-`01b72c1d9261c9c8fef2708387824180c217ee4f`, directory `bip-0360/ref-impl/common/tests/data/`. They are offline
-fixtures of the Waystone regtest experiment (README.md of this repository, "Waystone regtest experiment");
-`test/waystone/p2mr-vectors.spec.ts` checks the SHA-256 of each file before it uses it.
+Offline fixtures of the Waystone regtest experiment (README.md of this repository, "Waystone regtest experiment"). The
+rules and the commits of the drafts are those of the standard on <https://waystone.info/standard/>.
 
-| File                         | Source                                                                                                                                         | SHA-256                                                            |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `p2mr_construction.json`     | <https://github.com/bitcoin/bips/blob/01b72c1d9261c9c8fef2708387824180c217ee4f/bip-0360/ref-impl/common/tests/data/p2mr_construction.json>     | `6d14251b5812b8c1c990f473db8014aeda892bbbd7fa91659fab116e0e05cdf5` |
-| `p2mr_pqc_construction.json` | <https://github.com/bitcoin/bips/blob/01b72c1d9261c9c8fef2708387824180c217ee4f/bip-0360/ref-impl/common/tests/data/p2mr_pqc_construction.json> | `a576c784a52dcd0cf93437c2783dffd34a622cff2c4dfbc61d319eeccc16f758` |
-| `p2mr_spending.json`         | <https://github.com/bitcoin/bips/blob/01b72c1d9261c9c8fef2708387824180c217ee4f/bip-0360/ref-impl/common/tests/data/p2mr_spending.json>         | `99f1e3eaf672f1b19370503ac037edd191a54d95692a3aa67e0dc552794ed49e` |
+## Copied unchanged
 
-They were fetched from `https://raw.githubusercontent.com/bitcoin/bips/<commit>/<path>`, checked against the hashes
-above, and committed unchanged. A new version of BIP-360 comes as new files beside these, with their own source line.
+The tests check the SHA-256 of each file before they use it.
+
+| File                               | Source                                                                                                                                     | SHA-256                                                            |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `secp521r1/test-vectors.csv`       | BitcoinWaystone/bips at the commit of the standard, `bip-schnorr-secp521r1/test-vectors.csv`                                               | `267485e0d764665fefdad9537921c5f97eefc82226266f02aa3417e874b0f2ae` |
+| `secp521r1/point-test-vectors.csv` | BitcoinWaystone/bips at the commit of the standard, `bip-schnorr-secp521r1/point-test-vectors.csv`                                         | `dbaa44680b2885bdead66eca6523fb558846c9c3dc2f733807a969ba90b227be` |
+| `p2mr_construction.json`           | bitcoin/bips at `01b72c1d9261c9c8fef2708387824180c217ee4f`, `bip-0360/ref-impl/common/tests/data/p2mr_construction.json` (BIP-360, 0.13.0) | `6d14251b5812b8c1c990f473db8014aeda892bbbd7fa91659fab116e0e05cdf5` |
+
+How the output of a script tree is built, and how it compares with BIP-360, is defined on
+<https://waystone.info/standard/>. `p2mr-vectors.spec.ts` shows what of `p2mr_construction.json` is compared.
+
+## Written by `generate.py`
+
+BIP 363, Wayscript and the Waystone draft publish no vectors. `generate.py` writes `shrincs.json` and `wayscript.json`
+from the reference implementations of BIP 363 (`bip-0363/impl/shrincs.py`) and of the secp521r1 draft
+(`bip-schnorr-secp521r1/reference.py`), unchanged and at the commits the standard names. The output, the transactions and the
+signature message are written in it from the text of the two other drafts, without the code of this service. Every key
+comes from a fixed label, so the files are the same on every run, and is worthless and public.
+
+- `shrincs.json`: stateful signatures of unbalanced and balanced trees and one stateless signature.
+- `wayscript.json`:
+  - `spends`: spends of every hash type and every combination of the three schemes, with and without a Merkle path and
+    annexes, each with its signature message and its hash;
+  - `walletPayment` and `largestPayment`: signed payments of the live path with two and with eight inputs;
+  - `syntheticSpend`: the answer of `POST /v1/wallet/waystone/regtest/prepare` for a triple key, with its signature.
+
+They are written again with `python3 -I generate.py <reference.py> <shrincs.py> <this directory>`.

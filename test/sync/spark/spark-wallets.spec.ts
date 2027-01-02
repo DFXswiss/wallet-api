@@ -1,3 +1,4 @@
+import type { BalanceReloadSource } from '../../../src/sync/balances/balance-reloads';
 import { ClaimLeavesError, WaitingTransfers } from '../../../src/sync/spark/claim-leaves';
 import { MAX_CHECKS_PER_MINUTE } from '../../../src/sync/spark/incoming-checks';
 import { Limiter } from '../../../src/sync/spark/limiter';
@@ -156,6 +157,7 @@ function setup(
     balanceOrPaymentsChanged?: () => void;
     /** True: the wallets are given no clock and use their own, as in production. */
     ownClock?: boolean;
+    balanceReloads?: BalanceReloadSource;
   } = {},
 ) {
   // The wallets' own leaves and their values; `leaf-a` is the one leaf of the fake SDK's package (1000 + 3 sats).
@@ -265,6 +267,7 @@ function setup(
     },
     addresses: options.addresses,
     balanceOrPaymentsChanged: options.balanceOrPaymentsChanged,
+    balanceReloads: options.balanceReloads,
     ...(options.networks ? { networks: options.networks } : {}),
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
@@ -1324,6 +1327,144 @@ describe('SparkWallets jobs', () => {
       await new Promise((resolve) => setImmediate(resolve));
     }
   };
+
+  describe('the reload of the balances', () => {
+    const reload = { key: `${A}:1`, accountId: A };
+    /** The source of the reloads with this one open, until it is answered. */
+    function source(...pending: { key: string; accountId: string }[]) {
+      const answered: string[] = [];
+      return {
+        answered,
+        add: () => pending.push(reload),
+        balanceReloads: {
+          pending: () => pending.filter(({ key }) => !answered.includes(key)),
+          answered: (key: string) => void answered.push(key),
+        },
+      };
+    }
+
+    it('syncs an open wallet once and answers when its balance is stored', async () => {
+      const reloads = source();
+      const { wallets, store, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const stored = deferred();
+      store.setWalletState.mockImplementationOnce(() => stored.promise);
+      reloads.add();
+      await wallets.reconcile();
+      await flush();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+      // The reload waits for the sync that runs for it, and orders no other one.
+      await wallets.reconcile();
+      stored.resolve();
+      await wallets.idle();
+      expect(reloads.answered).toEqual([reload.key]);
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not count a sync that began before, and orders the next one by itself when that sync ends', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      // The sync that runs holds its key, so this run can queue none.
+      await wallets.reconcile();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      claim.resolve({});
+      await wallets.idle();
+      // No further run of a job: the end of the first sync ordered the second one.
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      expect(reloads.answered).toEqual([reload.key]);
+      // The second sync began for the reload, so no third one follows, neither by itself nor by the next run.
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
+
+    it('orders that next sync also for a reload no run of the sessions job has seen yet', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      claim.resolve({});
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('orders no sync by itself after a sync that could not store what it read', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      const claim = deferred<unknown>();
+      sdk.syncWallet.mockImplementationOnce(() => claim.promise);
+      await wallets.syncAll();
+      await flush();
+      reloads.add();
+      sdk.getInfo.mockRejectedValueOnce(new Error('operators down'));
+      claim.resolve({});
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+    });
+
+    it('leaves a reload that arrives while the sessions are read to the next run, which knows its session', async () => {
+      const reloads = source();
+      const { wallets, store, sdk } = unopened({ sessions: [], balanceReloads: reloads.balanceReloads });
+      // The session starts and the reload arrives after the read of the sessions began: its answer holds no session.
+      store.liveSessions.mockImplementationOnce(async () => {
+        reloads.add();
+        return [];
+      });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([]);
+      store.liveSessions.mockImplementation(async () => [{ accountId: A, identityPublicKey: ID_A }]);
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('answers at once for an account without a live session: nobody can be asked', async () => {
+      const reloads = source(reload);
+      const { wallets, sdk } = unopened({ sessions: [], balanceReloads: reloads.balanceReloads });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([reload.key]);
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+    });
+
+    it('stays open while the wallet is not open yet, and is answered by the sync after the open', async () => {
+      const reloads = source(reload);
+      const { wallets, sdk } = unopened({ balanceReloads: reloads.balanceReloads });
+      await wallets.reconcile();
+      expect(reloads.answered).toEqual([]);
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+
+    it('stays open after a sync that failed, until the next run of spark.sync reads the wallet', async () => {
+      const reloads = source();
+      const { wallets, sdk } = await opened({ balanceReloads: reloads.balanceReloads });
+      sdk.syncWallet.mockRejectedValueOnce(new Error('operators down'));
+      reloads.add();
+      await wallets.reconcile();
+      await wallets.idle();
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(reloads.answered).toEqual([]);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(reloads.answered).toEqual([reload.key]);
+    });
+  });
 
   describe('the sync right after an open', () => {
     /** Holds the store of the state `ready` of an open until the returned promise is settled. */

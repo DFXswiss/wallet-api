@@ -1,12 +1,16 @@
+import { randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
+import type { Hex } from '../../../src/evm/evm-hex';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
 import { SyncDatabase } from '../../../src/sync/database';
+import { DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { events, openSse } from '../../live-events/live-events.fixtures';
@@ -28,6 +32,7 @@ const BASE = '/v1/wallet/deuro-frankencoin';
 const RELOAD = `${BASE}/reload`;
 const KINDS = ['prf', 'password'] as const;
 type Kind = (typeof KINDS)[number];
+const randomAddress = (): Hex => `0x${randomBytes(20).toString('hex')}`;
 
 describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)', () => {
   let owner: DataSource;
@@ -81,8 +86,10 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     return { status: response.status, body: (await response.json()) as any };
   }
 
+  const signUp = async (kind: Kind): Promise<string> => (await signUpAccount(kind)).session;
+
   /** Signs an account up and gives its session. */
-  async function signUp(kind: Kind): Promise<string> {
+  async function signUpAccount(kind: Kind): Promise<{ id: string; session: string }> {
     const passkey = new TestAuthenticator('localhost', ORIGIN);
     const begin = await call('POST', '/v1/wallet/register/begin', undefined, {});
     const finish = await call('POST', '/v1/wallet/register/finish', undefined, {
@@ -96,7 +103,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       [finish.body.accountId],
     );
     expect(protection).toBe(kind);
-    return finish.body.token;
+    return { id: finish.body.accountId, session: finish.body.token };
   }
 
   /** What a run of the sync job does with the reloads. */
@@ -160,6 +167,74 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     await complete();
     expect((await call('GET', RELOAD, session)).body).toEqual({ ...last.body, doneAt: expect.any(String) });
     expect((await call('POST', RELOAD, other)).status).toBe(202);
+  });
+
+  it.each(KINDS)('a %s account hears of a write of the state of its address, no other does', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const other = await signUpAccount(KINDS.find((value) => value !== kind));
+    const [address, otherAddress] = [randomAddress(), randomAddress()];
+    await registerEvmAddress(owner, id, address);
+    await registerEvmAddress(owner, other.id, otherAddress);
+    const states = new DeuroFrankencoinAccountsStore(db);
+    const hash: Hex = `0x${'ab'.repeat(32)}`;
+    // The block the head job knows; nothing is stored at another one.
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 1, $1) ON CONFLICT DO NOTHING`,
+      [hash],
+    );
+    const saveAt = (height: number, of: Hex, saved: bigint) => {
+      const savings = { ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false };
+      return states.save({ height, hash, time: new Date() }, [
+        {
+          address: of,
+          zchfAllowance: 0n,
+          fpsAllowance: 0n,
+          deuroAllowance: 0n,
+          canRedeem: true,
+          holdingDuration: 0n,
+          savings: [{ version: 'v3', saved, ...savings }],
+        },
+      ]);
+    };
+    await pollUntil(() => app.get(LiveEventsHub).listening);
+    const [stream, otherStream] = [
+      await openSse(`${baseUrl}/v1/wallet/events`, session),
+      await openSse(`${baseUrl}/v1/wallet/events`, other.session),
+    ];
+    const changes = (text: string) => events(text).filter(({ event }) => event === 'changed');
+    const change = { event: 'changed', data: { kinds: ['deuroFrankencoin'] } };
+    try {
+      for (const reader of [stream, otherStream]) {
+        await reader.until((text) => events(text).some(({ event }) => event === 'ready'));
+      }
+      // Nothing but the write itself tells the stream: the test starts no job and no reload.
+      await saveAt(1, address, 5n);
+      expect(changes(await stream.until((text) => changes(text).length >= 1))).toEqual([change]);
+      // The first event of the other account is that of its own address.
+      await saveAt(1, otherAddress, 0n);
+      expect(changes(await otherStream.until((text) => changes(text).length >= 1))).toEqual([change]);
+      expect(changes(stream.text())).toHaveLength(1);
+    } finally {
+      stream.close();
+      otherStream.close();
+    }
+  });
+
+  it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {
+    const session = await signUp(kind);
+    const other = await signUp(KINDS.find((value) => value !== kind));
+    const asked = await call('POST', RELOAD, session);
+    await db.transaction(async (tx) => {
+      // The end of the reload has not committed, as when the sync service stalls.
+      await tx.query('UPDATE "deuro_frankencoin_reload" SET "done_at" = now() WHERE "done_at" IS NULL');
+      expect(await call('POST', RELOAD, session)).toMatchObject({
+        status: 503,
+        body: { code: 'ContractReloadBusy', retryAfter: 1 },
+      });
+      expect((await call('POST', RELOAD, other)).status).toBe(202);
+      expect(await call('GET', RELOAD, session)).toEqual({ status: 200, body: asked.body });
+    });
+    expect((await call('POST', RELOAD, session)).status).toBe(202);
   });
 
   it('a prf and a password account get the same quote and the same rates', async () => {

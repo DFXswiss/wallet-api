@@ -19,6 +19,7 @@ import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
+import { dfxSwapModule } from '../../../src/sync/dfx/dfx-swap.module';
 import { dfxModule } from '../../../src/sync/dfx/dfx-module';
 import { evmModule } from '../../../src/sync/evm/evm-module';
 import { portfolioModule } from '../../../src/sync/portfolio/portfolio.module';
@@ -218,7 +219,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         expect(hermetic).toContain(constant);
       }
       const waystone = independentModule(waystoneModule());
-      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), waystone, evmModule()]) {
+      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), dfxSwapModule(), waystone, evmModule()]) {
         expect(hermetic.map(String)).toContain(String(built));
       }
       expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(deployed.length);
@@ -284,6 +285,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         portfolioHistory: true,
         dfxHistory: true,
         fiatBalances: false,
+        dfxSwap: false,
         waystoneRegtest: true,
         waystoneWelcomeGrant: false,
         openCryptoPay: true,
@@ -300,7 +302,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const log = new MemoryLogger();
         const listen = new FakeListenClient();
         const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
-        // The deployed LNURL and OpenCryptoPay modules take the default listen client; here each gets a fake one instead
+        // The deployed LNURL, OpenCryptoPay and balance reload modules take the default listen client; here each gets a fake one instead
         // of a connection.
         const defaultListens: FakeListenClient[] = [];
         const listenClient = jest.spyOn(databaseListener, 'pgListenClient').mockImplementation(() => {
@@ -344,6 +346,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           OPEN_CRYPTO_PAY_JOBS.payments,
           OPEN_CRYPTO_PAY_JOBS.handovers,
           OPEN_CRYPTO_PAY_JOBS.purge,
+          'balance-reloads',
         ]);
         expect(log.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.message)).toEqual([
           'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
@@ -452,10 +455,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
-        // Only the LNURL and the OpenCryptoPay listener took the default listen client, on the database of the sync
-        // service, and both ended.
-        expect(listenClient.mock.calls).toEqual([[BASE_ENV.SYNC_DATABASE_URL], [BASE_ENV.SYNC_DATABASE_URL]]);
-        expect(defaultListens.map((client) => client.ended)).toEqual([true, true]);
+        // Only the listeners of LNURL, OpenCryptoPay and the balance reload took the default listen client, on the
+        // database of the sync service, and all ended.
+        expect(listenClient.mock.calls).toEqual(Array(3).fill([BASE_ENV.SYNC_DATABASE_URL]));
+        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true]);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {
