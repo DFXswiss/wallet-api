@@ -1868,7 +1868,8 @@ does the work, and a run that leaves some starts the next one itself.
   also when its scan was left out, and after one that failed or left its outputs out, once the pause before the next try
   has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
-  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run.
+  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run. A reserve
+  with more outputs than one answer takes is scanned by full runs only, once each.
 - **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
   whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
   starts the next run itself; that is no event, so the next run is judged like any other. When
@@ -2001,8 +2002,9 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
      below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
      others counts. How the scan ended is written in the same transaction to the row
-     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was read,
-     else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
+     left out addresses whose own outputs do not fit an answer (they are told by their missing proof, not by this row),
+     and `last_error` when it was missed. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
      writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
      (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
@@ -2040,7 +2042,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
   about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
   many keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
-  scan of the other scripts counts. An answer takes about five times
+  scan of the other scripts counts. For the reserve of the grants see section "Welcome grant", "A reserve with too many
+  outputs". An answer takes about five times
   its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
   (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
@@ -2096,6 +2099,22 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   becomes `queued` with its txid, its bytes, its inputs and the highest scanned block (`attempt_height`,
   `attempt_hash`). Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
+  does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
+  the change of its 200 newest confirmed grants (`WaystoneGrantStore.ownChange`) that no `queued` or `confirmed` grant
+  spends and no `failed` one named. It logs `waystone grant reserve not read: its outputs are more than one answer takes`
+  with the reserve address, the number of outputs it knows and the number of grants it is about to sign. Each full run
+  that has a grant to sign asks for the reserve once more, a short run never; as soon as the outputs fit, the scan counts
+  again.
+  - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
+    the scan does not fit, and neither is the change of older grants. Without enough known change, for example when it
+    happens before the first grant is confirmed, the grants stay `pending`, and each full run fails after its commit with
+    `the grant reserve has more outputs than one answer takes, ...`: that is the `last_error` of `waystone.shared`, and
+    `/health` becomes `degraded`. It starts no earlier next run. The node stays available, and payments, blocks and
+    balances go on as always.
+  - What the operator does then: spend the outputs of the address together into a few with the key of the reserve, or
+    set a new key with a funded address (the grants wait and are signed from it). While the job signs from known change,
+    nothing else may spend that change: the producer would refuse the grant, which then fails for good.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2153,10 +2172,19 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
   the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
   `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. The proof that a scan read an address
-  and the notifications of the open wallets need no right of the role (migration `1799561400000-WaystoneAddressScan`):
-  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which every role of the schema may
-  execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
-  registration and no account of an address. A worker role set up before that migration needs no change.
+  and the notifications of the open wallets need no right on a table (migration `1799561400000-WaystoneAddressScan`):
+  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which run
+  with the rights of their owner, and the rest are triggers; the role reads no proof, no registration and no account of
+  an address. Only roles named for it may call these functions (migration `1799578260000-WaystoneScanRights`):
+  `wallet_sync`, and each worker role that holds `DELETE` on `waystone_chain_block` when the migration runs, so a worker
+  set up before it needs no change. A worker role set up or created again after it gets, as the owner of the schema:
+
+  ```sql
+  GRANT EXECUTE ON FUNCTION waystone_scan_covered(text[]), waystone_scan_uncovered(text[]), waystone_scan_forget()
+    TO <worker role>;
+  ```
+
+  Without that right each of its full runs fails and is rolled back (`permission denied for function` in the job state).
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two

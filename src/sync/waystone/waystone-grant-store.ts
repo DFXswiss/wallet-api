@@ -1,11 +1,17 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
-import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
+import type { GrantReserve, ReserveOutput, SignedGrant } from './waystone-grant-reserve';
 import { SharedPayment, StoredBlock, confirmRefused, recordSubmission, submissionSlots } from './waystone-shared-store';
 import { StoredAttempt, queuedAttempts } from './waystone-store';
 
 /** A pending grant: the stable live address of its registration, which is never replaced, not signed yet. */
 export type PendingGrant = { id: string; script_pubkey: string };
+
+/** The newest confirmed grants whose change `ownChange` looks at. */
+export const OWN_CHANGE_GRANTS = 200;
+
+/** Reserve outputs known without a scan: how many no confirmed grant has spent, and those a grant may spend now. */
+export type OwnChange = { mature: number; spendable: ReserveOutput[] };
 
 /** The reason of a pending grant whose account was deleted before it was signed. */
 export const GRANT_ACCOUNT_DELETED = 'the account was deleted before the grant was signed';
@@ -103,6 +109,35 @@ export class WaystoneGrantStore {
       [WAYSTONE_RULES_VERSION],
     );
     return new Set(rows.map((row) => `${row.txid}:${row.vout}`));
+  }
+
+  /**
+   * The change of the `OWN_CHANGE_GRANTS` newest confirmed grants that is still unspent, from the stored rows alone: each
+   * grant is in a block of the scanned chain, and only grants spend the reserve, whose inputs are recorded. An output a
+   * queued grant holds counts as mature and is not spendable. One a failed grant named is left out altogether: the
+   * producer may have refused that grant because the output is gone, and the next one must not fail for the same reason.
+   */
+  async ownChange(reserve: GrantReserve): Promise<OwnChange> {
+    const grants = await this.tx.query<{ txid: string; signed_tx: string }>(
+      `SELECT "txid", "signed_tx" FROM "waystone_grant" WHERE "status" = 'confirmed' AND "rules_version" = $1
+        ORDER BY "height" DESC, "id" LIMIT $2`,
+      [WAYSTONE_RULES_VERSION, OWN_CHANGE_GRANTS],
+    );
+    const inputs = await this.tx.query<{ txid: string; vout: number; held: boolean }>(
+      `SELECT i."txid", i."vout", bool_and(g."status" = 'queued') AS "held"
+         FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id"
+        WHERE i."txid" = ANY($1) AND g."rules_version" = $2 GROUP BY i."txid", i."vout"`,
+      [grants.map((grant) => grant.txid), WAYSTONE_RULES_VERSION],
+    );
+    const held = new Map(inputs.map((input) => [`${input.txid}:${input.vout}`, input.held]));
+    const unspent = grants
+      .flatMap((grant) => reserve.changeOf(grant.txid, grant.signed_tx))
+      .map((output) => ({ output, held: held.get(`${output.txid}:${output.vout}`) }))
+      .filter((change) => change.held !== false);
+    return {
+      mature: unspent.length,
+      spendable: unspent.filter((change) => change.held === undefined).map((change) => change.output),
+    };
   }
 
   /**

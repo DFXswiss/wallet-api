@@ -13,15 +13,18 @@ import { GRANT_ACCOUNT_DELETED, WaystoneGrantStore } from '../../../src/sync/way
 import { WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import {
   NODE_TIMEOUT_MS,
+  PostJson,
   RUN_TIME_USED_UP,
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
+  postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
 import {
   FULL_PAUSE_MS,
   GRANTS_OPEN,
   GRANTS_PER_HOUR,
   GRANT_SIGN_BATCH,
+  RESERVE_NOT_READ,
   RESERVE_OUTPUTS,
   SCAN_ATTEMPTS,
   SharedJobBounds,
@@ -32,6 +35,7 @@ import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { waystoneWorkerGrants } from '../support/waystone-worker-grants';
 import { JobStateStore } from '../../../src/sync/job-state.store';
+import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
@@ -79,13 +83,18 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   let queuePort: number;
   let log: MemoryLogger;
 
-  const job = (reserve: GrantReserve | null = RESERVE, bounds?: SharedJobBounds, wake?: WaystoneWake) =>
+  const job = (
+    reserve: GrantReserve | null = RESERVE,
+    bounds?: SharedJobBounds,
+    wake?: WaystoneWake,
+    post?: PostJson,
+  ) =>
     waystoneSharedJob(
       db,
       new WaystoneNodeClient(
         nodePort,
         '/c',
-        undefined,
+        post,
         async () => MOCK_COOKIE,
         NODE_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
@@ -620,6 +629,185 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     });
   });
 
+  describe('a reserve with more outputs than one answer of the node takes', () => {
+    const SECOND = '00000000-0000-4000-8000-00000000d002';
+    const THIRD = '00000000-0000-4000-8000-00000000d003';
+    const FOURTH = '00000000-0000-4000-8000-00000000d004';
+    const NOT_READ = 'waystone grant reserve not read: its outputs are more than one answer takes';
+    /** The HTTP call of the client with a limit for the answers to a scan: about two outputs. */
+    const narrow: PostJson = (port, auth, body, timeoutMs, signal, maxBytes) =>
+      postJson(port, auth, body, timeoutMs, signal, body.includes('scantxoutset') ? 1000 : maxBytes);
+    const timers = { setTimeout: jest.fn(), clearTimeout: jest.fn() };
+    let time: number;
+    let trigger: jest.Mock;
+    let wake: WaystoneWake;
+    let woke: () => Promise<unknown>;
+
+    beforeEach(async () => {
+      await owner.query(`TRUNCATE "sync_job_state"`);
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
+        [ACCOUNT, LIVE.address, SCRIPT],
+      );
+      time = 0;
+      timers.setTimeout.mockClear();
+      trigger = jest.fn();
+      wake = new WaystoneWake(trigger, log, { timers });
+      const paced = job(RESERVE, { clock: () => time, scanPauseMs: 0 }, wake, narrow);
+      woke = () => paced.run();
+    });
+
+    afterEach(() => wake.stop());
+
+    /** The scans since the last look, each as the one it was for. */
+    const scans = () =>
+      node.calls
+        .splice(0)
+        .filter((call) => call.method === 'scantxoutset')
+        .map((call) => (JSON.stringify(call.params).includes(SCRIPT) ? 'live' : 'reserve'));
+
+    /** A new pending grant, as wallet-api announces it. */
+    const announce = async (id: string) => {
+      await addGrant(id, id === GRANT ? ACCOUNT : id.replace('0000d0', '0000e0'));
+      wake.work(`grant:${id}`);
+    };
+
+    const notRead = () => log.entries.filter((entry) => entry.message === NOT_READ).map((entry) => entry.fields);
+
+    it('signs from the change of its own grants, and asks for the reserve once per full run only', async () => {
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      await announce(GRANT);
+      await woke();
+      const first = await grant();
+      expect(first).toMatchObject({ status: 'queued' });
+      expect(scans()).toEqual(['reserve', 'live']);
+      await knowTxids();
+      await woke();
+      // The change comes back as RESERVE_OUTPUTS outputs, which no longer fit the answer.
+      expect(produce()).toBe(1);
+      expect(node.unspents).toHaveLength(RESERVE_OUTPUTS);
+      scans();
+
+      // The run of the new block is a full one: it asks for the reserve once and signs from the change it knows.
+      await announce(SECOND);
+      await woke();
+      expect((await grant()).status).toBe('confirmed');
+      expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
+      expect(await inputs(SECOND)).toEqual([expect.objectContaining({ txid: first.txid })]);
+      expect(scans()).toEqual(['reserve', 'live']);
+
+      // A short run does not ask again, and takes another output.
+      await knowTxids();
+      await announce(THIRD);
+      await woke();
+      expect(await grant(THIRD)).toMatchObject({ status: 'queued' });
+      expect(scans()).toEqual([]);
+      await knowTxids();
+      await woke();
+      // The producer mines both, from two outputs the reserve still has.
+      expect(produce()).toBe(2);
+      await woke();
+      expect([(await grant(SECOND)).status, (await grant(THIRD)).status]).toEqual(['confirmed', 'confirmed']);
+      scans();
+
+      await announce(FOURTH);
+      time += FULL_PAUSE_MS;
+      await woke();
+      expect(await grant(FOURTH)).toMatchObject({ status: 'queued' });
+      expect(scans()).toEqual(['reserve', 'live']);
+      expect(notRead()).toEqual(
+        Array(3).fill({ reserve: RESERVE.address, knownOutputs: expect.any(Number), pending: 1 }),
+      );
+      // Each grant took one output of the change and gave one back.
+      expect(notRead().map((fields) => fields?.knownOutputs)).toEqual([
+        RESERVE_OUTPUTS,
+        RESERVE_OUTPUTS - 1,
+        RESERVE_OUTPUTS,
+      ]);
+      expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
+        { status: 'ok', reason: null },
+      ]);
+    });
+
+    it('without known change leaves the grants pending and fails its full runs, and nothing else waits for it', async () => {
+      const coin = { ...reserveOutput('cd'.repeat(32), 0.0001, 60, false), scriptPubKey: SCRIPT };
+      node.unspents = [
+        ...Array.from({ length: 5 }, (_, n) => reserveOutput('ab'.repeat(32), 0.001, 50, false, n)),
+        coin,
+      ];
+      await announce(GRANT);
+      trigger.mockClear();
+      await expect(woke()).rejects.toThrow(RESERVE_NOT_READ);
+      expect(scans()).toEqual(['reserve', 'live']);
+      expect(await grant()).toMatchObject({ status: 'pending', reason: null });
+      expect(notRead()).toEqual([{ reserve: RESERVE.address, knownOutputs: 0, pending: 1 }]);
+      // The run is committed: the node is available, and the balances are read and current.
+      expect(await owner.query(`SELECT "status", "height", "reason" FROM "waystone_node_state"`)).toEqual([
+        { status: 'ok', height: 100, reason: null },
+      ]);
+      expect(await owner.query(`SELECT "txid" FROM "waystone_utxo"`)).toEqual([{ txid: coin.txid }]);
+      expect(
+        await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
+      ).toEqual([{ last_error: null }]);
+      // It plans no run of its own, neither at once nor after a backoff.
+      expect(trigger).not.toHaveBeenCalled();
+      expect(timers.setTimeout).not.toHaveBeenCalled();
+
+      // The runs of events do not ask for the reserve, up to the next full one.
+      await announce(SECOND);
+      time = FULL_PAUSE_MS - 1;
+      expect(await woke()).toEqual({ partial: true });
+      expect(scans()).toEqual([]);
+      time = FULL_PAUSE_MS;
+      await expect(woke()).rejects.toThrow(RESERVE_NOT_READ);
+      expect(scans()).toEqual(['reserve', 'live']);
+
+      // The operator puts the reserve together: the next full run reads it and signs.
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), coin];
+      time += FULL_PAUSE_MS;
+      expect(await woke()).toEqual({ partial: false });
+      expect((await grant()).status).toBe('queued');
+    });
+
+    it('knows as its change only what no confirmed grant spent and no failed one named', async () => {
+      const store = new WaystoneGrantStore(db);
+      for (const id of [GRANT, SECOND, THIRD]) {
+        await addGrant(id, id === GRANT ? ACCOUNT : id.replace('0000d0', '0000e0'));
+      }
+      const record = (id: string, status: string, txid: string, hex: string, height: number | null) =>
+        owner.query(
+          `UPDATE "waystone_grant" SET "status" = $2, "txid" = $3, "signed_tx" = $4, "height" = $5, "block_hash" = $6
+            WHERE "id" = $1`,
+          [id, status, txid, hex, height, height === null ? null : node.blockHash(height)],
+        );
+      // 89,000 sats of change in three parts, the outputs 1 to 3.
+      const first = RESERVE.sign([{ txid: 'aa'.repeat(32), vout: 0, amountSats: 100_000 }], SCRIPT, 3);
+      const second = RESERVE.sign([{ txid: first.txid, vout: 1, amountSats: 29_668 }], scriptOf(SECOND));
+      const third = RESERVE.sign([{ txid: first.txid, vout: 2, amountSats: 29_666 }], scriptOf(THIRD));
+      await record(GRANT, 'confirmed', first.txid, first.hex, 99);
+      await record(SECOND, 'queued', second.txid, second.hex, null);
+      await record(THIRD, 'failed', third.txid, third.hex, null);
+      await owner.query(
+        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats")
+         VALUES ($1, $4, 0, 100000), ($2, $5, 1, 29668), ($3, $5, 2, 29666)`,
+        [GRANT, SECOND, THIRD, 'aa'.repeat(32), first.txid],
+      );
+      const free = { txid: first.txid, vout: 3, amountSats: 29_666 };
+      expect(await store.ownChange(RESERVE)).toEqual({ mature: 2, spendable: [free] });
+      // Once the second one is in a block its change is known as well, and the output it spent is gone.
+      await record(SECOND, 'confirmed', second.txid, second.hex, 100);
+      expect(await store.ownChange(RESERVE)).toEqual({
+        mature: 2,
+        spendable: [{ txid: second.txid, vout: 1, amountSats: 18_668 }, free],
+      });
+      // The chain of an earlier generation has other outputs.
+      await owner.query(`UPDATE "waystone_grant" SET "rules_version" = 2`);
+      expect(await store.ownChange(RESERVE)).toEqual({ mature: 0, spendable: [] });
+    });
+  });
+
   it('leaves grants pending while the reserve is immature or too small, and says so', async () => {
     await addGrant();
     // A coinbase with 99 confirmations (node at 100), and a confirmed output below 11000 sats.
@@ -1049,7 +1237,9 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await grant()).toMatchObject({ status: 'confirmed', txid: signed.txid });
       expect(await owner.query(`SELECT "status" FROM "waystone_faucet_request"`)).toEqual([{ status: 'failed' }]);
       expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
-      // The proof that its scan read the live address is written without a right of its own (the function
+      // The change of its own grant, which pays the next one while the reserve does not fit one answer of the node.
+      expect((await new WaystoneGrantStore(narrow).ownChange(RESERVE)).mature).toBe(RESERVE_OUTPUTS);
+      // The proof that its scan read the live address is written without a right on its table (the function
       // `waystone_scan_covered` of the migration `1799561400000-WaystoneAddressScan`), and so are the notifications.
       expect(
         await owner.query(
