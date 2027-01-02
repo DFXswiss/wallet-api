@@ -122,10 +122,13 @@ export const ACCOUNT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time: 
   '0xb58e61c3098d85632df34eecfb899a1ed80921cb': { 'allowance(address,address)': () => [1n << 255n] },
   // FPS
   '0x1ba26788dfde592fec8bcb0eaff472a42be341b2': {
+    'balanceOf(address)': () => NOTHING,
     'allowance(address,address)': () => NOTHING,
     'canRedeem(address)': () => [1n],
     'holdingDuration(address)': (time) => [BigInt(time)],
   },
+  // WFPS
+  '0x5052d3cc819f53116641e89b96ff4cd1ee80b182': { 'balanceOf(address)': () => NOTHING },
   // dEURO
   '0xba3f535bbcccca2a154b573ca6c5a49baae0a3ea': { 'allowance(address,address)': () => NOTHING },
   // The former savings contract of dEURO and the current one

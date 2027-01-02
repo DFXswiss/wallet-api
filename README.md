@@ -1932,8 +1932,6 @@ same answer as a passkey account; the route needs no key.
   "shares": {
     "fps": "2000000000000000000",
     "wfps": "0",
-    "balancesReadAt": "2026-12-30T17:07:00.000Z",
-    "balancesCurrent": true,
     "redeemable": false,
     "redeemableFrom": "2027-01-27T10:55:11.000Z"
   },
@@ -1941,42 +1939,38 @@ same answer as a passkey account; the route needs no key.
 }
 ```
 
-- `savings` is null while it is not known (see `state`). Else it always has both contracts, `v2` first (the example leaves it out), with zeros where the address holds nothing.
+Everything but `rate` is of one Ethereum block, the one `state` names: the sync service asks the contracts for the savings,
+the balances and the redemption in one call.
+
+- `savings` always has both contracts, `v2` first (the example leaves it out), with zeros where the address holds nothing.
   `interest` is what the contract itself answered as the interest not settled yet, at the block of `state`; the service
   adds nothing for the time since. `claimableInterest` is interest that is set aside, and `nonCompounding` says that
   settled interest goes there instead of into the savings; `v2` knows neither, so they are 0 and false. `rate` is the
   entry of the contract in `GET savings/rates`, with a state of its own and null while the rates were never read. Its
   `actions` say what the contract is offered for: `v3` takes deposits, `v2` only pays out.
-- `shares`: `fps` and `wfps` are the balances, null while they are not known, which is no balance of zero: until the balance
-  itself was read, after a reorg took its block back until it is read again, and for a balance stored before the migration
-  `1799579400000-DeuroFrankencoinShares`, of which nothing says whether its block is still on the chain. The next request of
-  the user has such a balance read. They come from the balances of the EVM networks, last read at `balancesReadAt`, so they can be of another
-  block than `state`; that time stays while new blocks have nothing for the address. A token contract that does not answer
-  keeps its last balance, and `balancesCurrent` is false then, as while one of the two is null. `redeemable` is the
-  answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS, and null while it
-  is not known. `redeemableFrom` is when the 90 days are over if nothing changes: more FPS received move it to later, and
-  the time alone never turns `redeemable` to true. It is always to come: once the time has passed and the contract was not
-  asked since, it is null with `redeemable` false until the next read. Only the contract knows what FPS that came in or
-  went out do to the average, so the service computes nothing in its place: the redemption is not known while the contract
-  was not asked at the block of the balance of FPS or later, while that balance is not of the last read, also when it was
-  zero, and once a reorg took one of the two blocks back. An app offers no redemption then. The sync service asks the contract again by itself
-  whenever it has read the balances anew. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that
-  gives count as received then.
-- `state`: the block the savings and the redemption were read at, its time (`readAt`) and its age. `stale` is true once it
-  is older than 60 seconds, the bound of the quote; the values are still answered. That is normal for a wallet that was
-  not open and ends once it is read again. After a reorg took the block back `block` is null, and so is `savings`, until
-  the address is read again: what the contracts held at a block that is gone is not known. The migration
-  `1799578800000-DeuroFrankencoinReorgEvents` does the same once with each state whose block it cannot confirm.
+- `shares`: `fps` and `wfps` are the balances, each null when its contract did not answer, which is no balance of zero.
+  `redeemable` is the answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS,
+  and null while `fps` is null; an app offers no redemption then. `redeemableFrom` is when the 90 days are over if nothing
+  changes: more FPS received move it to later, and the time alone never turns `redeemable` to true. It is always to come:
+  once the time has passed and the contract was not asked since, it is null with `redeemable` false until the next read.
+  Only the contract knows what FPS that came in or went out do to the average, so the service computes nothing in its
+  place. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that gives count as received then. The
+  balances of the section "EVM networks" are read by another job, so they can be of another block.
+- `state`: the block, its time (`readAt`) and its age. `stale` is true once it is older than 60 seconds, the bound of the
+  quote; the values are still answered. That is normal for a wallet that was not open and ends once it is read again.
+  `block`, `savings` and `shares` are null together while nothing is known: after a reorg took the block back, and for
+  what was stored without the balances (before the migration `1799579400000-DeuroFrankencoinShares`, or by a wallet-sync of
+  before during a rollout). The sync service reads each such address again by itself.
 
 An account without an EVM address gets `address`, `savings`, `shares` and `state` as null; one whose address was not read
 yet gets its `address`, and the others as null. Neither is an error. The refusals before the session and 401 are those of
 the quote above, and every answer carries `Cache-Control: no-store`.
 
 The live kind `deuroFrankencoin` tells the app of every change of this answer (section "Live events"): a changed position,
-redemption, or rate, the first state, one that is fresh again after 60 seconds, a reorg that took the state or a balance
-back, each read of the balances, the next state after either of these, also when no value is another one, and the
-registration of the address, which can have been read for another account already. The app reads the route again then. What only passes with the time sends nothing: the age, `stale`, and a `redeemableFrom` that has come. A fresh comparison on demand is the section "Reload of the contract state", and for the
-balances of FPS and WFPS the section "Reload of the balances".
+balance, redemption or rate, the first state, one that is fresh again after 60 seconds, a reorg that took the state back,
+the next state after it, also with the same values, and the registration of the address, which can have been read for
+another account already. The app reads the route again then. What only passes with the time sends nothing: the age,
+`stale`, and a `redeemableFrom` that has come. A fresh comparison on demand is the section "Reload of the contract state".
 
 ## Reload of the contract state
 
@@ -6142,17 +6136,17 @@ data: {"kinds":["chain","portfolio"]}
   link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
-- The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
-  stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
-  change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
-  again (sections "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"); any other ignores it. A new block that changes
-  none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
-  reload has ended; the progress tells which (section "Reload of the contract state"). They also get it when what the
-  contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
-  savings, when that state was read for the first time or is fresh again after more than 60 seconds, when the address was registered, when its balances on Ethereum were read anew, and with the next
-  state after either (section "dEURO savings, FPS and WFPS of the account", which answers all but the allowances). A reorg that took such a state
-  or a balance back tells every open stream. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
-  off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `deuroFrankencoin` is a further one. An app that shows a quote, the rates or what the account holds reads that
+  again (sections "Exchange of ZCHF, FPS and WFPS", "dEURO savings" and "dEURO savings, FPS and WFPS of the account"); an
+  app that shows none of them ignores it. Every open stream gets it for what belongs to no account: the reserve, the supply
+  or the price of FPS changed, a rate of the dEURO savings or its pending change, or the state is fresh again after more
+  than 60 seconds. A new block that changes none of them sends nothing. The streams of one account get it as well when a
+  reload was accepted for it and when that reload has ended; the progress tells which (section "Reload of the contract
+  state"). They also get it when the account's EVM address was registered, and when what the contracts hold of that address
+  changed: an allowance (which no route answers), the FPS or WFPS, whether or since when FPS can be redeemed, or its
+  savings, and when that state was read for the first time, is known again, or is fresh again after more than 60 seconds. A
+  reorg that took such a state back tells every open stream. While the feature `dEUROFrankencoin`, the network `Ethereum`
+  or the family `evm` is off in this service, no stream gets the kind, whatever the sync service stores.
 - The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
   address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and
   `GET fees` of the section "EVM networks" may have changed, and nothing of a Bitcoin network; it names no network. It
@@ -6196,12 +6190,11 @@ Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 only `deuroFrankencoin`, `swapAssets`, `evmHead` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
 `balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
-on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those
-of `1799578800000-DeuroFrankencoinReorgEvents` send `*:deuroFrankencoin` when a reorg takes such a state back, and name
-the accounts when the next read replaces it, also with the same values. Those of `1799579400000-DeuroFrankencoinShares`
-name them for a new read of the balances of the address on Ethereum and for the first state after it, which change no value
-the others look at, and send `*:deuroFrankencoin` for a reorg that took a balance back; one on `evm_account_address` tells
-an account that its address was registered. Those of the
+on `deuro_frankencoin_account` and `deuro_savings_account`, joined there by those of `1799579400000-DeuroFrankencoinShares`.
+They name the EVM address of the row, `<address>:deuroFrankencoin`, and wallet-api looks up which accounts with an open
+stream have it. That look comes after the commit, so an account that registers the address at the same time is found, or
+its own registration comes later and tells it: a trigger on `evm_account_address` names the account. Neither transaction
+waits for the other. A reorg that takes states back sends `*:deuroFrankencoin` once. An address never reaches a stream. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

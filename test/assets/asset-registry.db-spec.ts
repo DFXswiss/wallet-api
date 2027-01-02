@@ -23,7 +23,6 @@ import { EvmAccounts1799541600000 } from '../../src/migrations/1799541600000-Evm
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
 import { WaystoneAsset1799555100000 } from '../../src/migrations/1799555100000-WaystoneAsset';
 import { EvmLiveHeads1799557300000 } from '../../src/migrations/1799557300000-EvmLiveHeads';
-import { DeuroFrankencoinShares1799579400000 } from '../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
 import { freshSchema } from '../sync/support/database';
@@ -698,7 +697,6 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
-        await new DeuroFrankencoinShares1799579400000().down(runner);
         await new EvmLiveHeads1799557300000().down(runner);
         await new WaystoneAsset1799555100000().down(runner);
         // Its tables refer to the entries, so the registry can go only after them.
@@ -724,7 +722,6 @@ describe('the central asset registry', () => {
         await new EvmReceive1799548800000().up(runner);
         await new WaystoneAsset1799555100000().up(runner);
         await new EvmLiveHeads1799557300000().up(runner);
-        await new DeuroFrankencoinShares1799579400000().up(runner);
       } finally {
         await runner.release();
       }

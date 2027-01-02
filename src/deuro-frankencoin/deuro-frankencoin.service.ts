@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { checksumAddress } from '../evm/evm-address';
-import { AccountStateStore, StoredAccountState, StoredPosition, StoredShares } from './account-state.store';
+import { AccountStateStore, StoredAccountState, StoredPosition } from './account-state.store';
 import { maxOf } from './calldata';
 import { ContractStateStore, StateBlock, StoredRate } from './contract-state.store';
 import {
@@ -86,31 +86,16 @@ const positionOf = (position?: StoredPosition): Omit<SavingsPositionDto, 'versio
 
 /**
  * The shares and whether the FPS can be redeemed, which only the contract knows: it averages the time of holding over
- * everything that came in and went out, and says of an address without FPS that it can redeem. So its answer counts only
- * when it was asked at the block of the balance or later; until then the redemption is not known, and nothing is computed
- * in its place. Nor is it while the block of the state is no longer on the chain, whose height is then 0. Without any FPS
- * there is nothing to redeem, once the last read has said so.
+ * everything that came in and went out, and says of an address without FPS that it can redeem. Both are of the same block.
+ * Without the balance the redemption is not known either.
  */
-function sharesOf(
-  { fps, wfps, readAt, areCurrent, isRedemptionKnown }: StoredShares,
-  state: StoredAccountState,
-  now: number,
-): SharesDto {
-  const amounts = {
-    fps: fps?.toString() ?? null,
-    wfps: wfps?.toString() ?? null,
-    balancesReadAt: readAt?.toISOString() ?? null,
-    balancesCurrent: areCurrent,
-  };
-  if (!isRedemptionKnown) {
+function sharesOf({ fps, wfps, canRedeem, holdingDuration, block }: StoredAccountState, now: number): SharesDto {
+  const amounts = { fps: fps?.toString() ?? null, wfps: wfps?.toString() ?? null };
+  if (fps === null) {
     return { ...amounts, redeemable: null, redeemableFrom: null };
   }
-  const { redeemable, redeemableFrom } = redemptionOf({
-    balance: fps,
-    canRedeem: state.canRedeem,
-    holdingDuration: state.holdingDuration,
-    readAt: Math.floor(state.block.time.getTime() / 1000),
-  });
+  const readAt = Math.floor(block.time.getTime() / 1000);
+  const { redeemable, redeemableFrom } = redemptionOf({ balance: fps, canRedeem, holdingDuration, readAt });
   // A time that has passed since the state says nothing any more: only the contract unlocks the FPS, at the next read.
   const isToCome = redeemableFrom !== null && redeemableFrom * 1000 > now;
   return { ...amounts, redeemable, redeemableFrom: isToCome ? isoOf(redeemableFrom) : null };
@@ -182,19 +167,26 @@ export class DeuroFrankencoinService {
     if (!stored?.state) {
       return { address: stored && checksumAddress(stored.address), savings: null, shares: null, state: null };
     }
-    const { address, state, shares } = stored;
-    const rates = await this.store.savingsRates();
+    const { address, state } = stored;
     const now = Date.now();
+    if (!state.isKnown) {
+      return {
+        address: checksumAddress(address),
+        savings: null,
+        shares: null,
+        state: { ...stateAt(state.block, now), block: null },
+      };
+    }
+    const rates = await this.store.savingsRates();
     const savingsOf = (version: SavingsVersion): SavingsPositionDto => {
       const rate = rates.find((candidate) => candidate.version === version);
       return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };
     };
     return {
       address: checksumAddress(address),
-      // What the contracts held at a block that is gone is not known of the chain of now.
-      savings: state.isOnChain ? SAVINGS_VERSIONS.map(savingsOf) : null,
-      shares: sharesOf(shares, state, now),
-      state: { ...stateAt(state.block, now), block: state.isOnChain ? state.block.height : null },
+      savings: SAVINGS_VERSIONS.map(savingsOf),
+      shares: sharesOf(state, now),
+      state: stateAt(state.block, now),
     };
   }
 

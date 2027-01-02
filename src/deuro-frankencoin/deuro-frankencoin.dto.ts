@@ -145,7 +145,7 @@ export class AccountStateDto extends OmitType(ContractStateDto, ['block', 'stale
     type: Number,
     nullable: true,
     description:
-      'The Ethereum block the contracts were asked at; null after a reorg took it back, until the address is read again.',
+      'The Ethereum block all of it was read at; null while that is not known, as after a reorg took the block back, until the address is read again.',
     example: 26744281,
   })
   block: number | null;
@@ -181,31 +181,24 @@ export class SavingsPositionDto {
 }
 
 export class SharesDto {
-  @ApiProperty({ type: String, nullable: true, description: `FPS; null while the balance is not known. ${AMOUNT}` })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: `FPS at \`state\`; null when the contract did not answer. ${AMOUNT}`,
+  })
   fps: string | null;
-
-  @ApiProperty({ type: String, nullable: true, description: `WFPS; null while the balance is not known. ${AMOUNT}` })
-  wfps: string | null;
 
   @ApiProperty({
     type: String,
     nullable: true,
-    description:
-      'When the balances were last read, ISO 8601; null before the first read, and after a reorg until the next one. A new block without anything for the address starts no read.',
+    description: `WFPS at \`state\`; null when the contract did not answer. ${AMOUNT}`,
   })
-  balancesReadAt: string | null;
-
-  @ApiProperty({
-    description:
-      'False while a contract did not answer at `balancesReadAt`, or a reorg took the block of a balance back: `fps` or `wfps` is then of an earlier read, or null.',
-  })
-  balancesCurrent: boolean;
+  wfps: string | null;
 
   @ApiProperty({
     type: Boolean,
     nullable: true,
-    description:
-      'Whether the FPS can be redeemed; false without any. Null while it is not known: the last read did not give the balance of FPS, or the contract was not asked since that read, also after a reorg.',
+    description: 'Whether the FPS can be redeemed at `state`; false without any, null while `fps` is null.',
   })
   redeemable: boolean | null;
 
@@ -231,13 +224,13 @@ export class AccountResponseDto {
   })
   savings: SavingsPositionDto[] | null;
 
-  @ApiProperty({ type: SharesDto, nullable: true, description: 'Null while `state` is null.' })
+  @ApiProperty({ type: SharesDto, nullable: true, description: 'Null while `state` or its `block` is null.' })
   shares: SharesDto | null;
 
   @ApiProperty({
     type: AccountStateDto,
     nullable: true,
-    description: 'What the savings and the redemption were read at; null while the address was never read.',
+    description: 'What the savings and the shares were read at; null while the address was never read.',
   })
   state: AccountStateDto | null;
 }

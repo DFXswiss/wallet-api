@@ -203,17 +203,16 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [1_000, 3, 0, 1_000, 1_000, 1];
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
     const db = new RecordingDb(() => [{ count: counts.shift() }]);
     await rollBackAccounts(db, 'Base', 50);
-    // The addresses first: every other write holds the row of its address before it changes a transfer.
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
-      'evm_address',
-      'evm_address',
+      'evm_transfer',
       'evm_transfer',
       'evm_transaction',
-      'evm_transaction',
-      'evm_transaction',
+      'evm_address',
+      'evm_address',
+      'evm_address',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });
@@ -241,63 +240,17 @@ describe('the statements of the account data', () => {
       [last.height, last.address],
     ]);
     const written = writes.map(({ params }) => params[0] as string[]);
-    expect(written.map(({ length }) => length)).toEqual([...Array.from({ length: 10 }, () => 1_000), 1]);
+    expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
     expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
   });
-
-  it.each([
-    ['Ethereum', [[[ME]]]],
-    ['Base', []],
-  ] as const)(
-    'take on %s the lock of an address before they write its balances, and keep a zero of FPS',
-    async (network, held) => {
-      const { db, store } = storeOn((sql) => {
-        if (sql.includes('FOR UPDATE')) {
-          return [{ explained_height: '4', nonce_height: '4', history_done: true, history_at: null }];
-        }
-        return sql.includes('FOR SHARE') ? [{}] : [];
-      });
-      const snapshot: EvmSnapshot = {
-        address: ME,
-        historyAt: null,
-        nonce: 1,
-        balances: new Map([
-          [REGISTRY.native, 0n],
-          ['Ethereum:FPS', 0n],
-          [REGISTRY.tokens.get(TOKEN), 0n],
-        ]),
-        transactions: [],
-        movements: [],
-        gone: [],
-        waiting: false,
-        hasMoreLost: false,
-        index: 'notAsked',
-        lacksSent: 0,
-        toHistory: false,
-      };
-      expect(await store.saveSnapshots(network, head, REGISTRY, [snapshot])).toBe(true);
-      const { params } = db.calls.find(({ sql }) => sql.includes('INSERT INTO "evm_balance"'));
-      expect(JSON.parse(params[2] as string).map(({ asset }: { asset: string }) => asset)).toEqual([
-        REGISTRY.native,
-        'Ethereum:FPS',
-      ]);
-      const isHeld = ({ sql }: { sql: string }) => sql.includes('pg_advisory_xact_lock');
-      expect(db.calls.filter(isHeld).map(({ params }) => params)).toEqual(held);
-      // After the checkpoint and the row of the address, as a wallet-sync of before, whose triggers take it.
-      expect(db.calls.findIndex(({ sql }) => sql.includes('FOR UPDATE'))).toBe(1);
-      expect(db.calls.findIndex(isHeld)).toBe(held.length > 0 ? 2 : -1);
-    },
-  );
 
   it('keep an address due while a token could not be read, and do not call it explained', async () => {
     const HEAD = { height: 50, hash: HASH, time: TIME };
     const token = REGISTRY.tokens.get(TOKEN);
     const historyAt = '2026-01-01 00:00:00+00';
-    for (const [amount, isIncomplete, index] of [
-      [null, true, 'notAsked'],
-      [0n, false, 'notAsked'],
-      // The look at the index is open: it counts once that ends, but the token is missing already.
-      [null, true, 'pending'],
+    for (const [amount, isIncomplete] of [
+      [null, true],
+      [0n, false],
     ] as const) {
       const { db, store } = storeOn((sql) => {
         if (sql.includes('FOR UPDATE')) {
@@ -318,7 +271,7 @@ describe('the statements of the account data', () => {
         gone: [],
         waiting: false,
         hasMoreLost: false,
-        index,
+        index: 'notAsked',
         lacksSent: 0,
         toHistory: false,
       };
@@ -328,12 +281,11 @@ describe('the statements of the account data', () => {
         /"due_at" = [^]*WHEN \$16::boolean THEN [^]*ELSE now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = [^]*WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
       const explained = isIncomplete ? 40 : 50;
-      const isPending = index === 'pending';
       // Then: a look, pending, answered by the index, held.
       expect(params.slice(3)).toEqual([
         50,
         explained,
-        isPending ? expect.any(Number) : null,
+        null,
         false,
         isIncomplete,
         0,
@@ -341,7 +293,7 @@ describe('the statements of the account data', () => {
         null,
         null,
         false,
-        isPending,
+        false,
         false,
         false,
       ]);
@@ -437,7 +389,7 @@ describe('the statements of the account data', () => {
     const reorg = new RecordingDb(() => [{ count: 0 }]);
     await rollBackAccounts(reorg, 'Ethereum', 50);
     // The statement that removes the transfers notes whose they were.
-    expect(reorg.calls[1].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
+    expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
     const { db, store } = storeOn(() => [{ hash: HASH }]);
     expect(await store.withoutBlock('Ethereum', ME, 5)).toEqual({ hashes: [HASH], more: false });
     expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');

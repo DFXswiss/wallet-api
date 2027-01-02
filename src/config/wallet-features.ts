@@ -67,8 +67,8 @@ import type { WalletFamily } from './wallet-families';
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
 //   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`,
-//   `1799561600000-BalanceReload`, `1799578800000-DeuroFrankencoinReorgEvents` and
-//   `1799579400000-DeuroFrankencoinShares` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
+//   `1799561600000-BalanceReload` and `1799579400000-DeuroFrankencoinShares` through one `LISTEN` connection of
+//   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
 //   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
 //   says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account

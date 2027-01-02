@@ -39,8 +39,10 @@ const addressesOf = (count: number) => Array.from({ length: count }, (_, index) 
 const [A, B, C] = addressesOf(3);
 const blockAt = (height: number): EvmBlock => ({ height, hash: encodeWord(height), time: new Date(height * 12_000) });
 
-/** The words of the eleven answers for an address without a position. */
+/** The words of the thirteen answers for an address without a position. */
 const NOTHING: readonly (readonly bigint[])[] = [
+  [0n],
+  [0n],
   [UNLIMITED],
   [0n],
   [0n],
@@ -74,8 +76,10 @@ const providerOf = (of: (address: Hex) => MulticallResult[] = () => NOTHING.map(
 
 describe('what the contracts of dEUROFrankencoin hold of an address', () => {
   it.each(MAINNET_ACCOUNTS)('is read as Ethereum answered it: $name', async ({ answers, state }) => {
-    const provider = providerOf(() => answers.map((data) => ({ success: true, data })));
-    expect(await readAccountStates(provider, MAINNET_BLOCK, [A])).toEqual([{ address: A, ...state }]);
+    const recorded = answers.map((data) => ({ success: true, data }));
+    const provider = providerOf(() => [answered([5n]), answered([7n]), ...recorded]);
+    const [stored] = await readAccountStates(provider, MAINNET_BLOCK, [A]);
+    expect(stored).toEqual({ address: A, fps: 5n, wfps: 7n, ...state });
   });
 
   it('is asked for with one call for all addresses at the block, the allowances with who may take the tokens', async () => {
@@ -90,6 +94,8 @@ describe('what the contracts of dEUROFrankencoin hold of an address', () => {
     const { zchf, fps, wfps, deuro, savingsV2, savingsV3 } = CONTRACTS;
     // The selectors as the contracts have them on Ethereum.
     const expected = [
+      [fps, '0x70a08231'],
+      [wfps, '0x70a08231'],
       [zchf, '0xdd62ed3e', fps],
       [fps, '0xdd62ed3e', wfps],
       [deuro, '0xdd62ed3e', savingsV3],
@@ -102,8 +108,8 @@ describe('what the contracts of dEUROFrankencoin hold of an address', () => {
       [savingsV3, '0x4f24d20a'],
       [savingsV3, '0xcdb95c3b'],
     ] as const;
-    expect(calls).toHaveLength(22);
-    expect(calls.slice(11)).toEqual(
+    expect(calls).toHaveLength(26);
+    expect(calls.slice(13)).toEqual(
       expected.map(([target, selector, spender]) => ({
         target: target.address.toLowerCase(),
         data: `${selector}${word(B)}${spender ? word(spender.address) : ''}`,
@@ -117,10 +123,26 @@ describe('what the contracts of dEUROFrankencoin hold of an address', () => {
       [B]: { success: true, data: '0x' },
     };
     const provider = providerOf((address) =>
-      NOTHING.map((words, index) => (index === 4 && broken[address]) || answered(words)),
+      NOTHING.map((words, index) => (index === 6 && broken[address]) || answered(words)),
     );
     const states = await readAccountStates(provider, blockAt(1), [A, B, C]);
     expect(states.map(({ address }) => address)).toEqual([C]);
+  });
+
+  it('is read without a balance whose contract does not answer, and says that it is not known', async () => {
+    const malformed: MulticallResult = { success: true, data: '0x' };
+    const refused: MulticallResult = { success: false, data: '0x' };
+    const balances: Record<Hex, MulticallResult[]> = {
+      [A]: [refused, answered([7n])],
+      [B]: [answered([5n]), malformed],
+      [C]: [answered([5n]), answered([7n])],
+    };
+    const provider = providerOf((address) => [...balances[address], ...NOTHING.slice(2).map(answered)]);
+    expect(await readAccountStates(provider, blockAt(1), [A, B, C])).toMatchObject([
+      { address: A, fps: null, wfps: 7n, canRedeem: true },
+      { address: B, fps: 5n, wfps: null, canRedeem: true },
+      { address: C, fps: 5n, wfps: 7n, canRedeem: true },
+    ]);
   });
 
   it('is an error when answers are missing', async () => {
@@ -827,6 +849,8 @@ describe('the state per address in the simulator', () => {
       expect(await readAccountStates(provider('Ethereum'), block, [address])).toEqual([
         {
           address,
+          fps: 0n,
+          wfps: 0n,
           zchfAllowance: UNLIMITED,
           fpsAllowance: 0n,
           deuroAllowance: 0n,
@@ -846,7 +870,7 @@ describe('the state per address in the simulator', () => {
   });
 
   it('has the contracts of the feature, which the simulator may not import', () => {
-    const read = Object.entries(CONTRACTS).filter(([name]) => name !== 'wfps');
-    expect(Object.keys(ACCOUNT_VIEWS).sort()).toEqual(read.map(([, { address }]) => address.toLowerCase()).sort());
+    const read = Object.values(CONTRACTS).map(({ address }) => address.toLowerCase());
+    expect(Object.keys(ACCOUNT_VIEWS).sort()).toEqual(read.sort());
   });
 });

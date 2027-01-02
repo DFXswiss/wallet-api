@@ -10,12 +10,10 @@ import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
-import { DeuroFrankencoinReorgEvents1799578800000 } from '../../../src/migrations/1799578800000-DeuroFrankencoinReorgEvents';
 import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
-import { SyncDatabase } from '../../../src/sync/database';
-import { DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
+import { Queryable, SyncDatabase } from '../../../src/sync/database';
+import { AccountState, DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
-import { EvmAccountStore, type EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmBlock } from '../../../src/sync/evm/evm-provider';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
@@ -25,7 +23,6 @@ import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { networksWith } from '../../wallet-networks.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
-import { saveReadBefore } from './support/accounts.fixtures';
 
 /**
  * Feature dEUROFrankencoin over HTTP on Postgres, for an account whose seed is protected by the PRF of its passkey and
@@ -176,672 +173,464 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     expect((await call('POST', RELOAD, other)).status).toBe(202);
   });
 
-  it.each(KINDS)('a %s account hears of a write of the state of its address, no other does', async (kind) => {
+  /** Makes this the block of its height on the chain the head job knows. */
+  async function checkpoint(height: number, { fork = 0, ageSeconds = 0 } = {}): Promise<EvmBlock> {
+    const hash: Hex = `0x${`${fork + 1}${height}`.padStart(64, '0')}`;
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
+       ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
+      [height, hash],
+    );
+    return { height, hash, time: new Date((Math.floor(Date.now() / 1000) - ageSeconds) * 1000) };
+  }
+
+  const position = { ticks: 1n, accruedInterest: 3n, claimableInterest: 0n, nonCompounding: false };
+  const stateOf = (address: Hex, changes: Partial<AccountState> = {}): AccountState => ({
+    address,
+    fps: 100n,
+    wfps: 5n,
+    zchfAllowance: 0n,
+    fpsAllowance: 0n,
+    deuroAllowance: 0n,
+    canRedeem: true,
+    holdingDuration: 8_000_000n,
+    savings: [{ version: 'v3', saved: 9n, ...position }],
+    ...changes,
+  });
+  type Transactions = Pick<SyncDatabase, 'query' | 'transaction'>;
+  const saveState = (address: Hex, block: EvmBlock, changes?: Partial<AccountState>, on: Transactions = db) =>
+    new DeuroFrankencoinAccountsStore(on).save(block, [stateOf(address, changes)]);
+
+  /** How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a state: it knows no balances. */
+  const saveStateBefore = (address: Hex, { height, hash, time }: EvmBlock, on: Queryable = db) =>
+    on.query(
+      `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
+         "can_redeem", "holding_duration", "height", "block_hash", "block_time")
+       VALUES ($1, 0, 0, 0, true, 8000000, $2, $3, $4)
+       ON CONFLICT ("address") DO UPDATE SET "can_redeem" = EXCLUDED."can_redeem",
+         "holding_duration" = EXCLUDED."holding_duration", "height" = EXCLUDED."height",
+         "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"
+       WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"`,
+      [address, height, hash, time],
+    );
+
+  const answerOf = async (session: string) => {
+    const { status, body } = await call('GET', `${BASE}/account`, session);
+    expect(status).toBe(200);
+    return body;
+  };
+
+  const changes = (text: string) => events(text).filter(({ event }) => event === 'changed');
+
+  /** The stream of the account once the service listens to the database. */
+  async function openStream(session: string) {
+    await pollUntil(() => app.get(LiveEventsHub).listening);
+    const stream = await openSse(`${baseUrl}/v1/wallet/events`, session);
+    await stream.until((text) => events(text).some(({ event }) => event === 'ready'));
+    return stream;
+  }
+
+  const saveRates = (currentRatePpm: bigint) =>
+    store.save({
+      block: { height: 1, time: new Date() },
+      frankencoin: { equity: 3_000n * 10n ** 18n, totalSupply: 10n ** 18n, price: 9_000n * 10n ** 18n },
+      savings: (['v2', 'v3'] as const).map((version) => ({
+        version,
+        currentRatePpm,
+        nextRatePpm: currentRatePpm,
+        nextChange: 1_700_000_000n,
+        currentTicks: 1n,
+        applyChangeFails: false,
+        deuroEquity: 1n,
+      })),
+    });
+
+  it.each(KINDS)('a %s account hears of every change of its answer alone, and reads it then', async (kind) => {
     const { id, session } = await signUpAccount(kind);
     const other = await signUpAccount(KINDS.find((value) => value !== kind));
     const [address, otherAddress] = [randomAddress(), randomAddress()];
-    await registerEvmAddress(owner, id, address);
     await registerEvmAddress(owner, other.id, otherAddress);
-    const states = new DeuroFrankencoinAccountsStore(db);
-    const hash: Hex = `0x${'ab'.repeat(32)}`;
-    // The block the head job knows; nothing is stored at another one.
-    await owner.query(
-      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 1, $1) ON CONFLICT DO NOTHING`,
-      [hash],
-    );
-    const time = new Date(Math.floor(Date.now() / 1000) * 1000);
-    const saveAt = (height: number, of: Hex, saved: bigint) => {
-      const savings = { ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false };
-      return states.save({ height, hash, time }, [
-        {
-          address: of,
-          zchfAllowance: 0n,
-          fpsAllowance: 0n,
-          deuroAllowance: 0n,
-          canRedeem: true,
-          holdingDuration: 0n,
-          savings: [{ version: 'v3', saved, ...savings }],
-        },
-      ]);
-    };
-    await pollUntil(() => app.get(LiveEventsHub).listening);
-    const [stream, otherStream] = [
-      await openSse(`${baseUrl}/v1/wallet/events`, session),
-      await openSse(`${baseUrl}/v1/wallet/events`, other.session),
-    ];
-    const changes = (text: string) => events(text).filter(({ event }) => event === 'changed');
+    await saveRates(60_000n);
+    const stream = await openStream(session);
+    const otherStream = await openStream(other.session);
     const change = { event: 'changed', data: { kinds: ['deuroFrankencoin'] } };
+    const known = { shares: { fps: '100', wfps: '5', redeemable: true }, state: { block: 101 } };
+    const unknown = { savings: null as null, shares: null as null, state: { block: null as null } };
+    const first = await checkpoint(101);
+    const ratesAre = (ratePpm: number) => ({ savings: [{ rate: { ratePpm } }, { rate: { ratePpm } }] });
     try {
-      for (const reader of [stream, otherStream]) {
-        await reader.until((text) => events(text).some(({ event }) => event === 'ready'));
-      }
+      let heard = 0;
       // Nothing but the write itself tells the stream: the test starts no job and no reload.
-      await saveAt(1, address, 5n);
-      expect(changes(await stream.until((text) => changes(text).length >= 1))).toEqual([change]);
-      // The first event of the other account is that of its own address.
-      await saveAt(1, otherAddress, 0n);
-      expect(changes(await otherStream.until((text) => changes(text).length >= 1))).toEqual([change]);
-      expect(changes(stream.text())).toHaveLength(1);
-
-      // A reorg takes the state back, and the next read has the same values: the app hears of both and reads again. The
-      // second time with the plain writes of a wallet-sync of before, which sends nothing itself.
-      const block = async () => (await call('GET', `${BASE}/account`, session)).body.state.block;
-      expect(await block()).toBe(1);
-      const heightOf = (height: number) =>
-        owner.query(`UPDATE "deuro_frankencoin_account" SET "height" = $2 WHERE "address" = $1`, [address, height]);
-      let heard = 1;
-      for (const [write, answered] of [
-        [() => rollBackAccounts(db, 'Ethereum', 0), null],
-        [() => saveAt(1, address, 5n), 1],
-        [() => heightOf(0), null],
-        [() => heightOf(1), 1],
+      for (const [write, answer] of [
+        [() => registerEvmAddress(owner, id, address), { address: checksumAddress(address), state: null }],
+        [() => saveState(address, first), known],
+        [() => saveState(address, first, { fps: 60n }), { shares: { fps: '60' } }],
+        [() => saveState(address, first, { fps: null }), { shares: { fps: null, redeemable: null } }],
+        [() => saveState(address, first), known],
+        [() => saveRates(70_000n), ratesAre(70_000)],
+        [() => rollBackAccounts(db, 'Ethereum', 100), unknown],
+        // The next read has the same values.
+        [() => saveState(address, first), known],
+        [async () => saveStateBefore(address, await checkpoint(102)), unknown],
+        [async () => saveState(address, await checkpoint(102)), { ...known, state: { block: 102 } }],
       ] as const) {
         await write();
         heard += 1;
         const text = await stream.until((text) => changes(text).length >= heard);
         expect(changes(text)).toEqual(Array.from({ length: heard }, () => change));
-        expect(await block()).toBe(answered);
+        expect(await answerOf(session)).toMatchObject(answer);
       }
+      // The other account heard of the rates and of the reorg, which every open app does, and now of its own address.
+      await saveState(otherAddress, first);
+      await otherStream.until((text) => changes(text).length >= 3);
+      expect(changes(otherStream.text())).toHaveLength(3);
+      expect(changes(stream.text())).toHaveLength(heard);
     } finally {
       stream.close();
       otherStream.close();
     }
   });
 
-  it.each(KINDS)('a %s account reads its own savings and shares, from nothing stored to a reorg', async (kind) => {
-    const { id, session } = await signUpAccount(kind);
-    const other = await signUp(KINDS.find((value) => value !== kind));
-    const read = async (token: string) => {
-      const { status, body } = await call('GET', `${BASE}/account`, token);
-      expect(status).toBe(200);
-      return body;
-    };
-    const nothing = { savings: null as null, shares: null as null, state: null as null };
-    expect(await read(session)).toEqual({ address: null, ...nothing });
-    const address = randomAddress();
-    await registerEvmAddress(owner, id, address);
-    expect(await read(session)).toEqual({ address: checksumAddress(address), ...nothing });
-
-    const block = {
-      height: 2,
-      hash: `0x${'cd'.repeat(32)}` as Hex,
-      time: new Date(Math.floor(Date.now() / 1000) * 1000),
-    };
-    await owner.query(
-      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 2, $1) ON CONFLICT DO NOTHING`,
-      [block.hash],
-    );
-    const position = { saved: 100n, ticks: 7n, accruedInterest: 3n, claimableInterest: 0n, nonCompounding: false };
-    const saveAt = (at: typeof block, canRedeem: boolean, holdingDuration: bigint) =>
-      new DeuroFrankencoinAccountsStore(db).save(at, [
-        {
-          address,
-          zchfAllowance: 0n,
-          fpsAllowance: 0n,
-          deuroAllowance: 0n,
-          canRedeem,
-          holdingDuration,
-          savings: [
-            { version: 'v2', ...position },
-            { version: 'v3', ...position, saved: 2n ** 191n, claimableInterest: 5n, nonCompounding: true },
-          ],
-        },
-      ]);
-    await saveAt(block, true, 8_000_000n);
-    // The balances were not read yet: that is no balance of zero.
-    expect(await read(session)).toMatchObject({
-      savings: [
-        { version: 'v2', saved: '100', interest: '3', claimableInterest: '0', nonCompounding: false },
-        { version: 'v3', saved: String(2n ** 191n), interest: '3', claimableInterest: '5', nonCompounding: true },
-      ],
-      shares: { fps: null, wfps: null, balancesReadAt: null, redeemable: null, redeemableFrom: null },
-      state: { block: 2, readAt: block.time.toISOString(), stale: false },
-    });
-
-    await owner.query(
-      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at")
-       VALUES ('Ethereum', $1, 2, now())`,
-      [address],
-    );
-    await owner.query(
-      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
-       VALUES ('Ethereum', $1, 'Ethereum:FPS', 100, 2), ('Ethereum', $1, 'Ethereum:ETH', 1, 2)`,
-      [address],
-    );
-    // WFPS has no row: it was not read, which is no balance of zero.
-    const some = { fps: '100', wfps: null as null, balancesCurrent: false, redeemable: true };
-    expect((await read(session)).shares).toMatchObject(some);
-    await owner.query(
-      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
-       VALUES ('Ethereum', $1, 'Ethereum:WFPS', 0, 2)`,
-      [address],
-    );
-    expect((await read(session)).shares).toEqual({
-      fps: '100',
-      wfps: '0',
-      balancesReadAt: expect.any(String),
-      balancesCurrent: true,
-      redeemable: true,
-      redeemableFrom: null,
-    });
-
-    // The balances were read at a later block. The transfers do not say yet what happened, and the contract was not asked
-    // since: the FPS may have just come in, and what it said of the block before is not said of them.
-    const set = (table: string, change: string) =>
-      owner.query(`UPDATE "${table}" SET ${change} WHERE "address" = $1`, [address]);
-    /** A read writes the balances, and then what it says of the address. */
-    const setRead = async (change: string) => {
-      await set('evm_balance', change);
-      await set('evm_address', '"synced_height" = 3');
-    };
-    const shares = async () => (await read(session)).shares;
-    const unknown = { redeemable: null as null, redeemableFrom: null as null };
-    await setRead(`"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE "amount" END`);
-    expect(await shares()).toMatchObject({ fps: '150', balancesCurrent: true, ...unknown });
-
-    // The contract was asked at that block: its answer counts as it is.
-    const next = { height: 3, hash: `0x${'ce'.repeat(32)}` as Hex, time: new Date(block.time.getTime() + 1_000) };
-    await owner.query(
-      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 3, $1) ON CONFLICT DO NOTHING`,
-      [next.hash],
-    );
-    await saveAt(next, false, 7_000_000n);
-    const answered = {
-      fps: '150',
-      balancesCurrent: true,
-      redeemable: false,
-      redeemableFrom: new Date(next.time.getTime() + 776_000_000).toISOString(),
-    };
-    expect(await shares()).toMatchObject(answered);
-
-    for (const [change, back, kept] of [
-      // The contract of FPS did not answer at the last read: the balance is that of the read before.
-      [
-        () => setRead(`"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
-        () => setRead('"height" = 3'),
-        { fps: '150', wfps: '0' },
-      ],
-      // A reorg took the block of the balances back; a new chain of that height says nothing of them until they are read.
-      [
-        async () => {
-          await set('evm_address', '"synced_height" = 2');
-          await set('evm_address', '"synced_height" = 3');
-        },
-        () => setRead('"height" = 3'),
-        { fps: null, wfps: null },
-      ],
-    ] as const) {
-      await change();
-      expect(await shares()).toMatchObject({ ...kept, ...unknown, balancesCurrent: false });
-      await back();
-      expect(await shares()).toMatchObject(answered);
-    }
-
-    // The time has passed since, but the contract was not asked again.
-    await set('deuro_frankencoin_account', `"block_time" = "block_time" - interval '9 days'`);
-    expect(await shares()).toMatchObject({ fps: '150', redeemable: false, redeemableFrom: null });
-    await set('deuro_frankencoin_account', `"block_time" = "block_time" + interval '9 days'`);
-
-    // What a reorg does with the state: neither the savings nor the redemption are known until the address is read again.
-    await rollBackAccounts(db, 'Ethereum', 2);
-    const rolledBack = await read(session);
-    expect(rolledBack.state).toMatchObject({ block: null, readAt: next.time.toISOString(), stale: false });
-    expect(rolledBack.savings).toBeNull();
-    expect(rolledBack.shares).toMatchObject({ fps: null, wfps: null, balancesCurrent: false, ...unknown });
-    expect(await read(other)).toEqual({ address: null, ...nothing });
-  });
-
-  /** What the address job stores of a read; FPS null: its contract did not answer. */
-  async function saveRead(
-    address: Hex,
-    block: EvmBlock,
-    fps: bigint | null,
-    index: EvmSnapshot['index'] = 'notAsked',
-    wfps: bigint | null = 0n,
-  ) {
-    const snapshot: EvmSnapshot = {
-      address,
-      historyAt: null,
-      nonce: 0,
-      balances: new Map([
-        ['Ethereum:ETH', 1n],
-        ['Ethereum:FPS', fps],
-        ['Ethereum:WFPS', wfps],
-      ]),
-      transactions: [],
-      movements: [],
-      gone: [],
-      waiting: false,
-      hasMoreLost: false,
-      index,
-      lacksSent: 0,
-      toHistory: false,
-    };
-    const registry = { native: 'Ethereum:ETH', tokens: new Map<Hex, string>(), version: '' };
-    expect(await new EvmAccountStore(db).saveSnapshots('Ethereum', block, registry, [snapshot])).toBe(true);
-  }
-  /** Makes this the block of its height on the chain the head job knows. */
-  async function checkpoint(height: number, fork = 0): Promise<EvmBlock> {
-    const hash: Hex = `0x${`${fork}${height}`.padStart(64, '0')}`;
-    await owner.query(
-      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
-       ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
-      [height, hash],
-    );
-    return { height, hash, time: new Date(Math.floor(Date.now() / 1000) * 1000) };
-  }
-  const addAddress = (address: Hex) =>
-    owner.query(`INSERT INTO "evm_address" ("network_id", "address") VALUES ('Ethereum', $1)`, [address]);
-  const saveState = (address: Hex, block: EvmBlock, saved = 0n) =>
-    new DeuroFrankencoinAccountsStore(db).save(block, [
-      {
-        address,
-        zchfAllowance: 0n,
-        fpsAllowance: 0n,
-        deuroAllowance: 0n,
-        canRedeem: true,
-        holdingDuration: 8_000_000n,
-        // Nothing saved is no position.
-        savings: [
-          { version: 'v3', saved, ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false },
-        ],
-      },
-    ]);
-
-  /** Every state the stored data of an address can be in, as either version of wallet-sync leaves it. */
-  describe('answers only what is certain', () => {
-    type Version = 'of now' | 'of before';
-    type Amount = bigint | null;
+  /** Every state the stored row of an address can be in, and what is answered of it. */
+  describe('answers one row of one block, or that it is not known', () => {
+    type Ask = Partial<AccountState> & { fork?: number; ageSeconds?: number };
     type Steps = {
-      read: (
-        height: number,
-        fps: Amount,
-        wfps?: Amount,
-        options?: { fork?: number; isOpen?: boolean },
-      ) => Promise<void>;
-      ask: (height: number, options?: { fork?: number; ageSeconds?: number }) => Promise<void>;
-      reorg: (forkHeight: number) => Promise<void>;
+      ask: (height: number, options?: Ask) => Promise<unknown>;
+      askBefore: (height: number, options?: { fork?: number }) => Promise<unknown>;
+      reorg: (forkHeight: number) => Promise<unknown>;
     };
-    type Row = [string, (steps: Steps) => Promise<void>, (version: Version) => [unknown, unknown, unknown]];
-    const NO_REDEMPTION = { redeemable: null as null, redeemableFrom: null as null };
-    const ALL = { fps: '100', wfps: '5', balancesCurrent: true, redeemable: true, redeemableFrom: null as null };
-    const LACKS = { balancesCurrent: false, ...NO_REDEMPTION };
-    const NO_BALANCES = { fps: null as null, wfps: null as null, balancesReadAt: null as null, ...LACKS };
-    const ASKED = { block: 101, stale: false };
-    const SAVED = [{ version: 'v2' }, { version: 'v3', saved: '9' }];
+    const NONE = { saved: '0', interest: '0', claimableInterest: '0', nonCompounding: false };
+    const SAVED = [
+      { version: 'v2', ...NONE },
+      { version: 'v3', ...NONE, saved: '9', interest: '3' },
+    ];
+    const ALL = { fps: '100', wfps: '5', redeemable: true, redeemableFrom: null as null };
+    const NO_FPS = { fps: null as null, wfps: '5', redeemable: null as null, redeemableFrom: null as null };
+    const at = (block: number | null, stale = false) => ({ block, stale });
+    const UNKNOWN = [null, null, at(null)] as const;
 
-    /** What is stored, how it came to be, and the savings, the shares and the state that are answered. */
-    const STATES: Row[] = [
-      ['never read', async () => undefined, () => [null, null, null]],
-      ['balances, the contracts never asked', ({ read }) => read(101, 100n), () => [null, null, null]],
-      ['the contracts asked, no balance', ({ ask }) => ask(101), () => [SAVED, NO_BALANCES, ASKED]],
+    /** What is stored and how it came to be, then the savings, the shares and the state that are answered. */
+    const STATES: [string, (steps: Steps) => Promise<unknown>, unknown, unknown, unknown][] = [
+      ['never read', async () => undefined, null, null, null],
       [
-        'balances newer than the answer of the contracts',
-        async ({ ask, read }) => {
-          await ask(100);
-          await read(101, 100n);
-        },
-        () => [SAVED, { ...ALL, ...NO_REDEMPTION }, { block: 100 }],
-      ],
-      [
-        'the contracts asked at the block of the balances',
-        async ({ read, ask }) => {
-          await read(101, 100n);
-          await ask(101);
-        },
-        () => [SAVED, ALL, ASKED],
-      ],
-      [
-        'the contracts asked after the block of the balances',
-        async ({ read, ask }) => {
-          await read(100, 100n);
-          await ask(101);
-        },
-        () => [SAVED, ALL, ASKED],
-      ],
-      [
-        'no FPS',
-        async ({ read, ask }) => {
-          await read(101, 0n);
-          await ask(101);
-        },
-        // Wallet-sync of before keeps no row of a zero, so after it a zero is not known.
-        (version) => [
-          SAVED,
-          version === 'of now' ? { ...ALL, fps: '0', redeemable: false } : { fps: null, wfps: '5', ...LACKS },
-          ASKED,
+        'read, without a position, FPS or WFPS',
+        ({ ask }) => ask(101, { fps: 0n, wfps: 0n, savings: [] }),
+        [
+          { version: 'v2', ...NONE },
+          { version: 'v3', ...NONE },
         ],
+        // The contract says that an address without FPS can redeem; there is nothing to redeem.
+        { fps: '0', wfps: '0', redeemable: false, redeemableFrom: null },
+        at(101),
       ],
-      ...[false, true].flatMap((isOpen): Row[] => {
-        const look = isOpen ? ', with an open look at the index' : '';
-        return [
-          [
-            `FPS did not answer and had no balance${look}`,
-            async ({ read, ask }) => {
-              await read(101, null, 5n, { isOpen });
-              await ask(101);
-            },
-            () => [SAVED, { fps: null, wfps: '5', ...LACKS }, ASKED],
-          ],
-          [
-            `FPS did not answer and had a balance${look}`,
-            async ({ read, ask }) => {
-              await read(100, 100n);
-              await read(101, null, 5n, { isOpen });
-              await ask(101);
-            },
-            () => [SAVED, { fps: '100', wfps: '5', ...LACKS }, ASKED],
-          ],
-          [
-            `FPS did not answer and had a balance of zero${look}`,
-            async ({ read, ask }) => {
-              await read(100, 0n);
-              await read(101, null, 5n, { isOpen });
-              await ask(101);
-            },
-            (version) => [SAVED, { fps: version === 'of now' ? '0' : null, wfps: '5', ...LACKS }, ASKED],
-          ],
-          [
-            `WFPS did not answer and had no balance${look}`,
-            async ({ read, ask }) => {
-              await read(101, 100n, null, { isOpen });
-              await ask(101);
-            },
-            () => [SAVED, { ...ALL, wfps: null, balancesCurrent: false }, ASKED],
-          ],
-          [
-            `WFPS did not answer and had a balance${look}`,
-            async ({ read, ask }) => {
-              await read(100, 100n);
-              await read(101, 100n, null, { isOpen });
-              await ask(101);
-            },
-            () => [SAVED, { ...ALL, balancesCurrent: false }, ASKED],
-          ],
-        ];
-      }),
+      ['read, with FPS that can be redeemed', ({ ask }) => ask(101), SAVED, ALL, at(101)],
       [
-        'an answer of the contracts older than 60 seconds',
-        async ({ read, ask }) => {
-          await read(101, 100n);
-          await ask(101, { ageSeconds: 90 });
-        },
-        () => [SAVED, ALL, { block: 101, stale: true }],
+        'read, with FPS that can be redeemed later',
+        ({ ask }) => ask(101, { canRedeem: false, holdingDuration: 7_000_000n }),
+        SAVED,
+        { ...ALL, redeemable: false, redeemableFrom: expect.any(String) },
+        at(101),
       ],
       [
-        'a reorg took the answer of the contracts back and left the balances',
-        async ({ read, ask, reorg }) => {
-          await read(100, 100n);
-          await ask(101);
-          await reorg(100);
-        },
-        () => [null, { ...ALL, ...NO_REDEMPTION }, { block: null }],
+        'read, with FPS whose time has passed since',
+        ({ ask }) => ask(101, { canRedeem: false, holdingDuration: 7_775_900n, ageSeconds: 200 }),
+        SAVED,
+        { ...ALL, redeemable: false },
+        at(101, true),
       ],
+      ['read more than 60 seconds ago', ({ ask }) => ask(101, { ageSeconds: 90 }), SAVED, ALL, at(101, true)],
+      ['FPS did not answer', ({ ask }) => ask(101, { fps: null }), SAVED, NO_FPS, at(101)],
+      ['WFPS did not answer', ({ ask }) => ask(101, { wfps: null }), SAVED, { ...ALL, wfps: null }, at(101)],
+      ['neither answered', ({ ask }) => ask(101, { fps: null, wfps: null }), SAVED, { ...NO_FPS, wfps: null }, at(101)],
       [
-        'a reorg took the balances back and left the answer of the contracts',
-        async ({ read, ask, reorg }) => {
+        'FPS did not answer and had a balance at the block before',
+        async ({ ask }) => {
           await ask(100);
-          await read(101, 100n);
-          await reorg(100);
+          await ask(101, { fps: null });
         },
-        () => [SAVED, NO_BALANCES, { block: 100 }],
+        SAVED,
+        NO_FPS,
+        at(101),
       ],
       [
-        'a reorg took both back',
-        async ({ read, ask, reorg }) => {
-          await read(101, 100n);
-          await ask(101);
-          await reorg(100);
+        'all FPS and the position left since the block before, and the contract answers for an empty address',
+        async ({ ask }) => {
+          await ask(100);
+          await ask(101, { fps: 0n, savings: [] });
         },
-        () => [null, NO_BALANCES, { block: null }],
+        [
+          { version: 'v2', ...NONE },
+          { version: 'v3', ...NONE },
+        ],
+        { ...ALL, fps: '0', redeemable: false },
+        at(101),
       ],
-      ...[101, 102].map((height): Row => [
-        `a reorg took both back, and FPS did not answer at the new block ${height}`,
-        async ({ read, ask, reorg }) => {
-          await read(101, 100n);
+      [
+        'an older block came after a newer one',
+        async ({ ask }) => {
+          await ask(101);
+          await ask(100, { fps: 1n });
+        },
+        SAVED,
+        ALL,
+        at(101),
+      ],
+      [
+        'a reorg took the block back',
+        async ({ ask, reorg }) => {
           await ask(101);
           await reorg(100);
-          await read(height, null, 6n, { fork: 1 });
-          await ask(height, { fork: 1 });
         },
-        () => [SAVED, { fps: null, wfps: '6', ...LACKS }, { block: height, stale: false }],
+        ...UNKNOWN,
+      ],
+      [
+        'FPS did not answer after an earlier balance, then a reorg took the block back',
+        async ({ ask, reorg }) => {
+          await ask(100);
+          await ask(101, { fps: null });
+          await reorg(100);
+        },
+        ...UNKNOWN,
+      ],
+      [
+        'a reorg took a state older than 60 seconds back',
+        async ({ ask, reorg }) => {
+          await ask(101, { ageSeconds: 90 });
+          await reorg(100);
+        },
+        null,
+        null,
+        at(null, true),
+      ],
+      [
+        'a reorg of later blocks',
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(101);
+        },
+        SAVED,
+        ALL,
+        at(101),
+      ],
+      ...[100, 101, 102].map((height): (typeof STATES)[number] => [
+        `a reorg, and read again at the other block ${height}`,
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(99);
+          await ask(height, { fork: 1, fps: 60n });
+        },
+        SAVED,
+        { ...ALL, fps: '60' },
+        at(height),
       ]),
       [
-        'a reorg took both back, and everything was read again at a lower block',
-        async ({ read, ask, reorg }) => {
-          await read(102, 100n);
-          await ask(102);
+        'a reorg, and FPS did not answer at the other block of the height',
+        async ({ ask, reorg }) => {
+          await ask(101);
           await reorg(100);
-          await read(101, 60n, 6n, { fork: 1 });
-          await ask(101, { fork: 1 });
+          await ask(101, { fork: 1, fps: null });
         },
-        () => [SAVED, { ...ALL, fps: '60', wfps: '6' }, ASKED],
+        SAVED,
+        NO_FPS,
+        at(101),
+      ],
+      ['stored by a wallet-sync of before alone', ({ askBefore }) => askBefore(101), ...UNKNOWN],
+      [
+        'written over by a wallet-sync of before at a later block',
+        async ({ ask, askBefore }) => {
+          await ask(100);
+          await askBefore(101);
+        },
+        ...UNKNOWN,
+      ],
+      [
+        'written over by a wallet-sync of before at the same block',
+        async ({ ask, askBefore }) => {
+          await ask(101);
+          await askBefore(101);
+        },
+        SAVED,
+        ALL,
+        at(101),
+      ],
+      [
+        'a reorg, and a wallet-sync of before read the other block of the height',
+        async ({ ask, askBefore, reorg }) => {
+          await ask(101);
+          await reorg(100);
+          await askBefore(101, { fork: 1 });
+        },
+        ...UNKNOWN,
+      ],
+      [
+        'read again after a wallet-sync of before',
+        async ({ ask, askBefore }) => {
+          await askBefore(101);
+          await ask(101);
+        },
+        SAVED,
+        ALL,
+        at(101),
       ],
     ];
 
-    /** What the writes of this wallet-sync do to the address. */
-    const stepsOf = (address: Hex, version: Version): Steps => ({
-      read: async (height, fps, wfps = 5n, { fork = 0, isOpen = false } = {}) => {
-        const block = await checkpoint(height, fork);
-        if (version === 'of now') {
-          await saveRead(address, block, fps, isOpen ? 'pending' : 'notAsked', wfps);
-          return;
-        }
-        const answered = Object.entries({ 'Ethereum:ETH': 1n, 'Ethereum:FPS': fps, 'Ethereum:WFPS': wfps }).filter(
-          ([, amount]) => amount !== null,
-        );
-        expect(await saveReadBefore(db, address, block, Object.fromEntries(answered), isOpen)).toBe(true);
-      },
-      ask: async (height, { fork = 0, ageSeconds = 0 } = {}) => {
-        const block = await checkpoint(height, fork);
-        const time = new Date(block.time.getTime() - ageSeconds * 1_000);
-        expect(await saveState(address, { ...block, time }, 9n)).toEqual([address]);
-      },
+    const stepsOf = (address: Hex): Steps => ({
+      ask: async (height, { fork, ageSeconds, ...state } = {}) =>
+        saveState(address, await checkpoint(height, { fork, ageSeconds }), state),
+      askBefore: async (height, options) => saveStateBefore(address, await checkpoint(height, options)),
       reorg: async (forkHeight) => {
         await owner.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" > $1`, [forkHeight]);
         await rollBackAccounts(db, 'Ethereum', forkHeight);
       },
     });
-    const answerOf = async (session: string) => {
-      const { status, body } = await call('GET', `${BASE}/account`, session);
-      expect(status).toBe(200);
-      return body;
-    };
     let accounts: { id: string; session: string }[] = [];
 
     beforeAll(async () => {
       accounts = [await signUpAccount('prf'), await signUpAccount('password')];
     }, 60_000);
 
-    /** The address of the state, for the first account; both give up the one they had. */
+    /** An address of both accounts, which give up the one they had. */
     async function newAddress(): Promise<Hex> {
-      await owner.query(`DELETE FROM "evm_account_address" WHERE "wallet_account_id" = ANY($1::uuid[])`, [
-        accounts.map(({ id }) => id),
-      ]);
+      const ids = accounts.map(({ id }) => id);
+      await owner.query(`DELETE FROM "evm_account_address" WHERE "wallet_account_id" = ANY($1::uuid[])`, [ids]);
       const address = randomAddress();
-      await registerEvmAddress(owner, accounts[0].id, address);
-      await addAddress(address);
+      for (const id of ids) {
+        await registerEvmAddress(owner, id, address);
+      }
       return address;
     }
+
     const like = (value: unknown): unknown => {
       if (value === null) {
         return null;
       }
       return Array.isArray(value) ? value.map(like) : expect.objectContaining(value as object);
     };
-    async function expectAnswer(address: Hex, savings: unknown, shares: unknown, state: unknown): Promise<void> {
-      const answer = await answerOf(accounts[0].session);
-      expect(answer).toEqual({
-        address: checksumAddress(address),
-        savings: like(savings),
-        shares: like(shares),
-        state: like(state),
-      });
-      // An account that registers the address now gets the same answer at once.
-      await registerEvmAddress(owner, accounts[1].id, address);
-      const second = await answerOf(accounts[1].session);
-      expect({ ...second, state: null }).toEqual({ ...answer, state: null });
-      expect(second.state?.block).toBe(answer.state?.block);
-    }
 
-    describe.each(['of now', 'of before'] as const)('by a wallet-sync %s', (version) => {
-      it.each(STATES)('%s', async (_state, arrange, expected) => {
-        const address = await newAddress();
-        await arrange(stepsOf(address, version));
-        await expectAnswer(address, ...expected(version));
-      });
+    it.each(STATES)('%s', async (_state, arrange, savings, shares, state) => {
+      const address = await newAddress();
+      await arrange(stepsOf(address));
+      for (const { session } of accounts) {
+        const answer = await answerOf(session);
+        expect(answer).toEqual({
+          address: checksumAddress(address),
+          savings: like(savings),
+          shares: shares && { ...(shares as object) },
+          state: like(state),
+        });
+      }
+    });
 
-      it.each(STATES)('before the migrations: %s', async (_state, arrange, expected) => {
-        const reorgEvents = new DeuroFrankencoinReorgEvents1799578800000();
-        const shares = new DeuroFrankencoinShares1799579400000();
-        const address = await newAddress();
-        const runner = owner.createQueryRunner();
-        try {
-          await shares.down(runner);
-          await reorgEvents.down(runner);
-          await arrange(stepsOf(address, version));
-        } finally {
-          await runner.startTransaction();
-          await reorgEvents.up(runner);
-          await shares.up(runner);
-          await runner.commitTransaction();
-          await runner.release();
-        }
-        // No balance is known until it is read again itself; what the contracts answered counts while its block does.
-        const [savings, , state] = expected(version);
-        await expectAnswer(address, savings, state && NO_BALANCES, state);
-      });
+    it('stored before the migration of the balances, until it is read again', async () => {
+      const migration = new DeuroFrankencoinShares1799579400000();
+      const address = await newAddress();
+      const runner = owner.createQueryRunner();
+      try {
+        await migration.down(runner);
+        await stepsOf(address).ask(101);
+      } finally {
+        await migration.up(runner);
+        await runner.release();
+      }
+      const [{ session }] = accounts;
+      expect(await answerOf(session)).toMatchObject({ savings: null, shares: null, state: at(null) });
+      await stepsOf(address).ask(101);
+      expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(101) });
     });
   });
 
-  it.each(KINDS)('a %s account gets a balance only from a read whose block is on the chain', async (kind) => {
-    const { id, session } = await signUpAccount(kind);
-    const address = randomAddress();
-    await registerEvmAddress(owner, id, address);
-    await addAddress(address);
-    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
-    const unknown = { fps: null as null, wfps: null as null, balancesCurrent: false, redeemable: null as null };
-    const known = { wfps: '0', balancesCurrent: true, redeemable: true };
+  it('an account without an EVM address gets nulls', async () => {
+    const nothing: object = { address: null, savings: null, shares: null, state: null };
+    expect(await answerOf(await signUp('password'))).toEqual(nothing);
+  });
 
-    // FPS did not answer and has no earlier balance, and the look at the index is still open.
-    const first = await checkpoint(100);
-    await saveRead(address, first, null, 'pending');
-    await saveState(address, first);
-    const [{ reads }] = await owner.query(
-      `SELECT "incomplete_reads" AS "reads" FROM "evm_address" WHERE "address" = $1`,
-      [address],
+  /**
+   * An account registers an address that another account has already, while what is stored of that address changes. The
+   * app of the account reads the route only when it hears an event.
+   */
+  describe('the registration of an address beside a write of its state', () => {
+    type Write = (address: Hex, block: EvmBlock, on: Transactions) => Promise<unknown>;
+    const unknown = { shares: null as null, state: { block: null as null } };
+    const WRITES: [string, Write, object][] = [
+      ['a state', (address, block, on) => saveState(address, block, { fps: 2n }, on), { shares: { fps: '2' } }],
+      ['a state by a wallet-sync of before', (address, block, on) => saveStateBefore(address, block, on), unknown],
+      ['a reorg', (_address, _block, on) => rollBackAccounts(on, 'Ethereum', 199), unknown],
+    ];
+    const ORDERS = (['the registration', 'the write'] as const).flatMap((first) =>
+      (['the registration', 'the write'] as const).map((committed) => [first, committed] as const),
     );
-    expect(reads).toBe(0);
-    expect(await shares()).toMatchObject({ ...unknown, wfps: '0' });
-    await saveRead(address, first, 0n);
-    expect(await shares()).toMatchObject({ ...known, fps: '0', redeemable: false });
 
-    const second = await checkpoint(101);
-    await saveRead(address, second, 100n);
-    await saveState(address, second);
-    expect(await shares()).toMatchObject({ ...known, fps: '100' });
-
-    // Another block of the same height: FPS does not answer there, and everything else does.
-    await rollBackAccounts(db, 'Ethereum', 100);
-    expect(await shares()).toMatchObject(unknown);
-    const other = await checkpoint(101, 1);
-    await saveRead(address, other, null);
-    await saveState(address, other);
-    expect(await shares()).toMatchObject({ ...unknown, wfps: '0' });
-    await saveRead(address, other, 60n);
-    const answered = await shares();
-    expect(answered).toMatchObject({ ...known, fps: '60' });
-
-    // A new block without anything for the address starts no read, so the time stays.
-    const store = new EvmAccountStore(db);
-    const third = await checkpoint(102);
-    await store.saveChecked('Ethereum', third, { changed: [], unchanged: [address], sent: [] });
-    expect(await shares()).toEqual(answered);
-  });
-
-  it.each(KINDS)('a %s account gets no zero from a read of a wallet-sync of before', async (kind) => {
-    const { id, session } = await signUpAccount(kind);
-    const address = randomAddress();
-    await registerEvmAddress(owner, id, address);
-    await addAddress(address);
-    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
-
-    // Neither FPS nor WFPS answered.
-    const first = await checkpoint(100);
-    await saveReadBefore(db, address, first, { 'Ethereum:ETH': 1n }, true);
-    await saveState(address, first);
-    const unknown = { fps: null as null, wfps: null as null, balancesCurrent: false, redeemable: null as null };
-    expect(await shares()).toMatchObject(unknown);
-
-    // Both answered zero, of which that wallet-sync keeps no row: only the one of now says so.
-    const second = await checkpoint(101);
-    await saveReadBefore(db, address, second, { 'Ethereum:ETH': 1n });
-    await saveState(address, second);
-    expect(await shares()).toMatchObject(unknown);
-    await saveRead(address, second, 0n);
-    expect(await shares()).toMatchObject({ fps: '0', wfps: '0', balancesCurrent: true, redeemable: false });
-  });
-
-  it.each(KINDS)('a %s account gets no balance from before the migration, whose block may be gone', async (kind) => {
-    const { id, session } = await signUpAccount(kind);
-    const address = randomAddress();
-    await registerEvmAddress(owner, id, address);
-    await addAddress(address);
-    const migration = new DeuroFrankencoinShares1799579400000();
-    const runner = owner.createQueryRunner();
-    let other: EvmBlock;
-    try {
-      await migration.down(runner);
-      await saveReadBefore(db, address, await checkpoint(100), { 'Ethereum:ETH': 1n, 'Ethereum:FPS': 100n });
-      // A reorg, and FPS does not answer at the other block of the same height: its balance is of the block that is gone.
-      await rollBackAccounts(db, 'Ethereum', 99);
-      other = await checkpoint(100, 1);
-      await saveReadBefore(db, address, other, { 'Ethereum:ETH': 1n });
-      await saveState(address, other);
-    } finally {
-      await migration.up(runner);
-      await runner.release();
-    }
-    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
-    const unknown = {
-      fps: null as null,
-      balancesCurrent: false,
-      redeemable: null as null,
-      redeemableFrom: null as null,
-    };
-    expect(await shares()).toEqual({ ...unknown, wfps: null, balancesReadAt: null });
-    await saveRead(address, other, null);
-    expect(await shares()).toEqual({ ...unknown, wfps: '0', balancesReadAt: expect.any(String) });
-    await saveRead(address, other, 60n);
-    expect(await shares()).toMatchObject({ fps: '60', wfps: '0', balancesCurrent: true, redeemable: true });
-  });
-
-  it.each(KINDS)('a %s account hears of its address, which was read for another account before', async (kind) => {
-    const { id, session } = await signUpAccount(kind);
-    const earlier = await signUpAccount(KINDS.find((value) => value !== kind));
-    const address = randomAddress();
-    await registerEvmAddress(owner, earlier.id, address);
-    await addAddress(address);
-    const block = await checkpoint(200);
-    await saveRead(address, block, 100n);
-    await saveState(address, block);
-    await pollUntil(() => app.get(LiveEventsHub).listening);
-    const stream = await openSse(`${baseUrl}/v1/wallet/events`, session);
-    const changes = (text: string) => events(text).filter(({ event }) => event === 'changed');
-    try {
-      await stream.until((text) => events(text).some(({ event }) => event === 'ready'));
-      const read = async () => (await call('GET', `${BASE}/account`, session)).body;
-      expect(await read()).toMatchObject({ address: null, shares: null });
-      await registerEvmAddress(owner, id, address);
-      const heard = changes(await stream.until((text) => changes(text).length >= 1));
-      expect(heard).toEqual([{ event: 'changed', data: { kinds: ['deuroFrankencoin'] } }]);
-      expect(await read()).toMatchObject({
-        address: checksumAddress(address),
-        shares: { fps: '100', redeemable: true },
+    /** Runs the work in a transaction up to its commit, which it leaves to the caller. */
+    async function upToCommit(work: (tx: Queryable) => Promise<unknown>): Promise<() => Promise<void>> {
+      let commit: () => void;
+      const mayCommit = new Promise<void>((resolve) => (commit = resolve));
+      let over: Promise<void>;
+      await new Promise<void>((resolve, reject) => {
+        over = db.transaction(async (tx) => {
+          await work(tx);
+          resolve();
+          await mayCommit;
+        });
+        over.catch(reject);
       });
-    } finally {
-      stream.close();
+      return () => {
+        commit();
+        return over;
+      };
     }
+
+    describe.each(WRITES)('with %s', (_name, write, expected) => {
+      it.each(ORDERS)('%s first, and %s committed first', async (first, committed) => {
+        const { id, session } = await signUpAccount('prf');
+        const earlier = await signUpAccount('password');
+        const address = randomAddress();
+        await registerEvmAddress(owner, earlier.id, address);
+        await saveState(address, await checkpoint(200), { fps: 1n });
+        const next = await checkpoint(201);
+        const stream = await openStream(session);
+        let heard = 0;
+        /** What the app reads at its next event. */
+        const readAtEvent = async () => {
+          const text = await stream.until((text) => changes(text).length > heard);
+          heard = changes(text).length;
+          return answerOf(session);
+        };
+        try {
+          const works = {
+            'the registration': () => upToCommit((tx) => registerEvmAddress(tx, id, address)),
+            'the write': () =>
+              upToCommit((tx) => write(address, next, { query: tx.query, transaction: (work) => work(tx) })),
+          };
+          const second = first === 'the write' ? 'the registration' : 'the write';
+          // Neither waits for the other: each is done while the transaction of the other one is open.
+          const commits = { [first]: await works[first](), [second]: await works[second]() };
+          await commits[committed]();
+          if (committed === 'the registration') {
+            expect(await readAtEvent()).toMatchObject({ shares: { fps: '1' }, state: { block: 200 } });
+          }
+          await commits[committed === 'the write' ? 'the registration' : 'the write']();
+          expect(await readAtEvent()).toMatchObject({ address: checksumAddress(address), ...expected });
+        } finally {
+          stream.close();
+        }
+      });
+    });
+
+    it('is answered over HTTP while the transaction of the state is open', async () => {
+      const { session } = await signUpAccount('password');
+      const address = randomAddress();
+      const block = await checkpoint(200);
+      const commit = await upToCommit((tx) =>
+        saveState(address, block, {}, { query: tx.query, transaction: (work) => work(tx) }),
+      );
+      try {
+        expect((await call('PUT', '/v1/wallet/addresses', session, { chain: 'ethereum', address })).status).toBe(200);
+        expect(await answerOf(session)).toMatchObject({ address: checksumAddress(address), state: null });
+      } finally {
+        await commit();
+      }
+      expect(await answerOf(session)).toMatchObject({ shares: { fps: '100' }, state: { block: 200 } });
+    });
   });
 
   it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {

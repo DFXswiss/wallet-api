@@ -260,6 +260,9 @@ type Case = {
 
 type Context = {
   submitBody: () => unknown;
+  /** The body that registers the EVM address of the test account, which has none then: the request writes its row. */
+  newAddressBody: () => Promise<unknown>;
+  addressIsStored: () => Promise<void>;
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
   revokeBody: (confirmLast: boolean) => Promise<unknown>;
@@ -631,7 +634,8 @@ function cases(context: Context): Case[] {
       method: 'PUT',
       path: '/v1/wallet/addresses',
       session: true,
-      json: { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` },
+      json: () => context.newAddressBody(),
+      stored: () => context.addressIsStored(),
     },
     {
       route: 'PUT /v1/wallet/addresses',
@@ -1810,7 +1814,7 @@ function cases(context: Context): Case[] {
       [
         ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
         ['GET', 'savings/rates', 200],
-        // An address with a position in both contracts and many transfers, among those of 20,000 others.
+        // An address with a position in both contracts, among those of 100,000 others.
         ['GET', 'account', 200],
         ['POST', 'reload', 202],
         ['GET', 'reload', 200],
@@ -2354,6 +2358,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   const keeper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const context = (): Context => ({
     submitBody: () => submitBody,
+    newAddressBody: async () => {
+      await app.get(DataSource).query('DELETE FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
+      return { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` };
+    },
+    addressIsStored: async () => {
+      const rows = await app
+        .get(DataSource)
+        .query('SELECT address FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
+      expect(rows).toEqual([{ address: `0x${'ab'.repeat(20)}` }]);
+    },
     registerBody: async () => {
       const begin = await post('/v1/wallet/register/begin', {});
       return {
@@ -2616,7 +2630,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeKeeperRows(dataSource, keeper.credentialId);
     await post('/v1/wallet/waystone/regtest/live/address', KEEPER_WAYSTONE, keeperToken);
     guard.take();
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await app?.close();
@@ -3093,46 +3107,42 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
 }
 
 /**
- * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 20,000 others, as the sync service
- * stores it: a position in both savings contracts, ETH, FPS and WFPS.
+ * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 100,000 others
+ * (docs/evm-foundation.md, section 6), each of an account of its own, as the sync service stores it: a position in both
+ * savings contracts, FPS and WFPS.
  */
 async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
   const height = 26744281;
   const hash = `0x${'de'.repeat(32)}`;
   const addresses = `SELECT '0x' || repeat('ab', 20) AS address
-    UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 20000) n`;
+    UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`;
   await dataSource.query(`INSERT INTO evm_block (network_id, height, hash) VALUES ('Ethereum', $1, $2)`, [
     height,
     hash,
   ]);
-  // Without the triggers: each address of a write takes a lock of the table all locks share.
-  await dataSource.transaction(async (tx) => {
-    await tx.query('SET LOCAL session_replication_role = replica');
-    await tx.query(
-      `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
-       holding_duration, height, block_hash, block_time)
-     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now() FROM (${addresses}) a`,
-      [height, hash],
-    );
-    await tx.query(
-      `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
+  await dataSource.query(
+    `INSERT INTO wallet_account (id) SELECT md5('address' || n)::uuid FROM generate_series(1, 100000) n`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_account_address (wallet_account_id, address)
+     SELECT md5('address' || n)::uuid, '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`,
+  );
+  await dataSource.query(
+    `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
+       holding_duration, height, block_hash, block_time, fps_balance, wfps_balance, balances_hash)
+     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now(), 2000000000000000000, 2000000000000000000, $2
+     FROM (${addresses}) a`,
+    [height, hash],
+  );
+  await dataSource.query(
+    `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
        non_compounding)
      SELECT address, version, 24998243000000000000, 2034723120000, 27687076085544140, 0, false
      FROM (${addresses}) a, unnest(ARRAY['v2', 'v3']) version`,
-    );
-    await tx.query(
-      `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
-     SELECT 'Ethereum', address, $1, now(), now() FROM (${addresses}) a`,
-      [height],
-    );
-    await tx.query(
-      `INSERT INTO evm_balance (network_id, address, asset_id, amount, height, read_at)
-     SELECT 'Ethereum', address, asset, 2000000000000000000, $1, now()
-     FROM (${addresses}) a, unnest(ARRAY['Ethereum:ETH', 'Ethereum:FPS', 'Ethereum:WFPS']) asset`,
-      [height],
-    );
-  });
-  await dataSource.query('ANALYZE deuro_frankencoin_account, deuro_savings_account, evm_address, evm_balance');
+  );
+  await dataSource.query(
+    'ANALYZE wallet_account, evm_account_address, deuro_frankencoin_account, deuro_savings_account',
+  );
 }
 
 /**

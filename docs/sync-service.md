@@ -166,8 +166,8 @@ history, fiat, and portfolio jobs through their rows. The jobs of the EVM networ
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
-(migration `1799561200000-DeuroFrankencoinAccount`), also when a reorg takes it back or a read of the balances comes
-before it (migrations `1799578800000-DeuroFrankencoinReorgEvents` and `1799579400000-DeuroFrankencoinShares`). The history with the swaps
+(migrations `1799561200000-DeuroFrankencoinAccount` and `1799579400000-DeuroFrankencoinShares`): its notification names the
+address, and wallet-api looks up the accounts. The history with the swaps
 (`wallet_history_swap_entry`) sends the same `history` notification as `wallet_history_entry`, and the swap assets
 (`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
 `1799512000000-DfxSwap`). The Waystone jobs do it through the rows of their tables
@@ -2280,11 +2280,12 @@ are.
 
 Under the same condition three jobs, `evm.Ethereum.deuro-frankencoin-accounts` for the open wallets, `…-accounts-closed`
 for the others and `…-accounts-reload` for the reloads, keep what these contracts hold of each EVM
-address (`deuro_frankencoin_account`, `deuro_savings_account`): how much ZCHF the FPS contract, FPS the WFPS contract and
-dEURO the current savings contract may take, whether FPS can be redeemed and for how long it is held, and for each savings
-contract the saved amount, its ticks, the accrued interest and, only for the current one, the claimable interest and
-whether the interest is not compounded. The balances of ZCHF, FPS, WFPS and dEURO are not read again: `evm_balance` has
-them.
+address (`deuro_frankencoin_account`, `deuro_savings_account`): its FPS and WFPS, how much ZCHF the FPS contract, FPS the
+WFPS contract and dEURO the current savings contract may take, whether FPS can be redeemed and for how long it is held, and
+for each savings contract the saved amount, its ticks, the accrued interest and, only for the current one, the claimable
+interest and whether the interest is not compounded. All of it is asked in one call, so a row is of one block as a whole.
+`evm_balance` has the balances of FPS and WFPS as well, for the overview, from another job and often of another block; the
+two are never combined.
 
 - The first two run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
   wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
@@ -2299,9 +2300,10 @@ them.
   back. A statement looks at 1,000 addresses, a run at no more than 10,000 and up to its first full batch of 40, which
   starts the next run; a cursor in memory says where to go on. A closed wallet of which only an allowance or its savings
   changed is read when it opens.
-- One call of Multicall3 reads up to 40 addresses, 26 compute units, and a job has up to four of them in flight. All of
-  them are read at the stored head, by its hash, so no newest block is asked for. A node that does not have the block is
-  asked again after a moment.
+- One call of Multicall3 reads up to 40 addresses, 13 answers each, and a job has up to four of them in flight. It is one
+  `eth_call`, so it costs 26 compute units however many answers it holds: the two balances cost none, and the cap below
+  stays as it is. All of them are read at the stored head, by its hash, so no newest block is asked for. A node that does
+  not have the block is asked again after a moment.
 - **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 requests to the provider in any minute, 10,400 compute units.
   20,200 of the 30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay
   for the balances, however many wallets are open. Every request of the three jobs counts, also the question whether the
@@ -2315,12 +2317,13 @@ them.
   `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
   The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
   the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. It finds them in
-  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 1,000 in one. Until then
-  wallet-api answers that they are not known. An older block than that of a row changes nothing of it.
+  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 2,000 in one. Until then
+  wallet-api answers that nothing of them is known. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
-- A provider that does not answer fails the run and changes nothing. An address one of whose answers failed or is
-  malformed keeps its stored state, the others are stored, and `evm account state not readable` says how many there were.
+- A provider that does not answer fails the run and changes nothing. FPS or WFPS that does not answer
+  `balanceOf` leaves that balance null, and the rest of the row is stored. An address another one of whose answers failed or
+  is malformed keeps its stored state as a whole, with its block and its age; the others are stored, and `evm account state not readable` says how many there were.
   The `block_time` of a row tells how old it is.
 - The interval, 60 s, is only the safety net. `evm account state event missed`: a run found open wallets to read, but no
   head was stored and no address was told of since the last complete run. That is a defect of the event path.
@@ -2331,32 +2334,20 @@ them.
   only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
-A changed allowance or position, another start of the holding time, a state that is fresh again after 60 s, a state a
-reorg took back, and the one that replaces it, also with the same values (migration
-`1799578800000-DeuroFrankencoinReorgEvents`), reach the
-open apps of every account with the address as the live kind `deuroFrankencoin`, sent by the triggers of the tables.
-wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`, and says of the
-redemption only what the contract answered at the block of the balances or later. So the triggers of the migration
-`1799579400000-DeuroFrankencoinShares` send the kind as well, also when no value changed: for each read of the balances on
-Ethereum, for a reorg that took the block of one back, for the first state after a read, and for the address of an
-account, which can have been read for another one before. The sync service sends none of these itself, so they also come
-for the writes of a wallet-sync of before during a rollout. A reorg sends `*:deuroFrankencoin` once, to every open app.
+wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`, from the row of the
+address alone. `balances_hash` names the block the balances were asked at; the row is known only while that is its
+`block_hash` and its height is not 0. So a row of before the migration `1799579400000-DeuroFrankencoinShares`, one that a
+wallet-sync of before wrote over, and one a reorg took back answer nothing. The first two are read again like those of a
+reorg, also of a closed wallet. The sync service may start before wallet-api has run that migration: it then stores the
+state without the balances, and reads each address again once after it.
 
-Two writes of one address can overlap. So a read of its balances, a state and its registration for an account each take the
-lock of the address (`SHARES_ADVISORY_LOCK`, by the triggers) and hold it to their commit: the later one sees the earlier
-one, and its trigger tells of it, whichever commits first. Every writer takes its locks in one order, so none waits for
-another in a circle: the checkpoint in `evm_block`, the rows of `evm_address` (`lockAddresses`), the locks of the addresses
-(`lockShares`), the rows of `evm_balance`, and the state; those of several addresses all at once and in the order of the
-addresses. A reorg takes the checkpoint and the rows in that order too, needs none of the locks, and changes the transfers
-after the addresses. A wallet-sync of before takes the locks by the triggers, address by address and in the same order for
-each of them. Only its reads of several addresses at once come in another order of the addresses: should two such writes
-of the same addresses meet during a rollout, Postgres ends one of them, which stores nothing, and the next run reads again.
-
-The same migration keeps in `evm_balance.read_at` when a balance was read. It is null for one a reorg took back and for one
-stored before the migration, until this balance is read again, and wallet-api answers then that it is not known. On Ethereum
-the sync service keeps the row of FPS and of WFPS also with a balance of zero, so a missing row says the same. A wallet-sync
-of before keeps none, so after its reads a balance of zero is not known. The sync service writes no column of this migration,
-so it may start before wallet-api has run it.
+The triggers of the tables send the live kind `deuroFrankencoin`, also for the writes of a wallet-sync of before: for a
+changed allowance, balance or position, another start of the holding time, a state that is fresh again after 60 s, and one
+that is known again or no longer. Their notification names the address. wallet-api looks up its accounts once the
+notification has arrived, which is after the commit (`src/live-events/live-event-accounts.ts`), and a trigger on
+`evm_account_address` tells an account of its own registration. Whichever of a write of the state and a registration
+commits first, the account hears of the later one and reads both then, and neither waits for the other. A reorg sends
+`*:deuroFrankencoin` once, to every open app.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -2493,7 +2484,7 @@ the whole suites.
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds`,
-  `1799577000000-DeuroFrankencoinReloadId`, `1799578800000-DeuroFrankencoinReorgEvents` and
+  `1799577000000-DeuroFrankencoinReloadId` and
   `1799579400000-DeuroFrankencoinShares`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and

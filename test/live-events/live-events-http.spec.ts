@@ -10,6 +10,7 @@ import { WalletNetworks } from '../../src/config/wallet-networks';
 import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
 import { LIVE_STREAM_TIMING_TOKEN, LiveEventsController } from '../../src/live-events/live-events.controller';
+import { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import { LIVE_EVENTS_LIMITS, LIVE_EVENTS_LIMITS_TOKEN, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
@@ -55,6 +56,7 @@ async function start(options: Options = {}) {
           perProcess: options.perProcess ?? LIVE_EVENTS_LIMITS.perProcess,
         },
       },
+      { provide: LiveEventAccounts, useValue: { having: async () => [] } },
       LiveEventsHub,
       LiveAddressRequests,
       { provide: EvmAddressRequests, useValue: evmAddresses },

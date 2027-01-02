@@ -15,8 +15,7 @@ import { EvmHistoryJob } from '../../../../src/sync/evm/evm-history.job';
 import { EvmIndexJob } from '../../../../src/sync/evm/evm-index.job';
 import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
 import type { EvmRegistry } from '../../../../src/sync/evm/evm-ledger';
-import { lockHead } from '../../../../src/sync/evm/evm-ledger-store';
-import type { EvmBlock, EvmProvider } from '../../../../src/sync/evm/evm-provider';
+import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../../src/sync/metrics';
 import { startSimulator, unlimitedBudget } from '../../../evm/support/evm.fixtures';
@@ -58,65 +57,6 @@ export async function insertRegistry(source: DataSource, network: EvmNetworkId):
     );
   }
 }
-
-/**
- * How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a read on Ethereum: it takes no lock of the
- * address, sends nothing itself and keeps no row of a token without a balance. `balances` are what it got; with an open
- * look at the index the read says nowhere that a token did not answer. False, and nothing stored, when the block is gone.
- */
-export function saveReadBefore(
-  db: Pick<SyncDatabase, 'transaction'>,
-  address: Hex,
-  block: EvmBlock,
-  balances: Readonly<Record<string, bigint>>,
-  isLookOpen = false,
-): Promise<boolean> {
-  return db.transaction(async (tx) => {
-    if (!(await lockHead(tx, 'Ethereum', block))) {
-      return false;
-    }
-    const rows = await tx.query(
-      `SELECT 1 FROM "evm_address" WHERE "network_id" = 'Ethereum' AND "address" = $1
-         AND ("synced_height" IS NULL OR "synced_height" <= $2) FOR UPDATE`,
-      [address, block.height],
-    );
-    if (rows.length === 0) {
-      return true;
-    }
-    const isKept = ([asset, amount]: [string, bigint]) => amount > 0n || asset === nativeAsset('Ethereum');
-    const kept = Object.entries(balances).filter(isKept);
-    await tx.query(
-      `DELETE FROM "evm_balance" WHERE "network_id" = 'Ethereum' AND "address" = $1 AND "asset_id" = ANY($2::text[])`,
-      [address, Object.keys(balances).filter((asset) => !kept.some(([one]) => one === asset))],
-    );
-    await tx.query(
-      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
-       SELECT 'Ethereum', $1, b."asset", b."amount", $2::bigint
-       FROM unnest($3::text[], $4::numeric[]) AS b("asset", "amount")
-       ON CONFLICT ("network_id", "address", "asset_id") DO UPDATE SET "amount" = EXCLUDED."amount",
-         "height" = EXCLUDED."height"`,
-      [address, block.height, kept.map(([asset]) => asset), kept.map(([, amount]) => String(amount))],
-    );
-    await tx.query(
-      `UPDATE "evm_address" SET "synced_height" = greatest("synced_height", $2), "synced_at" = now(),
-         "due_at" = CASE WHEN $3::boolean THEN now() + interval '1 minute' END,
-         "incomplete_reads" = CASE WHEN $3::boolean THEN "incomplete_reads" ELSE 0 END
-       WHERE "network_id" = 'Ethereum' AND "address" = $1`,
-      [address, block.height, isLookOpen],
-    );
-    return true;
-  });
-}
-
-/**
- * Writes the rows of a test with many thousands of addresses in one statement, without the triggers: a write of the
- * service has at most a few dozen, and each address takes a lock (`SHARES_ADVISORY_LOCK`) of the table all locks share.
- */
-export const fillWithoutTriggers = (source: DataSource, work: (tx: Pick<DataSource, 'query'>) => Promise<unknown>) =>
-  source.transaction(async (tx) => {
-    await tx.query('SET LOCAL session_replication_role = replica');
-    await work(tx);
-  });
 
 /** A wallet account with an EVM address, asked for just now. */
 export async function insertAccount(source: DataSource, address: Hex): Promise<string> {

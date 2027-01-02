@@ -1,8 +1,10 @@
-import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
 import { EVM_NETWORK_IDS } from '../evm/evm-networks';
+import type { Hex } from '../evm/evm-hex';
+import { LiveEventAccounts } from './live-event-accounts';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -27,21 +29,26 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them, and a kind whose routes are switched off here reaches none; the notifications of one account within `coalesceMs` are merged into one `changed` with the union of
- * their kinds.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of an address those
+ * of the accounts that have it, one of `EVERY_ACCOUNT` all of them, and a kind whose routes are switched off here reaches
+ * none; the notifications of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly streams = new Map<string, LiveSink[]>();
   private readonly pending = new Map<string, { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout }>();
   private total = 0;
+  private readonly log = new Logger(LiveEventsHub.name);
+  /** The addresses that changed and whose accounts are still to be looked up, each with its kinds. */
+  private changedAddresses = new Map<Hex, readonly LiveEventKind[]>();
+  private lookingUp = false;
   private listener: LiveEventsListener | undefined;
 
   constructor(
     private readonly features: WalletFeatures,
     private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
+    private readonly accounts: LiveEventAccounts,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
   ) {}
 
@@ -109,6 +116,15 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     if (!notification) {
       return;
     }
+    if ('address' in notification) {
+      const { address, kinds } = notification;
+      // Without a stream there is nobody to tell: a stream that opens now reads what is stored already.
+      if (this.total > 0 && kinds.every((kind) => this.serves(kind, address))) {
+        this.changedAddresses.set(address, kinds);
+        void this.lookUp();
+      }
+      return;
+    }
     const { accountId } = notification;
     const kinds = notification.kinds.filter((kind) => this.serves(kind, accountId));
     if (kinds.length === 0) {
@@ -118,6 +134,33 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       [...this.streams.keys()].forEach((id) => this.queue(id, kinds));
     } else if (this.streams.has(accountId)) {
       this.queue(accountId, kinds);
+    }
+  }
+
+  /**
+   * Tells the accounts of the changed addresses, one look at the database at a time for all that came meanwhile. Each look
+   * begins after the notification, so after the commit of the change: an account it does not find registers the address
+   * later, and its registration tells it. When the look fails, every stream tells its client to reload.
+   */
+  private async lookUp(): Promise<void> {
+    if (this.lookingUp) {
+      return;
+    }
+    this.lookingUp = true;
+    try {
+      while (this.changedAddresses.size > 0) {
+        const changed = this.changedAddresses;
+        this.changedAddresses = new Map();
+        const kinds = [...new Set([...changed.values()].flat())];
+        const accountIds = await this.accounts.having([...changed.keys()], this.accountIds());
+        accountIds.filter((id) => this.streams.has(id)).forEach((id) => this.queue(id, kinds));
+      }
+    } catch (error) {
+      this.log.warn(`accounts of changed addresses not found: ${(error as Error).message}`);
+      this.changedAddresses.clear();
+      this.resync();
+    } finally {
+      this.lookingUp = false;
     }
   }
 

@@ -10,7 +10,8 @@ export const MAINNET_BLOCK: EvmBlock = {
 };
 
 /**
- * What the deployed contracts answered at that block to one `eth_call` each, in the order the job asks: the allowances of
+ * What the deployed contracts answered at that block to one `eth_call` each, in the order the job asks after the balances of
+ * FPS and WFPS, which were not recorded: the allowances of
  * ZCHF, FPS and dEURO, `canRedeem`, `holdingDuration`, `savings` and `accruedInterest` of the former savings contract, and
  * `savings`, `accruedInterest`, `claimableInterest` and `nonCompounding` of the current one; then the state they say.
  * The addresses are left out, because some belong to persons.
@@ -18,7 +19,7 @@ export const MAINNET_BLOCK: EvmBlock = {
 export const MAINNET_ACCOUNTS: readonly {
   name: string;
   answers: readonly Hex[];
-  state: Omit<AccountState, 'address'>;
+  state: Omit<AccountState, 'address' | 'fps' | 'wfps'>;
 }[] = [
   {
     name: 'an address without any position',

@@ -84,11 +84,9 @@ const accountRow = (changes = {}) => ({
   block_time: BLOCK_TIME,
   can_redeem: true,
   holding_duration: '1798650419',
-  balances_at: new Date(NOW - 5_000),
+  is_known: true,
   fps: '0',
   wfps: '0',
-  are_current: true,
-  is_redemption_known: true,
   savings: [],
   ...changes,
 });
@@ -520,8 +518,6 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         shares: {
           fps: '100',
           wfps: '7',
-          balancesReadAt: new Date(NOW - 5_000).toISOString(),
-          balancesCurrent: true,
           redeemable: false,
           redeemableFrom: afterBlock(7_776_000 - 5_379_108),
         },
@@ -556,12 +552,8 @@ describe('/v1/wallet/deuro-frankencoin', () => {
 
     it('answers nulls and no error without an EVM address, and before the address was read', async () => {
       const nothing = { savings: null as null, shares: null as null, state: null as null };
-      const unread = {
-        height: null as null,
-        block_time: null as null,
-        can_redeem: null as null,
-        holding_duration: null as null,
-      };
+      // The outer join finds no row of the state.
+      const unread = { height: null as null, block_time: null as null, is_known: false, fps: null as null };
       for (const [account, address] of [
         [[], null],
         [[accountRow(unread)], CHECKSUMMED],
@@ -589,63 +581,28 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       expect(body.shares).toMatchObject({ redeemable: true, redeemableFrom: null });
     });
 
-    it.each<[string, object, object]>([
-      [
-        'the FPS it held',
-        { fps: '100', is_redemption_known: false },
-        { fps: '100', redeemable: null, redeemableFrom: null },
-      ],
-      ['no FPS', {}, { fps: '0', redeemable: false, redeemableFrom: null }],
-    ])(
-      'names no block once a reorg took it back, no savings, and nothing but what is known of %s',
-      async (_case, changes, shares) => {
-        const { get } = await start({}, { account: [accountRow({ height: '0', ...changes })] });
-        const { body } = await get(ACCOUNT);
-        expect(body.state).toEqual({ block: null, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false });
-        expect(body.savings).toBeNull();
-        expect(body.shares).toMatchObject(shares);
-      },
-    );
-
-    it('says nothing of the redemption while the balance was not read', async () => {
-      const unread: object = {
-        fps: null,
-        wfps: null,
-        balances_at: null,
-        are_current: false,
-        is_redemption_known: false,
-      };
-      const { get } = await start({}, { account: [accountRow(unread)] });
-      expect((await get(ACCOUNT)).body.shares).toEqual({
-        fps: null,
-        wfps: null,
-        balancesReadAt: null,
-        balancesCurrent: false,
-        redeemable: null,
-        redeemableFrom: null,
+    it('names neither the block nor anything read at it while the row is not known', async () => {
+      const row = accountRow({ is_known: false, fps: '100', wfps: '7' });
+      const { get, query } = await start({}, { account: [row] });
+      expect((await get(ACCOUNT)).body).toEqual({
+        address: CHECKSUMMED,
+        savings: null,
+        shares: null,
+        state: { block: null, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false },
       });
+      // Nor does it need the rates.
+      expect(query).toHaveBeenCalledTimes(1);
     });
 
-    it('names no redemption while the balance is newer than the answer of the contract, whatever that says', async () => {
-      const shares = async (changes: object) => {
-        const { get } = await start({}, { account: [accountRow({ is_redemption_known: false, ...changes })] });
-        const { body } = await get(ACCOUNT);
-        await app.close();
-        return body.shares;
-      };
-      const unknown = { fps: '100', redeemable: null as null, redeemableFrom: null as null };
-      // The contract says of an address without FPS that it can redeem: these may just have come in.
-      expect(await shares({ fps: '100' })).toMatchObject(unknown);
-      expect(await shares(HELD_TOO_SHORT)).toMatchObject(unknown);
-      expect(await shares({ fps: '100', are_current: false })).toMatchObject({ ...unknown, balancesCurrent: false });
-      // A zero that is not of the last read says nothing of now either.
-      expect(await shares({ are_current: false })).toMatchObject({ ...unknown, fps: '0', balancesCurrent: false });
-      // Without any there is nothing to redeem, whatever the contract says.
-      expect(await shares({ is_redemption_known: true })).toMatchObject({
-        fps: '0',
-        redeemable: false,
-        redeemableFrom: null,
-      });
+    it.each([
+      ['FPS', { fps: null }, { fps: null, wfps: '7', redeemable: null, redeemableFrom: null }],
+      ['WFPS', { wfps: null }, { fps: '100', wfps: null, redeemable: true, redeemableFrom: null }],
+    ])('answers null for what rests on %s when its contract did not answer', async (_case, changes, shares) => {
+      const { get } = await start({}, { account: [accountRow({ fps: '100', wfps: '7', ...changes })] });
+      const { body } = await get(ACCOUNT);
+      expect(body.shares).toEqual(shares);
+      expect(body.savings).toHaveLength(2);
+      expect(body.state.block).toBe(26744281);
     });
 
     it.each([

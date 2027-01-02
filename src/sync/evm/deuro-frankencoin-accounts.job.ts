@@ -20,8 +20,13 @@ const ADDRESSES_AT_ONCE = ADDRESSES_PER_READ * READS_AT_ONCE;
 
 type ContractName = keyof typeof CONTRACTS;
 
+/** The balances: a contract that does not answer leaves its own unknown, and nothing else. */
+const BALANCE_READS = 2;
+
 /** What is asked of each address, in this order; a second argument is the contract that may take the tokens. */
 const READS: readonly (readonly [ContractName, ContractView, ContractName?])[] = [
+  ['fps', VIEWS.balanceOf],
+  ['wfps', VIEWS.balanceOf],
   ['zchf', VIEWS.allowance, 'fps'],
   ['fps', VIEWS.allowance, 'wfps'],
   ['deuro', VIEWS.allowance, 'savingsV3'],
@@ -40,7 +45,7 @@ const NOBODY: Hex = `0x${'0'.repeat(40)}`;
 
 /**
  * These calls without the address, which is the first argument of each: what comes before its word and what after it.
- * Made once, because the selector of a call is a hash and a read makes 440 calls.
+ * Made once, because the selector of a call is a hash and a read makes 520 calls.
  */
 const CALLS = READS.map(([contract, view, spender]) => {
   const data = encodeCall(view, spender ? [NOBODY, CONTRACTS[spender].address] : [NOBODY]);
@@ -54,21 +59,33 @@ const callsOf = (address: Hex) => {
   return CALLS.map(({ target, selector, rest }) => ({ target, data: `${selector}${word}${rest}` as Hex }));
 };
 
-/** The state of one address, or null when a call failed or its answer is malformed: nothing of it is stored then. */
-function stateOf(address: Hex, answers: readonly MulticallResult[]): AccountState | null {
-  if (answers.some(({ success }) => !success)) {
+/** The values of one answer, or null when the call failed or the answer is malformed. */
+function valuesOf({ outputs }: ContractView, { success, data }: MulticallResult): AbiValue[] | null {
+  if (!success) {
     return null;
   }
-  let values: AbiValue[];
   try {
-    values = READS.flatMap(([, view], index) => decodeValues(view.outputs, answers[index].data));
+    return decodeValues(outputs, data);
   } catch {
     return null;
   }
+}
+
+/** The state of one address, or null when anything but a balance is missing: nothing of it is stored then. */
+function stateOf(address: Hex, answers: readonly MulticallResult[]): AccountState | null {
+  const all = READS.map(([, view], index) => valuesOf(view, answers[index]));
+  const [fps, wfps] = all.slice(0, BALANCE_READS).map((balance) => (balance ? (balance[0] as bigint) : null));
+  const others = all.slice(BALANCE_READS);
+  if (others.includes(null)) {
+    return null;
+  }
+  const values = others.flat();
   const [zchfAllowance, fpsAllowance, deuroAllowance] = values as bigint[];
   const [savedV2, ticksV2, interestV2, savedV3, ticksV3, interestV3, claimableInterest] = values.slice(5) as bigint[];
   return {
     address,
+    fps,
+    wfps,
     zchfAllowance,
     fpsAllowance,
     deuroAllowance,
@@ -120,7 +137,8 @@ type ReadPart = { asked: readonly Hex[]; stored: readonly Hex[] };
 
 /**
  * What the three jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
- * (docs/sync-service.md, "EVM networks"): the allowances, whether and since when FPS can be redeemed, and the savings.
+ * (docs/sync-service.md, "EVM networks"): FPS and WFPS, the allowances, whether and since when FPS can be redeemed, and
+ * the savings.
  * Everything is read at the stored head, by its hash, and stored only while that block is on the chain. Each job has a
  * run of its own, so none waits for the reads of another one.
  */

@@ -3,8 +3,8 @@ import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
-import type { SyncDatabase } from '../database';
-import { lockHead, lockShares } from './evm-ledger-store';
+import type { Queryable, SyncDatabase } from '../database';
+import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** What one savings contract holds of an address. The former one knows no claimable interest and always compounds. */
@@ -20,6 +20,9 @@ export type SavingsAccount = {
 /** What the contracts hold of an address, all of it at one block. */
 export type AccountState = {
   address: Hex;
+  /** Its FPS and WFPS; null when the contract did not answer that. */
+  fps: bigint | null;
+  wfps: bigint | null;
   /** What FPS may take of its ZCHF, WFPS of its FPS and the current savings contract of its dEURO. */
   zchfAllowance: bigint;
   fpsAllowance: bigint;
@@ -41,11 +44,21 @@ const REQUEST_OVERLAP_SECONDS = 10;
 /** Before every account in the order of their ids. */
 const NO_ACCOUNT = '00000000-0000-0000-0000-000000000000';
 
+/**
+ * SQL: the balances in this row are not of its block. The row is of before the migration `1799579400000-DeuroFrankencoinShares`,
+ * or a wallet-sync of before wrote over it. The sync service can start before wallet-api has run that migration: the row is
+ * read as a whole, so this also works, and is false, while the table has no such column.
+ */
+const LACKS_BALANCES = `(to_jsonb(s) ? 'balances_hash' AND to_jsonb(s)->>'balances_hash' IS DISTINCT FROM s."block_hash")`;
+
 const hasPosition = (position: SavingsAccount): boolean =>
   position.saved > 0n || position.accruedInterest > 0n || position.claimableInterest > 0n || position.nonCompounding;
 
 /** The tables of the state per address of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinAccountsStore {
+  /** Whether the table was seen with the columns of the balances: then it has them for good. */
+  private keepsBalances = false;
+
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
   /**
@@ -85,7 +98,7 @@ export class DeuroFrankencoinAccountsStore {
              AND a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
          ) AS "open", EXISTS (
            SELECT 1 FROM "deuro_frankencoin_account" s WHERE s."address" = w."address"
-             AND (s."height" > $2 OR (s."height" = $2 AND s."block_hash" = $3))
+             AND (s."height" > $2 OR (s."height" = $2 AND s."block_hash" = $3)) AND NOT ${LACKS_BALANCES}
          ) AS "known"
        FROM unnest($1::text[]) WITH ORDINALITY AS w("address", "turn") ORDER BY w."turn"`,
       [addresses, head.height, head.hash],
@@ -96,8 +109,8 @@ export class DeuroFrankencoinAccountsStore {
 
   /**
    * Of the next `CLOSED_PAGE` addresses after this one, in the order of their text, those of the wallets that are not open
-   * and whose state was never read, was taken back by a reorg (`rollBackAccounts`), or is older than their balances:
-   * something happened to them. `next` is where to go on, empty once there is no address left: then it begins again.
+   * and whose state was never read, was taken back by a reorg (`rollBackAccounts`), has no balances of its block, or is
+   * older than what the address job read: something happened to them. `next` is where to go on, empty once there is no address left: then it begins again.
    * Each state is looked up by its key (`LATERAL` with a limit): a plain join reads the whole table for a page.
    */
   async closedAddresses(after: string, limit: number): Promise<{ addresses: Hex[]; next: string }> {
@@ -110,9 +123,10 @@ export class DeuroFrankencoinAccountsStore {
        )
        SELECT ARRAY(
          SELECT p."address" FROM page p LEFT JOIN LATERAL (
-           SELECT "address", "height" FROM "deuro_frankencoin_account" WHERE "address" = p."address" LIMIT 1
+           SELECT s."address", s."height", ${LACKS_BALANCES} AS "lacks_balances"
+           FROM "deuro_frankencoin_account" s WHERE s."address" = p."address" LIMIT 1
          ) s ON true
-         WHERE NOT p."is_open" AND (s."address" IS NULL OR s."height" = 0 OR EXISTS (
+         WHERE NOT p."is_open" AND (s."address" IS NULL OR s."height" = 0 OR s."lacks_balances" OR EXISTS (
            SELECT 1 FROM "evm_balance" b
            WHERE b."network_id" = 'Ethereum' AND b."address" = p."address" AND b."height" > s."height"
          ))
@@ -134,8 +148,9 @@ export class DeuroFrankencoinAccountsStore {
   }
 
   /**
-   * Marks those of these reloads as done whose account has no address, or whose address has a state at a block that is
-   * still on the chain the head job knows and not older than 60 s at the time written to `done_at`. The others stay
+   * Marks those of these reloads as done whose account has no address, or whose address has a state, its balances
+   * included, at a block that is still on the chain the head job knows and not older than 60 s at the time written to
+   * `done_at`. The others stay
    * pending, also when a reorg took the state back after it was stored. Answers the name of each reload it ended.
    *
    * The rows are locked first, in a statement of its own: the second one then looks at the state and at the time only
@@ -159,7 +174,7 @@ export class DeuroFrankencoinAccountsStore {
            JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
            JOIN "evm_block" b ON b."network_id" = 'Ethereum' AND b."height" = s."height" AND b."hash" = s."block_hash"
            WHERE ${isOfAccount}
-             AND statement_timestamp() - s."block_time" <= make_interval(secs => $2)
+             AND statement_timestamp() - s."block_time" <= make_interval(secs => $2) AND NOT ${LACKS_BALANCES}
          ))
          RETURNING ${RELOAD_KEY} AS "key"`,
         [keys, STATE_MAX_AGE_MS / 1000],
@@ -171,32 +186,29 @@ export class DeuroFrankencoinAccountsStore {
   /**
    * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
    * whose stored state is of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
-   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed, also
-   * that a state replaces one a reorg took back, or one older than the balances: until then wallet-api answers that the
-   * redemption is not known. They say nothing of any other state with the same values at a new block.
+   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed.
    */
   async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
     return this.db.transaction(async (tx) => {
       if (!(await lockHead(tx, 'Ethereum', block))) {
         return null;
       }
-      await lockShares(
-        tx,
-        'Ethereum',
-        states.map(({ address }) => address),
-      );
+      const ownColumns = (await this.hasBalances(tx)) ? ['fps_balance', 'wfps_balance', 'balances_hash'] : [];
+      const columns = ownColumns.map((name) => `, "${name}"`).join('');
+      const values = ownColumns.length > 0 ? ', s."fpsBalance", s."wfpsBalance", $3' : '';
+      const updates = ownColumns.map((name) => `, "${name}" = EXCLUDED."${name}"`).join('');
       // In one order for every process and run, so two of them never wait for each other.
       const rows = await tx.query<{ address: Hex }>(
         `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
-           "can_redeem", "holding_duration", "height", "block_hash", "block_time")
-         SELECT s."address", s."zchf", s."fps", s."deuro", s."redeem", s."duration", $2::bigint, $3, $4::timestamptz
+           "can_redeem", "holding_duration", "height", "block_hash", "block_time"${columns})
+         SELECT s."address", s."zchf", s."fps", s."deuro", s."redeem", s."duration", $2::bigint, $3, $4::timestamptz${values}
          FROM jsonb_to_recordset($1::jsonb) AS s("address" text, "zchf" numeric, "fps" numeric, "deuro" numeric,
-           "redeem" boolean, "duration" numeric)
+           "redeem" boolean, "duration" numeric, "fpsBalance" numeric, "wfpsBalance" numeric)
          ORDER BY s."address"
          ON CONFLICT ("address") DO UPDATE SET "zchf_allowance" = EXCLUDED."zchf_allowance",
            "fps_allowance" = EXCLUDED."fps_allowance", "deuro_allowance" = EXCLUDED."deuro_allowance",
            "can_redeem" = EXCLUDED."can_redeem", "holding_duration" = EXCLUDED."holding_duration",
-           "height" = EXCLUDED."height", "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"
+           "height" = EXCLUDED."height", "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"${updates}
          WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"
          RETURNING "address"`,
         [
@@ -208,6 +220,8 @@ export class DeuroFrankencoinAccountsStore {
               deuro: state.deuroAllowance.toString(),
               redeem: state.canRedeem,
               duration: state.holdingDuration.toString(),
+              fpsBalance: state.fps?.toString() ?? null,
+              wfpsBalance: state.wfps?.toString() ?? null,
             })),
           ),
           block.height,
@@ -250,5 +264,20 @@ export class DeuroFrankencoinAccountsStore {
       );
       return [...stored];
     });
+  }
+
+  /**
+   * Whether the migration `1799579400000-DeuroFrankencoinShares` has run. A state stored without the balances just before
+   * it is read again (`LACKS_BALANCES`).
+   */
+  private async hasBalances(tx: Queryable): Promise<boolean> {
+    if (!this.keepsBalances) {
+      const rows = await tx.query(
+        `SELECT 1 FROM pg_attribute WHERE attrelid = '"deuro_frankencoin_account"'::regclass
+           AND attname = 'balances_hash' AND NOT attisdropped`,
+      );
+      this.keepsBalances = rows.length > 0;
+    }
+    return this.keepsBalances;
   }
 }

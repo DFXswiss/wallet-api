@@ -290,11 +290,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   that lacked the balance of a token or a payment the nonce counts; while it is not 0 the address is read again, by
   itself only for an open wallet).
 - **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
-  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). On Ethereum triggers keep
-  `read_at`, when this balance was read at its block. Null there: it is not known, because a reorg took its block back or it
-  was stored before the migration `1799579400000-DeuroFrankencoinShares`, and it was not read again since; `height` does
-  not say so. The native coin always has a row, and so have FPS and WFPS on Ethereum once they were read; another token only
-  while its balance is not zero or unexplained.
+  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
+  token only while its balance is not zero or unexplained.
 - **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
   not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`, `fee_known`
   (false: without the operator fee of an old block, section 8), `moved` (indexed; only while it is not in
@@ -706,11 +703,7 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is not known until it is read again, and the balances on
-  Ethereum read above it
-  lose their `read_at` one by one: a height says nothing once the new chain has reached it, and a token that does not
-  answer then leaves its row as it was. The next request of the user makes an address due while ETH, FPS or WFPS of it is
-  not known, also when nothing of it moved. A trigger holds that checkpoint for its writes
+  valid block gets the height 0 in the same transaction, so it is read again. A trigger holds that checkpoint for its writes
   as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
