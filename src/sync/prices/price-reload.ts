@@ -9,10 +9,10 @@ import { ContractPrice, ContractPriceStore, deriveContractPrice, derivedQuotes }
 import type { ReloadBudget } from './history-budget';
 import { CoinNotFoundError } from './http-json';
 import {
+  FreshAnswer,
   HISTORY_MAX_BYTES,
   MarketSource,
   QUOTE_MAX_BYTES,
-  QuotesAnswer,
   ReadAnswer,
   chartUrl,
   quotesUrl,
@@ -59,7 +59,7 @@ type Outcome = { result: AssetReloadResult; reason: AssetReloadReason | null };
  * What the reloads of one run share: the one request for the current prices, once a reload of the run sent it. Its
  * answer keeps its read time, so a reload that waited in the queue stores its price for the time the answer was read.
  */
-type Run = { quotes: Promise<QuotesAnswer> | null };
+type Run = { quotes: Promise<FreshAnswer> | null };
 
 const KEY = assetReloadKey('r');
 
@@ -294,7 +294,7 @@ export class PriceReloadJob implements SyncJob {
    * asked while this one waited, a request whose process stopped, another user of the proxy): the failure is `limit`.
    * A stale copy is the failure of the source: `source_failed`.
    */
-  private async ask(url: URL, what: string, grant: () => Promise<boolean>, maxBytes: number): Promise<QuotesAnswer> {
+  private async ask(url: URL, what: string, grant: () => Promise<boolean>, maxBytes: number): Promise<FreshAnswer> {
     const { requests } = this.deps.source;
     const claim = await requests.beginFresh(url);
     if (claim === null) {
@@ -323,14 +323,15 @@ export class PriceReloadJob implements SyncJob {
     }
     // Not a failure of the source: a record that cannot be written leaves the request pending.
     const readAt = await requests.answered(claim, answer.cache);
-    if (answer.cache !== 'fresh') {
+    // A fresh answer always has the time it was read at.
+    if (answer.cache !== 'fresh' || readAt === null) {
       throw new ReloadFailure('limit', `${what} answered from the cache of the price proxy`);
     }
     return { ...answer, readAt };
   }
 
   /** Asks the source for the current prices of every coin, for the reloads of one run (`ask`). */
-  private askQuotes(sources: readonly PriceSource[]): Promise<QuotesAnswer> {
+  private askQuotes(sources: readonly PriceSource[]): Promise<FreshAnswer> {
     const { source } = this.deps;
     const marketIds = sources.map(({ marketId }) => marketId);
     const url = quotesUrl(source.config, marketIds);

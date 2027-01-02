@@ -39,12 +39,26 @@ const SERIES_LOCKS = `, (
  * takes the price that is written exactly when that price is the current one now, which the statement before decided
  * in this transaction: the later stored time has won there, in whatever order the two were written. So the newest
  * point of a series carries the price of the current quote.
+ *
+ * With `marked`, where the points say whether the simulator invented them, the mark goes with the price it describes,
+ * as it does in `price_quote`: the current price is that of this write only when its mark is too, and the point then
+ * takes both. So a real price that replaces a simulated one within a second, or the other way round, which only the
+ * series of Bitcoin can hold, never keeps the mark of the price it replaced.
  */
-const HEAD_PRICE = `"price" = CASE WHEN EXISTS (
+const headPrice = (marked: boolean): string => {
+  const isCurrent = `EXISTS (
              SELECT 1 FROM "price_quote" AS q
              WHERE q."asset" = EXCLUDED."asset" AND q."currency" = EXCLUDED."currency"
-               AND q."price" = EXCLUDED."price" AND date_trunc('second', q."source_time") = EXCLUDED."time"
-           ) THEN EXCLUDED."price" ELSE "price_point"."price" END`;
+               AND q."price" = EXCLUDED."price" AND date_trunc('second', q."source_time") = EXCLUDED."time"${
+                 marked ? ' AND q."simulated" = EXCLUDED."simulated"' : ''
+               }
+           )`;
+  const price = `"price" = CASE WHEN ${isCurrent} THEN EXCLUDED."price" ELSE "price_point"."price" END`;
+  return marked
+    ? `${price},
+           "simulated" = CASE WHEN ${isCurrent} THEN EXCLUDED."simulated" ELSE "price_point"."simulated" END`
+    : price;
+};
 
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
@@ -62,8 +76,16 @@ export type PriceSource = { asset: string; marketId: string; simulatedUsd: numbe
  * from the source, by the clock of the database: every job reads it once, at the moment the answer arrives
  * (`SourceRequests.answered`), and hands it on with every price of that answer, also with those that are stored later
  * or again. The writer takes it as it is. Without it the prices count as read at their write.
+ *
+ * `readAt` null says that nobody here knows when the answer was read: it came out of the cache of the price proxy, and
+ * this service did not note the read that filled that cache (`SourceRequests.answered`). No time is made up for such
+ * an answer, because every read of it would make up another one, and one price of the source would be stored for good
+ * at as many times as it was read (`price_tick`, which the value of a receipt reads). Its prices are stored for the
+ * time the source names, and count as synced at that time: the one time that is the same at every read of the answer,
+ * by whichever job or instance and after whatever restart. While that time is still ahead of the clock of the database
+ * the prices of the asset are not stored at all; the first read after it has come stores them.
  */
-export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime: Date; readAt?: Date };
+export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime: Date; readAt?: Date | null };
 
 /** Prices derived from stored ones (`contract-prices.ts`): nothing was read from a source for them. */
 export type DerivedQuotes = Omit<AssetQuotes, 'readAt'>;
@@ -252,12 +274,20 @@ export class PriceWriter {
     ]);
     const now = new Date(clock.now).getTime();
     const rows = prices.flatMap(({ asset, quotes, sourceTime, readAt }) => {
+      // An answer nobody here knows the read of has the time of the source alone, once that time has come: no time of
+      // this write stands in for it, so every read of the answer stores the same.
+      if (readAt === null && sourceTime.getTime() > now) {
+        return [];
+      }
       // The read time is the one the answer got when it was read, and is not judged again by the clock of this write.
-      const read = readAt?.getTime() ?? now;
+      const read = readAt === null ? sourceTime.getTime() : (readAt?.getTime() ?? now);
       // The time the price is stored for follows from the answer and its read alone, whenever it is written.
       const stored = new Date(Math.min(sourceTime.getTime(), read));
       return quotes.map(({ currency, price }) => ({ asset, currency, price, stored, read: new Date(read) }));
     });
+    if (rows.length === 0) {
+      return new Date(now);
+    }
     const assets = rows.map((row) => row.asset);
     const currencies = rows.map((row) => row.currency);
     const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
@@ -357,7 +387,7 @@ export class PriceWriter {
       // A point of a step keeps the newest read that wrote it, as the current price does.
       const kept = derived
         ? '"synced_at" = EXCLUDED."synced_at", "price" = EXCLUDED."price"'
-        : `"synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at"), ${HEAD_PRICE}`;
+        : `"synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at"), ${headPrice(isMigrated)}`;
       await tx.query(
         `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
           isMigrated ? ', "simulated"' : ''
@@ -377,7 +407,7 @@ export class PriceWriter {
         ],
       );
     }
-    return derived || rows.length === 0 ? new Date(now) : new Date(Math.max(...rows.map((row) => row.read.getTime())));
+    return derived ? new Date(now) : new Date(Math.max(...rows.map((row) => row.read.getTime())));
   }
 
   /** The stored series of (asset, currency, period), oldest first. */

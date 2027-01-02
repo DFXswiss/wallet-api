@@ -40,9 +40,13 @@ export type ReadAnswer = { body: unknown; cache: ReadStatus };
 
 /**
  * An answer of the source for the current prices, with the time of the database it counts as read at: for a fresh one
- * the time it came, for a hit the time of the read that filled the cache (`SourceRequests.answered`).
+ * the time it came, for a hit the time of the read that filled the cache, and null for a hit whose read this service
+ * did not note (`SourceRequests.answered`).
  */
-export type QuotesAnswer = ReadAnswer & { readAt: Date };
+export type QuotesAnswer = ReadAnswer & { readAt: Date | null };
+
+/** An answer the source gave to the request itself, which therefore has the time it was read at. */
+export type FreshAnswer = ReadAnswer & { readAt: Date };
 
 /**
  * One request to the source. A stale copy, which the price proxy answers with HTTP 200 while the source fails, is no

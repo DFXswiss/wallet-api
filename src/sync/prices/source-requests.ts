@@ -53,10 +53,12 @@ export type SourceRequests = {
   /**
    * The request was answered, and answers the time the answer counts as read at. A fresh answer was read now, and that
    * is noted. A hit is the answer of an earlier request: it is read at the time the last fresh answer of the URL was
-   * noted, and where none is noted within the lifetime of the cache (another user of the proxy filled it) at the
-   * earliest time the cache can have been filled, `SOURCE_CACHE_MS` ago. A hit notes no answer.
+   * noted. Where none is noted within the lifetime of the cache, this service did not read the answer the cache holds
+   * (another user of the proxy filled it, or the read was never noted): nobody here knows when it was read, and the
+   * answer is null. No time is made up for it: what is stored of such an answer has the time the source itself names
+   * (`AssetQuotes.readAt`). A hit notes no answer.
    */
-  answered(claim: RequestClaim, cache: ReadStatus): Promise<Date>;
+  answered(claim: RequestClaim, cache: ReadStatus): Promise<Date | null>;
   /** The request failed: it filled no cache, so the next one may be sent at once. */
   failed(claim: RequestClaim): Promise<void>;
 };
@@ -86,16 +88,16 @@ const BEGIN_FRESH = `${INSERT}
 
 /**
  * Ends a request: `$3` says whether its answer was fresh. A later request that is still under way keeps its own note.
- * The row is written also where none is there any more, so the answer always has its time.
+ * The row is written also where none is there any more, so a fresh answer always has its time. The time of a hit is
+ * that of the fresh answer the row notes, while the cache can still hold that answer, and null otherwise.
  */
 const ANSWERED = `INSERT INTO "price_source_request" AS r ("request", "answered_at")
   VALUES ($1, CASE WHEN $3::boolean THEN clock_timestamp() END)
   ON CONFLICT ("request") DO UPDATE SET
     "answered_at" = CASE WHEN $3::boolean THEN clock_timestamp() ELSE r."answered_at" END,
     "asked_at" = CASE WHEN r."asked_at" = $2::timestamptz THEN NULL ELSE r."asked_at" END
-  RETURNING CASE WHEN $3::boolean THEN r."answered_at" ELSE greatest(
-    coalesce(r."answered_at", '-infinity'::timestamptz), clock_timestamp() - $4 ${MS}
-  ) END AS "read_at"`;
+  RETURNING CASE WHEN $3::boolean OR r."answered_at" > clock_timestamp() - $4 ${MS}
+    THEN r."answered_at" END AS "read_at"`;
 
 /** Requests to the price proxy, recorded in the database. */
 export class SourceRequestStore implements SourceRequests {
@@ -130,17 +132,17 @@ export class SourceRequestStore implements SourceRequests {
     return rows.length > 0 ? { request, askedAt: rows[0].asked_at, recorded: true } : null;
   }
 
-  async answered({ request, askedAt, recorded }: RequestClaim, cache: ReadStatus): Promise<Date> {
+  async answered({ request, askedAt, recorded }: RequestClaim, cache: ReadStatus): Promise<Date | null> {
     if (!recorded) {
       return readWithoutRecord(this.db, cache);
     }
-    const [row]: { read_at: Date | string }[] = await this.db.query(ANSWERED, [
+    const [row]: { read_at: Date | string | null }[] = await this.db.query(ANSWERED, [
       request,
       askedAt,
       cache === 'fresh',
       SOURCE_CACHE_MS,
     ]);
-    return new Date(row.read_at);
+    return row.read_at === null ? null : new Date(row.read_at);
   }
 
   async failed({ request, askedAt }: RequestClaim): Promise<void> {
@@ -168,28 +170,34 @@ export class UncachedRequests implements SourceRequests {
     return this.begin(url);
   }
 
-  answered(_claim: RequestClaim, cache: ReadStatus): Promise<Date> {
+  answered(_claim: RequestClaim, cache: ReadStatus): Promise<Date | null> {
     return readWithoutRecord(this.db, cache);
   }
 
   async failed(): Promise<void> {}
 }
 
-/** The time an answer counts as read at where nothing is recorded: now, and for a hit the lifetime of the cache ago. */
-async function readWithoutRecord(db: Queryable, cache: ReadStatus): Promise<Date> {
+/**
+ * The time an answer counts as read at where nothing is recorded: now for a fresh one. Of a hit nothing is known: null.
+ */
+async function readWithoutRecord(db: Queryable, cache: ReadStatus): Promise<Date | null> {
+  if (cache !== 'fresh') {
+    return null;
+  }
   const [clock]: { now: Date | string }[] = await db.query(CLOCK);
-  return new Date(new Date(clock.now).getTime() - (cache === 'fresh' ? 0 : SOURCE_CACHE_MS));
+  return new Date(clock.now);
 }
 
 /**
  * Sends one request to the source and records it: `send` sends it, and its end is noted whatever became of it. Answers
- * what was answered, where it comes from and the time of the database it counts as read at.
+ * what was answered, where it comes from and the time of the database it counts as read at, null for a hit whose read
+ * this service did not note.
  */
 export async function recorded<T extends { cache: ReadStatus }>(
   requests: Pick<SourceRequests, 'answered' | 'failed'>,
   claim: RequestClaim,
   send: () => Promise<T>,
-): Promise<T & { readAt: Date }> {
+): Promise<T & { readAt: Date | null }> {
   let answer: T;
   try {
     answer = await send();

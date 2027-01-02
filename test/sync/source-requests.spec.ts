@@ -67,8 +67,21 @@ describe('the record of the requests to the price source', () => {
     // No answer is noted where none is there, and the noted one stays.
     expect(sql).toContain('VALUES ($1, CASE WHEN $3::boolean THEN clock_timestamp() END)');
     expect(sql).toContain('ELSE r."answered_at" END');
-    // The last fresh answer, at the earliest the lifetime of the cache ago.
-    expect(sql).toContain(`coalesce(r."answered_at", '-infinity'::timestamptz), clock_timestamp() - $4 ${MS}`);
+    // The last fresh answer, while the cache can still hold it: no other time stands in for it.
+    expect(sql).toContain(`RETURNING CASE WHEN $3::boolean OR r."answered_at" > clock_timestamp() - $4 ${MS}`);
+    expect(sql).toContain('THEN r."answered_at" END AS "read_at"');
+    expect(sql).not.toContain('greatest(');
+  });
+
+  it('has no read time for a hit whose fill it did not note, and makes none up', async () => {
+    // The database answers no time: no fresh answer of the URL is noted within the lifetime of the cache.
+    const db = new RecordingDb(() => [{ read_at: null }]);
+    const requests = new SourceRequestStore(db);
+    const claim = { request: requestKey(URL_A), askedAt: ASKED, recorded: true };
+    await expect(requests.answered(claim, 'hit')).resolves.toBeNull();
+    // The request is ended in the record all the same.
+    expect(db.calls).toHaveLength(1);
+    expect(db.calls[0].params).toEqual([requestKey(URL_A), ASKED, false, SOURCE_CACHE_MS]);
   });
 
   it('decides and notes a fresh request in one statement, by the clock of the database', async () => {
@@ -95,9 +108,9 @@ describe('the record of the requests to the price source', () => {
     await requests.failed(none);
     expect(db.calls).toEqual([]);
     await expect(requests.answered(none, 'fresh')).resolves.toEqual(NOW);
-    // A hit was read when the cache was filled: at the earliest its lifetime ago.
-    await expect(requests.answered(none, 'hit')).resolves.toEqual(new Date(NOW.getTime() - SOURCE_CACHE_MS));
-    expect(db.calls.map((call) => call.sql)).toEqual(['SELECT now() AS "now"', 'SELECT now() AS "now"']);
+    // Nothing is noted, so nobody knows when a hit was read: it has no time, and the clock is not asked for one.
+    await expect(requests.answered(none, 'hit')).resolves.toBeNull();
+    expect(db.calls.map((call) => call.sql)).toEqual(['SELECT now() AS "now"']);
   });
 
   it('has no pause for the simulator, which has no cache, and reads the time of the database', async () => {
@@ -110,7 +123,7 @@ describe('the record of the requests to the price source', () => {
     await requests.failed();
     expect(db.calls).toEqual([]);
     await expect(requests.answered(claim, 'fresh')).resolves.toEqual(NOW);
-    await expect(requests.answered(claim, 'hit')).resolves.toEqual(new Date(NOW.getTime() - SOURCE_CACHE_MS));
+    await expect(requests.answered(claim, 'hit')).resolves.toBeNull();
   });
 
   it('ends a request in the record whatever became of it, and tells the failure of the request', async () => {
@@ -165,14 +178,16 @@ describe('the record of the requests to the price source', () => {
     // A hit notes no answer: the cache is as old as it was.
     await expect(requests.answered(second, 'hit')).resolves.toEqual(new Date(SOURCE_REQUEST_MS));
     now += 1;
+    // The cache has let the noted answer go: a hit from now on is of a fill nobody here noted, and has no time.
+    await expect(requests.answered(await requests.begin(URL_A), 'hit')).resolves.toBeNull();
     await expect(requests.beginFresh(URL_A)).resolves.not.toBeNull();
-    // A hit of a URL no answer is noted for was filled by another user of the proxy, at the earliest a lifetime ago.
+    // A hit of a URL no answer is noted for was filled by another user of the proxy: no time either.
     now = 500_000;
     const unknown = { request: 'other', askedAt: '0#0', recorded: true };
-    await expect(requests.answered(unknown, 'hit')).resolves.toEqual(new Date(now - SOURCE_CACHE_MS));
+    await expect(requests.answered(unknown, 'hit')).resolves.toBeNull();
     // A note of a URL nobody asked for is not there to take back.
     await requests.failed({ request: 'unknown', askedAt: '0#0', recorded: true });
-    expect(requests.begun).toHaveLength(4);
+    expect(requests.begun).toHaveLength(5);
     expect(new MemoryRequests()).toBeInstanceOf(MemoryRequests);
   });
 });

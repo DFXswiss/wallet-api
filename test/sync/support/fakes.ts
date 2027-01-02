@@ -98,14 +98,17 @@ export class MemoryRequests implements SourceRequests {
     return isCached || this.isUnderWay(request) ? null : this.begin(url);
   }
 
-  async answered({ request, askedAt }: RequestClaim, cache: ReadStatus): Promise<Date> {
+  async answered({ request, askedAt }: RequestClaim, cache: ReadStatus): Promise<Date | null> {
     const row = this.rows.get(request);
     const at = this.now();
     const noted = row?.answeredAt ?? null;
     const note = row?.askedAt === askedAt ? null : (row?.askedAt ?? null);
-    // A hit notes no answer, and is read when the cache was filled, at the earliest its lifetime ago.
+    // A hit notes no answer, and is read when the cache was filled; a fill that is not noted has no time.
     this.rows.set(request, { askedAt: note, answeredAt: cache === 'fresh' ? at : noted });
-    return new Date(cache === 'fresh' ? at : Math.max(noted ?? -Infinity, at - SOURCE_CACHE_MS));
+    if (cache === 'fresh') {
+      return new Date(at);
+    }
+    return noted !== null && at - noted < SOURCE_CACHE_MS ? new Date(noted) : null;
   }
 
   async failed({ request, askedAt }: RequestClaim): Promise<void> {
