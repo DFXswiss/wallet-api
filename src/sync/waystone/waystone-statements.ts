@@ -3,11 +3,20 @@ import type { Queryable } from '../database';
 import { RUN_TIME_USED_UP, RunOverError } from './waystone-node-client';
 
 /**
- * The longest one statement of a run of either job takes in the database, the wait for a lock included. With the time of a
- * run, one statement after it (the state of the node) and the pause between two runs it stays below the age at which
- * wallet-api takes the state of the node for old (60 s, `NODE_STATE_MAX_AGE_SECONDS`).
+ * The longest one statement of a run of either job takes in the database, the wait for a lock included, and all statements
+ * of the transaction after a run together (`afterRun`). With the time of a run, that transaction and the pause between two
+ * runs it stays below the age at which wallet-api takes the state of the node for old (60 s, `NODE_STATE_MAX_AGE_SECONDS`).
  */
 export const STATEMENT_LIMIT_MS = 4_000;
+
+/**
+ * The bound of the transaction after a run, which writes the state of the node and a missed scan: what is left of one
+ * `STATEMENT_LIMIT_MS` from now on, so its statements take no longer together than one alone may.
+ */
+export function afterRun(clock: () => number): () => number {
+  const end = clock() + STATEMENT_LIMIT_MS;
+  return () => end - clock();
+}
 
 /** The code of a statement that `statement_timeout` ended (`query_canceled`). */
 const QUERY_CANCELED = '57014';

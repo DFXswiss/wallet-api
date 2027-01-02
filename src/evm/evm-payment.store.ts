@@ -3,6 +3,7 @@ import { DataSource, QueryFailedError } from 'typeorm';
 import { PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../bitcoin/bitcoin-limits';
 import { LockDeadline } from '../common/lock-deadline';
 import { walletError } from '../common/wallet-error';
+import type { Queryable } from '../database/read-snapshot';
 import {
   ConfirmationRunner,
   UsableConfirmation,
@@ -139,8 +140,8 @@ export class EvmPaymentStore {
    * The signed payments of the account: first those that are `queued` or `broadcast`, then those that ended in the last 7
    * days, each newest first, at most 50.
    */
-  outgoing(accountId: string, network: EvmNetworkId): Promise<EvmPaymentRow[]> {
-    return this.db.query(
+  outgoing(accountId: string, network: EvmNetworkId, db: Queryable = this.db): Promise<EvmPaymentRow[]> {
+    return db.query(
       `${PAYMENT(false)} WHERE o."wallet_account_id" = $1 AND o."network_id" = $2
          AND (o."ended_at" IS NULL OR o."ended_at" > now() - interval '7 days')
        ORDER BY o."ended_at" IS NOT NULL, o."created_at" DESC, o."id" DESC LIMIT 50`,
@@ -165,8 +166,8 @@ export class EvmPaymentStore {
   }
 
   /** Whether a payment of the account on the network is queued whose outcome nobody knows yet ({@link unresolvedOf}). */
-  async unresolved(accountId: string, network: EvmNetworkId): Promise<boolean> {
-    return (await unresolvedOf(this.db, accountId, network)) !== null;
+  async unresolved(accountId: string, network: EvmNetworkId, db: Queryable = this.db): Promise<boolean> {
+    return (await unresolvedOf(db, accountId, network)) !== null;
   }
 
   /**
@@ -213,7 +214,7 @@ async function paymentOf(
  * version of it is in a block. One statement over all payments of the account, for the answer of the account and for
  * every prepare and submit alike.
  */
-async function unresolvedOf(db: Runner, accountId: string, network: EvmNetworkId): Promise<string | null> {
+async function unresolvedOf(db: Queryable, accountId: string, network: EvmNetworkId): Promise<string | null> {
   const rows: { prepare_id: string }[] = await db.query(
     `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
      WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
