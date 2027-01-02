@@ -1,5 +1,7 @@
 import {
   BlockFacts,
+  ChainSpends,
+  KEEP_BLOCKS,
   PROOF_BATCH,
   SearchUnfinished,
   WALK_BLOCKS,
@@ -444,6 +446,165 @@ describe('the way from a recorded block to the chain of the node', () => {
         await few.tip(at(height));
       }
       expect(reads()).toBe(3);
+    });
+  });
+
+  describe('which outputs its blocks spend', () => {
+    const [A, B, C] = ['a', 'b', 'c'].map((digit) => ({ txid: digit.repeat(64), vout: 1 }));
+    const outpoint = ({ txid, vout }: { txid: string; vout: number }) => `${txid}:${vout}`;
+    const WANTED = [A, B, C].map(outpoint);
+    const reads = () => node.calls.filter((call) => call.method === 'getblock').length;
+    /** Mines a block with a transaction that spends these outputs. */
+    const spend = (name: string, ...outputs: (typeof A)[]) => {
+      node.inputs.set(mockTxid(name), outputs);
+      return node.mineTxids([name]);
+    };
+    /** What the blocks tell once one call has read on. */
+    const readDown = async (spends: ChainSpends, tip: NodeTip, first: number) => {
+      await spends.read(client, tip, first);
+      return spends.since(tip, first, WANTED);
+    };
+
+    it('answers from the blocks it has and asks the node for none', () => {
+      const spends = new ChainSpends(new BlockFacts(client));
+      spend('first', A);
+      expect(spends.since(at(101), 101, WANTED)).toEqual({ spent: new Set(), lowest: 102, ended: false });
+      expect(reads()).toBe(0);
+    });
+
+    it('tells every spend of the chain of the tip, and reads each block once', async () => {
+      const spends = new ChainSpends(new BlockFacts(client));
+      spend('first', A, { txid: 'd'.repeat(64), vout: 0 });
+      spend('second', B);
+      const first = {
+        spent: new Set([A, B].map(outpoint)),
+        lowest: 101,
+        ended: true,
+      };
+      expect(await readDown(spends, at(102), 101)).toEqual(first);
+      expect(await readDown(spends, at(102), 101)).toEqual(first);
+      expect(reads()).toBe(2);
+      // Another chain of the same height is another one.
+      node.invalidate(102);
+      spend('third', C);
+      expect((await readDown(spends, at(102), 101)).spent).toEqual(new Set([A, C].map(outpoint)));
+      // Nothing to read above the tip.
+      expect(await readDown(spends, at(102), 103)).toEqual({
+        spent: new Set(),
+        lowest: 103,
+        ended: true,
+      });
+    });
+
+    it('says how far down it got when it read as many blocks as it may, and goes on from there', async () => {
+      const spends = new ChainSpends(new BlockFacts(client));
+      spend('first', A);
+      // One block more than a walk reads.
+      node.height = 101 + WALK_BLOCKS;
+      const long = await readDown(spends, at(node.height), 101);
+      expect(long).toEqual({ spent: new Set(), lowest: 102, ended: false });
+      expect(reads()).toBe(WALK_BLOCKS);
+      const last = await readDown(spends, at(node.height), 101);
+      expect(last).toEqual({ spent: new Set([outpoint(A)]), lowest: 101, ended: true });
+      expect(reads()).toBe(WALK_BLOCKS + 1);
+    });
+
+    it('keeps the blocks it got before it was ended, and says that the others are missing', async () => {
+      // Just large enough for the two blocks of the way with one spend each.
+      const spends = new ChainSpends(new BlockFacts(client), 4);
+      spend('first', A);
+      spend('left', C);
+      await spends.read(client, at(102), 102);
+      node.invalidate(102);
+      spend('second', B);
+      node.failBlock(101, new MockRpcError('ended'));
+      await expect(spends.read(client, at(102), 101)).rejects.toThrow('ended');
+      expect(spends.since(at(102), 101, WANTED)).toEqual({ spent: new Set([outpoint(B)]), lowest: 102, ended: false });
+      const before = reads();
+      const walked = { spent: new Set([A, B].map(outpoint)), lowest: 101, ended: true };
+      expect(await readDown(spends, at(102), 101)).toEqual(walked);
+      // Only the missing one is read, and the block of the chain that was left is gone.
+      expect(reads() - before).toBe(1);
+      expect(spends.since(at(102), 101, WANTED)).toEqual(walked);
+    });
+
+    it.each([
+      ['a walk may read', WALK_BLOCKS / 2],
+      ['two walks read', WALK_BLOCKS + 50],
+    ])(
+      'ends when it keeps as much as fits, fewer blocks than %s, and reads none of them again',
+      async (_case, limit) => {
+        const spends = new ChainSpends(new BlockFacts(client), limit);
+        spend('old', A);
+        node.height = 101 + 3 * WALK_BLOCKS;
+        const walkDown = () => readDown(spends, at(node.height), 101);
+        let walked = await walkDown();
+        for (let walks = 1; !walked.ended; walks++) {
+          expect(walks).toBeLessThan(3);
+          walked = await walkDown();
+        }
+        // The spend below is not known, and the caller sees that by the lowest block.
+        expect(walked).toEqual({ spent: new Set(), lowest: node.height - limit + 1, ended: true });
+        expect(reads()).toBe(limit);
+        expect(await walkDown()).toEqual(walked);
+        // The next block takes the place of the lowest one.
+        const hash = spend('new', B);
+        spends.take(await client.getBlock(hash, node.height));
+        expect(await walkDown()).toEqual({
+          spent: new Set([outpoint(B)]),
+          lowest: node.height - limit + 2,
+          ended: true,
+        });
+        expect(reads()).toBe(limit + 1);
+      },
+    );
+
+    it('keeps no block deeper than the reorg check', async () => {
+      const spends = new ChainSpends(new BlockFacts(client));
+      node.height = 100 + KEEP_BLOCKS;
+      while (!(await readDown(spends, at(node.height), 101)).ended);
+      expect(reads()).toBe(KEEP_BLOCKS);
+      spends.take(await client.getBlock(node.mineTxids([]), node.height));
+      expect(await readDown(spends, at(node.height), 102)).toMatchObject({ lowest: 102, ended: true });
+      expect(reads()).toBe(KEEP_BLOCKS + 1);
+      await readDown(spends, at(node.height), 101);
+      expect(reads()).toBe(KEEP_BLOCKS + 2);
+    });
+
+    it('gives the blocks of a chain that was left no room', async () => {
+      // Just large enough for two blocks with one spend each.
+      const spends = new ChainSpends(new BlockFacts(client), 4);
+      spend('first', A);
+      spend('second', B);
+      await readDown(spends, at(102), 101);
+      node.invalidate(102);
+      spend('third', C);
+      const walked = { spent: new Set([A, C].map(outpoint)), lowest: 101, ended: true };
+      expect(await readDown(spends, at(102), 101)).toEqual(walked);
+      expect(await readDown(spends, at(102), 101)).toEqual(walked);
+      expect(reads()).toBe(3);
+    });
+
+    it('forgets what it read', async () => {
+      const spends = new ChainSpends(new BlockFacts(client));
+      spend('first', A);
+      await readDown(spends, at(101), 101);
+      spends.forget();
+      await readDown(spends, at(101), 101);
+      expect(reads()).toBe(2);
+    });
+
+    it('counts a block it is handed twice once', async () => {
+      // Just large enough for two blocks with one spend each.
+      const spends = new ChainSpends(new BlockFacts(client), 4);
+      spend('first', A);
+      spend('second', B);
+      for (const height of [101, 101, 102]) {
+        spends.take(await client.getBlock(node.blockHash(height), height));
+      }
+      const before = reads();
+      expect((await readDown(spends, at(102), 101)).spent).toEqual(new Set([A, B].map(outpoint)));
+      expect(reads()).toBe(before);
     });
   });
 

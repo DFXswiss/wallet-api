@@ -187,6 +187,134 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
  * above the outputs of 100,000 accounts: their proof may take several runs, so what one run proved must last.
  */
 export const MAX_FACTS = 200_000;
+
+/**
+ * What the kept blocks tell of the wanted outputs: those a block of the way spends, the lowest height they lead to, and
+ * whether the way is at its end, so reading more blocks tells no more about the same tip.
+ */
+export type SpentSince = { spent: ReadonlySet<string>; lowest: number; ended: boolean };
+
+/** A block as `ChainSpends` keeps it: its height, its parent and the outputs its transactions spend (`txid:vout`). */
+type KeptBlock = { height: number; parent: NodeTip | undefined; spends: readonly string[] };
+
+/** What a kept block counts for the bound of `ChainSpends`. */
+const sizeOf = ({ spends }: KeptBlock) => 1 + spends.length;
+
+/** The way down from a tip through the kept blocks; `next` is the block it needs and does not have, if any. */
+type Way = { blocks: Map<string, KeptBlock>; size: number; lowest: number; next: NodeTip | undefined };
+
+/**
+ * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
+ * is kept over the runs. Kept are the highest blocks: as many as it takes to reach `limit` spends and blocks together,
+ * and none `KEEP_BLOCKS` below the newest one. A way ends with the block that reaches the limit, so reading never pushes
+ * out a block of its own way: it goes on where it stopped before, and only a reorg can make it read a block again.
+ *
+ * Reading (`read`) and answering (`since`) are apart: an answer never waits for the node. A reading may end at any block,
+ * by an error or because it is ended: each block is kept whole or not at all, and an answer follows the parents from its
+ * own tip, so a block that is missing only makes it say that it is not at its end.
+ */
+export class ChainSpends {
+  private readonly blocks = new Map<string, KeptBlock>();
+  private size = 0;
+
+  constructor(
+    private readonly facts: BlockFacts,
+    private readonly limit = MAX_FACTS,
+  ) {}
+
+  /** Takes a block the node answered for its hash, usually the next one of the chain. */
+  take(block: NodeBlock): void {
+    this.keep(block);
+    this.trim(block.height);
+  }
+
+  forget(): void {
+    this.blocks.clear();
+    this.size = 0;
+  }
+
+  /**
+   * Which of the `wanted` outputs the kept blocks from `tip` down to the height `first` spend. The way follows the parent
+   * each block names, so it is the one chain of `tip` whatever the node does meanwhile, and an output created at `lowest`
+   * or above it that is not `spent` is unspent on that chain. What lies below the blocks that fit the limit stays unknown.
+   */
+  since(tip: NodeTip, first: number, wanted: readonly string[]): SpentSince {
+    const open = new Set(wanted);
+    const { blocks, lowest, next } = this.follow(
+      { blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip },
+      first,
+    );
+    const spent = [...blocks.values()].flatMap(({ spends }) => spends.filter((outpoint) => open.has(outpoint)));
+    return { spent: new Set(spent), lowest, ended: next === undefined };
+  }
+
+  /**
+   * Reads the blocks `since` needs and does not have from `node`, from `tip` down and at most `WALK_BLOCKS`. What was read
+   * is kept, also when an error ends it, so the next call gets further down.
+   */
+  async read(node: WaystoneNodeClient, tip: NodeTip, first: number): Promise<void> {
+    const way = this.follow({ blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip }, first);
+    try {
+      for (let asked = 0; way.next !== undefined && asked < WALK_BLOCKS; asked++) {
+        const block = await node.getBlock(way.next.hash, way.next.height);
+        this.facts.block(block);
+        this.keep(block);
+        this.follow(way, first);
+      }
+    } finally {
+      // The blocks of a chain that was left take no room from those of the way.
+      for (const [hash, { height }] of this.blocks) {
+        if (height >= way.lowest && !way.blocks.has(hash)) {
+          this.drop(hash);
+        }
+      }
+      this.trim(tip.height);
+    }
+  }
+
+  /** Goes on along the way as far as the kept blocks lead; at its end there is no `next`. */
+  private follow(way: Way, first: number): Way {
+    while (way.next !== undefined && way.next.height >= first && way.size < this.limit) {
+      const { hash, height } = way.next;
+      const block = this.blocks.get(hash);
+      if (block === undefined) {
+        return way;
+      }
+      way.blocks.set(hash, block);
+      way.size += sizeOf(block);
+      way.lowest = height;
+      way.next = block.parent;
+    }
+    way.next = undefined;
+    return way;
+  }
+
+  private keep(block: NodeBlock): void {
+    this.drop(block.hash);
+    const kept = { height: block.height, parent: parentOf(block), spends: block.tx.flatMap((tx) => tx.spends) };
+    this.blocks.set(block.hash, kept);
+    this.size += sizeOf(kept);
+  }
+
+  private drop(hash: string): void {
+    const block = this.blocks.get(hash);
+    if (block) {
+      this.blocks.delete(hash);
+      this.size -= sizeOf(block);
+    }
+  }
+
+  /** Drops the lowest blocks as long as the others reach the limit without them or they are too deep below `top`. */
+  private trim(top: number): void {
+    for (const [hash, block] of [...this.blocks].sort(([, a], [, b]) => a.height - b.height)) {
+      if (block.height > top - KEEP_BLOCKS && this.size - sizeOf(block) < this.limit) {
+        return;
+      }
+      this.drop(hash);
+    }
+  }
+}
+
 /** The blocks outputs are looked up in before the node is asked again for the tip they are proven at, which keeps them. */
 export const PROOF_BATCH = 10;
 /** The blocks `BlockFacts` goes back at most to find the tip its outputs were proven at; beyond it asks for them anew. */
