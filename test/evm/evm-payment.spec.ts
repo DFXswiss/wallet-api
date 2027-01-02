@@ -73,6 +73,19 @@ describe('the price of a payment', () => {
     ).toEqual({ maxFee: 9n * GWEI, priorityFee: null });
   });
 
+  it('of a replacement rises by at least one wei, also where the tip is zero and nobody offers one', () => {
+    const quiet = fees({ slow: 0n, normal: 0n, fast: 0n });
+    const network = { ...EVM_NETWORKS.Base, minPriorityFee: 0n };
+    expect(replacementPrice(network, quiet, 'normal', { maxFee: 20n * GWEI, priorityFee: 0n })).toEqual({
+      maxFee: 22_500_000_000n,
+      priorityFee: 1n,
+    });
+    expect(replacementPrice(network, { ...quiet, baseFee: 0n }, 'fast', { maxFee: 0n, priorityFee: 0n })).toEqual({
+      maxFee: 1n,
+      priorityFee: 1n,
+    });
+  });
+
   it('has 20 % more gas than the estimate, rounded up, but for a plain transfer', () => {
     expect([21_000n, 21_001n, 52_000n].map(gasLimitOf)).toEqual([21_000n, 25_202n, 62_400n]);
   });
