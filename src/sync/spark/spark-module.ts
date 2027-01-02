@@ -156,7 +156,7 @@ export function leafSources(
  * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
-  return ({ env, config, db, metrics, log, trigger }) => {
+  return ({ env, config, db, metrics, log, trigger, balanceReloads }) => {
     // The Spark switches of the switch file (`switchesOf`: the test profile of a local run, else the environment).
     const spark = readSparkSyncConfig(env, switchesOf(config), deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
@@ -212,6 +212,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         trigger(PORTFOLIO_JOB);
         trigger(MATCH_JOB);
       },
+      balanceReloads: balanceReloads?.source('spark', () => trigger(SPARK_JOBS.sessions)),
     });
     const listener = new DatabaseListener(
       config.databaseUrl,

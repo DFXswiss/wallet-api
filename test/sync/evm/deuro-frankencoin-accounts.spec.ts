@@ -9,7 +9,8 @@ import {
 } from '../../../src/evm/evm-abi';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
-import { AccountReadUse, AccountReadsCap } from '../../../src/sync/evm/account-reads-cap';
+import { ACCOUNT_READS_PER_MINUTE, AccountReadUse, AccountReadsCap } from '../../../src/sync/evm/account-reads-cap';
+import { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import type { AccountState } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import {
   ADDRESSES_PER_READ,
@@ -22,6 +23,7 @@ import {
   readAccountStates,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { NODE_BEHIND_PAUSES_MS } from '../../../src/sync/evm/evm-account-run';
+import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { JobRunner } from '../../../src/sync/job-runner';
 import { JobStateStore } from '../../../src/sync/job-state.store';
@@ -143,7 +145,6 @@ describe('the jobs of the state per address', () => {
   let log: MemoryLogger;
   let metrics: SyncMetrics;
   let waited: number[];
-  let takeRead: jest.Mock;
   let deps: AccountStatesDependencies;
 
   const NAME = 'evm.Ethereum.deuro-frankencoin-accounts';
@@ -153,14 +154,18 @@ describe('the jobs of the state per address', () => {
   const nextHead = () => {
     head = chain = blockAt(head.height + 1);
   };
-  /** As the table answers: what is not of the head or of a later block, those without a state first, then the oldest. */
-  const openAddresses = async (at: EvmBlock, { except, limit }: { except: Iterable<Hex>; limit: number }) => {
-    const height = (address: Hex) => stored.get(address)?.height ?? -1;
-    const skipped = new Set(except);
-    return open
-      .filter((address) => !skipped.has(address) && height(address) < at.height)
-      .sort((a, b) => height(a) - height(b) || (a < b ? -1 : 1))
-      .slice(0, limit);
+  /** Lets this many reads through from now on, and then has no budget. */
+  const budgetOf = (count: number) => {
+    const plain = answer();
+    let left = count;
+    provider.read.mockImplementation(async (...call) => {
+      if (left === 0) {
+        throw new EvmBudgetUsedUp('no budget');
+      }
+      left -= 1;
+      return plain(...call);
+    });
+    return () => provider.read.mockImplementation(plain);
   };
 
   beforeEach(() => {
@@ -173,7 +178,6 @@ describe('the jobs of the state per address', () => {
     log = new MemoryLogger();
     metrics = new SyncMetrics();
     waited = [];
-    takeRead = jest.fn();
     provider = providerOf((address) =>
       NOTHING.map((words) => (broken.has(address) ? { success: false, data: '0x' as Hex } : answered(words))),
     );
@@ -181,7 +185,15 @@ describe('the jobs of the state per address', () => {
       network: EVM_NETWORKS.Ethereum,
       store: { head: async () => head },
       states: {
-        openAddresses: jest.fn(openAddresses),
+        // As the tables answer: every open wallet was asked for since any time.
+        requestedSince: async (since: string) => ({ addresses: open, until: since }),
+        openDue: async (at: EvmBlock, addresses: readonly Hex[]) => {
+          const isOpen = new Set(open);
+          return {
+            closed: addresses.filter((address) => !isOpen.has(address)),
+            due: addresses.filter((address) => isOpen.has(address) && (stored.get(address)?.height ?? -1) < at.height),
+          };
+        },
         closedAddresses: jest.fn(async (after: string, limit: number) => {
           const addresses = closed.filter((address) => address > after && !stored.has(address)).slice(0, limit);
           return { addresses, next: addresses.length === limit ? addresses.at(-1) : '' };
@@ -200,7 +212,6 @@ describe('the jobs of the state per address', () => {
       },
       provider,
       headProvider: { block: async () => chain },
-      takeRead,
       isConfirmed: () => confirmed,
       metrics,
       log,
@@ -265,15 +276,13 @@ describe('the jobs of the state per address', () => {
       expect([provider.read.mock.calls.length, most]).toEqual([READS_AT_ONCE + 2, READS_AT_ONCE]);
     });
 
-    it('leaves none out for long when the budget ends every run: the longest unread comes first', async () => {
+    it('leaves none out for long when the budget ends every run: the one whose turn was longest ago comes first', async () => {
       open = addressesOf(ADDRESSES_PER_READ * 5);
       for (let run = 0; run < 5; run += 1) {
         // Two reads for each head, where five are needed.
-        takeRead.mockImplementation(() => {
-          throw new EvmBudgetUsedUp('no budget');
-        });
-        takeRead.mockImplementationOnce(() => undefined).mockImplementationOnce(() => undefined);
+        const restore = budgetOf(2);
         await job.run();
+        restore();
         nextHead();
       }
       expect(stored.size).toBe(open.length);
@@ -281,6 +290,50 @@ describe('the jobs of the state per address', () => {
       // 10 reads for 5 parts: the last read of each part is at most three heads ago.
       expect(Math.min(...heights)).toBe(head.height - 3);
       expect(metrics.render()).toContain('wallet_sync_evm_budget_stops_total');
+    });
+
+    it('reads one that failed again in its turn, also while the budget ends every run', async () => {
+      open = addressesOf(ADDRESSES_PER_READ * 3);
+      broken.add(A);
+      const failedAt: number[] = [];
+      for (let run = 0; run < 9; run += 1) {
+        // One read for each head, where three are needed: no run is ever complete.
+        const restore = budgetOf(1);
+        provider.read.mockClear();
+        await job.run();
+        restore();
+        if (reads()[0].includes(A)) {
+          failedAt.push(head.height);
+        }
+        nextHead();
+      }
+      expect(failedAt).toEqual([100, 103, 106]);
+      expect([...stored.keys()].sort()).toEqual(open.slice(1));
+      // It answers again: its next turn stores it, though that run ends early as well.
+      broken.clear();
+      budgetOf(1);
+      await job.run();
+      expect(stored.get(A)).toEqual(head);
+    });
+
+    it('reads a wallet that opens before those that had a turn, and one no more once it is closed', async () => {
+      open = addressesOf(ADDRESSES_PER_READ * 2);
+      await job.run();
+      nextHead();
+      const opened = addressOf(1_000);
+      open = [...open.slice(1), opened];
+      provider.read.mockClear();
+      const restore = budgetOf(1);
+      await job.run();
+      restore();
+      expect(reads()[0]).toEqual([opened, ...open.slice(0, ADDRESSES_PER_READ - 1)]);
+      expect(stored.get(A).height).toBe(100);
+      // Open again it is one that opens.
+      nextHead();
+      open = [A, ...open];
+      provider.read.mockClear();
+      await job.run();
+      expect(reads()[0][0]).toBe(A);
     });
 
     it('reads 4,000 of them within the cap, each at least every half minute at five heads a minute', async () => {
@@ -293,7 +346,7 @@ describe('the jobs of the state per address', () => {
         cap.take('open');
         count += 1;
         addresses.forEach((address) => stored.set(address, at));
-        return { stored: addresses, unreadable: [] as Hex[] };
+        return { asked: addresses, stored: addresses };
       };
       Object.assign(job, { readPart });
       const oldest: number[] = [];
@@ -386,26 +439,25 @@ describe('the jobs of the state per address', () => {
       expect([A, B].map((address) => stored.get(address).height)).toEqual([100, 101]);
       const fields = { job: NAME, addresses: 1 };
       expect(log.entries).toEqual([{ level: 'warn', message: 'evm account state not readable', fields }]);
-      // The next interval finds the address again: no event was lost.
+      // The next interval has nothing to say of it: no event was lost.
       await job.run();
       expect(log.messages()).not.toContain('evm account state event missed');
     });
 
-    it('reads one that failed after all others, so it takes the place of none, and as the others once it answers', async () => {
+    it('asks for one that failed once with each head', async () => {
       open = [A, B];
       broken.add(A);
       await job.run();
-      provider.read.mockClear();
-      nextHead();
-      await job.run();
-      expect(reads()).toEqual([[B], [A]]);
-      broken.clear();
-      nextHead();
-      await job.run();
-      provider.read.mockClear();
-      nextHead();
       await job.run();
       expect(reads()).toEqual([[A, B]]);
+      nextHead();
+      broken.clear();
+      await job.run();
+      expect(reads()).toEqual([
+        [A, B],
+        [A, B],
+      ]);
+      expect(stored.get(A)).toEqual(head);
     });
 
     it('says when it finds one to read although no event came', async () => {
@@ -474,10 +526,9 @@ describe('the jobs of the state per address', () => {
       expect(pages).toHaveBeenCalledTimes(CLOSED_PAGES_PER_RUN);
       expect(reads()).toEqual([[addressOf(2)]]);
       pages.mockClear();
-      takeRead.mockImplementationOnce(() => {
-        throw new EvmBudgetUsedUp('no budget');
-      });
+      const restore = budgetOf(0);
       await job.run();
+      restore();
       await job.run();
       expect(pages.mock.calls.map(([after]) => after)).toEqual(['10', '11', '11']);
       expect(stored.has(addressOf(12))).toBe(true);
@@ -529,7 +580,6 @@ describe('the jobs of the state per address', () => {
   });
 
   describe('for the reloads', () => {
-    let now: number;
     let ended: string[][];
     let job: DeuroFrankencoinReloadsJob;
     const reload = async (...keys: string[]) => {
@@ -538,13 +588,8 @@ describe('the jobs of the state per address', () => {
     };
 
     beforeEach(() => {
-      now = head.time.getTime();
       ended = [];
-      job = new DeuroFrankencoinReloadsJob({
-        ...deps,
-        now: () => now,
-        endReloads: async (keys) => void ended.push([...keys]),
-      });
+      job = new DeuroFrankencoinReloadsJob({ ...deps, endReloads: async (keys) => void ended.push([...keys]) });
     });
 
     it('asks nothing until one is handed over', async () => {
@@ -602,7 +647,6 @@ describe('the jobs of the state per address', () => {
     it('leaves one pending whose address holds the state of a later block: it stored nothing for it', async () => {
       // The head is at 101 and the state of A, which another run stored, already at 102.
       nextHead();
-      now = head.time.getTime();
       stored.set(A, blockAt(102));
       pending = [
         { key: '1', address: A },
@@ -614,22 +658,6 @@ describe('the jobs of the state per address', () => {
       nextHead();
       await reload('1');
       expect(ended).toEqual([['2'], ['1']]);
-    });
-
-    it('ends one only when the block of its address is not older than 60 seconds at that moment', async () => {
-      pending = [{ key: '1', address: A }];
-      // Fresh when the read begins, and too old when it is over.
-      now += 59_000;
-      const plain = answer();
-      provider.read.mockImplementationOnce(async (...call) => {
-        now += 1_001;
-        return plain(...call);
-      });
-      await reload('1');
-      expect([ended, stored.has(A)]).toEqual([[], true]);
-      now -= 1;
-      await reload('1');
-      expect(ended).toEqual([['1']]);
     });
 
     it('fails when the provider does not answer, and still ends what was read', async () => {
@@ -651,24 +679,141 @@ describe('the jobs of the state per address', () => {
     });
   });
 
-  it('take every read from the cap of their use before they ask the chain', async () => {
-    const cap = new AccountReadsCap(() => 0);
-    const use = (name: AccountReadUse) => ({ ...deps, takeRead: () => cap.take(name) });
-    for (let read = 1; read < 320; read += 1) {
-      cap.take('open');
-    }
-    // One read is left for the open wallets, and with it the share of the closed ones is gone as well.
-    open = addressesOf(ADDRESSES_PER_READ + 1);
-    closed = [addressOf(100)];
-    await new DeuroFrankencoinAccountsJob(use('open')).run();
-    await new DeuroFrankencoinClosedAccountsJob({ ...use('closed'), onMore: () => undefined }).run();
-    expect(reads()).toEqual([open.slice(0, ADDRESSES_PER_READ)]);
-    // The share of the reloads is not.
-    pending = [{ key: '1', address: A }];
-    const reloads = new DeuroFrankencoinReloadsJob({ ...use('reload'), endReloads: async () => undefined });
-    reloads.compared(['1']);
-    await reloads.run();
-    expect(reads().slice(1)).toEqual([[A]]);
+  describe('within their cap', () => {
+    let now: number;
+    let cap: AccountReadsCap;
+    let budget: ComputeBudget;
+    /** How often a request waited for the budget of the second. */
+    let slept: number;
+    /** When each request went out, and its method. */
+    let sent: { at: number; method: string }[];
+    /** Every how many calls of the contracts the asked node does not have the block. */
+    let behindEvery: number;
+
+    /** What the jobs of this use have in the service: both providers count every request at the moment it is sent. */
+    const forUse = (use: AccountReadUse): AccountStatesDependencies => {
+      const fetchImpl = async (_url: string, init: RequestInit) => {
+        const { method, params } = JSON.parse(String(init.body));
+        sent.push({ at: now, method });
+        if (method === 'eth_getBlockByNumber') {
+          const { height, hash, time } = head;
+          const block = {
+            number: `0x${height.toString(16)}`,
+            hash,
+            timestamp: `0x${(time.getTime() / 1000).toString(16)}`,
+          };
+          return new Response(JSON.stringify({ result: block }));
+        }
+        if (sent.filter((request) => request.method === 'eth_call').length % behindEvery === 0) {
+          return new Response(JSON.stringify({ error: { code: -32_000, message: 'header not found' } }));
+        }
+        const result = encodeAggregate3Results(askedIn(params[0].data).flatMap(() => NOTHING.map(answered)));
+        return new Response(JSON.stringify({ result }));
+      };
+      const providerFor = (share: 'accounts' | 'head') =>
+        createEvmProvider(EVM_NETWORKS.Ethereum, { kind: 'simulator', origin: 'http://simulator' }, share, budget, {
+          fetchImpl,
+          charge: () => cap.take(use),
+        });
+      return { ...deps, provider: providerFor('accounts'), headProvider: providerFor('head') };
+    };
+    const most = (length: number) =>
+      Math.max(...sent.map(({ at }) => sent.filter((other) => other.at >= at && other.at < at + length).length));
+
+    beforeEach(() => {
+      now = 0;
+      cap = new AccountReadsCap(() => now);
+      budget = new ComputeBudget(
+        () => now,
+        async (ms) => {
+          slept += 1;
+          now += ms;
+        },
+      );
+      slept = 0;
+      sent = [];
+      behindEvery = Infinity;
+    });
+
+    it('send at most 400 requests in any minute, however long each waited for the budget and was asked again', async () => {
+      behindEvery = 7;
+      open = addressesOf(6_000);
+      closed = Array.from({ length: 6_000 }, (_, index) => addressOf(10_000 + index));
+      const jobs = [
+        new DeuroFrankencoinAccountsJob(forUse('open')),
+        new DeuroFrankencoinClosedAccountsJob({ ...forUse('closed'), onMore: () => undefined }),
+        new DeuroFrankencoinReloadsJob({ ...forUse('reload'), endReloads: async () => undefined }),
+      ] as const;
+      pending = Array.from({ length: 400 }, (_, index) => ({ key: `${index}`, address: addressOf(20_000 + index) }));
+      while (now < 200_000) {
+        // The other networks leave room for one read in this second, so the reads of the run wait.
+        await budget.take('Base', { units: 0, throughput: 2_500 }, 'payment');
+        jobs[2].compared(pending.map(({ key }) => key));
+        await Promise.all(jobs.map((job) => job.run()));
+        nextHead();
+        now += 1_000;
+      }
+      expect(new Set(sent.map(({ method }) => method))).toEqual(new Set(['eth_call', 'eth_getBlockByNumber']));
+      // Nearly all of it is used, and never more.
+      expect(most(60_000)).toBeGreaterThan(ACCOUNT_READS_PER_MINUTE * 0.95);
+      expect(most(60_000)).toBeLessThanOrEqual(ACCOUNT_READS_PER_MINUTE);
+      expect(slept).toBeGreaterThan(0);
+    });
+
+    it('count the question whether the block is still on the chain, and end the run where there is no room for it', async () => {
+      open = [A];
+      behindEvery = 1;
+      for (let read = 1; read < 320; read += 1) {
+        cap.take('open');
+      }
+      await new DeuroFrankencoinAccountsJob(forUse('open')).run();
+      expect(sent.map(({ method }) => method)).toEqual(['eth_call']);
+      expect(metrics.render()).toContain('wallet_sync_evm_budget_stops_total');
+      // A minute later there is room, and the question is one of the requests.
+      now += 60_000;
+      await new DeuroFrankencoinAccountsJob(forUse('open')).run();
+      const attempts = NODE_BEHIND_PAUSES_MS.length + 1;
+      expect(sent).toHaveLength(1 + 2 * attempts);
+      let left = 0;
+      for (; ; left += 1) {
+        try {
+          cap.take('open');
+        } catch {
+          break;
+        }
+      }
+      expect(left).toBe(320 - 2 * attempts);
+    });
+
+    it('read every closed wallet in the end, however many are open and ask for reloads', async () => {
+      open = addressesOf(6_000);
+      closed = Array.from({ length: 4_000 }, (_, index) => addressOf(10_000 + index));
+      pending = Array.from({ length: 400 }, (_, index) => ({ key: `${index}`, address: addressOf(20_000 + index) }));
+      const openJob = new DeuroFrankencoinAccountsJob(forUse('open'));
+      const reloads = new DeuroFrankencoinReloadsJob({ ...forUse('reload'), endReloads: async () => undefined });
+      let again = true;
+      const closedJob = new DeuroFrankencoinClosedAccountsJob({ ...forUse('closed'), onMore: () => (again = true) });
+      const readOf = () => closed.filter((address) => stored.has(address)).length;
+      // The others always come first.
+      const perMinute: number[] = [];
+      for (let minute = 0; minute < 3; minute += 1) {
+        const before = readOf();
+        for (let run = 0; run < 5; run += 1) {
+          reloads.compared(pending.map(({ key }) => key));
+          await openJob.run();
+          await reloads.run();
+          for (again = true; again;) {
+            again = false;
+            await closedJob.run();
+          }
+          nextHead();
+          now = Math.max(now, (minute * 5 + run + 1) * 12_000);
+        }
+        perMinute.push(readOf() - before);
+      }
+      // 40 reads a minute are theirs alone.
+      expect(perMinute).toEqual([1_600, 1_600, 800]);
+    });
   });
 });
 

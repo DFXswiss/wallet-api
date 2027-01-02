@@ -280,9 +280,10 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `explained_height` (up to where
   the ledger explained every balance), `asked_at` (the newest request that was taken up),
   `asked_height` (the newest block of the provider when it was asked after that request), `comparing` (generated,
-  section 7: the comparison a user asked for has not ended), `index_due` (the next read may ask the transfer index),
-  `index_answered` (it did since the newest request), `index_asked_at` (when the index last answered for the address:
-  a look a request asks for waits until ten seconds after it), `taken_back` (set by a trigger: a reorg took the block of a balance,
+  section 7: the comparison a user asked for has not ended), `index_due` (the next read asks the transfer index without
+  the pause of an open difference), `index_answered` (it did since the newest request), `index_asked_at` (when a look at
+  the index last opened or answered for the address: a look a request asks for waits until ten seconds after it),
+  `taken_back` (set by a trigger: a reorg took the block of a balance,
   which was not read again yet), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
   `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
   registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
@@ -353,8 +354,11 @@ One set per effective network; a network that is switched off has none. Costs ar
   only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
   stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
   each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
-  after a native change 20 CU more per new block and per incoming transfer. A request of the user costs 240 CU for the
-  index, only when a balance is not explained. The next head reads an address that failed again, and it keeps none of the others back.
+  after a native change 20 CU more per new block and per incoming transfer. It never asks
+  the transfer index: what the blocks do not explain is stored as an open difference, and only then opens a look for `index`. The next head reads an address that failed again, and it keeps none of the others back.
+- **`evm.<network>.index`**, when `addresses` has stored a comparison that left something unexplained: asks the provider's
+  transfer index for it, one address after the other (below), and stores what it finds in a transaction of its own. 240 CU a look,
+  480 when a token is not explained either, from a share of its own below that of `addresses`.
 - **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
   whose history is not read: old history (section 8), one address after the other. A turn belongs to one scan: when
   `addresses` begins the history anew meanwhile, the turn stores no progress of the old scan and ends. The load of a gap
@@ -397,7 +401,8 @@ them, has to wake them with the same events, with the interval as the safety net
 - **An authorization** (EIP-7702) raises the nonce of the address that signed it, whoever sent the transaction. The block
   lists it, so its signer is recovered from the signature and is due like a sender; at most 200 per block, about a
   millisecond each. Whether it was valid the block does not say: the nonce before and after the block does, beside the
-  transactions of the address in it.
+  transactions of the address in it. A block with more than 200 says so and does not count as read for whoever signed
+  one: the nonce of each address that is not known up to it is compared as for a block nobody read.
 - **Blocks nobody read**, those below the 40 after a stop or below one the node did not have (`evm block senders not
 read`), are caught up by the nonce: `nonce_height` says up to where the transactions of an address are known, and one
   that is behind is compared with the next head while its wallet is open, else when it opens.
@@ -435,23 +440,74 @@ asked for an address only:
 - **in the load of its old history**, once: when the address is new, for a token that joins the registry, and for the
   blocks in between after a stop or a run with more than it may hold (section 8). The load ends with one more look at
   what its balances still lack;
-- **when the user asks**, while the address has a difference the blocks do not explain: once per comparison, and at most
-  once in ten seconds per address (`INDEX_SECONDS`, counted from its last answer, `index_asked_at`), however many
-  accounts hold it. A request within them is compared with the chain at once like any other; only its look at the index
-  waits, and is not lost: the address is due again at the moment the ten seconds are over, and `addresses` is woken for
-  that moment by the run that stored the rest. When the index does not answer, the history job asks it until it does;
+- **when the user asks**, while the address has a difference the blocks do not explain: at once, without the pause of an
+  open difference, once per comparison, and at most once in ten seconds per address (`INDEX_SECONDS`, counted from when
+  its last look opened or answered, `index_asked_at`), however many accounts hold it. A request within them is compared
+  with the chain at once like any other; only its look at the index waits, and is not lost: the address is due again at
+  the moment the ten seconds are over, and `addresses` is woken for that moment by the run that stored the rest. When the
+  index does not answer, the history job asks it until it does;
 - **while it lacks a payment the nonce counts** (section 8), with the next heads after a growing pause of 1 s to 5 min,
-  for an open wallet only.
+  for an open wallet only. While that payment is missing, this pause alone
+  sets the pace, also for a native difference beside it;
+- **while the native balance has a difference the blocks do not explain**: when it is found, then again with later heads,
+  each address after a pause of its own (below). On Arbitrum and Optimism only when the difference is 10 min old and is to
+  become an adjustment (section 8), because the index names no internal transfer there. Blocks nobody read are not looked for this way: they are loaded once
+  (section 8, "After a stop"). An index that does not answer is asked again by the next look. What is open of a token alone starts no look,
+  because the events already name every transfer of a token.
 
-No interval and no new head asks it for new internal transfers. So the balance shows an internal transfer within a second
-of its block, and its history row appears with the next request of the user for that address. Until then the difference
-is stored as `unexplained`, and `complete` is false. A transfer of an ordinary transaction never waits for a request:
+**The index holds up no balance.** `addresses` stores the balances, the nonce and the transfers of the blocks, and with them
+the live event goes out. Only then a look opens, and the job `index` takes it. So an index that is slow or does not answer
+delays neither the balance of this address nor that of another one, nor the next head. Nor can many looks use up the budget
+of the balances: they have a smaller share of it ("Budget" below).
+
+- A look reads for the block of its comparison and stores under the same conditions: the provider still names that block,
+  and its checkpoint is there. Else nothing of it is stored.
+- What it finds is stored in any case. How it ended (explained, open, an adjustment, a payment that is still missing, or a
+  load of the history) is stored only for the newest comparison of the address, and not when the user has asked again or the
+  history began again since. Then the next comparison decides. Blocks that only passed the address change nothing of this.
+- An address has one look at a time, the newest. A comparison during a look opens the next one. The index is asked for the
+  tokens as well when they differ.
+- Comparison and look share the 50 receipts of an address. When the budget or a node stops a look, the next head goes on
+  with it. A block a node lacks lets it begin again once; after that it ends as if the index had not answered.
+- The open looks are in memory. An address whose look nobody ended, as after a restart, is compared again after 2 min.
+
+The balance shows an internal transfer within a second of its block. Its history row waits for the index; until then the
+difference is stored as `unexplained`, and `complete` is false. A transfer of an ordinary transaction never waits for a request:
 blocks that were not read are loaded once, by themselves (section 8, "After a stop").
 
-So the history row of an internal transfer still comes from a source without events, point 7 of the rule, and has no
-automatic path yet. How it arrives by itself, by asking the index repeatedly or by the provider's address webhooks, is
-the owner's decision in DFXswiss/wallet-api#457. It has to stand before `evm` is switched on anywhere: `GET transactions`
-(section 10) shows this history only while the family is on.
+**Point 7 of the rule: this source has no event here.** Asking the index again is no event path. The pages of the provider
+named here were read on 2026-12-31.
+
+- **Source:** the transfer index of the provider,
+  [`alchemy_getAssetTransfers`](https://www.alchemy.com/docs/data/transfers-api/transfers-endpoints/alchemy-get-asset-transfers)
+  with the category `internal`. It can lag behind the head. It has internal transfers on Ethereum, Polygon, Base and
+  BinanceSmartChain, not on Arbitrum and Optimism.
+- **No event over the connection we hold:** the provider's
+  [WebSocket subscriptions](https://www.alchemy.com/docs/reference/subscription-api) for these networks are new blocks,
+  logs, pending transactions and, not on Base and BinanceSmartChain, mined transactions. None carries an internal
+  transfer, and none tells that the index has caught up.
+- **The provider has an event elsewhere:** its
+  [Address Activity webhooks](https://www.alchemy.com/docs/reference/address-activity-webhook) report internal transfers
+  by address on all six networks, also on Arbitrum and Optimism. A webhook holds up to 100,000 addresses and calls a URL
+  of ours ([overview](https://www.alchemy.com/docs/reference/webhooks-overview)). That needs a public inbound endpoint of
+  the sync service and the registration of customer addresses at the provider; the architecture has neither.
+- **What the customer sees meanwhile:** the new balance within a second, from the block, marked as not fully explained.
+  Only the history row waits. It comes with the first look after the index has it: at most one pause and one block later.
+  That holds while the difference is open, so for 10 min: an index that answers but lags longer leaves an adjustment
+  (section 8), the difference is 0 with it, and no later look follows by itself. The row then comes only with a later
+  read of the index for the address that covers its block, and takes the place of the adjustment.
+  On Arbitrum and Optimism no look can find it, and one adjustment stands for it with the first look after 10 min
+  (section 8). That look is the only one there without a request of the user. It is kept because the index can also have
+  had an ordinary transfer too late, at the end of the load of a gap.
+- **The fastest way that remains, built here** for the four networks whose index names internal transfers: once per new head, at the earliest 2 s after the last look while the
+  difference is younger than a minute, then at the earliest every 2 min, for each address on its own and whether its
+  wallet is open or not. A new amount makes the difference young again. An address that is read in between for another
+  reason, such as a payment, neither asks earlier nor moves the next look. The time of the last look is kept in memory,
+  so a restart of the service costs at most one look more per open difference.
+
+The rule reserves this decision to the owner before the merge. It is open; the alternative is the way over the webhooks.
+It has to stand before `evm` is switched on anywhere: `GET transactions` (section 10) shows this history only while the
+family is on.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `head`,
 `changes` and `addresses` at once. The route is `GET account` (section 10): it writes the request and answers what is
@@ -506,8 +562,8 @@ that block already is read there again, so every request leads to a read of the 
   fails the answer.
 - **The wallet is open** (`EvmAddressRequests.stillOpen`): `GET /v1/wallet/events`, when a stream opens and then once a
   minute for all open streams of the process, in one statement. It sets only `last_requested_at`, and sends the `NOTIFY`
-  only when that was older than 15 min. It never makes the index asked: a timer keeps it, and the app opens a new stream
-  by itself when one ends. A failed write is logged.
+  only when that was older than 15 min. It ends no pause and never has the index asked at once: a timer keeps it, and the
+  app opens a new stream by itself when one ends. A failed write is logged.
 
 So an open home stays among the addresses that `changes` reads after each head, without a call of `GET account`. This
 costs no extra run: it only keeps the address in the group of the last 15 min, within the shares below. While `evm` is
@@ -524,16 +580,19 @@ weight from both before it is sent, so neither maximum can be exceeded:
 - **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
   (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
-  and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment. The load of a gap is
+  and addresses up to 85 %, the looks at the index up to 75 %, the old history up to 50 %. So a long history never delays
+  a payment, and looks leave at least 10 % to the balances, 3,600 CU in a minute. The load of a gap is
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
-- **The state per address of `dEUROFrankencoin`** takes the shares of the addresses and of the history too, with a cap of
-  its own below them: 400 reads, 10,400 CU, in any minute ([sync-service.md](sync-service.md), "EVM networks").
+- **The state per address of `dEUROFrankencoin`** takes the share of the addresses too, with a cap of its own below it:
+  400 requests, 10,400 CU, in any minute, each counted when it is sent, 40 of them for closed wallets alone
+  ([sync-service.md](sync-service.md), "EVM networks").
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
-- **Reloads** cost at most six comparisons a minute per address. One without an open difference is a read of about 90 CU;
-  one with it asks the index as well, up to about 480 CU, so at most about 2,900 CU a minute, 8 % of the network's window.
-  All of it is taken from the share of changes and addresses, so reloads delay neither the head nor a payment.
-- **Per customer and network:** one address, synced at most once per head and once more per comparison a user asked for, with at most 10 indexed requests and 50
-  receipts, one number for what came in, what it paid, what a reorg took out of its block and what the index names; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
+- **Reloads** cost at most six looks at the index a minute per address. A comparison without an open difference is a read of about 90 CU;
+  one with it has the index asked as well, up to about 480 CU, so at most about 2,900 CU a minute, 8 % of the network's window.
+  The comparison is taken from the share of changes and addresses and the look from that of the index, so reloads delay neither the head nor a payment.
+- **Per customer and network:** one address, synced at most once per head and once more per comparison a user asked for, with 50
+  receipts, one number for what came in, what it paid, what a reorg took out of its block, what the index names and what the search by the nonce finds. The look after it has at most 10 indexed requests, one number for both ranges the index is asked for
+  (section 8, "The range"). An address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
   next customer. The limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
 - **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
   the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in
@@ -558,10 +617,11 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
   block or receipt the provider did not have, more receipts than the run may read), the history job loads the range once ("After a
   stop"). A run with more than its bounds stores only the balances; the transactions a reorg took out of their block are
-  then asked for with the next head. What is still not explained stays an open difference. The index is asked for it only at a request of the user or at the end of an old history (section 7): for the assets
-  that differ, since `explained_height`, with an overlap of 50 blocks; the primary key drops what is known already. An
-  index that does not answer delays no balance, in no case: what the blocks say is stored, and the history job goes on
-  with the index. When only the budget kept it from being asked, the next head asks it. The amount is the raw hex value of the answer, never its rounded decimal. A
+  then asked for with the next head. For what is still not explained the index is asked (section 7): for the assets
+  that differ, since `explained_height`, with an overlap of 50 blocks; the primary key drops what is known already. What
+  it does not explain either stays an open difference. An
+  index that is slow or does not answer delays no balance, in no case: what the blocks say is stored before it is asked, and the next look asks again,
+  or the history job when the user had asked. When only the budget kept it from being asked, the next head goes on with the look. The amount is the raw hex value of the answer, never its rounded decimal. A
   movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
 - **A payment the balance does not show.** When exactly the amount and the fee of a payment came in within the same
   comparison, or a transaction costs nothing and moves no token of the registry, the native balance is the same again.
@@ -572,26 +632,31 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   as found only when it is stored: until everything the nonce grew by is known, as a transaction or an authorization,
   the history is not complete (`history_done_at` is null) and `explained_height` keeps its value.
   - **The range.** The index is asked from `nonce_height` on, the last block up to which every payment is known, however
-    long ago that is. When that is more than a run may ask, it is asked from `explained_height` on alone, because the
-    history job has read the blocks before.
+    long ago that is. When that is more than a look may ask, it is asked from `explained_height` on alone, because the
+    history job has read the blocks before. Both share the 10 requests of a look: the first one leaves one for each query
+    of the second.
   - **The search.** What the index does not name either is searched by the nonce at older blocks, by halves: two
     requests a step, so 22 for 2,000 blocks, and then the transactions of the block found are read. It finds a transaction that reverted, which no index names,
-    and an authorization in a block nobody read. At most 5 blocks per run; `nonce` and `nonce_height` move up to the last
-    one found, so the next run goes on there.
+    and an authorization in a block nobody read. At most 5 blocks per look; `nonce` and `nonce_height` move up to the last
+    one found, so the next look goes on there. Of a block with more transactions of the address than receipts are left, as
+    many as these are stored and both stay below it: the next look finds it again and reads the others. The search is part
+    of the look (section 7), so it holds up no balance.
   - **The limit of the search.** It needs the state of the older blocks. Where the provider does not have it, the log says
     `evm nonce not searched`, and `nonce` and `nonce_height` stay.
   - **Again.** The index is asked again with the next head after a pause of 1, 3, 7 s and so on, at most 5 min, while the
     wallet is open; a closed one waits for its user. The log says `evm transfer index lacks a payment`.
   - **The adjustment instead.** The fee of a reverted transaction that was not found is a difference. When it becomes an
-    adjustment (below) the nonce counts as explained, but only by one that took native coin away and was first seen above
-    `nonce_height`: a credit, or a difference from before, says nothing of the payment.
+    adjustment (below) it stands for one payment the nonce counts, but only when it took native coin away and was first
+    seen above `nonce_height`: a credit, or a difference from before, says nothing of the payment. What is missing beside
+    it stays open, such as a payment that left the balance as it was. So several fees that became one adjustment, where
+    no node has the state for the search, keep the history incomplete.
   - **One limit:** what an address sent before its first sync is not checked against its nonce, because the index names
     no old transaction that reverted.
 - **What remains without a row:** a transfer that an internal one the
   other way offsets exactly within one comparison. Neither balance nor nonce changes, and only the internal calls of
   every block would show it. An internal transfer can leave an address only when it has code, which the address of a
   plain key has not. The balance is right all the time; the rows come only when the index is asked for the native coin
-  for another reason, at a request of the user or with a load of the history, and its range holds that block.
+  for another reason, such as an open difference or a load of the history, and its range holds that block.
 - **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
   operator fee on Optimism and Base, is a `fee` movement. The receipt names the parameters of the operator fee but not its
   amount, and the formula depends on the upgrade of the chain, so its contract computes it at that block. A node that does
@@ -607,10 +672,13 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   is still open.
 - **Adjustment.** What the ledger does not explain, for example an internal transfer on Arbitrum or Optimism or a
   withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
-  fiat balances does. It is written only when the history is complete and the index, asked for the user, does not explain
+  fiat balances does. It is written only when the history is complete and the look at the index after the same comparison does not explain
   a difference that has been the same for 10 minutes, because the index can lag behind the head; its height and time are
   those at which the difference was first seen. Until then the difference stays marked as open. A transfer found later
-  replaces it: its amount is taken off the adjustment.
+  replaces it: its amount is taken off the adjustment. Nothing looks for that transfer by itself once the adjustment is
+  written, also on the networks whose index names internal transfers: it is found when the index is read for the address
+  again over its block, for another difference within the overlap of a look (`OVERLAP_BLOCKS`) or in a load of the
+  history. So an index that lags more than 10 minutes behind leaves the adjustment in the history until then.
 - **`complete`** is true when `history_done_at` is set, `incomplete_reads` is 0, no balance has an `unexplained`
   difference and none was read above `synced_height`: a reorg takes that height back at once, and until the address is
   read again its balances are those of blocks that are gone. The write that reads the last of them again sends `chain`,
@@ -635,18 +703,27 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again.
+  valid block gets the height 0 in the same transaction, so it is read again. A trigger holds that checkpoint for its writes
+  as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
   When one names another block, or a read is refused and the head's height holds another block, the head has moved: the
   run ends, stores nothing more and notes no failure of an address, and the next head reads what is still due.
   - **The newest 40 blocks** are known by the parent hashes from the head down, as far as the run has read them. An answer
-    that names one of them has to agree with that, not only with a second answer of the same node.
+    that names one of them has to agree with that, not only with a second answer of the same node. Where the row of
+    parents stops before it, because a node does not have a block or answers from another chain, the answer is refused:
+    the address is read again with the next head.
   - **The index** names no hash and can lag behind a reorg. An entry of the newest 40 blocks counts only when its
-    transaction is in the block that is there now, and takes the time of that block. An older entry is compared by its
-    height, and the checkpoint above guards it.
-  - **A block a node does not have** when the index led to it lets the run begin again after a moment, once per head.
-    After that the balances are stored without the answer of the index, which the history job then asks.
+    transaction is in the block that is there now and its receipt there says the same: a token transfer needs its event
+    at the same place of the block, every other one a transaction that succeeded, or the fee of one the address sent. It
+    takes the time of that block. These receipts are of the number of the look or the turn (section 7); with more of them the history job
+    reads the page again until the blocks are older. An older entry is compared by its height, and the checkpoint above
+    guards it. Whether an internal transfer of a transaction that succeeded is still the same one only the index says.
+  - **The history** is compared with the newest head of each turn, never with the one its run began at: a gap can go up
+    to a newer one. A scan above the head, as right after a reorg, waits for a later run.
+  - **A block a node does not have** when the index led to it, or that the row of parents does not lead to, lets the look begin again after a moment, once. After that
+    the look ends without the answer of the index, which the next look asks again, or the history job when the user had
+    asked. The balances are stored before the look in either case.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 
