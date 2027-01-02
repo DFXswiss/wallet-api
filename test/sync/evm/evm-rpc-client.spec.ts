@@ -5,6 +5,7 @@ import {
   EVM_METHOD_COSTS,
   EvmRpcClient,
   EvmRpcOptions,
+  REQUEST_START_MS,
   UNITS_PER_EVENT_BYTE,
 } from '../../../src/sync/evm/evm-rpc-client';
 import type { EvmSocket } from '../../../src/sync/evm/evm-socket';
@@ -207,6 +208,22 @@ describe('the JSON-RPC client of the EVM provider', () => {
       expect(steps).toEqual(['asked with 0 sent']);
       expect([requests.length, units.length]).toEqual(isWanted ? [1, 1] : [0, 0]);
     }
+  });
+
+  it.each([
+    [REQUEST_START_MS, 1],
+    [REQUEST_START_MS + 1, 0],
+  ])('sends nothing anymore when the yes came %i ms after the question', async (passed, count) => {
+    const { rpc, requests } = client(() => json({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+    let now = 1_000;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now);
+    const answer = await rpc.requestIf('eth_sendRawTransaction', ['0x02'], async () => {
+      now += passed;
+      return true;
+    });
+    clock.mockRestore();
+    expect(answer).toEqual(count === 1 ? { result: '0x1' } : null);
+    expect(requests).toHaveLength(count);
   });
 
   it('knows the compute units of every method it may call', () => {

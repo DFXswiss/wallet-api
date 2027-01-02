@@ -169,6 +169,7 @@ describe('the locks of an EVM payment', () => {
         await payments.payment('account', 'p');
         await payments.unresolved('account');
         await payments.isNonceTaken(prepared);
+        await payments.funds('1');
         const confirmation = { kind: 'password', walletAccountId: 'account', use: () => payments.release('account') };
         await payments.queue('account', prepared, { hash: '0x01', raw: '0x02', feeCeiling: 1n }, confirmation as never);
       },

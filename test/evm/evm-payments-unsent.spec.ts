@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { walletError } from '../../src/common/wallet-error';
+import type { EvmFunds } from '../../src/evm/evm-payment';
 import type { EvmPaymentKind, EvmVersion } from '../../src/evm/evm-payment-states';
 import type { EvmPaymentRow } from '../../src/evm/evm-payment.store';
 import { EvmPayments } from '../../src/evm/evm-payments';
@@ -52,17 +53,35 @@ const row = (rest: Partial<EvmPaymentRow>): EvmPaymentRow => ({
   hash: null,
   confirmations: 0,
   versions: [version({})],
+  same: [],
   ...rest,
 });
 
-/** The service with one stored payment; `isTaken`, `check` and `queue` are what the database and the confirmation say. */
+/** An address with plenty of the coin, or with these balances; a null one is not known. */
+const fundsWith = (balances: Record<string, bigint | null> = { 'Base:ETH': 10n ** 18n }): EvmFunds => ({
+  nativeAssetId: 'Base:ETH',
+  balances: new Map(Object.entries(balances).map(([id, amount]) => [id, amount ?? 0n])),
+  unread: new Set(Object.keys(balances).filter((id) => balances[id] === null)),
+  open: [],
+});
+
+/**
+ * The service with one stored payment; `isTaken`, `check`, `queue` and `funds` are what the database and the confirmation
+ * say.
+ */
 function paymentsWith(
   stored: EvmPaymentRow | null,
   {
     isTaken = false,
     check = async () => null as null,
     queue = async () => undefined,
-  }: { isTaken?: boolean; check?: () => Promise<null>; queue?: () => Promise<void> } = {},
+    funds = async () => fundsWith(),
+  }: {
+    isTaken?: boolean;
+    check?: () => Promise<null>;
+    queue?: () => Promise<void>;
+    funds?: (exceptNonce: string) => Promise<EvmFunds>;
+  } = {},
 ) {
   const payment = async () => stored;
   const inside = {
@@ -71,6 +90,7 @@ function paymentsWith(
     isNonceTaken: async () => isTaken,
     end: async () => undefined as void,
     queue,
+    funds,
   };
   const store = {
     payment,
@@ -133,6 +153,18 @@ const WAYS: Way[] = [
     'TransactionConfirmationInvalid',
     {},
     (of) => submit(paymentsWith(of, { queue: failing('TransactionConfirmationInvalid') }), signed(KEY, of)),
+  ],
+  [
+    'a submit its funds do not cover anymore',
+    'InsufficientFundsForFee',
+    {},
+    (of) => submit(paymentsWith(of, { funds: async () => fundsWith({ 'Base:ETH': 9n }) }), signed(KEY, of)),
+  ],
+  [
+    'a submit while its funds are not known',
+    'AccountSyncPending',
+    {},
+    (of) => submit(paymentsWith(of, { funds: async () => fundsWith({ 'Base:ETH': null }) }), signed(KEY, of)),
   ],
   [
     'a submit again after the network refused it',
@@ -222,8 +254,9 @@ describe.each(WAYS)('%s', (_name, plain, rest, work) => {
     'says of a %s that another transaction took the place of its payment (14)',
     async (kind) => {
       const body = await answer(kind, [version({ status: 'replaced' })]);
-      // A used nonce is what a submit finds before it looks at the confirmation once more.
-      const code = plain === 'TransactionConfirmationInvalid' ? 'NonceTaken' : plain;
+      // A used nonce is what a submit finds before it looks at the funds and at the confirmation once more.
+      const isLater = ['TransactionConfirmationInvalid', 'InsufficientFundsForFee', 'AccountSyncPending'];
+      const code = isLater.includes(plain) ? 'NonceTaken' : plain;
       expect(body).toMatchObject({ code, reason: 'evmPaymentOvertaken' });
       expect(body.userMessage).toMatch(/check your balance before you send it again/);
     },
@@ -241,9 +274,101 @@ describe('the plain answer', () => {
     }
   });
 
+  // Row 16: the same signed bytes, or the same transaction signed once more, were accepted under another `prepareId`.
+  it.each(WAYS)(
+    'is not given while another payment sent the very same transaction: %s',
+    async (_n, plain, rest, work) => {
+      const answerWith = (same: EvmVersion) =>
+        bodyOf(work(row({ ...rest, kind: 'payment', replacesId: null, version: 0, versions: [], same: [same] })));
+      const open = await answerWith(version({}));
+      expect(open).toMatchObject({ code: plain, reason: 'evmPaymentInProgress' });
+      expect(open.userMessage).toMatch(/do not send it again/);
+      expect((await answerWith(version({ height: 7 }))).code).toBe('PaymentInBlock');
+      expect((await answerWith(version({ status: 'confirmed', height: 7 }))).code).toBe('PaymentAlreadyConfirmed');
+    },
+  );
+
+  it.each(['speedUp', 'cancel'] as const)(
+    'of a refused %s names the one that took its place under another `prepareId`, not only the payment before',
+    async (kind) => {
+      const both = [version({}), version({ version: 1, kind })];
+      const refused = row({ kind, submitted: true, status: 'rejected', versions: both, same: both });
+      const body = await bodyOf(submit(paymentsWith(refused), signed(KEY, refused)));
+      expect(body).toMatchObject({ code: 'BroadcastRejected', reason: 'evmPaymentInProgress' });
+    },
+  );
+
   it('says nothing of the payment for an id nobody knows, which can have been that of a replacement', async () => {
     const body = await bodyOf(paymentsWith(null).payment('account', 'Base', ID));
     expect(body).toMatchObject({ code: 'PrepareNotFound', reason: 'evmPrepareNotFound' });
     expect(body.userMessage).not.toMatch(/nothing/i);
+  });
+});
+
+describe('the state of a payment whose transaction another one sent', () => {
+  it.each<[string, Partial<EvmPaymentRow>, string, string]>([
+    ['refused', { submitted: true, status: 'rejected' }, 'rejected', 'replaced'],
+    ['expired', { live: false }, 'expired', 'replaced'],
+    ['still to be signed', {}, 'prepared', 'prepared'],
+  ])('%s', async (_name, rest, alone, beside) => {
+    const stateWith = async (same: EvmVersion[]) => {
+      const stored = row({ ...rest, kind: 'payment', replacesId: null, version: 0, versions: [], same });
+      return (await paymentsWith(stored).payment('account', 'Base', ID)).state;
+    };
+    expect([await stateWith([]), await stateWith([version({})])]).toEqual([alone, beside]);
+  });
+});
+
+describe('the funds at a submit', () => {
+  const USDC = { assetId: 'Base:USDC', recipient: TO, amount: '500' };
+  const payment = (rest: Partial<EvmPaymentRow> = {}) =>
+    row({ kind: 'payment', replacesId: null, version: 0, versions: [], result: USDC, callValue: '0', ...rest });
+  const FEE = 21_000n * 20n;
+
+  /** Submits with these balances at the moment of the lock; answers the error and whether it was queued. */
+  async function submitted(stored: EvmPaymentRow, balances: Record<string, bigint | null>) {
+    const queue = jest.fn(async () => undefined);
+    const funds = jest.fn(async (_exceptNonce: string) => fundsWith(balances));
+    const payments = paymentsWith(stored, { queue, funds });
+    return { body: await bodyOf(submit(payments, signed(KEY, stored))), queue, funds };
+  }
+
+  it('are looked at again: what an allowance moved after the estimate is not paid with', async () => {
+    const before = await submitted(payment(), { 'Base:ETH': FEE, 'Base:USDC': 500n });
+    expect(before.queue).toHaveBeenCalledTimes(1);
+    const { body, queue } = await submitted(payment(), { 'Base:ETH': FEE, 'Base:USDC': 499n });
+    expect(body).toMatchObject({
+      code: 'InsufficientFunds',
+      assetId: 'Base:USDC',
+      required: '500',
+      available: '499',
+      missing: '1',
+    });
+    expect(queue).not.toHaveBeenCalled();
+  });
+
+  it('have to cover the whole fee ceiling, and to be known', async () => {
+    const poor = await submitted(payment(), { 'Base:ETH': FEE - 1n, 'Base:USDC': 500n });
+    expect(poor.body).toMatchObject({
+      code: 'InsufficientFundsForFee',
+      missing: '1',
+      userMessage: 'Your balance is not enough for the network fee.',
+    });
+    const unread = await submitted(payment(), { 'Base:ETH': FEE, 'Base:USDC': null });
+    expect(unread.body).toMatchObject({ code: 'AccountSyncPending' });
+    expect([poor.queue, unread.queue].map(({ mock }) => mock.calls.length)).toEqual([0, 0]);
+  });
+
+  it('of a replacement are those without the payment it replaces, and a cancellation needs only its fee', async () => {
+    const cancel = row({ result: USDC, callValue: '0' });
+    const { queue, funds } = await submitted(cancel, { 'Base:ETH': FEE, 'Base:USDC': 0n });
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(funds).toHaveBeenCalledWith('3');
+    const { body } = await submitted(row({ kind: 'speedUp', result: USDC, callValue: '0' }), {
+      'Base:ETH': FEE,
+      'Base:USDC': 0n,
+    });
+    // The amounts stay beside the reason: the payment before is still on its way.
+    expect(body).toMatchObject({ code: 'InsufficientFunds', missing: '500', reason: 'evmPaymentInProgress' });
   });
 });

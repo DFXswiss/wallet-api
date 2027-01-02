@@ -7,23 +7,26 @@ import {
   LIVE_STATES_SQL,
   MAX_EVM_VERSIONS,
   afterEvent,
+  decisiveOf,
   nextStep,
   outcomeOf,
   possibleOf,
   sendEvent,
   settled,
   unsentAnswer,
+  waitMs,
 } from '../../src/evm/evm-payment-states';
 
 // Every row of the tables in docs/evm-foundation.md, section 9, "States and transitions", after the submit.
 
 /**
  * A version in short: its state, `@` the block it is in, `<` the block that decided its end, `*` for one no node had.
- * So `replaced<9` was replaced at block 9, and `confirmed@7<7` confirmed in block 7.
+ * So `replaced<9` was replaced at block 9, and `confirmed@7<7` confirmed in block 7. `~` is one whose bytes are on their
+ * way to a node for 9 s more.
  */
 function versions(...texts: string[]): EvmFollowedVersion[] {
   return texts.map((text, at) => {
-    const [, status, unsent, height, ended] = /^([a-z]+)(\*?)(?:@(\d+))?(?:<(\d+))?$/.exec(text);
+    const [, status, unsent, height, ended, sending] = /^([a-z]+)(\*?)(?:@(\d+))?(?:<(\d+))?(~?)$/.exec(text);
     return {
       id: String(at),
       version: at,
@@ -31,6 +34,8 @@ function versions(...texts: string[]): EvmFollowedVersion[] {
       sent: status !== 'queued' && unsent === '',
       height: height === undefined ? null : Number(height),
       endedHeight: ended === undefined ? null : Number(ended),
+      sends: status === 'queued' && sending === '' ? 0 : 1,
+      sendingMs: sending === '' ? 0 : 9_000,
     };
   });
 }
@@ -102,14 +107,23 @@ describe('the transitions of a payment', () => {
     );
   });
 
-  it.each<[number, 'accepted' | 'known' | { refused: string }, 'sent' | 'refused']>([
-    [0, 'accepted', 'sent'],
-    [0, 'known', 'sent'],
-    [0, { refused: 'invalid' }, 'refused'],
-    [0, { refused: 'nonceTooLow' }, 'sent'],
-    [1, { refused: 'invalid' }, 'sent'],
-  ])('after %d attempts the answer %j means %s', (attempts, answer, type) => {
-    expect(sendEvent('3', attempts, answer)).toEqual({ type, id: '3' });
+  // The table "The starts of one version" of the document.
+  it.each<[number, number, 'accepted' | 'known' | { refused: string }, 'sent' | 'refused']>([
+    [1, 1, 'accepted', 'sent'],
+    [1, 1, 'known', 'sent'],
+    [1, 1, { refused: 'invalid' }, 'refused'],
+    [1, 1, { refused: 'nonceTooLow' }, 'sent'],
+    // The refusal of the first start comes after the second one was made.
+    [1, 2, { refused: 'invalid' }, 'sent'],
+    [2, 2, { refused: 'invalid' }, 'sent'],
+    [2, 2, 'accepted', 'sent'],
+  ])('the answer to start %d of %d, %j, means %s', (number, sends, answer, type) => {
+    const given = versions('broadcast', 'queued').map((version) => ({ ...version, sends }));
+    expect(sendEvent(given, '1', { number }, answer)).toEqual({ type, id: '1' });
+  });
+
+  it('is no refusal for a version that is gone', () => {
+    expect(sendEvent([], '1', { number: 1 }, { refused: 'invalid' })).toEqual({ type: 'sent', id: '1' });
   });
 });
 
@@ -125,8 +139,19 @@ describe('what the broadcaster may do with a version', () => {
     ['one queued while another one ended', ['confirmed@7<7', 'queued'], 1, 'settle'],
     ['one that ended itself', ['confirmed@7<7', 'replaced<7'], 0, 'follow'],
     ['one that is gone', [], 0, 'follow'],
+    ['the cancellation while the payment is on its way to a node', ['broadcast~', 'queued'], 1, 'wait'],
+    ['the payment then, whose cancellation is queued', ['broadcast~', 'queued'], 0, 'follow'],
+    ['the only one while an earlier start of it is on its way', ['queued~'], 0, 'send'],
+    ['the cancellation then, once the payment is in a block', ['broadcast@7~', 'queued'], 1, 'follow'],
+    ['the cancellation then, once the payment has ended', ['confirmed@7<7~', 'queued'], 1, 'settle'],
   ])('%s', (_name, all, id, step) => {
     expect(nextStep(versions(...all), String(id))).toBe(step);
+  });
+
+  it('waits exactly as long as another version can be on its way, and never for itself', () => {
+    const all = versions('broadcast~', 'queued~');
+    all[1].sendingMs = 20_000;
+    expect([waitMs(all, '0'), waitMs(all, '1'), waitMs(versions('queued~'), '0')]).toEqual([20_000, 9_000, 0]);
   });
 
   it('ends the one that came late with the end of the other, and nothing without an end', () => {
@@ -292,6 +317,14 @@ describe('what the customer is answered', () => {
     expect(unsentAnswer('payment', answered(PAID, 'replaced<9'))).toBe('overtaken');
     expect(possibleOf([], true)).toEqual({ speedUp: no('SpeedUpNotPossible'), cancel: no('PaymentNotCancellable') });
     expect(possibleOf([], false)).toEqual({ speedUp: no('PaymentNotBroadcast'), cancel: no('PaymentNotBroadcast') });
+  });
+
+  it('goes by the payment that sent the very same transaction before its own versions (16)', () => {
+    const own = answered(PAID, 'broadcast');
+    const same = answered(PAID, 'confirmed@7<7');
+    expect(decisiveOf({ versions: [], same })).toBe(same);
+    expect(decisiveOf({ versions: own, same })).toBe(same);
+    expect(decisiveOf({ versions: own, same: [] })).toBe(own);
   });
 
   it('knows the kind, the depth and the result of the version that won', () => {

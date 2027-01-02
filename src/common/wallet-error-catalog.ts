@@ -408,6 +408,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
       'This payment failed on the network. A network fee was charged. Please check your balance before you send it again.',
     retryable: false,
   },
+  // The coin of an EVM network that pays the fee, also of a token.
+  InsufficientFundsForFee: {
+    userMessage: 'Your balance is not enough for the network fee.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',

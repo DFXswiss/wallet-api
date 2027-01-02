@@ -2622,11 +2622,14 @@ writes the database only; no route passes a request on to a node. The routes are
 - **Missing funds.** An amount above the balance is refused by `prepare` itself: 422 `InsufficientFunds`. When the coin
   does not cover the fee, the payment ends as `refused`, and `refusal` has the `code` `InsufficientFundsForFee` with
   `assetId`, `required`, `available` and `missing`. `assetId` is the native coin, also for a token. What open payments
-  take, and the balance does not show yet, is not `available`. `refusal.code` `WouldRevert` says that the chain would not
-  carry it out, for example because the token blocks the recipient.
+  take, and the balance does not show yet, is not `available`. `submit` checks both again, because the balance can have
+  fallen since: then it answers 422 with the same fields and queues nothing. `refusal.code` `WouldRevert` says that the
+  chain would not carry it out, for example because the token blocks the recipient, or that with `max` the amount and its
+  fee do not settle.
 - **States.** `estimating`, then `prepared` or `refused`, then `queued` (not with a node yet), `broadcast`, and at the
   depth of the network `confirmed`. `reverted`: it is in a block, but moved nothing, and cost its fee. `rejected`: no
-  node ever took it. `replaced`: another transaction with its nonce is in the block. `expired`: not submitted within 10
+  node ever took it. `replaced`: another transaction with its nonce is in the block, or the very same transaction was
+  sent under another `prepareId` after this one was refused or had expired. `expired`: not submitted within 10
   minutes, released, or followed by a new `prepare`. The last two send `changed` with `chain`; the 10 minutes end at
   `expiresAt`, which the app knows, and no event tells of it. After a reorganisation of the chain a payment that had
   ended can be `broadcast` again, with all its versions.
@@ -2651,7 +2654,7 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 404 `PrepareNotFound`                                                                       | state, release, confirm/begin, submit | no payment of this account on this network; for confirm/begin also one that is not `prepared`                      |
 | 404 `PaymentNotFound`                                                                       | speed-up, cancel                      | as above                                                                                                           |
 | 409 `AddressNotRegistered`                                                                  | prepare                               | the wallet stored no EVM address yet                                                                               |
-| 409 `AccountSyncPending`                                                                    | prepare, speed-up, cancel             | the address, or the asset to pay with, was not read at the newest state yet; the live event `chain` tells when     |
+| 409 `AccountSyncPending`                                                                    | prepare, speed-up, cancel, submit     | the address, or the asset to pay with, was not read at the newest state yet; the live event `chain` tells when     |
 | 409 `PaymentUnresolved`                                                                     | prepare, submit                       | the payment `prepareId` of the account is `queued`                                                                 |
 | 409 `NonceTaken`                                                                            | submit                                | another payment of the address took the nonce: prepare again                                                       |
 | 409 `PaymentNotSubmitted`                                                                   | submit without `transaction`          | it was never submitted, and is ended now                                                                           |
@@ -2661,7 +2664,8 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 409 `PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending` | speed-up, submit of one               | as `speedUp.reason`; `PaymentNotBroadcast` has the `reason` `evmPaymentNotBroadcast`                               |
 | 409 `PaymentConfirmed`, `PaymentNotCancellable`, `PaymentNotBroadcast`                      | cancel, submit of one                 | as `cancel.reason`; `PaymentNotBroadcast` has the `reason` `evmPaymentNotBroadcast`                                |
 | 410 `PrepareExpired`                                                                        | confirm/begin, submit                 | it expired or was released                                                                                         |
-| 422 `InsufficientFunds`                                                                     | prepare                               | with `assetId`, `required`, `available`, `missing`                                                                 |
+| 422 `InsufficientFunds`                                                                     | prepare, submit                       | with `assetId`, `required`, `available`, `missing`                                                                 |
+| 422 `InsufficientFundsForFee`                                                               | submit                                | the same fields: the balance fell after the estimate                                                               |
 | 422 `DestinationIsOwnAddress`                                                               | prepare                               | send `allowOwnDestination: true` after the user agreed                                                             |
 | 422 `TransactionMismatch`                                                                   | submit                                | the signed transaction is not the prepared one                                                                     |
 | 422 `SignatureInvalid`                                                                      | submit                                | not signed by the address of the account                                                                           |
@@ -2678,7 +2682,8 @@ A speed-up or a cancellation that was not sent says nothing of the payment it be
 (`PrepareExpired`, `PrepareNotFound`, `PaymentNotSubmitted`, `NonceTaken`, `TransactionMismatch`, `SignatureInvalid`,
 `BroadcastRejected` and the errors of the confirmation) has the `reason` `evmPaymentInProgress` while the payment can
 still be mined, and `evmPaymentOvertaken` when another transaction took its nonce (a submit answers `NonceTaken` then). Once the payment or its cancellation
-is in a block, the answer is the code of that instead. An app must not offer to pay again after any of these. An id
+is in a block, the answer is the code of that instead. The same holds for a payment that was refused or had expired when
+the very same transaction was sent under another `prepareId`: its answers tell of that one. An app must not offer to pay again after any of these. An id
 nobody knows has the `reason` `evmPrepareNotFound`.
 
 The errors of the confirmation are those of Bitcoin (section "Transaction confirmation").

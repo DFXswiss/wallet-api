@@ -9,6 +9,7 @@ import {
   EvmBalanceUnread,
   EvmEstimateInput,
   EvmOpenVersion,
+  MAX_ESTIMATE_ROUNDS,
   availableOf,
   estimatePayment,
   missingFunds,
@@ -237,6 +238,68 @@ describe('the estimate of a payment', () => {
     const token = { assetId: TOKEN, recipient: TO, amount: null as string | null };
     expect(await estimatePayment(input({ params: token }), context(), ask(52_000n))).toMatchObject({
       result: { amount: '500' },
+    });
+  });
+
+  describe('of everything there is, to a receiver that looks at the amount', () => {
+    const params = { assetId: COIN, recipient: TO, amount: null as string | null };
+    const PRICE = 24n * GWEI;
+    /** A chain whose answer depends on the value of the call, and what it was asked. */
+    const chain = (gasOf: (value: bigint) => { gas: bigint } | { refused: string }, l1Of = (_gas: bigint) => 0n) => {
+      const values: bigint[] = [];
+      return {
+        values,
+        gas: async ({ value }: EvmActionCall) => {
+          values.push(value);
+          return gasOf(value);
+        },
+        l1DataFee: async (_bytes: number, gas: bigint) => l1Of(gas),
+      };
+    };
+    const estimate = (asked: ReturnType<typeof chain>) => estimatePayment(input({ params }), context(), asked);
+
+    it('signs the gas the final amount needs, not that of the whole balance', async () => {
+      const asked = chain((value) => ({ gas: value === balance ? 30_000n : 60_000n }));
+      const { refusal, gasLimit, call } = await estimate(asked);
+      expect({ refusal, gasLimit }).toEqual({ refusal: null, gasLimit: 72_000n });
+      expect(call.value).toBe(balance - 72_000n * PRICE);
+      // What is signed is what the chain was asked about last.
+      expect(asked.values).toEqual([balance, balance - 36_000n * PRICE, call.value]);
+    });
+
+    it('is refused when the receiver takes the whole balance and not the final amount', async () => {
+      const asked = chain((value) => (value === balance ? { gas: 30_000n } : { refused: 'reverted' }));
+      expect(await estimate(asked)).toEqual({ refusal: { code: 'WouldRevert' }, gasLimit: null, l1Fee: null });
+    });
+
+    it('is refused when amount and fee do not settle', async () => {
+      // Each smaller amount needs more gas than the one before.
+      let gas = 30_000n;
+      const asked = chain(() => ({ gas: (gas += 10_000n) }));
+      expect(await estimate(asked)).toMatchObject({ refusal: { code: 'WouldRevert' } });
+      expect(asked.values).toHaveLength(MAX_ESTIMATE_ROUNDS);
+    });
+
+    it('covers the L1 data fee of the final gas limit, and keeps the larger limit when less is needed', async () => {
+      const dearer = chain(
+        (value) => ({ gas: value === balance ? 30_000n : 60_000n }),
+        (limit) => limit,
+      );
+      expect(await estimate(dearer)).toMatchObject({ refusal: null, gasLimit: 72_000n, l1Fee: 72_000n });
+      const cheaper = chain((value) => ({ gas: value === balance ? 60_000n : 30_000n }));
+      expect(await estimate(cheaper)).toMatchObject({
+        refusal: null,
+        gasLimit: 72_000n,
+        call: { value: balance - 72_000n * PRICE },
+      });
+      expect(cheaper.values).toHaveLength(2);
+    });
+
+    it('asks once about an amount that the fee does not change', async () => {
+      const asked = chain(() => ({ gas: 30_000n }));
+      await estimatePayment(input(), context(), asked);
+      await estimatePayment(input({ params: { ...params, assetId: TOKEN } }), context(), asked);
+      expect(asked.values).toEqual([1_000n, 0n]);
     });
   });
 

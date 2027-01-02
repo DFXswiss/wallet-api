@@ -36,6 +36,18 @@ export type EvmFollowedVersion = Omit<EvmVersion, 'kind'> & {
   sent: boolean;
   /** The block that decided its end, which for a replaced version is the one of another transaction. */
   endedHeight: number | null;
+  /** How often its bytes were about to be handed to a node. */
+  sends: number;
+  /** For how long the latest of these can still be on its way, in milliseconds; 0 when none is. */
+  sendingMs: number;
+};
+
+/** A start of handing the bytes of a version to a node. */
+export type EvmSendStart = {
+  /** The how many-th start of the version it is. */
+  number: number;
+  /** No start before it can still be on its way. */
+  isAlone: boolean;
 };
 
 export type EvmPaymentEvent =
@@ -58,15 +70,18 @@ const isInBlock = (version: Pick<EvmVersion, 'status' | 'height'>): boolean =>
   version.height !== null || hasEndedInBlock(version);
 
 /**
- * What the answer of a node to an attempt means. A refusal is one only at the very first attempt: after an attempt
- * without an answer a node can have the transaction, and a used nonce can be this very one in a block.
+ * What the answer of a node to a start means, by the versions as they are when it is stored. A refusal is one only for
+ * the very first start, and only while that is still the only one: after any other a node can have the transaction,
+ * whichever of the answers comes first. A used nonce can be this very transaction in a block.
  */
 export function sendEvent(
+  versions: readonly EvmFollowedVersion[],
   id: string,
-  attemptsBefore: number,
+  start: Pick<EvmSendStart, 'number'>,
   answer: 'accepted' | 'known' | { refused: string },
 ): Extract<EvmPaymentEvent, { type: 'sent' | 'refused' }> {
-  const isRefused = typeof answer === 'object' && attemptsBefore === 0 && answer.refused !== 'nonceTooLow';
+  const isOnly = start.number === 1 && versions.some((version) => version.id === id && version.sends === 1);
+  const isRefused = typeof answer === 'object' && isOnly && answer.refused !== 'nonceTooLow';
   return { type: isRefused ? 'refused' : 'sent', id };
 }
 
@@ -124,16 +139,25 @@ export function afterEvent(
 
 /**
  * What the broadcaster may do with a version. `send`: hand it to a node, also once more; only the newest version, and
- * only while none is in a block. `follow`: only look for it. `settle`: another version has ended in a block while this
+ * only while none is in a block. `wait`: the same, once the version before it is not on its way to a node anymore, so
+ * that one cannot arrive after it. `follow`: only look for it. `settle`: another version has ended in a block while this
  * one was queued, so it ends with that one.
  */
-export function nextStep(versions: readonly EvmFollowedVersion[], id: string): 'send' | 'follow' | 'settle' {
+export function nextStep(versions: readonly EvmFollowedVersion[], id: string): 'send' | 'wait' | 'follow' | 'settle' {
   const version = versions.find((one) => one.id === id);
   if (version !== undefined && !hasEndedInBlock(version) && versions.some(hasEndedInBlock)) {
     return 'settle';
   }
   const isNewest = version !== undefined && versions.every((one) => one.version <= version.version);
-  return isNewest && isLive(version) && !versions.some(isInBlock) ? 'send' : 'follow';
+  if (!isNewest || !isLive(version) || versions.some(isInBlock)) {
+    return 'follow';
+  }
+  return waitMs(versions, id) > 0 ? 'wait' : 'send';
+}
+
+/** How long a start of another version than this one can still be on its way to a node, in milliseconds. */
+export function waitMs(versions: readonly EvmFollowedVersion[], id: string): number {
+  return Math.max(0, ...versions.filter((version) => version.id !== id).map(({ sendingMs }) => sendingMs));
 }
 
 /** The versions once the end of one of them is carried over to all: `settle` of {@link nextStep}. */
@@ -196,6 +220,13 @@ function outcomeCode(outcome: Extract<EvmOutcome, { isCancel: boolean }>, isCanc
       return isCancelling ? 'PaymentConfirmed' : 'PaymentAlreadyConfirmed';
   }
 }
+
+/**
+ * The versions an answer about a version that was not sent has to go by. `same` are those of the payment that sent the
+ * very transaction of this version under another `prepareId`: then that one tells what became of it.
+ */
+export const decisiveOf = (row: Record<'versions' | 'same', readonly EvmVersion[]>): readonly EvmVersion[] =>
+  row.same.length > 0 ? row.same : row.versions;
 
 /**
  * What a submit or a begun confirmation answers for a version of this kind that was not sent: refused by the network,

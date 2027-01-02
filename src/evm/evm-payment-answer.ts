@@ -11,8 +11,18 @@ import type { EvmTransactionFields } from './evm-transaction';
 
 export const nativeAssetOf = ({ id, nativeSymbol }: EvmNetwork): string => `${id}:${nativeSymbol}`;
 
-export function stateOf({ status, state, live }: Pick<EvmPaymentRow, 'status' | 'state' | 'live'>): EvmPaymentState {
-  return status ?? (live || state === 'refused' ? state : 'expired');
+/**
+ * The state of a payment. One that was refused by the network or expired while another payment sent the very same
+ * transaction is `replaced` by that one: "rejected" and "expired" say that nothing left the wallet for it.
+ */
+export function stateOf({
+  status,
+  state,
+  live,
+  same,
+}: Pick<EvmPaymentRow, 'status' | 'state' | 'live' | 'same'>): EvmPaymentState {
+  const own = status ?? (live || state === 'refused' ? state : 'expired');
+  return same.length > 0 && (own === 'rejected' || own === 'expired') ? 'replaced' : own;
 }
 
 /** The transaction of a payment whose estimate is done. */

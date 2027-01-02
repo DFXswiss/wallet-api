@@ -1,19 +1,20 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CheckedConfirmation, TransactionConfirmations } from '../bitcoin/transaction-confirmations';
-import { WalletErrors, walletError } from '../common/wallet-error';
+import { WalletErrorDetails, WalletErrors, walletError } from '../common/wallet-error';
 import { WalletEnvironment, parseEnvironment } from '../config/environment';
 import type { EvmConfirmationTarget } from '../passkey/transaction-confirmation';
 import { evmAction } from './actions';
+import type { EvmSpend } from './actions/evm-action';
 import type { EvmTransferParams } from './actions/transfer';
 import { readEvmAddress } from './evm-address';
 import type { EvmFeeChoice, EvmPayment } from './evm-api.types';
 import { paymentPrice, replacementPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
-import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds } from './evm-payment';
-import { ceilingOf, fieldsOf, paymentAnswer, stateOf } from './evm-payment-answer';
-import { EvmImpossible, possibleOf, unsentAnswer } from './evm-payment-states';
+import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds, spendsOf } from './evm-payment';
+import { ceilingOf, fieldsOf, paymentAnswer } from './evm-payment-answer';
+import { EvmImpossible, decisiveOf, possibleOf, unsentAnswer } from './evm-payment-states';
 import { EvmPaymentRow, EvmPaymentStore, EvmPaymentTransaction } from './evm-payment.store';
 import type { EvmPrepareRequestDto, EvmSubmitRequestDto } from './evm-payment.dto';
 import { EvmReadStore } from './evm-read.store';
@@ -239,6 +240,15 @@ export class EvmPayments {
       await this.assertFree(accountId, payments, now);
       const { hash } = signed;
       const feeCeiling = ceilingOf(now);
+      // The estimate checked them too, but what the address holds can have become less since, also without a nonce of its
+      // own: somebody with an allowance can move a token.
+      const missing = lackOf(await payments.funds(now.nonce), () => ({
+        spends: spendsOf(now.kind, now.action, now.result),
+        fee: feeCeiling,
+      }));
+      if (missing !== null) {
+        throw unsent(now, missing);
+      }
       const raw = transaction.toLowerCase() as Hex;
       await payments.queue(accountId, now, { hash, raw, feeCeiling }, confirmed).catch((error) => {
         throw isConfirmationRefusal(error) ? unsent(now, error) : error;
@@ -304,13 +314,13 @@ export class EvmPayments {
   }
 
   private submitted(network: EvmNetworkId, row: EvmPaymentRow): EvmSubmitResult {
-    const state = stateOf(row);
-    if (state === 'rejected') {
-      throw unsentAnswer(row.kind, row.versions) === 'inProgress'
+    if (row.status === 'rejected') {
+      // "The payment before is still on its way" is not all of it when this very transaction is on its way too.
+      throw row.same.length === 0 && unsentAnswer(row.kind, row.versions) === 'inProgress'
         ? WalletErrors.evmReplacementRejected()
         : unsent(row, WalletErrors.evmBroadcastRejected());
     }
-    return { httpStatus: state === 'queued' ? 202 : 200, body: this.answer(network, row) };
+    return { httpStatus: row.status === 'queued' ? 202 : 200, body: this.answer(network, row) };
   }
 
   private async stored(accountId: string, network: EvmNetworkId, prepareId: string): Promise<EvmPaymentRow> {
@@ -366,6 +376,12 @@ const isConfirmationRefusal = (error: unknown): error is HttpException =>
 
 const codeOf = (error: HttpException): string => (error.getResponse() as { code?: string }).code;
 
+/** What an error says is missing of which asset; nothing for any other error. */
+function fundsIn(error: HttpException): WalletErrorDetails {
+  const { assetId, required, available, missing } = error.getResponse() as WalletErrorDetails;
+  return assetId === undefined ? {} : { assetId, required, available, missing };
+}
+
 /** The error of each code of `evm-payment-states.ts`. */
 const IMPOSSIBLE: Record<EvmImpossible, () => HttpException> = {
   PaymentNotBroadcast: () => WalletErrors.evmPaymentNotBroadcast(),
@@ -382,17 +398,18 @@ const IMPOSSIBLE: Record<EvmImpossible, () => HttpException> = {
 
 /**
  * The error of a version that was not sent. `plain` says that nothing was sent or left the wallet, so it goes out only
- * when no other version of the payment says otherwise ({@link unsentAnswer}); every such error is made here.
+ * when no other version of the payment, and no other payment with the very same transaction, says otherwise
+ * ({@link unsentAnswer}, {@link decisiveOf}); every such error is made here.
  */
-function unsent({ kind, versions }: Pick<EvmPaymentRow, 'kind' | 'versions'>, plain: HttpException): HttpException {
-  const answer = unsentAnswer(kind, versions);
+function unsent(row: Pick<EvmPaymentRow, 'kind' | 'versions' | 'same'>, plain: HttpException): HttpException {
+  const answer = unsentAnswer(row.kind, decisiveOf(row));
   switch (answer) {
     case 'nothingSent':
       return plain;
     case 'inProgress':
-      return walletError(plain.getStatus(), codeOf(plain), { reason: 'evmPaymentInProgress' });
+      return walletError(plain.getStatus(), codeOf(plain), { ...fundsIn(plain), reason: 'evmPaymentInProgress' });
     case 'overtaken':
-      return walletError(plain.getStatus(), codeOf(plain), { reason: 'evmPaymentOvertaken' });
+      return walletError(plain.getStatus(), codeOf(plain), { ...fundsIn(plain), reason: 'evmPaymentOvertaken' });
     default:
       return IMPOSSIBLE[answer]();
   }
@@ -402,9 +419,7 @@ function unsent({ kind, versions }: Pick<EvmPaymentRow, 'kind' | 'versions'>, pl
 function assertAffordable(funds: EvmFunds, action: string, params: unknown): void {
   const handler = evmAction(action);
   const { nativeAssetId } = funds;
-  const available = availableOf(funds);
-  let missing: ReturnType<typeof missingFunds>;
-  try {
+  const missing = lackOf(funds, (available) => {
     // Only what it spends is looked at here; the sync service builds the call.
     const { result } = handler.build(handler.parse(params), {
       nativeAssetId,
@@ -412,13 +427,35 @@ function assertAffordable(funds: EvmFunds, action: string, params: unknown): voi
       available,
       fee: 0n,
     });
-    missing = missingFunds(handler.spends(result), 0n, { nativeAssetId, available });
-  } catch (error) {
-    throw error instanceof EvmBalanceUnread ? walletError(409, 'AccountSyncPending') : error;
-  }
+    return { spends: handler.spends(result), fee: 0n };
+  });
   if (missing !== null) {
+    throw missing;
+  }
+}
+
+/** Why these funds do not cover what is to be spent, as the error that says it; null when they do. */
+function lackOf(
+  funds: EvmFunds,
+  spending: (available: (assetId: string) => bigint) => { spends: readonly EvmSpend[]; fee: bigint },
+): HttpException | null {
+  const { nativeAssetId } = funds;
+  const available = availableOf(funds);
+  try {
+    const { spends, fee } = spending(available);
+    const missing = missingFunds(spends, fee, { nativeAssetId, available });
+    if (missing === null) {
+      return null;
+    }
     const { code, ...details } = missing;
-    throw walletError(422, code, details);
+    return code === 'InsufficientFunds'
+      ? walletError(422, 'InsufficientFunds', details)
+      : walletError(422, 'InsufficientFundsForFee', details);
+  } catch (error) {
+    if (error instanceof EvmBalanceUnread) {
+      return walletError(409, 'AccountSyncPending');
+    }
+    throw error;
   }
 }
 

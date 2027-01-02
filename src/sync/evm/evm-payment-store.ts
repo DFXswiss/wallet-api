@@ -13,15 +13,18 @@ import { nativeAssetOf } from '../../evm/evm-payment-answer';
 import {
   EvmFollowedVersion,
   EvmPaymentKind,
+  EvmSendStart,
   afterEvent,
   nextStep,
   sendEvent,
   settled,
+  waitMs,
 } from '../../evm/evm-payment-states';
 import type { Queryable, SyncDatabase } from '../database';
 import { lockHead } from './evm-ledger-store';
 import { EvmChange, EvmNonce, changeVersions, readVersions } from './evm-payment-versions';
-import type { EvmBlock } from './evm-provider';
+import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
+import { REQUEST_START_MS, REQUEST_TIMEOUT_MS } from './evm-rpc-client';
 
 /** A payment that waits for its estimate. Amounts are decimal strings. */
 export type EvmEstimating = {
@@ -53,6 +56,8 @@ export type EvmOutgoing = {
   callData: Hex;
   status: 'queued' | 'broadcast' | 'replaced';
   attempts: number;
+  /** How often its bytes were about to be handed to a node. */
+  sends: number;
   height: string | null;
   ageMs: number;
   /** The block its address is read up to; null before the first time. */
@@ -61,8 +66,8 @@ export type EvmOutgoing = {
   addressNonce: string | null;
 };
 
-/** The answer to an attempt. `nextMs`: when the payment is looked at again, null for never. */
-export type EvmSendOutcome = { event: ReturnType<typeof sendEvent>; nextMs: number | null; error: string | null };
+/** The answer of a node to a start. `nextMs`: when a payment a node can have is looked for. */
+export type EvmSendOutcome = { answer: EvmBroadcastAnswer; nextMs: number };
 
 /** One version, with what all versions of its payment share. */
 export type EvmVersionOf = EvmNonce & { id: string };
@@ -71,9 +76,15 @@ export type EvmBlockRef = Pick<EvmBlock, 'height' | 'hash'>;
 /** How long a payment that was replaced is still looked for: a receipt of ours always wins. */
 const REPLACED_HOURS = 24;
 
+/**
+ * How long a start without an answer can still be on its way to a node: the longest it may take to begin, the longest
+ * its request may take, and as much again as it may take to begin for what is still travelling then.
+ */
+export const SENDING_MS = REQUEST_START_MS + REQUEST_TIMEOUT_MS + REQUEST_START_MS;
+
 const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."nonce"::text AS "nonce", p."kind",
     o."action", o."result", o."call_to" AS "callTo", o."call_value"::text AS "callValue", p."call_data" AS "callData",
-    o."status", o."attempts", o."height"::text AS "height",
+    o."status", o."attempts", o."sends", o."height"::text AS "height",
     (extract(epoch FROM clock_timestamp() - o."created_at") * 1000)::float AS "ageMs",
     e."synced_height"::text AS "syncedHeight", e."nonce"::text AS "addressNonce"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
@@ -177,7 +188,8 @@ export class EvmPaymentSyncStore {
 
   /**
    * Takes the next payment that is due to be sent and notes the attempt before it is made; the attempts it answers are
-   * those before. `backoffMs` is the pause after the first attempt; it doubles up to `maxBackoffMs`.
+   * those before. `backoffMs` is the pause after the first attempt; it doubles up to `maxBackoffMs`. One somebody writes
+   * at this moment is left for the next run: what is written can be its end.
    */
   async takeQueued(network: EvmNetworkId, backoffMs: number, maxBackoffMs: number): Promise<EvmOutgoing | null> {
     const [taken] = await this.db.query<{ id: string }>(
@@ -185,7 +197,7 @@ export class EvmPaymentSyncStore {
          "next_attempt_at" = ${inMs('least($2::float * 2 ^ least("attempts", 30), $3::float)')}
        WHERE "id" = (
          SELECT "id" FROM "evm_outgoing_transaction" o WHERE o."network_id" = $1 AND o."status" = 'queued' AND ${DUE}
-         ORDER BY o."next_attempt_at", o."id" LIMIT 1
+         ORDER BY o."next_attempt_at", o."id" LIMIT 1 FOR UPDATE SKIP LOCKED
        ) RETURNING "id"::text AS "id"`,
       [network, backoffMs, maxBackoffMs],
     );
@@ -204,13 +216,69 @@ export class EvmPaymentSyncStore {
 
   /**
    * The last look before a version is handed to a node, after every wait: {@link nextStep} under the lock a submit queues
-   * a speed-up or a cancellation with. Either that comes first and this one is not sent anymore, or it comes after the
-   * decision and replaces what was sent.
+   * a speed-up or a cancellation with, and the note that it starts now, both in one transaction. Either the other
+   * version comes first and this one is not sent anymore (null), or it comes after the note and is sent only once this
+   * start has ended or its time is over ({@link SENDING_MS}), so it always arrives after what it replaces.
    */
-  maySend(network: EvmNetworkId, payment: EvmOutgoing): Promise<boolean> {
+  startSend(network: EvmNetworkId, payment: EvmOutgoing): Promise<EvmSendStart | null> {
     return this.underLock(network, payment.from, async (tx) => {
-      const [versions = []] = await readVersions(tx, network, [payment], false);
-      return nextStep(versions, payment.id) === 'send';
+      const [versions = []] = await readVersions(tx, network, [payment], true);
+      if (nextStep(versions, payment.id) !== 'send') {
+        return null;
+      }
+      const { sends, sendingMs } = versions.find(({ id }) => id === payment.id);
+      await tx.query(
+        `UPDATE "evm_outgoing_transaction" SET "sends" = $2, "sending_until" = ${inMs('$3')}, ${UPDATED} WHERE "id" = $1`,
+        [payment.id, sends + 1, SENDING_MS],
+      );
+      return { number: sends + 1, isAlone: sendingMs === 0 };
+    });
+  }
+
+  /**
+   * The start is over: a node answered it, or nothing went out (`isSent` false), and then it does not count. What waits
+   * for it is due at once. One without any answer is not ended: its time has to pass.
+   */
+  async endSend(network: EvmNetworkId, payment: EvmOutgoing, start: EvmSendStart, isSent: boolean): Promise<void> {
+    await this.db.transaction((tx) => this.endSendIn(tx, network, payment, start, { isSent, error: null }));
+  }
+
+  private async endSendIn(
+    tx: Queryable,
+    network: EvmNetworkId,
+    payment: EvmOutgoing,
+    start: EvmSendStart,
+    { isSent, error }: { isSent: boolean; error: string | null },
+  ): Promise<void> {
+    await changeVersions(tx, network, [payment], (versions) => {
+      const own = versions.find(({ id }) => id === payment.id);
+      return {
+        versions,
+        nextMs: ({ status, version }) =>
+          own !== undefined && status === 'queued' && version > own.version ? 0 : undefined,
+      };
+    });
+    // Only by the latest start: what a later one noted stays.
+    await tx.query(
+      `UPDATE "evm_outgoing_transaction" SET "last_error" = $3, "sends" = "sends" - $4::integer,
+         "sending_until" = CASE WHEN $5::boolean THEN NULL ELSE "sending_until" END, ${UPDATED}
+       WHERE "id" = $1 AND "sends" = $2`,
+      [payment.id, start.number, error, isSent ? 0 : 1, start.isAlone],
+    );
+  }
+
+  /** Another version of the payment is on its way to a node: this one is due once that is over, and made no attempt. */
+  async wait(network: EvmNetworkId, payment: EvmOutgoing): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await changeVersions(tx, network, [payment], (versions) => ({
+        versions,
+        nextMs: ({ id, status }) => (id === payment.id && status === 'queued' ? waitMs(versions, id) : undefined),
+      }));
+      await tx.query(
+        `UPDATE "evm_outgoing_transaction" SET "attempts" = greatest("attempts" - 1, 0), ${UPDATED}
+         WHERE "id" = $1 AND "status" = 'queued'`,
+        [payment.id],
+      );
     });
   }
 
@@ -249,28 +317,46 @@ export class EvmPaymentSyncStore {
     );
   }
 
-  /** Stores the answer to an attempt. What was found out meanwhile stays. */
-  async saveSent(network: EvmNetworkId, payment: EvmOutgoing, outcome: EvmSendOutcome): Promise<void> {
-    const { event, nextMs, error } = outcome;
-    await this.db.transaction(async (tx) => {
-      await changeVersions(tx, network, [payment], (versions) => ({
-        versions: afterEvent(versions, event),
-        nextMs: (_version, isChanged) => (isChanged ? nextMs : undefined),
-      }));
-      await tx.query(`UPDATE "evm_outgoing_transaction" SET "last_error" = $2, ${UPDATED} WHERE "id" = $1`, [
-        payment.id,
-        error,
-      ]);
+  /**
+   * Stores the answer to a start, and says what it meant: that is decided here, by the starts there are at this moment
+   * ({@link sendEvent}). What was found out meanwhile stays.
+   */
+  saveSent(
+    network: EvmNetworkId,
+    payment: EvmOutgoing,
+    start: EvmSendStart,
+    { answer, nextMs }: EvmSendOutcome,
+  ): Promise<'sent' | 'refused'> {
+    return this.db.transaction(async (tx) => {
+      let meaning: 'sent' | 'refused' = 'sent';
+      await changeVersions(tx, network, [payment], (versions) => {
+        const event = sendEvent(versions, payment.id, start, answer);
+        meaning = event.type;
+        return {
+          versions: afterEvent(versions, event),
+          nextMs: (_version, isChanged) => (isChanged ? (event.type === 'refused' ? null : nextMs) : undefined),
+        };
+      });
+      const error = typeof answer === 'string' ? null : answer.refused;
+      await this.endSendIn(tx, network, payment, start, { isSent: true, error });
+      return meaning;
     });
   }
 
-  /** No definite answer, or no attempt at all (`isAttempt` false): the version stays queued. */
-  async saveUnsent(id: string, outcome: { nextMs: number; error: string | null; isAttempt: boolean }): Promise<void> {
+  /**
+   * No definite answer to a start, or no start at all (null), which is no attempt: the version stays queued. Nothing is
+   * written once a later start was made: its answer decides.
+   */
+  async saveUnsent(
+    payment: Pick<EvmOutgoing, 'id' | 'sends'>,
+    start: EvmSendStart | null,
+    outcome: { nextMs: number; error: string | null },
+  ): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_outgoing_transaction" SET "last_error" = $2, "attempts" = "attempts" - $4::integer,
+      `UPDATE "evm_outgoing_transaction" SET "last_error" = $2, "attempts" = greatest("attempts" - $4::integer, 0),
          "next_attempt_at" = ${inMs('$3')}, ${UPDATED}
-       WHERE "id" = $1 AND "status" = 'queued'`,
-      [id, outcome.error, outcome.nextMs, outcome.isAttempt ? 0 : 1],
+       WHERE "id" = $1 AND "status" = 'queued' AND "sends" = $5`,
+      [payment.id, outcome.error, outcome.nextMs, start === null ? 1 : 0, start?.number ?? payment.sends],
     );
   }
 
@@ -333,7 +419,7 @@ export class EvmPaymentSyncStore {
        WHERE "id" = (
          SELECT "id" FROM "evm_outgoing_transaction" o
          WHERE o."network_id" = $1 AND o."status" = 'broadcast' AND o."height" <= $2 AND ${DUE}
-         ORDER BY o."next_attempt_at", o."id" LIMIT 1
+         ORDER BY o."next_attempt_at", o."id" LIMIT 1 FOR UPDATE SKIP LOCKED
        ) RETURNING "id"::text AS "id"`,
       [network, height, pauseMs],
     );
@@ -391,9 +477,10 @@ export class EvmPaymentSyncStore {
   versionsOf(
     network: EvmNetworkId,
     { from, nonce }: EvmOutgoing,
-  ): Promise<Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce'>[]> {
+  ): Promise<Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce' | 'callTo'>[]> {
     return this.db.query(
-      `SELECT "id"::text AS "id", "hash", "from", "nonce"::text AS "nonce" FROM "evm_outgoing_transaction"
+      `SELECT "id"::text AS "id", "hash", "from", "nonce"::text AS "nonce", "call_to" AS "callTo"
+       FROM "evm_outgoing_transaction"
        WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3 AND "status" <> 'rejected' ORDER BY "version"`,
       [network, from, nonce],
     );

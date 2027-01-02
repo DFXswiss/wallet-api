@@ -58,8 +58,9 @@ export interface EvmProvider {
   l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
   /**
    * `known` when the node has it already; `refused` only for an answer about the transaction itself. The wait for the
-   * budget can be long, so `mayGo` is asked after it and right before the request: `withheld` when it says no, and
-   * nothing was sent then.
+   * budget can be long, so `mayGo` is asked after it and right before the request: `withheld` when it says no, or when
+   * the request did not start soon after its yes, and nothing was sent then. Whatever is thrown after its yes, also
+   * `EvmBudgetUsedUp`, can be about bytes that reached a node.
    */
   broadcast(raw: Hex, mayGo?: () => Promise<boolean>): Promise<EvmBroadcastAnswer | 'withheld'>;
 }

@@ -70,6 +70,11 @@ export type EvmPaymentRow = {
   confirmations: number;
   /** The versions of its payment that were signed and not rejected, oldest first. */
   versions: (EvmVersion & { maxFee: string; priorityFee: string | null; raw: Hex | null })[];
+  /**
+   * For a payment that was not sent itself: the versions of the one that sent the very same transaction under another
+   * `prepareId`, whichever signature it has; empty when there is none. Together they can only be paid once.
+   */
+  same: EvmVersion[];
 };
 
 /** Everything a prepare checks, read in one statement. */
@@ -101,7 +106,18 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
       FROM "evm_prepared_payment" q JOIN "evm_outgoing_transaction" x ON x."prepare_id" = q."id"
       WHERE (q."id" = coalesce(p."replaces_id", p."id") OR q."replaces_id" = coalesce(p."replaces_id", p."id"))
         AND x."status" <> 'rejected'
-    ), '[]'::jsonb) AS "versions"
+    ), '[]'::jsonb) AS "versions",
+    CASE WHEN coalesce(o."status", 'rejected') = 'rejected' AND p."signing_hash" IS NOT NULL THEN coalesce((
+      SELECT jsonb_agg(jsonb_build_object('version', x."version", 'kind', q."kind", 'status', x."status",
+        'height', x."height") ORDER BY x."version")
+      FROM "evm_outgoing_transaction" x JOIN "evm_prepared_payment" q ON q."id" = x."prepare_id"
+      WHERE x."network_id" = p."network_id" AND x."from" = p."from" AND x."nonce" = p."nonce"
+        AND x."status" <> 'rejected' AND EXISTS (
+          SELECT 1 FROM "evm_outgoing_transaction" y JOIN "evm_prepared_payment" s ON s."id" = y."prepare_id"
+          WHERE y."network_id" = p."network_id" AND y."from" = p."from" AND y."nonce" = p."nonce"
+            AND y."status" <> 'rejected' AND s."id" <> p."id" AND s."signing_hash" = p."signing_hash"
+        )
+    ), '[]'::jsonb) ELSE '[]'::jsonb END AS "same"
   FROM "evm_prepared_payment" p
   LEFT JOIN "evm_outgoing_transaction" o ON o."prepare_id" = p."id"
   LEFT JOIN "evm_chain_head" h ON h."network_id" = p."network_id"`;
@@ -238,15 +254,18 @@ export class EvmPaymentTransaction {
     return unresolvedOf(this.tx, accountId, this.network);
   }
 
-  /** The balances of the address as they were read last and the open payments of it, both of one moment. */
-  async funds(): Promise<EvmFunds> {
+  /**
+   * The balances of the address as they were read last and the open payments of it, both of one moment; without the
+   * payments of `exceptNonce`, which a version of that nonce takes the place of.
+   */
+  async funds(exceptNonce: string | null = null): Promise<EvmFunds> {
     const nativeAssetId = nativeAssetOf(EVM_NETWORKS[this.network]);
     const [row]: { assets: EvmBalanceRow[]; open: EvmOpenRow[] }[] = await this.tx.query(
       `SELECT coalesce((
          SELECT jsonb_agg(jsonb_build_object('id', b."asset_id", 'amount', b."amount"::text, 'unread', ${BALANCE_UNREAD}))
          FROM "evm_balance" b WHERE b."network_id" = $1 AND b."address" = $2
        ), '[]'::jsonb) AS "assets", ${OPEN_VERSIONS_JSON} AS "open"`,
-      [this.network, this.address, null, nativeAssetId],
+      [this.network, this.address, exceptNonce, nativeAssetId],
     );
     return fundsOf(row, nativeAssetId);
   }

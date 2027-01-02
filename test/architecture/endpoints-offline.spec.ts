@@ -3149,7 +3149,7 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
   );
   await dataSource.query(
     `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
-     SELECT 'Base', $1, id, 1000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
+     SELECT 'Base', $1, id, 1000000000000000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
     [address],
   );
   const hash = `'0x' || lpad(to_hex(n), 64, '0')`;

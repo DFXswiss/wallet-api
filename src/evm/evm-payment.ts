@@ -143,9 +143,25 @@ export type EvmEstimate = {
   signingHash?: Hex;
 };
 
+/** What a version of a payment spends beside its fee: a cancellation nothing. */
+export const spendsOf = (kind: EvmPaymentKind, action: string, result: unknown): EvmSpend[] =>
+  kind === 'cancel' ? [] : evmAction(action).spends(result);
+
+/**
+ * How often the chain is asked about a call in one estimate. `max` of the native coin is the balance without its own
+ * fee, so its amount is known only after the first question, and has to be asked about as well.
+ */
+export const MAX_ESTIMATE_ROUNDS = 4;
+
+const isSameCall = (one: EvmActionCall, other: EvmActionCall): boolean =>
+  one.to === other.to && one.value === other.value && one.data === other.data;
+const larger = (one: bigint, other: bigint): bigint => (one > other ? one : other);
+
 /**
  * Completes a prepared payment: the call, what it needs, and the hash the device signs; or why it cannot be paid. The
- * balances are checked before the chain is asked, and with the fee after it.
+ * balances are checked before the chain is asked, and with the fee after it. Only a call the chain was asked about is
+ * signed, with a gas limit and a fee that cover what it said of exactly this call: when amount and fee do not settle
+ * within {@link MAX_ESTIMATE_ROUNDS}, or the chain refuses the final call, the payment is refused.
  */
 export async function estimatePayment(
   input: EvmEstimateInput,
@@ -157,23 +173,12 @@ export async function estimatePayment(
   const build = (fee: bigint): { call: EvmActionCall; result: unknown; spends: EvmSpend[] } => {
     if (replaced === null) {
       const built = handler.build(handler.parse(input.params), { ...context, fee });
-      return { ...built, spends: handler.spends(built.result) };
+      return { ...built, spends: spendsOf(kind, input.action, built.result) };
     }
-    return kind === 'cancel'
-      ? { call: { to: from, value: 0n, data: '0x' }, result: replaced.result, spends: [] }
-      : { ...replaced, spends: handler.spends(replaced.result) };
+    const call: EvmActionCall = kind === 'cancel' ? { to: from, value: 0n, data: '0x' } : replaced.call;
+    return { call, result: replaced.result, spends: spendsOf(kind, input.action, replaced.result) };
   };
-  const draft = build(0n);
-  const missing = missingFunds(draft.spends, 0n, context);
-  if (missing !== null) {
-    return { refusal: missing, gasLimit: null, l1Fee: null };
-  }
-  const estimated = await ask.gas({ ...draft.call, from });
-  if ('refused' in estimated) {
-    return { refusal: { code: 'WouldRevert' }, gasLimit: null, l1Fee: null };
-  }
-  const gasLimit = gasLimitOf(estimated.gas);
-  const fieldsOf = (call: EvmActionCall): EvmTransactionFields => ({
+  const fieldsOf = (call: EvmActionCall, gasLimit: bigint): EvmTransactionFields => ({
     type: network.transactionType,
     chainId,
     nonce,
@@ -181,11 +186,35 @@ export async function estimatePayment(
     gasLimit,
     ...call,
   });
-  const l1Fee = await ask.l1DataFee(unsignedBytes(fieldsOf(draft.call)).length, gasLimit);
-  const ceiling = feeCeiling(gasLimit, price.maxFee, l1Fee);
-  const { call, result, spends } = build(ceiling);
-  const refusal = missingFunds(spends, ceiling, context);
-  return refusal !== null
-    ? { refusal, gasLimit, l1Fee }
-    : { refusal, gasLimit, l1Fee, call, result, signingHash: signingHash(fieldsOf(call)) };
+  const wouldRevert: EvmEstimate = { refusal: { code: 'WouldRevert' }, gasLimit: null, l1Fee: null };
+  let built = build(0n);
+  const missing = missingFunds(built.spends, 0n, context);
+  if (missing !== null) {
+    return { refusal: missing, gasLimit: null, l1Fee: null };
+  }
+  let gasLimit = 0n;
+  let l1Fee = 0n;
+  for (let round = 0; round < MAX_ESTIMATE_ROUNDS; round += 1) {
+    const asked = built.call;
+    const estimated = await ask.gas({ ...asked, from });
+    if ('refused' in estimated) {
+      return wouldRevert;
+    }
+    const before = { gasLimit, l1Fee };
+    // Never less than for an amount before, or the two could go back and forth for ever.
+    gasLimit = larger(gasLimit, gasLimitOf(estimated.gas));
+    l1Fee = larger(l1Fee, await ask.l1DataFee(unsignedBytes(fieldsOf(asked, gasLimit)).length, gasLimit));
+    const isCovered = gasLimit === before.gasLimit && l1Fee === before.l1Fee;
+    const ceiling = feeCeiling(gasLimit, price.maxFee, l1Fee);
+    built = build(ceiling);
+    const refusal = missingFunds(built.spends, ceiling, context);
+    if (refusal !== null) {
+      return { refusal, gasLimit, l1Fee };
+    }
+    if (isCovered || isSameCall(built.call, asked)) {
+      const { call, result } = built;
+      return { refusal, gasLimit, l1Fee, call, result, signingHash: signingHash(fieldsOf(call, gasLimit)) };
+    }
+  }
+  return wouldRevert;
 }

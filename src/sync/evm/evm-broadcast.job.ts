@@ -1,6 +1,5 @@
 import { evmAction } from '../../evm/actions';
-import type { Hex } from '../../evm/evm-hex';
-import { sendEvent } from '../../evm/evm-payment-states';
+import type { EvmSendStart } from '../../evm/evm-payment-states';
 import type { JobResult, SyncJob } from '../job-runner';
 import type { EvmAccountStore } from './evm-account-store';
 import { EvmAncestry } from './evm-ancestry';
@@ -37,7 +36,7 @@ const BATCH = 20;
 /**
  * Sends the signed payments of one network and follows them to their end (docs/evm-foundation.md, section 9,
  * "Broadcaster"). Nothing is declared as ended while its transaction can still be mined: only the refusal of the very
- * first attempt rejects, and every other end is decided at a block of confirmed depth. Which of these a version comes to,
+ * first start rejects, and every other end is decided at a block of confirmed depth. Which of these a version comes to,
  * and whether it may be sent at all, is decided in `src/evm/evm-payment-states.ts`.
  */
 export class EvmBroadcastJob implements SyncJob {
@@ -136,9 +135,11 @@ export class EvmBroadcastJob implements SyncJob {
         await this.send(payment);
       } else if (step === 'settle') {
         await store.settle(network.id, payment);
+      } else if (step === 'wait') {
+        await store.wait(network.id, payment);
       } else {
         // Another version is in a block: its end, or a reorg, decides about this one.
-        await store.saveUnsent(payment.id, { nextMs: LOOK_AGAIN_MS, error: null, isAttempt: false });
+        await store.saveUnsent(payment, null, { nextMs: LOOK_AGAIN_MS, error: null });
       }
     }
     // The next run goes on at once with the rest, which has waited by then.
@@ -147,40 +148,61 @@ export class EvmBroadcastJob implements SyncJob {
 
   /** One attempt, which is noted already. */
   private async send(payment: EvmOutgoing): Promise<void> {
-    const { network, store, provider } = this.deps;
-    let answer: Awaited<ReturnType<EvmProvider['broadcast']>>;
-    try {
-      answer = await provider.broadcast(payment.raw, () => store.maySend(network.id, payment));
-    } catch (error) {
-      if (!(error instanceof EvmProviderUnavailable)) {
-        throw error;
-      }
-      const isStopped = error instanceof EvmBudgetUsedUp;
+    const { network, store } = this.deps;
+    const { start, answer } = await this.handOver(payment);
+    if (answer instanceof EvmProviderUnavailable) {
+      const isStopped = answer instanceof EvmBudgetUsedUp;
       const nextMs = isStopped ? MIN_BACKOFF_MS : Math.min(MIN_BACKOFF_MS * 2 ** payment.attempts, MAX_BACKOFF_MS);
-      this.note('evm payment not sent', payment, { error, attempts: payment.attempts });
-      // Without budget nothing was sent, so it was no attempt.
-      await store.saveUnsent(payment.id, { nextMs, error: error.message, isAttempt: !isStopped });
+      this.note('evm payment not sent', payment, { error: answer, attempts: payment.attempts });
+      await store.saveUnsent(payment, start, { nextMs, error: answer.message });
       this.count('unanswered');
       if (isStopped) {
-        throw error;
+        throw answer;
       }
       return;
     }
     if (answer === 'withheld') {
-      // Another version came first while this one waited for the budget: no attempt, and the next take follows that one.
-      await store.saveUnsent(payment.id, { nextMs: 0, error: null, isAttempt: false });
+      // Another version came first while this one waited, or its start came too late: no attempt, and the next take sees
+      // what is to be done.
+      await store.saveUnsent(payment, null, { nextMs: 0, error: null });
       return;
     }
     const error = typeof answer === 'string' ? null : answer.refused;
     if (error !== null) {
       this.note('evm payment refused', payment, { reason: error, attempts: payment.attempts + 1 });
     }
-    const event = sendEvent(payment.id, payment.attempts, answer);
-    const isRefused = event.type === 'refused';
     // One that was refused and may be known to a node all the same is looked for at once.
-    const nextMs = isRefused ? null : error === null ? LOOK_AGAIN_MS : 0;
-    await store.saveSent(network.id, payment, { event, nextMs, error });
-    this.count(isRefused ? 'rejected' : 'broadcast');
+    const nextMs = error === null ? LOOK_AGAIN_MS : 0;
+    const meaning = await store.saveSent(network.id, payment, start, { answer, nextMs });
+    this.count(meaning === 'refused' ? 'rejected' : 'broadcast');
+  }
+
+  /**
+   * Hands the bytes of a payment to a node, the one way for the first time and every further one: the start is noted
+   * right before they go out, and is over when nothing went out. Without an answer it is not: the note stays until its
+   * time has passed. The start is null when the payment was not allowed to go out, or nothing came so far.
+   */
+  private async handOver(payment: EvmOutgoing): Promise<{
+    start: EvmSendStart | null;
+    answer: Awaited<ReturnType<EvmProvider['broadcast']>> | EvmProviderUnavailable;
+  }> {
+    const { network, store, provider } = this.deps;
+    let start: EvmSendStart | null = null;
+    try {
+      const answer = await provider.broadcast(payment.raw, async () => {
+        start = await store.startSend(network.id, payment);
+        return start !== null;
+      });
+      if (answer === 'withheld' && start !== null) {
+        await store.endSend(network.id, payment, start, false);
+      }
+      return { start, answer };
+    } catch (error) {
+      if (!(error instanceof EvmProviderUnavailable)) {
+        throw error;
+      }
+      return { start, answer: error };
+    }
   }
 
   /**
@@ -203,7 +225,7 @@ export class EvmBroadcastJob implements SyncJob {
     const { network, store } = this.deps;
     let receipt: EvmReceipt | 'ahead' | null;
     try {
-      receipt = await this.receiptOf(head, payment.hash);
+      receipt = await this.receiptOf(head, payment);
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable) || error instanceof EvmBudgetUsedUp) {
         throw error;
@@ -277,8 +299,13 @@ export class EvmBroadcastJob implements SyncJob {
       // version before is never sent again.
       if (known === null && !isUsed && (await store.nextStep(network.id, payment)) === 'send') {
         // No node has it: the same bytes again.
-        const answer = await provider.broadcast(payment.raw, () => store.maySend(network.id, payment));
+        const { start, answer } = await this.handOver(payment);
+        if (answer instanceof EvmProviderUnavailable) {
+          throw answer;
+        }
         if (answer !== 'withheld') {
+          // Whatever the node says of it now: it was sent before, so this answer decides nothing.
+          await store.endSend(network.id, payment, start, true);
           const text = typeof answer === 'string' ? answer : answer.refused;
           this.note('evm payment sent again', payment, { answer: text });
           this.count('sentAgain');
@@ -306,9 +333,9 @@ export class EvmBroadcastJob implements SyncJob {
   /** Stores and answers the block its receipt names; null without one, `ahead` while the head has not reached it. */
   private async minedAt(
     head: EvmBlock,
-    payment: Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce'>,
+    payment: Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce' | 'callTo'>,
   ): Promise<number | 'ahead' | null> {
-    const receipt = await this.receiptOf(head, payment.hash);
+    const receipt = await this.receiptOf(head, payment);
     if (receipt === null) {
       return null;
     }
@@ -354,17 +381,21 @@ export class EvmBroadcastJob implements SyncJob {
 
   /**
    * The receipt of exactly this transaction, in a block of the chain the head belongs to; null without one, `ahead` for
-   * a block the head has not reached. An answer that names another transaction, or a block that is not proven to be on
-   * that chain ({@link EvmAncestry}), is none: it throws `EvmProviderUnavailable`, so nothing is decided by it, also not
-   * that there is no receipt.
+   * a block the head has not reached. An answer that names another transaction, another sender or another target than
+   * the signed bytes, or a block that is not proven to be on that chain ({@link EvmAncestry}), is none: it throws
+   * `EvmProviderUnavailable`, so nothing is decided by it, also not that there is no receipt. The provider does the same
+   * for a status that is neither success nor failure.
    */
-  private async receiptOf(head: EvmBlock, hash: Hex): Promise<EvmReceipt | 'ahead' | null> {
+  private async receiptOf(
+    head: EvmBlock,
+    { hash, from, callTo }: Pick<EvmOutgoing, 'hash' | 'from' | 'callTo'>,
+  ): Promise<EvmReceipt | 'ahead' | null> {
     const { network, provider } = this.deps;
     const receipt = await provider.receipt(hash);
     if (receipt === null) {
       return null;
     }
-    if (receipt.hash !== hash) {
+    if (receipt.hash !== hash || receipt.from !== from || receipt.to !== callTo) {
       throw new EvmProviderUnavailable(`${network.id} receipt: the answer is that of another transaction`);
     }
     if (receipt.height > head.height) {

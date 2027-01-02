@@ -16,6 +16,8 @@ type Row = EvmNonce & {
   height: string | null;
   endedHeight: string | null;
   sent: boolean;
+  sends: number;
+  sendingMs: number;
 };
 
 /** What becomes of the versions of one nonce. */
@@ -34,7 +36,8 @@ export async function readVersions(
 ): Promise<EvmFollowedVersion[][]> {
   const rows = await tx.query<Row>(
     `SELECT "id"::text AS "id", "from", "nonce"::text AS "nonce", "version", "status", "height"::text AS "height",
-       "ended_height"::text AS "endedHeight", "broadcast_at" IS NOT NULL AS "sent"
+       "ended_height"::text AS "endedHeight", "broadcast_at" IS NOT NULL AS "sent", "sends",
+       greatest(0, coalesce(extract(epoch FROM "sending_until" - clock_timestamp()) * 1000, 0))::float AS "sendingMs"
      FROM "evm_outgoing_transaction"
      WHERE "network_id" = $1 AND "status" <> 'rejected' AND ("from", "nonce") IN (
        SELECT k."from", k."nonce" FROM jsonb_to_recordset($2::jsonb) AS k("from" text, "nonce" bigint)

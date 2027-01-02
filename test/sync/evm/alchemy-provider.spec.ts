@@ -1,5 +1,6 @@
 import { FAUCET, PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import type { EvmSimulator } from '../../../simulators/evm/server';
+import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { encodeCall, encodeWord } from '../../../src/evm/evm-abi';
 import { Hex, bytesOf } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
@@ -559,6 +560,44 @@ describe('the Alchemy client with answers of its own', () => {
     await expect(answering('Ethereum', [{ result: null }]).read(ALICE.address, '0x')).rejects.toThrow(
       'no newest block',
     );
+  });
+
+  it('treats an answer about something else as no answer', async () => {
+    const raw = ALICE.sign('Ethereum', { to: BOB.address, value: 1n });
+    const { hash } = decodeTransaction(raw);
+    const other = encodeWord(5n);
+    const transaction = { hash, from: ALICE.address, to: BOB.address, nonce: '0x0', value: '0x1', blockNumber: null };
+    const block = { number: '0x5', hash, parentHash: other, timestamp: '0x5' };
+    const cases: [object, object, (provider: AlchemyProvider) => Promise<unknown>][] = [
+      [transaction, { ...transaction, hash: other }, (provider) => provider.transaction(hash)],
+      [block, { ...block, number: '0x4' }, (provider) => provider.block(5)],
+      [block, { ...block, number: '0x4' }, (provider) => provider.header(5)],
+    ];
+    for (const [right, wrong, work] of cases) {
+      expect(await work(answering('Ethereum', [{ result: right }]))).toMatchObject({ hash });
+      await expect(work(answering('Ethereum', [{ result: wrong }]))).rejects.toThrow('malformed answer');
+    }
+    expect(await answering('Ethereum', [{ result: hash }]).broadcast(raw)).toBe('accepted');
+    await expect(answering('Ethereum', [{ result: other }]).broadcast(raw)).rejects.toThrow('malformed answer');
+  });
+
+  it('reads the two statuses of a receipt, and takes any other for no answer', async () => {
+    const hash = encodeWord(1n);
+    const receipt = {
+      transactionHash: hash,
+      blockHash: encodeWord(2n),
+      blockNumber: '0x5',
+      from: ALICE.address,
+      to: BOB.address,
+      gasUsed: '0x5208',
+      effectiveGasPrice: '0x1',
+      logs: [] as unknown[],
+    };
+    const read = (status: unknown) => answering('Ethereum', [{ result: { ...receipt, status } }]).receipt(hash);
+    expect([(await read('0x1')).success, (await read('0x0')).success]).toEqual([true, false]);
+    for (const status of ['0x2', '0xff', '0x', 1, null, undefined]) {
+      await expect(read(status)).rejects.toThrow('malformed answer');
+    }
   });
 
   it('needs an answer to every call of a Multicall, and a native balance', async () => {

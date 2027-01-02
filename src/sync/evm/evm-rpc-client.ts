@@ -62,6 +62,10 @@ export type EvmRpcOptions = {
 };
 
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+/** A request without an answer for this long is given up. */
+export const REQUEST_TIMEOUT_MS = 10_000;
+/** A request that was allowed but did not start within this time does not start anymore (`requestIf`). */
+export const REQUEST_START_MS = 5_000;
 
 /**
  * JSON-RPC to one network of the provider, requests over HTTP and subscriptions over a WebSocket of the same endpoint:
@@ -90,7 +94,8 @@ export class EvmRpcClient {
 
   /**
    * As `request`, for one whose reason can end while it waits for the budget: `isWanted` is asked after that wait, and
-   * the request goes out at once when it says yes. Null, and nothing sent, when it says no.
+   * the request goes out at once when it says yes. Null, and nothing sent, when it says no, or when its yes is older than
+   * {@link REQUEST_START_MS}, as after a pause of the process: what it was given for can be over by then.
    */
   async requestIf(
     method: EvmMethod,
@@ -98,7 +103,10 @@ export class EvmRpcClient {
     isWanted: () => Promise<boolean>,
   ): Promise<EvmRpcAnswer | null> {
     await this.take(method);
-    return (await isWanted()) ? this.send(method, params) : null;
+    const askedAt = performance.now();
+    const isGiven = await isWanted();
+    // Nothing may wait between this look at the clock and the request.
+    return isGiven && performance.now() - askedAt <= REQUEST_START_MS ? this.send(method, params) : null;
   }
 
   private take(method: EvmMethod): Promise<void> {
@@ -123,7 +131,7 @@ export class EvmRpcClient {
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: this.id, method, params }),
         redirect: 'error',
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? REQUEST_TIMEOUT_MS),
       });
       status = response.status;
       // A node may send its answer about a request with status 400; every other status is about the access.
@@ -206,7 +214,7 @@ export class EvmRpcClient {
       if (ended) {
         return;
       }
-      timer = setTimeout(() => end('no answer'), this.options.timeoutMs ?? 10_000).unref();
+      timer = setTimeout(() => end('no answer'), this.options.timeoutMs ?? REQUEST_TIMEOUT_MS).unref();
       socket = (this.options.openSocket ?? openEvmSocket)(url.replace(/^http/, 'ws'), {
         'user-agent': SYNC_USER_AGENT,
         ...(key === undefined ? {} : { authorization: `Bearer ${key}` }),

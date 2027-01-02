@@ -1990,8 +1990,9 @@ requests from the whole budget, before everything else:
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
   5 min, without an end, because a signed transaction does not expire. Payments at their confirmed depth are decided 20 in
   a run, those that were not tried for the longest time first; the rest starts the next run at once. A receipt counts only
-  when it names the asked transaction and a block that is proven to be on the stored chain: a checkpoint, or one the
-  parent hashes lead to from the next checkpoint above. Whether another transaction replaced a payment is looked at as
+  when it names the asked transaction, its sender, its target and a success or a failure, and a block that is proven to be
+  on the stored chain: a checkpoint, or one the parent hashes lead to from the next checkpoint above. A speed-up or a
+  cancellation waits while the version before it is on its way to a node: until the answer, at most 20 s. Whether another transaction replaced a payment is looked at as
   soon as a head gives its used nonce the confirmed depth, not with the timer.
 
 What to watch of them:

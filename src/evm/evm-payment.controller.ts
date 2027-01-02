@@ -121,7 +121,8 @@ export class EvmPaymentController {
   @ApiNotFoundResponse(error('`PrepareNotFound`, `EvmNetworkUnknown`'))
   @ApiConflictResponse(
     error(
-      '`NonceTaken`: prepare again; `PaymentNotSubmitted`; `PaymentUnresolved` (with `prepareId`); for a speed-up or ' +
+      '`NonceTaken`: prepare again; `PaymentNotSubmitted`; `PaymentUnresolved` (with `prepareId`); ' +
+        '`AccountSyncPending`: the balance has to be read first, submit again; for a speed-up or ' +
         'cancellation that is not possible anymore, or that expired or was refused while its payment got into a block, ' +
         'the code of `speedUp` or `cancel` in place of any other. `reason` `evmPaymentInProgress` with any code of a ' +
         'version that was not sent: its payment can still be mined, so it must not be paid again',
@@ -130,8 +131,10 @@ export class EvmPaymentController {
   @ApiGoneResponse(error('`PrepareExpired`'))
   @ApiUnprocessableEntityResponse(
     error(
-      '`TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected` (`reason` `evmBroadcastRejected`, or ' +
-        '`evmReplacementRejected` while the payment a speed-up or a cancellation was to replace is still on its way)',
+      '`TransactionMismatch`, `SignatureInvalid`; `InsufficientFunds`, `InsufficientFundsForFee` (each with `assetId`, ' +
+        '`required`, `available`, `missing`): the balance fell after the estimate; `BroadcastRejected` (`reason` ' +
+        '`evmBroadcastRejected`, `evmReplacementRejected` while the payment a speed-up or a cancellation was to replace ' +
+        'is still on its way, or `evmPaymentInProgress` while the same transaction is, under another `prepareId`)',
     ),
   )
   @ApiTooManyRequestsResponse(error('`SubmitRateLimited`'))

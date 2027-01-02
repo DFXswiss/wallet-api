@@ -12,8 +12,11 @@ import {
   encodeCall,
 } from '../../evm/evm-abi';
 import { authorityOf } from '../../evm/evm-authorization';
+import { keccak256 } from '../../ens/keccak';
 import {
   Hex,
+  bytesOf,
+  hexOf,
   parseAddress,
   parseData,
   parseHash,
@@ -124,12 +127,17 @@ export class AlchemyProvider implements EvmProvider {
 
   async block(height: 'latest' | number): Promise<EvmBlock | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
-    return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
+    return this.ask('eth_getBlockByNumber', [tag, false], (value) =>
+      nullable(value, (block: Json) => parseBlock(height === 'latest' ? block : ofHeight(block, height))),
+    );
   }
 
   async header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null> {
     return this.ask('eth_getBlockByNumber', [toQuantity(height), false], (value) =>
-      nullable(value, (block: Json) => ({ hash: parseHash(block.hash), parentHash: parseHash(block.parentHash) })),
+      nullable(value, (block: Json) => {
+        const { hash, parentHash } = ofHeight(block, height);
+        return { hash: parseHash(hash), parentHash: parseHash(parentHash) };
+      }),
     );
   }
 
@@ -290,7 +298,7 @@ export class AlchemyProvider implements EvmProvider {
   async transaction(hash: Hex): Promise<EvmTransactionState | null> {
     return this.ask('eth_getTransactionByHash', [hash], (value) =>
       nullable(value, (transaction: Json) => ({
-        hash: parseHash(transaction.hash),
+        hash: same(parseHash(transaction.hash), hash),
         from: parseAddress(transaction.from),
         to: nullable(transaction.to, parseAddress),
         nonce: parseSmallQuantity(transaction.nonce),
@@ -317,7 +325,7 @@ export class AlchemyProvider implements EvmProvider {
           blockHash: parseHash(receipt.blockHash),
           from: parseAddress(receipt.from),
           to: nullable(receipt.to, parseAddress),
-          success: parseQuantity(receipt.status) === 1n,
+          success: parseStatus(receipt.status),
           transfers: (receipt.logs as Json[]).flatMap((log): EvmTransferEvent[] => parseTransferLog(log)),
         };
       }),
@@ -374,7 +382,8 @@ export class AlchemyProvider implements EvmProvider {
       return 'withheld';
     }
     if ('result' in answer) {
-      this.parsed('eth_sendRawTransaction', () => parseHash(answer.result));
+      // An answer that names another transaction does not say that the node has this one.
+      this.parsed('eth_sendRawTransaction', () => same(parseHash(answer.result), hexOf(keccak256(bytesOf(raw)))));
       return 'accepted';
     }
     if (KNOWN.test(answer.error.message)) {
@@ -462,6 +471,29 @@ export class AlchemyProvider implements EvmProvider {
 }
 
 const valueOf = (result: MulticallResult): bigint | null => (result.success ? decodeUint(result.data) : null);
+
+/** What an answer names, when it is what was asked for; anything else is a malformed answer. */
+function same<T>(named: T, asked: T): T {
+  if (named !== asked) {
+    throw new Error('the answer names something else');
+  }
+  return named;
+}
+
+/** A block by its height; one of another height would be taken for a deeper one than it is. */
+function ofHeight(block: Json, height: number): Json {
+  same(parseSmallQuantity(block.number), height);
+  return block;
+}
+
+/** Only these two exist (EIP-658); another one is no answer about the outcome. */
+function parseStatus(value: unknown): boolean {
+  const status = parseQuantity(value);
+  if (status !== 0n && status !== 1n) {
+    throw new Error('not a status');
+  }
+  return status === 1n;
+}
 
 function parseBlock(block: Json): EvmBlock {
   return {
