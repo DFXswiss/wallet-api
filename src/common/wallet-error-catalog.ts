@@ -559,15 +559,18 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   WaystoneKeyTypeRetired: {
-    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    userMessage: 'This key type is no longer used on the test network. Please update the app.',
     retryable: false,
   },
   WaystoneStableAddressRequired: {
     userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
     retryable: false,
   },
+  // Prepared from an earlier address of the wallet, or its coins were spent or taken by another payment meanwhile, or
+  // one is a coinbase output that lost its 100 confirmations in a reorg.
   WaystonePrepareStale: {
-    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
+    userMessage:
+      'This payment is out of date: its address or its coins are no longer usable. Please start a new payment.',
     retryable: false,
   },
   WaystoneFaucetUnavailable: {

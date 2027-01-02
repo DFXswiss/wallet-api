@@ -10,13 +10,9 @@ import {
   sha256,
   toHex,
 } from '../../src/waystone/p2mr';
-import {
-  Transaction,
-  parseTransaction,
-  serializeTransaction,
-  signatureMessage,
-} from '../../src/waystone/p2mr-transaction';
-import { verifyP2mrInput } from '../../src/waystone/p2mr-verify';
+import { Transaction, parseTransaction, serializeTransaction } from '../../src/waystone/p2mr-transaction';
+import { WAYSTONE_DRAFTS } from '../../src/waystone/drafts';
+import { signatureMessage } from '../../src/waystone/wayscript';
 import {
   EXPERIMENT_MARKER,
   MAX_VERIFY_INPUTS,
@@ -29,7 +25,9 @@ import {
 const service = new WaystoneRegtestService();
 /** A test key of this file only: the device makes a disposable key of its own for each run. */
 const PRIVATE_KEY = sha256(new TextEncoder().encode('dfx.swiss/waystone-regtest/test-key'));
-const PUBLIC_KEY = toHex(schnorr.getPublicKey(PRIVATE_KEY));
+/** The whole Wayscript key: the key type byte of secp256k1 and its x-only key. */
+const wayscriptKey = (privateKey: Uint8Array) => `01${toHex(schnorr.getPublicKey(privateKey))}`;
+const PUBLIC_KEY = wayscriptKey(PRIVATE_KEY);
 
 function refusal(run: () => unknown): [number, string] {
   try {
@@ -40,10 +38,15 @@ function refusal(run: () => unknown): [number, string] {
   throw new Error('Expected a refusal');
 }
 
+/** A signature with its hash type byte, SIGHASH_ALL as the prepared spend asks for. */
+function sign(sigHash: string, privateKey = PRIVATE_KEY, hashType = 0x01): Uint8Array {
+  return Uint8Array.from([...schnorr.sign(fromHex(sigHash), privateKey), hashType]);
+}
+
 /** The prepared spend of the test key, signed through leaf 0, as a verify request. */
 function signedRequest(signature?: Uint8Array) {
   const answer = service.prepare(PUBLIC_KEY);
-  const sig = signature ?? schnorr.sign(fromHex(answer.spend.sigHash), PRIVATE_KEY);
+  const sig = signature ?? sign(answer.spend.sigHash);
   return {
     unsignedTx: answer.spend.unsignedTx,
     prevouts: answer.spend.prevouts,
@@ -60,25 +63,20 @@ describe('POST prepare of the Waystone regtest experiment (service)', () => {
       network: 'regtest',
       blockchain: 'BitcoinRegtest',
       broadcast: false,
-      sources: { bip360: { version: '0.13.0', commit: '01b72c1d9261c9c8fef2708387824180c217ee4f' } },
+      rulesVersion: 3,
+      sources: WAYSTONE_DRAFTS,
     });
     expect(answer.leaves.map((leaf) => [leaf.leafVersion, leaf.script])).toEqual([
-      [192, `20${PUBLIC_KEY}ac`],
-      [192, `029000b27520${PUBLIC_KEY}ac`],
+      [0xc2, `21${PUBLIC_KEY}ac`],
+      [0xc2, `029000b27521${PUBLIC_KEY}ac`],
     ]);
     const [leaf0, leaf1] = answer.leaves;
-    expect(leaf0.leafHash).toBe(toHex(leafHash(fromHex(leaf0.script), 0xc0)));
-    expect(leaf0.controlBlock).toBe(`c1${leaf1.leafHash}`);
-    expect(leaf1.controlBlock).toBe(`c1${leaf0.leafHash}`);
+    expect(leaf0.leafHash).toBe(toHex(leafHash(fromHex(leaf0.script), 0xc2)));
+    expect(leaf0.controlBlock).toBe(`c2${leaf1.leafHash}`);
+    expect(leaf1.controlBlock).toBe(`c2${leaf0.leafHash}`);
     expect(answer.output.scriptPubKey).toBe(`5220${answer.output.merkleRoot}`);
     expect(answer.output.address).toMatch(/^bcrt1z[02-9ac-hj-np-z]{58}$/);
-    expect(answer.unsupported.map((entry) => entry.part)).toEqual([
-      'waystoneLeafType',
-      'secp521r1Schnorr',
-      'shrincs',
-      'hybridKeys',
-      'consensus',
-    ]);
+    expect(answer.unsupported.map((entry) => entry.part)).toEqual(['generalScripts', 'consensus']);
     expect(answer.unsupported).toBe(UNSUPPORTED_PARTS);
 
     const tx = parseTransaction(fromHex(answer.spend.unsignedTx));
@@ -103,39 +101,43 @@ describe('POST prepare of the Waystone regtest experiment (service)', () => {
       inputIndex: 0,
       prevouts: [{ amountSats: 100_000, scriptPubKey: answer.output.scriptPubKey }],
       leafIndex: 0,
-      hashType: 0,
+      hashType: 1,
     });
     const message = signatureMessage(
-      tx,
-      0,
-      [{ amountSats: 100_000n, scriptPubKey: fromHex(answer.output.scriptPubKey) }],
-      0,
-      fromHex(leaf0.leafHash),
+      {
+        tx,
+        inputIndex: 0,
+        prevouts: [{ amountSats: 100_000n, scriptPubKey: fromHex(answer.output.scriptPubKey) }],
+        annexes: [undefined],
+        tapleafHash: fromHex(leaf0.leafHash),
+        merklePath: fromHex(leaf1.leafHash),
+        publicKey: fromHex(PUBLIC_KEY),
+      },
+      1,
     );
-    expect(toHex(message!.sigHash)).toBe(answer.spend.sigHash);
+    expect(toHex(message!.hash)).toBe(answer.spend.sigHash);
   });
 
   it('gives another key another output', () => {
-    const other = toHex(schnorr.getPublicKey(sha256(new TextEncoder().encode('another key'))));
+    const other = wayscriptKey(sha256(new TextEncoder().encode('another key')));
     expect(service.prepare(other).output.merkleRoot).not.toBe(service.prepare(PUBLIC_KEY).output.merkleRoot);
   });
 
   it('has a sigHash that verifies a signature of the key, through POST verify', () => {
     expect(service.verify(signedRequest())).toEqual({
       valid: true,
-      leafVersion: 192,
+      leafVersion: 0xc2,
       merkleRoot: service.prepare(PUBLIC_KEY).output.merkleRoot,
     });
   });
 
   it('refuses a tampered signature, a signature of another key and one with another hash type', () => {
     const answer = service.prepare(PUBLIC_KEY);
-    const good = schnorr.sign(fromHex(answer.spend.sigHash), PRIVATE_KEY);
-    const tampered = Uint8Array.from(good);
+    const tampered = sign(answer.spend.sigHash);
     tampered[10] ^= 0x01;
-    const otherKey = schnorr.sign(fromHex(answer.spend.sigHash), sha256(new TextEncoder().encode('another key')));
-    const withAll = Uint8Array.from([...good, 0x01]);
-    for (const signature of [tampered, otherKey, withAll]) {
+    const otherKey = sign(answer.spend.sigHash, sha256(new TextEncoder().encode('another key')));
+    const withNone = sign(answer.spend.sigHash, PRIVATE_KEY, 0x02);
+    for (const signature of [tampered, otherKey, withNone]) {
       expect(service.verify(signedRequest(signature))).toMatchObject({ valid: false, error: 'invalid-signature' });
     }
   });
@@ -145,8 +147,10 @@ describe('POST prepare of the Waystone regtest experiment (service)', () => {
     ['too short', PUBLIC_KEY.slice(2)],
     ['too long', `${PUBLIC_KEY}00`],
     ['not hex', 'g'.repeat(64)],
-    ['a compressed key', `02${PUBLIC_KEY}`],
-    ['not on the curve (at least p)', 'ff'.repeat(32)],
+    ['an x-only key without its key type byte', PUBLIC_KEY.slice(2)],
+    ['of an undefined key type', `04${PUBLIC_KEY.slice(2)}`],
+    ['not on the curve (at least p)', `01${'ff'.repeat(32)}`],
+    ['empty', ''],
   ])('refuses a key that is %s with 400 WaystonePublicKeyInvalid', (_case, key) => {
     expect(refusal(() => service.prepare(key))).toEqual([400, 'WaystonePublicKeyInvalid']);
   });
@@ -187,7 +191,11 @@ describe('POST verify of the Waystone regtest experiment (service)', () => {
     ['an input index without an input', { inputIndex: 1 }],
     ['more than 16 witness elements', { witness: Array.from({ length: 17 }, () => '00') }],
     ['a witness element that is not hex', { witness: ['0g'] }],
-    ['a witness element over 4097 bytes', { witness: ['00'.repeat(4098)] }],
+    ['a witness element over 6000 bytes', { witness: ['00'.repeat(6001)] }],
+    ['annexes of another number than the inputs', { annexes: [] }],
+    ['an annex that is not hex', { annexes: ['5'] }],
+    ['an annex that is no string', { annexes: [80] }],
+    ['an annex of the checked input beside its witness', { annexes: ['50'] }],
   ])('refuses %s with 400 WaystoneRequestInvalid', (_case, change) => {
     expect(refusal(() => service.verify({ ...base, ...change }))).toEqual([400, 'WaystoneRequestInvalid']);
   });
@@ -196,7 +204,7 @@ describe('POST verify of the Waystone regtest experiment (service)', () => {
     expect(service.verify({ ...base, witness: base.witness.map((element) => element.toUpperCase()) })).toMatchObject({
       valid: true,
     });
-    expect(service.verify({ ...base, witness: [...Array(15).fill('01'), 'c1'.padEnd(8194, '0')] })).toMatchObject({
+    expect(service.verify({ ...base, witness: [...Array(15).fill('01'), 'c2'.padEnd(12_000, '0')] })).toMatchObject({
       valid: false,
     });
   });
@@ -208,7 +216,7 @@ describe('POST verify of the Waystone regtest experiment (service)', () => {
       'not-p2mr-output',
     ],
     [
-      'a script other than <key> OP_CHECKSIG',
+      'a script other than <public key> OP_CHECKSIG',
       { witness: [base.witness[0], answer.leaves[1].script, answer.leaves[1].controlBlock] },
       'unsupported-script',
     ],
@@ -220,18 +228,18 @@ describe('POST verify of the Waystone regtest experiment (service)', () => {
       'unexpected-stack-size',
     ],
     [
-      'a 63-byte signature',
+      'a 64-byte signature with a hash type',
       { witness: [base.witness[0].slice(2), base.witness[1], base.witness[2]] },
       'invalid-signature',
     ],
     [
-      'a 66-byte signature',
+      'a 67-byte signature',
       { witness: [`${base.witness[0]}0101`, base.witness[1], base.witness[2]] },
       'invalid-signature',
     ],
     [
-      'the hash type 0x00 in a 65-byte signature',
-      { witness: [`${base.witness[0]}00`, base.witness[1], base.witness[2]] },
+      'the hash type 0x00',
+      { witness: [`${base.witness[0].slice(0, -2)}00`, base.witness[1], base.witness[2]] },
       'invalid-hash-type',
     ],
     [
@@ -243,29 +251,33 @@ describe('POST verify of the Waystone regtest experiment (service)', () => {
     expect(service.verify({ ...base, ...change })).toMatchObject({ valid: false, error });
   });
 
-  it('refuses SIGHASH_SINGLE without an output at the input index by its hash type (BIP-341)', () => {
-    const single: Transaction = { ...tx, outputs: [] };
-    const prevouts = [{ amountSats: 100_000n, scriptPubKey: fromHex(answer.output.scriptPubKey) }];
-    expect(signatureMessage(single, 0, prevouts, 0x03, fromHex(answer.leaves[0].leafHash))).toBeUndefined();
-    const witness = [
-      Uint8Array.from([...fromHex(base.witness[0]), 0x03]),
-      fromHex(base.witness[1]),
-      fromHex(base.witness[2]),
-    ];
-    expect(verifyP2mrInput(single, 0, prevouts, witness)).toMatchObject({ valid: false, error: 'invalid-hash-type' });
-  });
-
   it('checks the signature against the key of the leaf, also when that key does not lift', () => {
-    const notOnCurve = `20${'ff'.repeat(32)}ac`;
-    const tree = buildTree({ script: fromHex(notOnCurve), leafVersion: 0xc0 });
-    const scriptPubKey = toHex(fromHex(`5220${toHex(tree.merkleRoot)}`));
+    const notOnCurve = `2101${'ff'.repeat(32)}ac`;
+    const tree = buildTree({ script: fromHex(notOnCurve), leafVersion: 0xc2 });
     expect(
       service.verify({
         ...base,
-        prevouts: [{ amountSats: 100_000, scriptPubKey }],
-        witness: [base.witness[0], notOnCurve, toHex(tree.leaves[0].controlBlock)],
+        prevouts: [{ amountSats: 100_000, scriptPubKey: `5220${toHex(tree.merkleRoot)}` }],
+        witness: [base.witness[0], notOnCurve, 'c2'],
       }),
     ).toMatchObject({ valid: false, error: 'invalid-signature' });
+  });
+
+  it('takes the annex of another input only when that input spends a P2MR output', () => {
+    const two = toHex(serializeTransaction({ ...tx, inputs: [tx.inputs[0], { ...tx.inputs[0], vout: 1 }] }));
+    const request = (scriptPubKey: string, annex: string) => ({
+      ...base,
+      unsignedTx: two,
+      prevouts: [base.prevouts[0], { amountSats: 1, scriptPubKey }],
+      annexes: [null, annex],
+    });
+    const other = answer.output.scriptPubKey;
+    expect(service.verify(request(other, '50aa'))).toMatchObject({ valid: false, error: 'invalid-signature' });
+    expect(refusal(() => service.verify(request(other, '51')))).toEqual([400, 'WaystoneRequestInvalid']);
+    expect(refusal(() => service.verify(request(`5120${'00'.repeat(32)}`, '50')))).toEqual([
+      400,
+      'WaystoneRequestInvalid',
+    ]);
   });
 });
 
@@ -319,15 +331,15 @@ describe('the primitives of the experiment', () => {
     expect(p2mrProgram(fromHex(`5120${'11'.repeat(32)}`))).toBeUndefined();
     expect(p2mrProgram(fromHex(`5221${'11'.repeat(33)}`))).toBeUndefined();
     expect(p2mrProgram(fromHex(`5220${'11'.repeat(31)}`))).toBeUndefined();
-    expect(isXOnlyKey(fromHex(PUBLIC_KEY))).toBe(true);
-    expect(isXOnlyKey(fromHex(PUBLIC_KEY.slice(2)))).toBe(false);
+    expect(isXOnlyKey(fromHex(PUBLIC_KEY.slice(2)))).toBe(true);
+    expect(isXOnlyKey(fromHex(PUBLIC_KEY))).toBe(false);
     expect(isXOnlyKey(fromHex('ff'.repeat(32)))).toBe(false);
   });
 
   it('builds the two leaves of a key', () => {
     expect(experimentLeaves(fromHex(PUBLIC_KEY)).map(toHex)).toEqual([
-      `20${PUBLIC_KEY}ac`,
-      `029000b27520${PUBLIC_KEY}ac`,
+      `21${PUBLIC_KEY}ac`,
+      `029000b27521${PUBLIC_KEY}ac`,
     ]);
   });
 });

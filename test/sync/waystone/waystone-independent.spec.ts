@@ -3,7 +3,7 @@ import { RunningSync, SyncModuleFactory, coreModule, independentModule, startSyn
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { pollUntil } from '../../support/poll';
-import { MemoryLogger } from '../support/fakes';
+import { FakeListenClient, MemoryLogger } from '../support/fakes';
 import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 // The rest of the sync service beside a Waystone node that is away, silent or answers nonsense (docs/sync-service.md,
@@ -48,6 +48,7 @@ async function start(environment: string, post: (() => Promise<Answer>) | undefi
     post,
     call,
     runLimitMs: options.runLimitMs,
+    listenClient: () => new FakeListenClient(),
     connect: () => new SyncDatabase(own as any),
   });
   const nodePort = options.port === undefined ? {} : { WAYSTONE_SHARED_NODE_RPC_PORT: String(options.port) };
@@ -100,7 +101,8 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
   it('gives its one connection back when the node answers slowly forever, with every other job running', async () => {
     const node = new WaystoneNodeMock();
     const port = await node.listen();
-    node.dripping.add('getblockcount');
+    // Read in the transaction of the run: the block of the tip.
+    node.dripping.add('getblock');
     let held = 0;
     let most = 0;
     // The runs of the other job at the begin and at the end of the time the connection was held.
@@ -179,12 +181,19 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
       expect(body.jobs.map((job) => job.job)).toEqual(['database', WAYSTONE_SHARED_JOB, 'beside']);
       // The run opened no transaction but the short one that writes the state of the node, with a bound on it.
       expect(held).toBe(0);
-      expect(statements).toEqual([
-        'BEGIN',
-        expect.stringContaining('statement_timeout'),
-        expect.stringContaining('waystone_node_state'),
-        'COMMIT',
-      ]);
+      // The lost node and the retry start further runs, each with the same one.
+      const runs = Array.from({ length: Math.ceil(statements.length / 4) }, (_, n) =>
+        statements.slice(4 * n, 4 * n + 4),
+      );
+      expect(runs.length).toBeGreaterThan(0);
+      for (const written of runs) {
+        expect(written).toEqual([
+          'BEGIN',
+          expect.stringContaining('statement_timeout'),
+          expect.stringContaining('waystone_node_state'),
+          'COMMIT',
+        ]);
+      }
       expect(call).not.toHaveBeenCalled();
     } finally {
       await running.stop();
