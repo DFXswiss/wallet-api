@@ -10,7 +10,12 @@ import {
   nodeMismatch,
   waystoneJob,
 } from '../../../src/sync/waystone/waystone-job';
-import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import {
+  NodeAnswerTooLargeError,
+  RUN_TIME_USED_UP,
+  RunOverError,
+  WaystoneNodeClient,
+} from '../../../src/sync/waystone/waystone-node-client';
 import {
   WAYSTONE_BATCH,
   WAYSTONE_RUN_LOCK,
@@ -755,6 +760,48 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     const after = await state();
     expect(after).toEqual({ success: expect.any(Date), error: null, missed: false });
     expect(after.success.getTime()).toBeGreaterThan(before.success.getTime());
+  });
+
+  it('leaves out a scan whose answer is larger than one call takes, and keeps the node available', async () => {
+    await storeAddress();
+    await run();
+    const scan = jest
+      .spyOn(WaystoneNodeClient.prototype, 'scanScripts')
+      .mockRejectedValueOnce(new NodeAnswerTooLargeError('the answer is larger than 5 bytes'));
+    try {
+      await expect(run()).rejects.toThrow('the UTXOs of the live addresses were not read: the answer is larger');
+    } finally {
+      scan.mockRestore();
+    }
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+  });
+
+  it('records the scan of a run that is rolled back as missed, and fails with the error of the run', async () => {
+    const missed = async () =>
+      (await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]))[0]
+        .last_error;
+    await storeAddress();
+    await run();
+    const broken = jest.spyOn(WaystoneSyncStore.prototype, 'replaceUtxos');
+    const record = jest.spyOn(WaystoneSyncStore.prototype, 'utxosMissed');
+    try {
+      for (const error of [new Error('broken'), new RunOverError(RUN_TIME_USED_UP)]) {
+        broken.mockRejectedValueOnce(error);
+        await expect(run()).rejects.toThrow(error.message);
+        expect(await missed()).toBe(error.message);
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+        await run();
+        expect(await missed()).toBeNull();
+      }
+      broken.mockRejectedValueOnce(new Error('broken'));
+      record.mockRejectedValueOnce(new Error('the database is away'));
+      await expect(run()).rejects.toThrow('broken');
+      expect(await missed()).toBeNull();
+      expect(log.messages('warn')).toContain('waystone regtest run rolled back without a record');
+    } finally {
+      broken.mockRestore();
+      record.mockRestore();
+    }
   });
 
   it('stores the outputs and the height they were scanned at together, or neither of them', async () => {

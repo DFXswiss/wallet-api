@@ -689,6 +689,35 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     });
   });
 
+  it('signs no further grant of a run once a block came while it wrote the one before', async () => {
+    const second = '00000000-0000-4000-8000-00000000d002';
+    await addGrant();
+    await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
+    // One block has one coinbase transaction.
+    node.unspents = [50, 40, 30].map((amount, n) => reserveOutput(`${n}a`.repeat(32), amount, 1, n === 0));
+    const write = WaystoneGrantStore.prototype.signed;
+    const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signed').mockImplementationOnce(async function (
+      this: WaystoneGrantStore,
+      ...args: Parameters<typeof write>
+    ) {
+      // The block spends the output the next grant would take.
+      spendOutside('consolidation', node.unspents.slice(1, 2));
+      return write.apply(this, args);
+    });
+    try {
+      await run();
+      expect(signed).toHaveBeenCalledTimes(1);
+    } finally {
+      signed.mockRestore();
+    }
+    expect(await grant()).toMatchObject({ status: 'queued' });
+    expect(await grant(second)).toMatchObject({ status: 'pending', txid: null });
+    await knowTxids();
+    await run();
+    expect(await grant(second)).toMatchObject({ status: 'queued' });
+    expect(await inputs(second)).toEqual([expect.objectContaining({ txid: '2a'.repeat(32) })]);
+  });
+
   describe('a reserve with more outputs than one answer of the node takes', () => {
     const SECOND = '00000000-0000-4000-8000-00000000d002';
     const THIRD = '00000000-0000-4000-8000-00000000d003';
@@ -1009,6 +1038,45 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
     });
 
+    it('counts the ended readings anew once no grant waits for blocks any more', async () => {
+      await twoUnread();
+      stalled.add(101);
+      await announce(SECOND);
+      await woke();
+      await pollUntil(() => asked.includes(101));
+      for (let readings = 1; readings <= STALLED_TRIES; readings++) {
+        time += FULL_PAUSE_MS;
+        expect(await woke()).toEqual({ partial: false });
+      }
+      // The next full run would fail for them (the case above), but nothing waits any more.
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed' WHERE "id" = $1`, [SECOND]);
+      for (let runs = 0; runs < 2; runs++) {
+        time += FULL_PAUSE_MS;
+        expect(await woke()).toEqual({ partial: false });
+      }
+      release();
+    });
+
+    it('begins with the shortest pause again when a reading fails after no grant waited for one', async () => {
+      await twoUnread();
+      node.handlers.getblock = () => {
+        throw new MockRpcError('Block not available', -1);
+      };
+      const pauses = jest.spyOn(wake, 'wakeIn');
+      const failed = (readings: number) => pollUntil(() => pauses.mock.calls.length === readings);
+      await announce(SECOND);
+      await woke();
+      await failed(1);
+      await woke();
+      await failed(2);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed' WHERE "id" = $1`, [SECOND]);
+      await woke();
+      await announce(THIRD);
+      await woke();
+      await failed(3);
+      expect(pauses.mock.calls).toEqual([[RETRY_MIN_MS], [2 * RETRY_MIN_MS], [RETRY_MIN_MS]]);
+    });
+
     it.each([
       ['keeps', 'a refusal', false, [102, 101, 101]],
       ['drops', 'an answer that contradicts another one', true, [102, 101, 102, 101]],
@@ -1036,45 +1104,51 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
     });
 
-    it.each(['the node is away', 'another process has the lock', 'the limits of the grants are used up'])(
-      'still says why the blocks were not read after a run in which %s',
-      async (blocked) => {
-        await twoUnread();
-        await announce(SECOND);
-        const { getblock, getblockchaininfo } = node.handlers;
-        node.handlers.getblock = () => {
-          throw new MockRpcError('Block not available', -1);
-        };
-        await woke();
-        await pollUntil(() => log.messages('warn').includes('waystone grant blocks not read: grants stay pending'));
-        const lock = jest.spyOn(WaystoneSharedStore.prototype, 'tryLock');
-        const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signedWithin');
-        try {
-          if (blocked === 'the node is away') {
-            node.handlers.getblockchaininfo = () => {
-              throw new Error('crash');
-            };
-          } else if (blocked === 'another process has the lock') {
-            lock.mockResolvedValueOnce(false);
-          } else {
-            signed.mockResolvedValueOnce(GRANTS_PER_HOUR);
-          }
-          time += FULL_PAUSE_MS;
-          await woke().catch(() => undefined);
-        } finally {
-          lock.mockRestore();
-          signed.mockRestore();
+    it.each([
+      // A run that did nothing because of the lock says nothing of the job; the other two are runs of their own.
+      ['the node is away', 'fails'],
+      ['another process has the lock', 'says nothing'],
+      ['the limits of the grants are used up', 'fails'],
+    ])('still says why the blocks were not read after a run in which %s, which itself %s', async (blocked, outcome) => {
+      const notReadYet = `${GRANT_BLOCKS_NOT_READ} (Block not available)`;
+      await twoUnread();
+      await announce(SECOND);
+      const { getblock, getblockchaininfo } = node.handlers;
+      node.handlers.getblock = () => {
+        throw new MockRpcError('Block not available', -1);
+      };
+      await woke();
+      await pollUntil(() => log.messages('warn').includes('waystone grant blocks not read: grants stay pending'));
+      const lock = jest.spyOn(WaystoneSharedStore.prototype, 'tryLock');
+      const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signedWithin');
+      try {
+        if (blocked === 'the node is away') {
+          node.handlers.getblockchaininfo = () => {
+            throw new Error('crash');
+          };
+        } else if (blocked === 'another process has the lock') {
+          lock.mockResolvedValueOnce(false);
+        } else {
+          signed.mockResolvedValueOnce(GRANTS_PER_HOUR);
         }
-        node.handlers.getblockchaininfo = getblockchaininfo;
         time += FULL_PAUSE_MS;
-        await expect(woke()).rejects.toThrow(`${GRANT_BLOCKS_NOT_READ} (Block not available)`);
-        // No grant waits any more: nothing is left to say.
-        await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed' WHERE "id" = $1`, [SECOND]);
-        time += FULL_PAUSE_MS;
-        expect(await woke()).toEqual({ partial: false });
-        node.handlers.getblock = getblock;
-      },
-    );
+        const ended = woke();
+        await (outcome === 'fails'
+          ? expect(ended).rejects.toThrow(notReadYet)
+          : expect(ended).resolves.toEqual({ partial: true }));
+      } finally {
+        lock.mockRestore();
+        signed.mockRestore();
+      }
+      node.handlers.getblockchaininfo = getblockchaininfo;
+      time += FULL_PAUSE_MS;
+      await expect(woke()).rejects.toThrow(notReadYet);
+      // No grant waits any more: nothing is left to say.
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed' WHERE "id" = $1`, [SECOND]);
+      time += FULL_PAUSE_MS;
+      expect(await woke()).toEqual({ partial: false });
+      node.handlers.getblock = getblock;
+    });
 
     it('after a reorg uses no change of a grant whose block left the chain, and proves the rest along the new chain', async () => {
       const change = await changeProven();
@@ -1268,6 +1342,36 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       },
     );
 
+    it('signs no further grant from change once a block came while the run wrote the one before', async () => {
+      const change = await changeProven();
+      await announce(THIRD);
+      const kept = change[change.length - 1];
+      const write = WaystoneGrantStore.prototype.signed;
+      const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signed').mockImplementationOnce(async function (
+        this: WaystoneGrantStore,
+        ...args: Parameters<typeof write>
+      ) {
+        const [taken] = args[3];
+        spendOutside(
+          'consolidation',
+          change.filter(({ vout }) => vout !== taken.vout && vout !== kept.vout),
+        );
+        return write.apply(this, args);
+      });
+      try {
+        await woke();
+        expect(signed).toHaveBeenCalledTimes(1);
+      } finally {
+        signed.mockRestore();
+      }
+      expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
+      expect(await grant(THIRD)).toMatchObject({ status: 'pending', txid: null });
+      await knowTxids();
+      await woke();
+      expect(await grant(THIRD)).toMatchObject({ status: 'queued' });
+      expect(await inputs(THIRD)).toEqual([expect.objectContaining({ txid: kept.txid, vout: kept.vout })]);
+    });
+
     /**
      * The next run confirms the second grant and has the change for the third. From then on `look` answers the calls for
      * the tip before a run signs.
@@ -1354,6 +1458,22 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       },
     );
 
+    it('counts the looks without an answer anew once no grant waits for the tip any more', async () => {
+      await confirmingWith(() => Promise.reject(new Error('away')));
+      await woke();
+      for (let looks = 2; looks < STALLED_TRIES; looks++) {
+        time += FULL_PAUSE_MS;
+        await woke();
+      }
+      time += FULL_PAUSE_MS;
+      await expect(woke()).rejects.toThrow(GRANT_TIP_NOT_CHECKED);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed' WHERE "id" = $1`, [THIRD]);
+      for (let runs = 0; runs < 2; runs++) {
+        time += FULL_PAUSE_MS;
+        expect(await woke()).toEqual({ partial: false });
+      }
+    });
+
     it('keeps nothing of a run whose look at the tip contradicts it, like any other contradiction of the node', async () => {
       await confirmingWith(async (...args) => {
         const answer = await narrow(...args);
@@ -1411,6 +1531,10 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(log.messages('warn')).not.toContain(NOT_CHECKED);
       expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
       expect(await grant(THIRD)).toMatchObject({ status: 'pending' });
+      // The stop is no missed scan: it makes no balance old.
+      expect(
+        await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
+      ).toEqual([{ last_error: null }]);
     });
 
     it('takes a block into account that spends the change while the blocks are read behind a run', async () => {

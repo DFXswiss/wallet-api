@@ -5289,8 +5289,12 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   - Every change of `balanceStale` that the sync service causes is pushed as `chain` over `GET /v1/wallet/events`
     (section "Live events") in the transaction that causes it: a scan that is missed after one that got through, one
     that gets through again, the first scan that reads an address, and the node that becomes unavailable or available.
-    Only the age of the last scan passes without an event, because a sync service that has stopped sends nothing: a
-    client that keeps the answer open takes it for stale once `balanceSyncedAt` is 60 seconds old.
+    A run that is rolled back counts as a missed scan.
+  - Two things come without an event: a scan that ends like the one before, which only makes `balanceSyncedAt` newer, and
+    the age of the last scan, because a sync service that has stopped sends nothing. So a client that keeps the answer
+    open reads `account` once when its `balanceSyncedAt` is 60 seconds old, and shows what that answer says: with a sync
+    service that runs it is current and has a newer `balanceSyncedAt`, from which the 60 seconds count again; else it has
+    `balanceStale` `true`, and the next event tells when that ends. The age alone is no reason to show a balance as stale.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a P2MR address of
   the network (`bcrt1z...`, else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends

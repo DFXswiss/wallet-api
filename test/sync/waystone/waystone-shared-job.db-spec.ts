@@ -18,6 +18,7 @@ import {
   NodeLateError,
   PostJson,
   RUN_TIME_USED_UP,
+  RunOverError,
   WaystoneNodeClient,
   postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
@@ -26,6 +27,7 @@ import {
   NO_SHARED_FAUCET,
   SCAN_ATTEMPTS,
   SCAN_CHUNK,
+  SCAN_OUTPUTS,
   SharedJobBounds,
   UTXO_SHARE,
   WAYSTONE_SHARED_JOB,
@@ -1262,8 +1264,15 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
           // The first scan reads the address and gets through, and the node is recorded as usable, in one transaction.
           expect(await during(() => job.run())).toEqual([first, all]);
           expect(await stale(1)).toBe(false);
-          // A scan that ends as the one before changes nothing and sends nothing.
+          // A scan that ends as the one before changes nothing and sends nothing: a client whose answer is 60 s old by
+          // `balanceSyncedAt` reads the account once, and that answer is current, with the time of the newer scan.
+          const held = await service.account(accountOf(1), null, 'shared');
           expect(await during(() => job.run())).toEqual([]);
+          const again = await service.account(accountOf(1), null, 'shared');
+          expect([held.balanceStale, again.balanceStale]).toEqual([false, false]);
+          expect(Date.parse(again.balanceSyncedAt as string)).toBeGreaterThan(
+            Date.parse(held.balanceSyncedAt as string),
+          );
 
           // A missed scan: the balance is stale from the commit on, and the stream of the account is told to reload.
           let delivered: (kinds: readonly string[]) => void = () => undefined;
@@ -1282,6 +1291,19 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
           node.handlers.scantxoutset = scan;
           expect(await during(() => job.run())).toEqual([first]);
           expect(await stale(1)).toBe(false);
+
+          // A run that is rolled back while the node answers reads no outputs: the same, and it fails with its own error.
+          for (const error of [new Error('broken'), new RunOverError(RUN_TIME_USED_UP)]) {
+            const broken = jest.spyOn(WaystoneSharedStore.prototype, 'replaceUtxos').mockRejectedValueOnce(error);
+            try {
+              expect(await during(() => expect(job.run()).rejects.toThrow(error.message))).toEqual([first]);
+            } finally {
+              broken.mockRestore();
+            }
+            expect(await stale(1)).toBe(true);
+            expect(await during(() => job.run())).toEqual([first]);
+            expect(await stale(1)).toBe(false);
+          }
 
           // The node goes away and comes back: the balance needs it as well, and every open wallet is told
           // (`waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`).
@@ -1326,6 +1348,76 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     const narrow: PostJson = (port, auth, body, timeoutMs, signal, maxBytes) =>
       postJson(port, auth, body, timeoutMs, signal, body.includes('scantxoutset') ? NARROW_BYTES : maxBytes);
 
+    const missedScan = async () =>
+      (await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]))[0]
+        .last_error;
+
+    it('records no missed scan for a short run that is rolled back, which had none to do', async () => {
+      await addresses(1);
+      const wake = new WaystoneWake(() => undefined, log);
+      // The time stands still, so the second run is short.
+      const job = jobWith({ clock: () => 0 }, db, undefined, wake);
+      expect(await job.run()).toEqual({ partial: false });
+      const broken = jest.spyOn(WaystoneSharedStore.prototype, 'nodeUsable').mockRejectedValueOnce(new Error('broken'));
+      try {
+        await expect(job.run()).rejects.toThrow('broken');
+        expect(broken).toHaveBeenCalledTimes(1);
+        expect(await missedScan()).toBeNull();
+      } finally {
+        broken.mockRestore();
+        wake.stop();
+      }
+    });
+
+    it('fails a run with its own error when its missed scan cannot be recorded either', async () => {
+      await addresses(1);
+      await run();
+      const broken = jest
+        .spyOn(WaystoneSharedStore.prototype, 'replaceUtxos')
+        .mockRejectedValueOnce(new Error('broken'));
+      const transaction = db.transaction.bind(db);
+      const transactions = jest
+        .spyOn(db, 'transaction')
+        .mockImplementationOnce(transaction)
+        .mockRejectedValueOnce(new Error('the database is away'));
+      try {
+        await expect(run()).rejects.toThrow('broken');
+      } finally {
+        transactions.mockRestore();
+        broken.mockRestore();
+      }
+      expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+        expect.objectContaining({
+          message: 'waystone shared run rolled back without a record',
+          fields: { reason: 'the database is away' },
+        }),
+      ]);
+      expect(await missedScan()).toBeNull();
+    });
+
+    it('takes a bounded number of outputs over all calls, and leaves out the addresses that have the most', async () => {
+      await addresses(6);
+      // Each answer alone is small; the second and the fifth address get three more outputs each.
+      const more = (n: number) => Array.from({ length: 3 }, (_, vout) => ({ ...unspent(n), vout: vout + 1 }));
+      node.unspents.push(...more(2), ...more(5));
+      const job = jobWith({ scanChunk: 2, scanOutputs: 8 });
+      expect(await job.run()).toEqual({ partial: false });
+      expect(scans()).toEqual([[1, 2].map(scriptOf), [3, 4].map(scriptOf), [5, 6].map(scriptOf)]);
+      // Twelve outputs in all: without the four of one address the rest fits.
+      expect(await storedNumbers()).toEqual([1, 3, 4, 5, 6]);
+      const proven = await owner.query(
+        `SELECT a."script_pubkey" FROM "waystone_address_scan" s
+           JOIN "waystone_live_address" a ON a."registration" = s."registration" ORDER BY 1`,
+      );
+      expect(proven).toEqual([1, 3, 4, 5, 6].map((n) => ({ script_pubkey: scriptOf(n) })));
+      expect(log.messages('warn')).toEqual(['waystone shared scan left addresses out: they have too many outputs']);
+      // It is read again as soon as all of them fit.
+      node.unspents = [1, 2, 3, 4, 5, 6].map((n) => unspent(n));
+      await job.run();
+      expect(await storedNumbers()).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(SCAN_OUTPUTS).toBe(400_000);
+    });
+
     it('asks for half of the scripts when an answer is too large', async () => {
       await addresses(4);
       await jobWith({}, db, narrow).run();
@@ -1368,9 +1460,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         expect(
           await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
         ).toEqual([{ last_error: null }]);
-        expect(log.messages('warn')).toEqual([
-          'waystone shared scan left addresses out: their outputs are more than one answer takes',
-        ]);
+        expect(log.messages('warn')).toEqual(['waystone shared scan left addresses out: they have too many outputs']);
 
         // From then on it is asked alone, and it is read again as soon as its outputs fit.
         const before = scans().length;

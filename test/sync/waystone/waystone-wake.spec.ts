@@ -1992,15 +1992,17 @@ describe('the Waystone jobs on the event path', () => {
       expect(stored()).toEqual(['ok', 101, null]);
     });
 
-    it.each<[string, () => unknown[]]>([
-      ['another process holds the lock', () => [{ locked: false }]],
+    it.each<[string, () => unknown[], string[]]>([
+      ['another process holds the lock', () => [{ locked: false }], []],
       [
         'the database fails',
         () => {
           throw new Error('database gone');
         },
+        // The run was a full one: its missed scan is recorded, in a transaction of its own.
+        ['statement_timeout', 'INSERT INTO "sync_job_state"'],
       ],
-    ])('tries again soon when %s, and keeps the event', async (_case, answer) => {
+    ])('tries again soon when %s, and keeps the event', async (_case, answer, recorded) => {
       pay(1);
       // The first statement of a run, after the bound on it, takes the lock.
       const original = db.query.bind(db);
@@ -2013,6 +2015,7 @@ describe('the Waystone jobs on the event path', () => {
       expect(query.mock.calls.map(([sql]) => sql)).toEqual([
         expect.stringContaining('statement_timeout'),
         expect.stringContaining('pg_try_advisory_xact_lock'),
+        ...recorded.map((sql) => expect.stringContaining(sql)),
       ]);
       query.mockRestore();
       expect(queue.submitted()).toEqual([]);
