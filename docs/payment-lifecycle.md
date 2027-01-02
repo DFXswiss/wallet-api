@@ -225,7 +225,8 @@ payment (`SpendTransaction.relayFeeRate`): they ask nobody and wait for nothing.
 - There is none: the sync service never read one (an older image, or electrs whose node login may not call
   `getnetworkinfo`), or the node gives none (`rate` is null). They refuse nothing for the fee.
 
-The age is counted by the database clock to the moment of the read, also after a wait for locks. The bound is the one of
+The age is counted by the database clock, from the moment the answer of the node arrived at the sync service (also when
+its write had to wait) to the moment wallet-api reads the row, also after a wait for locks. The bound is the one of
 the chain tip, which the three checks apply before this one (503 `ChainSyncStale`, above). So a rate that refuses a
 payment is never older than 60 seconds, and normally not much older than one interval of the tip job. A read that the
 server does not answer ends after 30 seconds and stores nothing; the age of the stored rate goes on meanwhile.

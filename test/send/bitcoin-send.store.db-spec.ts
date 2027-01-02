@@ -1772,18 +1772,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     try {
       await owner.query('DELETE FROM "btc_relay_fee"');
       await expect(read()).resolves.toBeUndefined();
-      await node.saveRelayFee(50);
-      await node.saveRelayFee(1.5);
+      await node.saveRelayFee(50, performance.now());
+      await node.saveRelayFee(1.5, performance.now());
       await expect(read()).resolves.toBe(1.5);
       await expect(read('BitcoinTestnet4')).resolves.toBeUndefined();
       await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.relayFeeRate(HOUR))).resolves.toBe(1.5);
       await owner.query(`UPDATE "btc_relay_fee" SET "read_at" = clock_timestamp() - interval '1 hour'`);
       await expect(read()).resolves.toBeUndefined();
       // The next run reads it again; then the node gives none.
-      await node.saveRelayFee(2);
+      await node.saveRelayFee(2, performance.now());
       await expect(read()).resolves.toBe(2);
-      await node.saveRelayFee(null);
+      await node.saveRelayFee(null, performance.now());
       await expect(read()).resolves.toBeUndefined();
+      // Its write waited an hour after the answer: as old as its answer, so it judges nothing.
+      await node.saveRelayFee(3, performance.now() - HOUR);
+      await expect(read()).resolves.toBeUndefined();
+      await expect(store.underReadSnapshot(REGTEST, (tx) => tx.relayFeeRate(2 * HOUR))).resolves.toBe(3);
       // Only the sync service writes it.
       for (const sql of ['UPDATE "btc_relay_fee" SET "rate" = 1', 'DELETE FROM "btc_relay_fee"']) {
         expect(await asRole(owner, API_ROLE, sql)).toContain('permission denied');

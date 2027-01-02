@@ -32,7 +32,7 @@ import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS
 import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
 import { ElectrumDisconnectedError, ElectrumError, ElectrumTimeoutError } from './electrum-client';
-import { GROUPS_PER_STAGE, SUBSCRIPTIONS_AT_ONCE } from './electrum-connection';
+import { ElectrumRole, GROUPS_PER_STAGE, SUBSCRIPTIONS_AT_ONCE } from './electrum-connection';
 import { SubscriptionProgress } from './subscription-progress';
 
 /** The JSON-RPC error code of a method the server does not know: an Electrum server without the fee histogram. */
@@ -240,18 +240,18 @@ export class BitcoinChainSync {
    */
   private readonly suspects = new Map<string, Error>();
   /**
-   * Whether any request to the server timed out during the current run, on any connection (`onTimeout`: a read, a
-   * subscription, also of a reconnect that resubscribes while the run goes on, an unsubscribe, a ping, the handshake of
-   * a connect, the control request, the tip, the fees, the relay minimum, a broadcast), or a subscription timed out before it
-   * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
+   * Whether any request to the server timed out during the current run, on any connection but the one of the relay
+   * minimum (`onTimeout`: a read, a subscription, also of a reconnect that resubscribes while the run goes on, an
+   * unsubscribe, a ping, the handshake of a connect, the control request, the tip, the fees, a broadcast), or a
+   * subscription timed out before it (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
    * probe, no gap round. The subscriptions of a stage go out group by group and the unsubscribes of the expiry one at a
    * time, and both stop before the next one (`stop` of the connection); what is already sent cannot be withdrawn.
    */
   private runTimedOut = false;
   /**
-   * The request (`timeoutKey`) that was the first timeout of this run. Only that timeout can be its address's own; a
-   * later one may have waited behind the first lookup and books nothing.
+   * The request (`timeoutKey`) that was the first timeout of this run, also one of the relay minimum. Only that timeout
+   * can be its address's own; a later one may have waited behind the first lookup and books nothing.
    */
   private firstTimeout: string | undefined;
   private readonly descriptors = new Map<string, RegisteredDescriptor>();
@@ -347,10 +347,13 @@ export class BitcoinChainSync {
 
   /**
    * A request that timed out on any connection of this blockchain, reported by the connection before its caller learns
-   * of it, also when nobody waits for its answer (an unsubscribe, a ping, the handshake of a connect).
+   * of it, also when nobody waits for its answer (an unsubscribe, a ping, the handshake of a connect). One on the
+   * connection of the relay minimum (`relayFee`) ends no address run: no address work goes over it, and what it asks
+   * costs the server no lookup, so nothing says that the next address request fails as well. It still counts as the first
+   * timeout of the run: the server was slow before a later one, which is then not booked on its address.
    */
-  onTimeout(method: string, params: readonly unknown[]): void {
-    this.noteTimeout(timeoutKey(method, params));
+  onTimeout(method: string, params: readonly unknown[], role?: ElectrumRole): void {
+    this.noteTimeout(timeoutKey(method, params), role !== 'relayFee');
   }
 
   /**
@@ -392,12 +395,15 @@ export class BitcoinChainSync {
     };
   }
 
-  /** Records a timeout: the first one of a run is the only one that can be its address's own. */
-  private noteTimeout(key: string): void {
+  /**
+   * Records a timeout: the first one of a run is the only one that can be its address's own. With `endsRun` the run
+   * sends nothing more.
+   */
+  private noteTimeout(key: string, endsRun = true): void {
     if (!this.runTimedOut) {
-      this.firstTimeout = key;
+      this.firstTimeout ??= key;
     }
-    this.runTimedOut = true;
+    this.runTimedOut ||= endsRun;
   }
 
   /**
@@ -734,10 +740,11 @@ export class BitcoinChainSync {
     let failure = 'relay fee not read';
     try {
       const answer = await this.relayFeeElectrumOf().request<unknown>(method, []);
+      const answeredAt = performance.now();
       failure = 'relay fee not stored';
       // BTC/kvB to sat/vB, as the estimates.
       const rate = typeof answer === 'number' && Number.isFinite(answer) ? Math.round(answer * 1e8) / 1000 : 0;
-      await this.store.saveRelayFee(rate > 0 ? rate : null);
+      await this.store.saveRelayFee(rate > 0 ? rate : null, answeredAt);
       this.relayFeeFailed = false;
     } catch (error) {
       if (!this.relayFeeFailed) {
@@ -784,9 +791,9 @@ export class BitcoinChainSync {
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
    * connections one request after the other, so the timeout may belong to another address's slow lookup; the next run
    * first decides on the suspects (`judgeSuspects`). After any timeout of a run (`runTimedOut`: every request that a
-   * connection reports to `onTimeout`, on any connection: a read, a subscription of the batch, confirming or in a
-   * decision, of a reconnect, an unsubscribe of the expiry or of an address over the history bound, a ping, a handshake,
-   * a control request, the tip or the fees; and a subscription that timed out at a reconnect before the run), the run
+   * connection reports to `onTimeout`, on any but the one of the relay minimum: a read, a subscription of the batch,
+   * confirming or in a decision, of a reconnect, an unsubscribe of the expiry or of an address over the history bound, a
+   * ping, a handshake, a control request, the tip or the fees; and a subscription that timed out at a reconnect before the run), the run
    * sends no further request to the server, which may still be busy with that lookup: no expiry,
    * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
    * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,

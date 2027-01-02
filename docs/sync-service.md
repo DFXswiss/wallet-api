@@ -536,7 +536,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   refresh is under way per blockchain, and a run that finds one starts none; the next run after its end does. The read
   goes over the connection `relayFee`, because electrs answers a connection in order: on `chain` the requests of the next
   header would queue behind it, and its timeout (30 s) would close the connection of the tip, the fees, and the
-  broadcasts. Like every timeout, one of this read still ends the requests of an address run that is going on. wallet-api refuses a prepared payment whose fee is below it, while it was read at most 60 seconds ago
+  broadcasts. A timeout on `relayFee` ends no address run either (see "Confirmed and on probation"), so a notified
+  address never waits for the interval because of it. The time of the read is the moment the answer arrived, by the
+  database clock: the sync service measures on its monotonic clock what has passed until the transaction of the write
+  began, and the database takes that from the time it began. So a wait for a database connection or for a lock makes no
+  rate look newer, and a rate whose write waited longer than the bound refuses nothing. wallet-api refuses a prepared
+  payment whose fee is below the rate, while it was read at most 60 seconds ago
   (docs/payment-lifecycle.md, "The lowest fee the node relays"). electrs reads it with its node's `getnetworkinfo`, so its
   node login must be allowed that method. A failed refresh (the server refuses the request or does not answer, or
   the write fails) stores nothing, so the rate of before keeps its time and ends with it; the warning `relay fee not read`
@@ -617,10 +622,10 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   leaves it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not
   (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
   request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
-  timeout during a run, on any of the four connections (a read, a subscription of the batch, a confirming
+  timeout during a run, on `chain`, `addresses` or `probe` (a read, a subscription of the batch, a confirming
   subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes its stage while a run
   may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
-  handshake of a connect, the control request, the tip, the fees, the lowest fee, a broadcast), after a subscription that timed out
+  handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
   run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
@@ -634,7 +639,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   way may time out behind it and books nothing. A descriptor address found used before the timeout triggers the next
   run, which extends its gap. A run that ends on a timeout loses no work: the status hashes it took go back to the next
   run, as after a failed run (a timeout of another connection leaves `addresses` open, so no resubscription would bring
-  them again), and a suspect whose decision was cut short stays a suspect.
+  them again), and a suspect whose decision was cut short stays a suspect. A timeout on `relayFee` is the exception: the
+  run goes on. That read costs electrs no lookup it would go on with, and no address work goes over its connection, so
+  its timeout does not say that the next address request fails as well; when the server is still busy, that request times
+  out itself and ends the run. The timeout still counts as the first one of the run, so a later one is not booked on its
+  address: the server was slow before it.
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:

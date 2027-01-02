@@ -251,19 +251,66 @@ describe('bitcoinModule', () => {
   });
 
   it('does without its two newest tables while they are missing, and passes every other failure on', async () => {
-    const failing = (code: string) =>
-      new BitcoinStore(
-        {
-          query: async () => {
-            throw Object.assign(new Error('failed'), { code });
-          },
-        } as never,
-        'BitcoinRegtest',
-      );
+    const failing = (code: string) => {
+      const query = async () => {
+        throw Object.assign(new Error('failed'), { code });
+      };
+      return new BitcoinStore({ query, transaction: async (work) => work({ query }) }, 'BitcoinRegtest');
+    };
     await expect(failing('42P01').takeAddressWakes()).resolves.toEqual([]);
     await expect(failing('42501').takeAddressWakes()).rejects.toThrow('failed');
-    await expect(failing('42P01').saveRelayFee(1)).resolves.toBeUndefined();
-    await expect(failing('42501').saveRelayFee(1)).rejects.toThrow('failed');
+    await expect(failing('42P01').saveRelayFee(1, 0)).resolves.toBeUndefined();
+    await expect(failing('42501').saveRelayFee(1, 0)).rejects.toThrow('failed');
+  });
+
+  // The database closes after the modules have stopped (`src/sync/sync-app.ts`), so an open write has to end before.
+  it('ends its stop only once an open write of the lowest fee rate has ended', async () => {
+    const mock = new ElectrumMock();
+    mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
+    mock.handlers['blockchain.block.headers'] = () => ({ count: 0, hex: '', max: 2016 });
+    mock.handlers['blockchain.relayfee'] = () => 0.00001;
+    const port = await mock.listen();
+    const { value } = context({
+      SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
+      SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
+    });
+    let isWriting = false;
+    let endWrite: () => void = () => undefined;
+    const write = new Promise<void>((resolve) => (endWrite = resolve));
+    const save = jest.spyOn(BitcoinStore.prototype, 'saveRelayFee').mockImplementation(() => {
+      isWriting = true;
+      return write;
+    });
+    const module = await bitcoinModule({
+      connector: (await import('../../../src/sync/bitcoin/electrum-client')).socketConnector,
+      electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
+      listenClient: () => new FakeListenClient(),
+    })(value);
+    let hasStopped = false;
+    let stop: Promise<void> | undefined;
+    try {
+      await module.start?.();
+      // A run fails until its connection is open.
+      await pollUntil(async () => {
+        await module.jobs[0].run().catch(() => undefined);
+        return isWriting;
+      });
+      stop = Promise.resolve(module.stop?.()).then(() => {
+        hasStopped = true;
+      });
+      // Every connection is closed, and whatever did not wait for the write has had its turn.
+      await pollUntil(() => mock.openConnections === 0);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(hasStopped).toBe(false);
+      endWrite();
+      await stop;
+      expect(hasStopped).toBe(true);
+    } finally {
+      endWrite();
+      await (stop ?? module.stop?.());
+      save.mockRestore();
+      await mock.close();
+    }
   });
 
   it('refuses public endpoints on prd', async () => {

@@ -18,7 +18,8 @@ import {
   REQUEST_CURSOR_MARGIN_MS,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
-import { buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
+import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
+import { MAX_TIP_AGE_MS, buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
 import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import { AddressReloads, RELOADS_PER_PASS, RELOAD_ADDRESSES_PER_PASS } from '../../../src/sync/bitcoin/address-reloads';
 import {
@@ -636,6 +637,39 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect((await run())?.rate).toBe(5);
       });
 
+      it('keeps the time of its answer when its write has to wait for a connection of the database', async () => {
+        await connect();
+        gives(0.00001);
+        const WAIT = 61_000;
+        const databaseNow = async () => (await one<{ now: Date }>(`SELECT clock_timestamp() AS "now"`)).now.getTime();
+        const now = performance.now.bind(performance);
+        let waited = 0;
+        const clock = jest.spyOn(performance, 'now').mockImplementation(() => now() + waited);
+        // Every transaction waits that long before the pool gives it a connection; after the answer there is only the one
+        // that stores the rate.
+        const transaction = db.transaction.bind(db);
+        const pool = jest.spyOn(db, 'transaction').mockImplementation((work) => {
+          waited += WAIT;
+          return transaction(work);
+        });
+        try {
+          const before = await databaseNow();
+          const row = (await run()) as Stored;
+          const after = await databaseNow();
+          expect(row.rate).toBe(1);
+          expect(row.readAt.getTime()).toBeLessThanOrEqual(after - WAIT);
+          expect(row.readAt.getTime()).toBeGreaterThanOrEqual(before - WAIT - (after - before) - 1);
+        } finally {
+          pool.mockRestore();
+          clock.mockRestore();
+        }
+        // Older than the bound of wallet-api from the start: it refuses nothing.
+        const rate = (maxAgeMs: number) =>
+          new BitcoinSendStore(source).underReadSnapshot('BitcoinRegtest', (tx) => tx.relayFeeRate(maxAgeMs));
+        expect(await rate(MAX_TIP_AGE_MS)).toBeUndefined();
+        expect(await rate(3_600_000)).toBe(1);
+      });
+
       describe('read on a connection of its own, as the module builds it', () => {
         let feeConnection: ElectrumConnection;
         let runner: JobRunner;
@@ -787,6 +821,44 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
           gives(0.00005);
           await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('ends no address run when it times out: a notified address is read in the same run', async () => {
+          const address = account.address(0, 0);
+          await insertAddresses(address);
+          gives(0.00001);
+          await startAll();
+          await sync.relayFeeSettled();
+          await sync.syncAddresses();
+          expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '0' });
+
+          heldTimeoutsWait = true;
+          holdReads();
+          const before = reads();
+          await nextBlock();
+          await until(() => reads() > before);
+          const funding = fundingTx([[address, 2_000n]]);
+          addTx(funding);
+          await setAddress(
+            hashOf(0, 0),
+            [{ tx_hash: funding.txid, height: 0 }],
+            [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 2_000 }],
+          );
+          // The run has taken the notification and looks for its address when the read of the rate times out.
+          const lookUp = BitcoinStore.prototype.addressesByScripthash;
+          const spy = jest
+            .spyOn(BitcoinStore.prototype, 'addressesByScripthash')
+            .mockImplementationOnce(async function (this: BitcoinStore, hashes: readonly string[]) {
+              heldTimeoutsWait = false;
+              await until(() => (disconnects('relayFee') ?? 0) > 0);
+              return lookUp.call(this, hashes);
+            });
+          try {
+            await sync.syncAddresses();
+          } finally {
+            spy.mockRestore();
+          }
+          expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '2000' });
         });
 
         it('ends with its connection when the service stops, and nothing is stored', async () => {
@@ -3957,7 +4029,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(refusedAfterTimeouts()).toBeUndefined();
       });
 
-      it('is not refused when its lookup timed out behind an earlier timeout of the run', async () => {
+      it.each([
+        ['a ping', 'server.ping', 'chain'],
+        // This one does not end the run, but the server was slow before the lookup timed out.
+        ['the lowest fee rate', 'blockchain.relayfee', 'relayFee'],
+      ] as const)('is not refused behind an earlier timeout of %s', async (_, method, role) => {
         await connectAll();
         const address = account.address(0, 0);
         await insertAddresses(address);
@@ -3966,10 +4042,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const request = probeConnection.request.bind(probeConnection);
         const spy = jest
           .spyOn(probeConnection, 'request')
-          .mockImplementation(async (method: string, params?: readonly unknown[]) => {
-            const answer = request(method, params);
-            if (method === 'blockchain.scripthash.get_history' && params?.[0] === hashOf(0, 0)) {
-              split.onTimeout('server.ping', []);
+          .mockImplementation(async (asked: string, params?: readonly unknown[]) => {
+            const answer = request(asked, params);
+            if (asked === 'blockchain.scripthash.get_history' && params?.[0] === hashOf(0, 0)) {
+              split.onTimeout(method, [], role);
             }
             return answer;
           });

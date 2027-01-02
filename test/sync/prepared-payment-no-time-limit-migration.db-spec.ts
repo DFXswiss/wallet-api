@@ -208,11 +208,11 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
     try {
       await migration.down(runner);
       await expect(store.takeAddressWakes()).resolves.toEqual([]);
-      await expect(store.saveRelayFee(1.5)).resolves.toBeUndefined();
+      await expect(store.saveRelayFee(1.5, performance.now())).resolves.toBeUndefined();
       await migration.up(runner);
       await source.query(`INSERT INTO "btc_address_wake" ("blockchain") VALUES ('BitcoinRegtest')`);
       await expect(store.takeAddressWakes()).resolves.toEqual(['BitcoinRegtest:1']);
-      await store.saveRelayFee(1.5);
+      await store.saveRelayFee(1.5, performance.now());
       expect(await source.query(`SELECT "blockchain", "rate" FROM "btc_relay_fee"`)).toEqual([
         { blockchain: 'BitcoinRegtest', rate: 1.5 },
       ]);
