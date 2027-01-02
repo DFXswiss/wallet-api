@@ -189,7 +189,7 @@ function payment(versions: EvmFollowedVersion[]) {
       return event.type;
     },
     pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs: null as null }),
-    followBlocks: async () => undefined as void,
+    followBlocks: async () => false,
     unreadNonces: async () => [] as Hex[],
     takeDue: async () => due.splice(0).map(row) as object[],
     sendAgain: async ({ id }: { id: string }) => void queue.push(id),
@@ -984,7 +984,7 @@ describe('a node that does not answer one payment', () => {
     const told: string[] = [];
     const gates = new Map<string, () => void>();
     /** Whether the nonce of an address has to be read, which the provider answers only behind a gate. */
-    const own = { isWaiting: false };
+    const own = { isWaiting: false, isReorg: false, wakes: [] as number[] };
     const bytes = (name: string): Hex => `0x${Buffer.from(name).toString('hex')}`;
     const payments = new Map<Hex, string>();
     const row = (name: string, height: number | null) => {
@@ -1006,7 +1006,7 @@ describe('a node that does not answer one payment', () => {
       startSend: async () => ({ number: 1, isAlone: true }),
       saveSent: async (_network: string, { id }: { id: string }) => void told.push(`${id} sent`),
       pendingSends: async () => ({ queued: queue.length, oldestSeconds: 0, nextMs: queue.length > 0 ? 0 : null }),
-      followBlocks: async () => undefined as void,
+      followBlocks: async () => own.isReorg,
       unreadNonces: async (_network: string, _height: number, _limit: number, without: readonly Hex[]) =>
         [FROM].filter((address) => own.isWaiting && !without.includes(address)),
       saveNonce: async (_network: string, _head: unknown, _address: Hex, nonce: number) => told.push(`nonce ${nonce}`),
@@ -1046,9 +1046,26 @@ describe('a node that does not answer one payment', () => {
         log,
       },
       heads,
+      (job, ms) => {
+        if (job === 'follow') {
+          own.wakes.push(ms);
+        }
+      },
     );
     return { ...jobs, own, queue, due, told, gates };
   }
+
+  it('takes nothing while a reorg takes the head, asks nothing at it, and runs again soon', async () => {
+    const { own, follower, due, told, gates } = many();
+    Object.assign(own, { isReorg: true, isWaiting: true });
+    due.push('mined');
+    await follower.run();
+    expect([due, told, gates.size, own.wakes]).toEqual([['mined'], [], 0, [250]]);
+    Object.assign(own, { isReorg: false, isWaiting: false });
+    await follower.run();
+    await follower.flights.landed();
+    expect(told).toEqual(['mined ended']);
+  });
 
   it('holds no payment either when it does not answer the nonce of an address', async () => {
     const { own, follower, due, told, gates } = many();

@@ -41,7 +41,11 @@ export type EvmChange = {
   due: (version: EvmFollowedVersion, isChanged: boolean) => EvmDue | undefined;
 };
 
-/** The versions of these nonces that were not rejected, per nonce. With `isLocked` nobody else changes them meanwhile. */
+/**
+ * The versions of these nonces that were not rejected, per nonce. With `isLocked` nobody else changes them meanwhile; they
+ * are locked in the order of the ids as numbers, the one order of every writer of several versions. `"id"` alone would be
+ * the text of the answer, in which 10 comes before 9.
+ */
 export async function readVersions(
   tx: Queryable,
   network: EvmNetworkId,
@@ -49,13 +53,14 @@ export async function readVersions(
   isLocked: boolean,
 ): Promise<EvmFollowedVersion[][]> {
   const rows = await tx.query<Row>(
-    `SELECT "id"::text AS "id", "from", "nonce"::text AS "nonce", "version", "status", "height"::text AS "height",
-       "ended_height"::text AS "endedHeight", "broadcast_at" IS NOT NULL AS "sent", "sends",
-       greatest(0, coalesce(extract(epoch FROM "sending_until" - clock_timestamp()) * 1000, 0))::float AS "sendingMs"
-     FROM "evm_outgoing_transaction"
-     WHERE "network_id" = $1 AND "status" <> 'rejected' AND ("from", "nonce") IN (
+    `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce", o."version", o."status",
+       o."height"::text AS "height", o."ended_height"::text AS "endedHeight", o."broadcast_at" IS NOT NULL AS "sent",
+       o."sends",
+       greatest(0, coalesce(extract(epoch FROM o."sending_until" - clock_timestamp()) * 1000, 0))::float AS "sendingMs"
+     FROM "evm_outgoing_transaction" o
+     WHERE o."network_id" = $1 AND o."status" <> 'rejected' AND (o."from", o."nonce") IN (
        SELECT k."from", k."nonce" FROM jsonb_to_recordset($2::jsonb) AS k("from" text, "nonce" bigint)
-     ) ORDER BY "id"${isLocked ? ' FOR UPDATE' : ''}`,
+     ) ORDER BY o."id"${isLocked ? ' FOR UPDATE' : ''}`,
     [network, JSON.stringify(nonces.map(({ from, nonce }) => ({ from, nonce })))],
   );
   const byNonce = new Map<string, EvmFollowedVersion[]>();
@@ -110,8 +115,28 @@ export async function changeVersions(
   return changes.length;
 }
 
-/** Payments or addresses one statement of a reorg takes back, so none of them takes long. */
+/** Versions or addresses one statement of a reorg takes back, so none of them takes long. */
 export const ROLL_BACK_PAYMENTS = 2_000;
+
+/** A version a lost block had decided, with how many versions its payment has: {@link changeVersions} writes them all. */
+type Decided = EvmNonce & { versions: number };
+
+/** The payments of these rows, in their order, whose versions are one part of a roll-back; always at least one. */
+function partOf(rows: readonly Decided[]): Map<string, Decided> {
+  const part = new Map<string, Decided>();
+  let versions = 0;
+  for (const row of rows) {
+    const key = `${row.from}/${row.nonce}`;
+    if (!part.has(key)) {
+      versions += row.versions;
+      if (part.size > 0 && versions > ROLL_BACK_PAYMENTS) {
+        break;
+      }
+      part.set(key, row);
+    }
+  }
+  return part;
+}
 
 /**
  * Every column of a payment that holds the height of a block. `decided`: the block a version is in or ended by, taken
@@ -139,21 +164,29 @@ const isAnyAbove = (columns: readonly string[]): string =>
  * no proof.
  */
 export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
-  let rows: EvmNonce[];
-  do {
-    rows = await tx.query<EvmNonce>(
-      `SELECT o."from", o."nonce"::text AS "nonce" FROM "evm_outgoing_transaction" o
+  // What a part took back is not found again, so each one begins with the first payment that is left.
+  let isMore = true;
+  while (isMore) {
+    const rows = await tx.query<Decided>(
+      `SELECT o."from", o."nonce"::text AS "nonce", (
+         SELECT count(*)::integer FROM "evm_outgoing_transaction" s
+         WHERE s."network_id" = o."network_id" AND s."from" = o."from" AND s."nonce" = o."nonce"
+           AND s."status" <> 'rejected'
+       ) AS "versions"
+       FROM "evm_outgoing_transaction" o
        WHERE o."network_id" = $1 AND o."status" <> 'rejected' AND (${isAnyAbove(PAYMENT_BLOCK_COLUMNS.decided)})
        ORDER BY o."id" LIMIT ${ROLL_BACK_PAYMENTS}`,
       [network, forkHeight],
     );
-    if (rows.length > 0) {
-      await changeVersions(tx, network, rows, (versions) => ({
+    const part = partOf(rows);
+    if (part.size > 0) {
+      await changeVersions(tx, network, [...part.values()], (versions) => ({
         versions: afterEvent(versions, { type: 'reorganised', forkHeight }),
         due: ({ status }) => (status === 'queued' ? { sendMs: 0 } : status === 'broadcast' ? { lookMs: 0 } : undefined),
       }));
     }
-  } while (rows.length === ROLL_BACK_PAYMENTS);
+    isMore = rows.length === ROLL_BACK_PAYMENTS || rows.some(({ from, nonce }) => !part.has(`${from}/${nonce}`));
+  }
   const notes = PAYMENT_BLOCK_COLUMNS.noted.map(
     (column) => `"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`,
   );

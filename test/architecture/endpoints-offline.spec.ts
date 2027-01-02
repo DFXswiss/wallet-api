@@ -227,13 +227,16 @@ const evmPaymentFixture = (id: string, nonce: number) => {
     maxFee: 3_000_000_000n,
     priorityFee: 1_000_000_000n,
   };
-  return { id, nonce, raw: EVM_KEY.sign('Base', fields) };
+  // `unfinished`: its replacement that still waits for its estimate, in the state `replaced`.
+  return { id, unfinished: id.replace('e000', 'e100'), nonce, raw: EVM_KEY.sign('Base', fields) };
 };
 const EVM_PAYMENTS = {
   stepUp: evmPaymentFixture('00000000-0000-4000-8000-0000000e0001', EVM_NONCE),
   email: evmPaymentFixture('00000000-0000-4000-8000-0000000e0002', EVM_NONCE + 1),
 };
-type EvmPaymentFixture = 'none' | 'prepared' | 'broadcast';
+/** `replaced`: sent, sped up {@link EVM_SPEED_UPS} times, and with one more replacement that is not estimated yet. */
+type EvmPaymentFixture = 'none' | 'prepared' | 'broadcast' | 'replaced';
+const EVM_SPEED_UPS = 5;
 
 const UPSTREAMS = {
   // The local pair of the LNURL host list (loc only): the lookup route accepts a link of it and writes the lookup; only
@@ -1817,7 +1820,7 @@ function cases(context: Context): Case[] {
     ...(['stepUp', 'email'] as const).flatMap((session): Case[] => {
       const evm = '/v1/wallet/evm/Base';
       const route = '/v1/wallet/evm/:network';
-      const id = EVM_PAYMENTS[session].id;
+      const { id, unfinished } = EVM_PAYMENTS[session];
       const who = session === 'email' ? 'e-mail account' : 'passkey account';
       const stored = (state: EvmPaymentFixture, body?: unknown) => () => context.evmPayment(session, state, body);
       return [
@@ -1885,6 +1888,25 @@ function cases(context: Context): Case[] {
           path: `${evm}/payments/${id}/cancel`,
           session,
           json: stored('broadcast'),
+        },
+        // Named by a replacement that is not estimated yet: the longest way, which also reads the payment sent first.
+        {
+          route: `POST ${route}/payments/:prepareId/speed-up`,
+          label: `prepare the speed-up of an EVM payment by an unfinished replacement, ${who}`,
+          status: 202,
+          method: 'POST',
+          path: `${evm}/payments/${unfinished}/speed-up`,
+          session,
+          json: stored('replaced', { fee: 'fast' }),
+        },
+        {
+          route: `POST ${route}/payments/:prepareId/cancel`,
+          label: `prepare the cancellation of an EVM payment by an unfinished replacement, ${who}`,
+          status: 202,
+          method: 'POST',
+          path: `${evm}/payments/${unfinished}/cancel`,
+          session,
+          json: stored('replaced'),
         },
       ];
     }),
@@ -3229,27 +3251,48 @@ function evmPreparedValues(from: string, nonce: string, to: string, submitted = 
 async function storeEvmPayment(
   dataSource: DataSource,
   accountId: string,
-  { id, nonce, raw }: (typeof EVM_PAYMENTS)['email'],
+  { id, unfinished, nonce, raw }: (typeof EVM_PAYMENTS)['email'],
   state: EvmPaymentFixture,
 ): Promise<void> {
   await dataSource.query(`DELETE FROM evm_prepared_payment WHERE wallet_account_id = $1`, [accountId]);
   if (state === 'none') {
     return;
   }
-  const submitted = state === 'broadcast' ? 'now()' : 'NULL';
+  const isSent = state !== 'prepared';
+  const submitted = isSent ? 'now()' : 'NULL';
   await dataSource.query(
     `INSERT INTO evm_prepared_payment (${EVM_PREPARED_COLUMNS})
      VALUES ($1, $2, ${evmPreparedValues('$3', '$4', '$5', submitted)})`,
     [id, accountId, EVM_KEY.address, nonce, EVM_RECIPIENT],
   );
-  if (state === 'broadcast') {
+  if (!isSent) {
+    return;
+  }
+  if (state === 'replaced') {
+    // The signed speed-ups, each submitted, and then the one without an estimate.
     await dataSource.query(
-      `INSERT INTO evm_outgoing_transaction (${EVM_OUTGOING_COLUMNS})
-       SELECT id, wallet_account_id, network_id, "from", nonce, version, action, result, call_to, call_value, $2, $3,
-         63000000000000, 'broadcast' FROM evm_prepared_payment WHERE id = $1`,
-      [id, decodeTransaction(raw).hash, raw],
+      `INSERT INTO evm_prepared_payment (${EVM_PREPARED_COLUMNS}, replaces_id)
+       SELECT gen_random_uuid(), wallet_account_id, network_id, "from", 'speedUp', nonce, n, action, params, type, max_fee,
+         priority_fee, expires_at, submitted_at, state, result, call_to, call_value, call_data, gas_limit, l1_fee,
+         signing_hash, id FROM evm_prepared_payment, generate_series(1, $2::integer) n WHERE id = $1`,
+      [id, EVM_SPEED_UPS],
+    );
+    await dataSource.query(
+      `INSERT INTO evm_prepared_payment (id, wallet_account_id, network_id, "from", kind, replaces_id, nonce, version,
+         action, params, type, max_fee, priority_fee, expires_at)
+       SELECT $2::uuid, wallet_account_id, network_id, "from", 'speedUp', id, nonce, $3::integer, action, params, type, max_fee,
+         priority_fee, expires_at FROM evm_prepared_payment WHERE id = $1`,
+      [id, unfinished, EVM_SPEED_UPS + 1],
     );
   }
+  // The first version has the signed transaction; nobody reads that of a speed-up here, which only needs a hash of its own.
+  await dataSource.query(
+    `INSERT INTO evm_outgoing_transaction (${EVM_OUTGOING_COLUMNS})
+     SELECT id, wallet_account_id, network_id, "from", nonce, version, action, result, call_to, call_value,
+       CASE WHEN id = $1 THEN $2 ELSE '0x' || md5(id::text) || md5('hash') END, $3, 63000000000000, 'broadcast'
+     FROM evm_prepared_payment WHERE (id = $1 OR replaces_id = $1) AND submitted_at IS NOT NULL ORDER BY version`,
+    [id, decodeTransaction(raw).hash, raw],
+  );
 }
 
 /**

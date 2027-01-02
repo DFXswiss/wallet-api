@@ -18,6 +18,7 @@ import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import {
   PAYMENT_BLOCK_COLUMNS,
   ROLL_BACK_PAYMENTS,
+  readVersions,
   rollBackPayments,
 } from '../../../src/sync/evm/evm-payment-versions';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
@@ -280,7 +281,45 @@ describe('the statements of the account data', () => {
       expect(await store.takeDue('Base', head, 50, 5_000, 10)).toEqual([]);
       expect(db.calls[0].params).toEqual(['Base', 60, HASH]);
       expect(db.calls.slice(1).map(({ sql }) => sql.startsWith('WITH due'))).toEqual(isThere ? [true] : []);
+      // True: nothing was followed, and the run has to begin again with the head there is then.
+      db.calls.splice(0);
+      expect(await store.followBlocks('Base', head, 50)).toBe(!isThere);
+      expect(db.calls).toHaveLength(isThere ? 3 : 1);
+      // Neither waits for a reorg that is taking the head.
+      expect(db.calls[0].sql).toContain('FOR SHARE SKIP LOCKED');
     }
+  });
+
+  it('takes back no more versions at once than a part has, and a payment always as a whole', async () => {
+    const from = ME;
+    const versions = new Map([
+      ['1', ROLL_BACK_PAYMENTS - 1],
+      ['2', 1],
+      ['3', 1],
+      ['4', ROLL_BACK_PAYMENTS + 1],
+      ['5', 1],
+    ]);
+    const left = new Set(versions.keys());
+    const parts: string[][] = [];
+    const db = new RecordingDb((sql, params) => {
+      if (sql.includes('AS "versions"')) {
+        return [...left].map((nonce) => ({ from, nonce, versions: versions.get(nonce) }));
+      }
+      if (sql.includes('jsonb_to_recordset') && sql.endsWith('FOR UPDATE')) {
+        const nonces = (JSON.parse(`${params[1]}`) as { nonce: string }[]).map(({ nonce }) => nonce);
+        nonces.forEach((nonce) => left.delete(nonce));
+        parts.push(nonces);
+      }
+      return [];
+    });
+    await rollBackPayments(db, 'Base', 50);
+    expect(parts).toEqual([['1', '2'], ['3'], ['4'], ['5']]);
+  });
+
+  it('locks the versions of a payment in the order of their ids as numbers', async () => {
+    const db = new RecordingDb();
+    await readVersions(db, 'Base', [{ from: ME, nonce: '1' }], true);
+    expect(db.calls[0].sql).toMatch(/ORDER BY o\."id" FOR UPDATE$/);
   });
 
   it('take the payments back in parts, each with every version the block had decided', async () => {
@@ -295,7 +334,8 @@ describe('the statements of the account data', () => {
       endedHeight: '60',
       ...rest,
     });
-    const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => ({ from, nonce: '1' })), [{ from, nonce: '2' }]];
+    const first = { from, nonce: '1', versions: 3 };
+    const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => first), [{ from, nonce: '2', versions: 1 }]];
     const db = new RecordingDb((sql, params) => {
       if (sql.includes('LIMIT')) {
         return parts.shift() ?? [];

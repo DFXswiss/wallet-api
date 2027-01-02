@@ -155,25 +155,26 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * Stores an estimate, unless the payment has ended, got one meanwhile, or is not waited for anymore. The provider was
-   * asked in between, so the funds it was made with are read again under the lock of the address: false, and nothing
-   * stored, when they are not the same anymore, as after another payment of the address was queued.
+   * Stores an estimate. `ended`, and nothing stored, when the payment has ended, got one meanwhile, or is not waited for
+   * anymore. The provider was asked in between, so the funds it was made with are read again under the lock of the
+   * address: `changed`, and nothing stored, when they are not the same anymore, as after another payment of the address was
+   * queued.
    */
   saveEstimate(
     network: EvmNetworkId,
     { id, from, nonce }: Pick<EvmEstimating, 'id' | 'from' | 'nonce'>,
     estimate: EvmEstimate,
     funds: EvmFunds,
-  ): Promise<boolean> {
+  ): Promise<'stored' | 'changed' | 'ended'> {
     return this.underLock(network, from, async (tx) => {
       if (fundsText(await this.funds(network, from, nonce, tx)) !== fundsText(funds)) {
-        return false;
+        return 'changed';
       }
       const { refusal, gasLimit, l1Fee, call, result, signingHash } = estimate;
-      await tx.query(
+      const stored = await tx.query(
         `UPDATE "evm_prepared_payment" SET "state" = $2, "refusal" = $3::jsonb, "gas_limit" = $4, "l1_fee" = $5,
            "call_to" = $6, "call_value" = $7, "call_data" = $8, "result" = $9::jsonb, "signing_hash" = $10
-         WHERE "id" = $1 AND "state" = 'estimating' AND ${IS_AWAITED}`,
+         WHERE "id" = $1 AND "state" = 'estimating' AND ${IS_AWAITED} RETURNING "id"`,
         [
           id,
           refusal === null ? 'prepared' : 'refused',
@@ -187,7 +188,7 @@ export class EvmPaymentSyncStore {
           signingHash ?? null,
         ],
       );
-      return true;
+      return stored.length > 0 ? 'stored' : 'ended';
     });
   }
 
@@ -413,13 +414,14 @@ export class EvmPaymentSyncStore {
    * data names, one a node named a block for that the head has reached by now, and one whose nonce the chain counts
    * ({@link followNonces}). All of it says where to look and decides nothing: the block of a payment is stored by
    * {@link saveHeight} alone, with its proof. Each block makes it due once, so a node that has no receipt yet is not
-   * asked without a pause. Nothing is asked of the provider. Nothing is written when a reorg took the head meanwhile, and
-   * nothing of what the address data has above it: the next head covers that.
+   * asked without a pause. Nothing is asked of the provider. Nothing is written of what the address data has above the
+   * head: the next one covers that. Nothing at all, and true, when a reorg took the head meanwhile or takes it right now,
+   * which is not waited for: a roll-back can take many statements.
    */
-  async followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      if (!(await lockHead(tx, network, head))) {
-        return;
+  followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await lockHead(tx, network, head, false))) {
+        return true;
       }
       const named = await tx.query<EvmVersionOf>(
         `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce"
@@ -450,6 +452,7 @@ export class EvmPaymentSyncStore {
           [named.map(({ id }) => id), head.height],
         );
       }
+      return false;
     });
   }
 
@@ -516,7 +519,8 @@ export class EvmPaymentSyncStore {
    * again after `pauseMs`, whatever becomes of this look. Never one of `busy`.
    *
    * None when a reorg took the head meanwhile: what it made due is for a look at the new chain, which would wait for the
-   * end of `pauseMs` else. A reorg that comes later waits for this, and then makes them due again by itself.
+   * end of `pauseMs` else. None either, and without waiting for it, while a reorg takes the head right now. A reorg that
+   * comes later waits for this, and then makes them due again by itself.
    */
   takeDue(
     network: EvmNetworkId,
@@ -527,7 +531,7 @@ export class EvmPaymentSyncStore {
     busy: readonly string[] = [],
   ): Promise<EvmOutgoing[]> {
     return this.db.transaction(async (tx) => {
-      if (!(await lockHead(tx, network, head))) {
+      if (!(await lockHead(tx, network, head, false))) {
         return [];
       }
       const taken = await tx.query<{ id: string }>(

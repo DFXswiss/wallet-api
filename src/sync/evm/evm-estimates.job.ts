@@ -111,14 +111,15 @@ export class EvmEstimatesJob implements SyncJob {
           l1DataFee: (bytes, gas) => provider.l1DataFee(bytes, gas),
         },
       );
-      if (!(await store.saveEstimate(network.id, payment, estimate, funds))) {
-        return false;
+      const saved = await store.saveEstimate(network.id, payment, estimate, funds);
+      if (saved === 'stored') {
+        metrics.inc('wallet_sync_evm_estimates_total', 'Estimated payments by result.', {
+          network: network.id,
+          result: estimate.refusal?.code ?? 'prepared',
+        });
       }
-      metrics.inc('wallet_sync_evm_estimates_total', 'Estimated payments by result.', {
-        network: network.id,
-        result: estimate.refusal?.code ?? 'prepared',
-      });
-      return true;
+      // One that ended meanwhile is not asked for again.
+      return saved !== 'changed';
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable) && !(error instanceof EvmBalanceUnread)) {
         throw error;

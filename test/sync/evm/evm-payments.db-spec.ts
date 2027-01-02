@@ -537,10 +537,10 @@ describe('the payments of an EVM network', () => {
       const funds = await own.store.funds('Base', from, nonce);
       const estimate = { refusal: { code: 'WouldRevert' as const }, gasLimit: null as null, l1Fee: null as null };
       await source.query(`UPDATE "evm_balance" SET "amount" = "amount" - 1 WHERE "address" = $1`, [from]);
-      expect(await own.store.saveEstimate('Base', estimating[0], estimate, funds)).toBe(false);
+      expect(await own.store.saveEstimate('Base', estimating[0], estimate, funds)).toBe('changed');
       expect(await own.read(prepareId)).toMatchObject({ state: 'estimating' });
       const now = await own.store.funds('Base', from, nonce);
-      expect(await own.store.saveEstimate('Base', estimating[0], estimate, now)).toBe(true);
+      expect(await own.store.saveEstimate('Base', estimating[0], estimate, now)).toBe('stored');
       expect(await own.read(prepareId)).toMatchObject({ state: 'refused' });
     });
 
@@ -554,7 +554,7 @@ describe('the payments of an EVM network', () => {
       );
       expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
       const late = { refusal: { code: 'WouldRevert' as const }, gasLimit: null as null, l1Fee: null as null };
-      await own.store.saveEstimate('Base', begun, late, funds);
+      expect(await own.store.saveEstimate('Base', begun, late, funds)).toBe('ended');
       expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
     });
 
@@ -2673,6 +2673,21 @@ describe('the payments of an EVM network', () => {
         return row.count === count;
       });
 
+    /** Another transaction beside the store: each of its locks fails where it would have to wait. Commits at the end. */
+    async function besides(work: (lock: (table: string, where: string) => Promise<unknown>) => Promise<void>) {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await work((table, where) => runner.query(`SELECT 1 FROM "${table}" WHERE ${where} FOR UPDATE NOWAIT`));
+        await runner.commitTransaction();
+      } finally {
+        if (runner.isTransactionActive) {
+          await runner.rollbackTransaction();
+        }
+        await runner.release();
+      }
+    }
+
     it('leaves a version due at once when a reorg comes between the decision to follow and the pause', async () => {
       const own = await wallet();
       const first = await own.sent({ recipient: recipientOf('c0de01') });
@@ -2748,27 +2763,58 @@ describe('the payments of an EVM network', () => {
       await source.query(`UPDATE "evm_outgoing_transaction" SET "updated_at" = "updated_at" WHERE "id" = $1`, [first]);
       const head = await own.real.block(own.chain.height());
       await source.query(`UPDATE "evm_address" SET "chain_nonce" = 2, "chain_nonce_height" = $1`, [head.height]);
-      const runner = source.createQueryRunner();
-      await runner.startTransaction();
-      const lock = (id: string) =>
-        runner.query(`SELECT 1 FROM "evm_outgoing_transaction" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
-      try {
-        await lock(first);
-        const followed = own.store.followBlocks('Base', head, head.height - 10);
+      let followed: Promise<boolean> | undefined;
+      await besides(async (lock) => {
+        await lock('evm_outgoing_transaction', `"id" = ${first}`);
+        followed = own.store.followBlocks('Base', head, head.height - 10);
         await blocked(1);
         // It waits for the first one and holds nothing this transaction still needs.
-        await lock(second);
-        await runner.commitTransaction();
-        await followed;
-      } finally {
-        if (runner.isTransactionActive) {
-          await runner.rollbackTransaction();
-        }
-        await runner.release();
-      }
+        await lock('evm_outgoing_transaction', `"id" = ${second}`);
+      });
+      expect(await followed).toBe(false);
       for (const payment of payments) {
         expect(await own.row(payment)).toMatchObject({ nonce_height: String(head.height) });
       }
+    });
+
+    it('locks the versions of a payment by their ids as numbers, also where one has a digit more', async () => {
+      const own = await wallet();
+      await source.query(`SELECT setval(pg_get_serial_sequence('evm_outgoing_transaction', 'id'), 9, false)`);
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      await own.submit(cancel);
+      const [one, other] = [(await own.row(first)).id, (await own.row(cancel)).id];
+      expect([one, other]).toEqual(['9', '10']);
+      const taken = await own.store.takeQueued('Base', 5_000, 5_000);
+      expect(taken.id).toBe(other);
+      let started: ReturnType<typeof own.store.startSend> | undefined;
+      await besides(async (lock) => {
+        // As a roll-back does, from the lower id to the higher one.
+        await lock('evm_outgoing_transaction', `"id" = ${one}`);
+        started = own.store.startSend('Base', taken);
+        await blocked(1);
+        await lock('evm_outgoing_transaction', `"id" = ${other}`);
+      });
+      expect(await started).toEqual({ number: 1, isAlone: true });
+    });
+
+    it('takes nothing, and does not wait, while a reorg is taking the head', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      const head = await own.real.block(own.chain.height());
+      await source.query(`UPDATE "evm_address" SET "chain_nonce" = 1, "chain_nonce_height" = $1`, [head.height]);
+      await makeDue();
+      const before = await own.row(payment);
+      const take = () => own.store.takeDue('Base', head, head.height, MIN_BACKOFF_MS, 10);
+      await besides(async (lock) => {
+        await lock('evm_block', `"network_id" = 'Base' AND "height" = ${head.height}`);
+        // Both end while the other transaction still holds the head.
+        expect(await own.store.followBlocks('Base', head, head.height - 10)).toBe(true);
+        expect(await take()).toEqual([]);
+        expect(await own.row(payment)).toEqual(before);
+      });
+      expect(await own.store.followBlocks('Base', head, head.height - 10)).toBe(false);
+      expect(await take()).toMatchObject([{ id: before.id }]);
     });
 
     it.each([

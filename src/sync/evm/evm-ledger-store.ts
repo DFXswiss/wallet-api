@@ -10,15 +10,18 @@ import { rollBackPayments } from './evm-payment-versions';
 /**
  * Whether this block is still the chain the head job knows, and keeps it so until the transaction ends. A reorg removes
  * the checkpoint first and the account data above the fork after it, so what is written under this lock is either
- * complete before the reorg cleans up, or not written at all.
+ * complete before the reorg cleans up, or not written at all. While a reorg removes the block this waits for the whole of
+ * it; with `isWaiting` false the block counts as gone then, for work the next head does anyway.
  */
 export async function lockHead(
   tx: Queryable,
   network: EvmNetworkId,
   head: { height: number; hash: Hex },
+  isWaiting = true,
 ): Promise<boolean> {
   const rows = await tx.query(
-    `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" = $2 AND "hash" = $3 FOR SHARE`,
+    `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" = $2 AND "hash" = $3
+     FOR SHARE${isWaiting ? '' : ' SKIP LOCKED'}`,
     [network, head.height, head.hash],
   );
   return rows.length > 0;

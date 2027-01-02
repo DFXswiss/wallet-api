@@ -356,8 +356,10 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
   and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
   valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
-  at once (`rollBackPayments`), 2,000 rows a statement. `follow` takes due payments only while the head of its run is
-  still on the chain, so a run from before a reorg never uses up the look the reorg made due. `sends` counts how
+  at once (`rollBackPayments`), 2,000 rows a statement, which counts every version of a payment. `follow` takes due
+  payments only while the head of its run is still on the chain, so a run from before a reorg never uses up the look the
+  reorg made due; while the reorg is taking that head, it does not wait for it and runs again 250 ms later. Whoever waits
+  for the locks of several rows takes them in the order of `id` as a number. `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
@@ -382,6 +384,9 @@ registry and 101 transfers at a time. The history pages by (`block_time`, `id`),
 addresses whose nonce is to be read are found in 12 ms, and the nonces above the last valid block in 7 ms, with an index
 in 1 ms. Each statement of a roll-back that changes 2,000 rows takes at most 71 ms, with and without it. An index would
 be written with every read of a nonce.
+
+A speed-up or a cancellation of a payment with 20 signed versions, beside 100,000 payments of other addresses, is
+prepared in 15 ms, and in 25 ms at most (60 of each), also when it names an unfinished replacement.
 
 ## 7. Jobs and request budget
 
@@ -1362,10 +1367,10 @@ that has no receipt yet is asked every 5 s and not without a pause.
 - **A token payment** is `confirmed` only when its receipt holds the matching `Transfer` event (section 8). A successful
   receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
 - **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
-  data, or zero to the own address. Both fees are at least 12.5 % above those of the version before and not below the
-  current `fast`. Whichever version is mined decides; the others become `replaced`. A payment has at most 25 versions,
-  as for Bitcoin. A stuck cancellation is raised by a second cancel; after a cancel there is no speed-up. A `rejected`
-  version counts nowhere here.
+  data, or zero to the own address. Both fees are at least 12.5 %, and at least one wei, above those of the version
+  before and not below the current `fast`. Whichever version is mined decides; the others become `replaced`. A payment has
+  at most 25 versions, as for Bitcoin. A stuck cancellation is raised by a second cancel; after a cancel there is no
+  speed-up. A `rejected` version counts nowhere here.
 - **Proof of what is replaced.** The answer carries the signed transactions of all versions so far, from
   `evm_outgoing_transaction.raw`. The device signs a replacement only with the nonce it finds there under its own
   signature (section 10). Otherwise a wrong nonce would turn a speed-up into a second payment. When the stored versions

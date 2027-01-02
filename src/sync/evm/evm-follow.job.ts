@@ -110,7 +110,13 @@ export class EvmFollowJob implements SyncJob {
     }
     this.first ??= head;
     const confirmed = this.confirmedHeight(head);
-    await store.followBlocks(network.id, head, confirmed);
+    if (await store.followBlocks(network.id, head, confirmed)) {
+      // A reorg takes the head, and what is due is for the new chain. Its end starts this again, and so does the pause.
+      wake.in(MOVED_MS);
+      this.flights.rethrow();
+      this.nonces.flights.rethrow();
+      return;
+    }
     await this.nonces.start(head);
     const { free } = this.flights;
     if (free > 0) {
