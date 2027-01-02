@@ -1750,8 +1750,11 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   one whose input really was spent elsewhere stays `queued`, with its coins held, until the chain is reset. This is logged
   once per payment (`waystone payment waits for the chain`), and its attempt moves up to the tip the lookup proved.
 - **Turns.** A run takes at most 10 requests and 10 payments: first the ones not tried yet, oldest first, then the least
-  recently tried. So every waiting one has its turn, and none holds a later one back. A full batch with one that was not
-  tried before starts the next run by itself; a batch of waiting ones does not.
+  recently tried. So every waiting one has its turn, and none holds a later one back. Every run says at its end what
+  becomes of the ones it leaves queued, also those beyond its batch: one whose last try ended with an error answer comes
+  again after the short pause, a payment the chain refused at the tip the run ends with waits for the next block, and any
+  other starts the next run at once. A try of a run that was rolled back does not count, and neither does a refusal at
+  another tip.
 - **What closes a row.** A block, and one block proves one thing. The coinbase of a payout pays one faucet request: the
   request claims the block once that coinbase has proved it, no other request can have it (the unique index
   `UQ_waystone_faucet_request_block`), and it must have come after the request's own attempt and pay its address, so two
@@ -1804,7 +1807,8 @@ does the work, and a run that leaves some starts the next one itself.
   at least 500 ms after the end of the last one (`WAKE_DISTANCE_MS`), and any number of events cause one run. A run is
   full (all steps of the shared mode) when 9 s have passed since the end of the last full one (`FULL_PAUSE_MS`), so every
   run of the interval is full, and steady events never keep the full run away. A run before that is short: the check of
-  the node, the first submission of new payments and grants, the signing of grants once the scanned blocks reach the
+  the node, the first submission of new payments and grants, the submitted ones the queue still owes an answer (up to 10
+  a run: it was away, asked to wait or gave no clear answer when a run meant to ask for them), the signing of grants once the scanned blocks reach the
   node's tip, and the outputs of exactly the addresses whose events came before it. Those outputs are stored beside the
   others, which stay as they are, because both were read at the same block. A short run reads no block, makes no
   `scantxoutset` of the other addresses, and plans the next full run for the end of the 9 s. It becomes a full one at once

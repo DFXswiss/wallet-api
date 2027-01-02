@@ -32,12 +32,13 @@ export type SharedPayment = {
  * a row the queue gave no clear answer for, and not a submitted row the queue has lost. Within each the least recently
  * answered comes first (never asked before any other), oldest first among equals, so a row that is stuck in one answer
  * goes to the back after it. They take turns, so a run that ends early got on with both. With `all` (after a new block)
- * every row the queue has.
+ * every row the queue has. Beside the slots the rows of the ids `owed`, for which the queue still owes an answer.
  */
 export function submissionSlots(
   tx: Queryable,
   table: 'waystone_payment' | 'waystone_grant',
   all: boolean,
+  owed: readonly string[],
   only = '',
 ): Promise<SharedPayment[]> {
   return tx.query<SharedPayment>(
@@ -45,9 +46,9 @@ export function submissionSlots(
        SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count", row_number() OVER (
            PARTITION BY "submitted_at" IS NULL ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id") AS "turn"
          FROM "${table}" WHERE "status" = 'queued' AND "rules_version" = $2 ${only}) AS "slot"
-      WHERE "turn" <= $1 OR ($3::boolean AND "submitted_at" IS NOT NULL)
+      WHERE "turn" <= $1 OR ($3::boolean AND "submitted_at" IS NOT NULL) OR "id" = ANY($4::uuid[])
       ORDER BY "turn", "submitted_at" IS NOT NULL`,
-    [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION, all],
+    [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION, all, owed],
   );
 }
 
@@ -168,9 +169,9 @@ export class WaystoneSharedStore {
     return queuedAttempts(this.tx, 'waystone_payment');
   }
 
-  /** The queued payments of the run's submission slots (`submissionSlots`). */
-  queuedPayments(all: boolean): Promise<SharedPayment[]> {
-    return submissionSlots(this.tx, 'waystone_payment', all);
+  /** The queued payments of the run's submission slots, and those of `owed` (`submissionSlots`). */
+  queuedPayments(all: boolean, owed: readonly string[]): Promise<SharedPayment[]> {
+    return submissionSlots(this.tx, 'waystone_payment', all, owed);
   }
 
   /** Records that the queue answered for the payment (a submission, a lookup or a refusal) in this run. */

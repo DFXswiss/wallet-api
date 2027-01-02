@@ -137,6 +137,12 @@ type Kept = {
    * the rest instead of asking for all of them again.
    */
   asked: Set<string>;
+  /**
+   * The rows the queue had before and still owes an answer, the longest waiting first: a run meant to ask for them and got
+   * none (the queue away, a 429, no clear answer), or got a refusal it could not take yet. The retry asks for them whether
+   * it is full or short. A row never submitted is no such one: every run hands these over.
+   */
+  owed: Set<string>;
   /** The node's tip at which the reserve was too small for the next grant, until a block, a refused grant or a full run. */
   lowTip: string | null;
 };
@@ -242,7 +248,7 @@ export type SharedJobBounds = {
  * no queue is tried again after a backoff.
  *
  * A run that an event starts less than `FULL_PAUSE_MS` after the last full one is short: steps 1 and 2, the first
- * submission of payments and grants, the signing, which needs the scan at the node's tip, and step 7 for exactly the live
+ * submission of payments and grants, the submitted ones the queue still owes an answer (`Kept.owed`), the signing, which needs the scan at the node's tip, and step 7 for exactly the live
  * addresses whose registration was announced. It reads no block, leaves the outputs of every other address as they are,
  * and plans the next full run for the end of that pause. It becomes a full run when the node has a block no full run has
  * met yet, so a new block costs at most one more; when the listener was away, because nobody knows which addresses came
@@ -283,7 +289,7 @@ export function waystoneSharedJob(
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429, which holds whatever becomes of the run. */
   let queueNotBefore = 0;
   /** What the job knows of the stored rows. A run works on a copy, which `once` keeps only with the commit. */
-  let memory: Kept = { tip: null, askAll: true, asked: new Set(), lowTip: null };
+  let memory: Kept = { tip: null, askAll: true, asked: new Set(), owed: new Set(), lowTip: null };
   /**
    * What the last finished run learned to be refused without a block since the queue answered last. The producer mines a
    * block when it refuses a transaction, so the next run finds that block, or the refusal is one nothing announced.
@@ -666,6 +672,11 @@ export function waystoneSharedJob(
   const submit = async (news: string[], item: Submittable, scanned: StoredBlock, caughtUp: boolean) => {
     const payment = item.row;
     const rejected = async (reason: string) => {
+      if (!caughtUp) {
+        // A block not read yet may hold it, so the refusal is asked for again once the scan has caught up.
+        memory.owed.add(payment.id);
+        return;
+      }
       // While the queue is asked after a block, that block told of what the queue refused.
       if (payment.submitted_at !== null && !memory.askAll) {
         news.push(payment.id);
@@ -675,9 +686,7 @@ export function waystoneSharedJob(
     if (payment.submitted_at !== null) {
       const known = await queue.status(payment.txid);
       if (known?.status === 'rejected') {
-        if (caughtUp) {
-          await rejected(known.reason as string);
-        }
+        await rejected(known.reason as string);
         return;
       }
       if (known !== null) {
@@ -702,43 +711,56 @@ export function waystoneSharedJob(
         throw error;
       }
       // The queue refuses this transaction itself; it was never taken, so it is in no block of the queue's producer.
-      if (caughtUp) {
-        await rejected(error.message);
-      }
+      await rejected(error.message);
       return;
     }
     await item.submitted(scanned);
-    if (answer.status === 'rejected' && caughtUp) {
+    if (answer.status === 'rejected') {
       await rejected(answer.reason as string);
     }
   };
 
   /**
    * The queued payments, then (while the grant is on) the queued grants, each with the writes of its table: those of the
-   * run's slots (in a short run only those the queue never got), and after a new block all the queue has and did not answer
-   * for since, because the producer mines a block when it refuses one.
+   * run's slots (in a short run only those the queue never got), up to `SHARED_SUBMIT_BATCH` of those it still owes an
+   * answer, and after a new block all the queue has and did not answer for since, because the producer mines a block when
+   * it refuses one.
    */
   const submittables = async (
     run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
   ): Promise<Submittable[]> => {
-    const items = await queuedRows(store, grants);
+    const owed = [...memory.owed].slice(0, SHARED_SUBMIT_BATCH);
+    const items = await queuedRows(store, grants, owed);
     // Also what came since the run began: it may be refused before another run sees it.
     items.forEach((item) => run.open(item.kind, [item.row.id]));
+    const queued = new Set(items.map((item) => item.row.id));
+    // A block or a refusal has closed the others.
+    owed.filter((id) => !queued.has(id)).forEach((id) => memory.owed.delete(id));
     const { askAll, asked } = memory;
-    return items.filter((item) => (askAll ? !asked.has(item.row.id) : full || item.row.submitted_at === null));
+    return items.filter(({ row }) =>
+      askAll ? !asked.has(row.id) : full || row.submitted_at === null || owed.includes(row.id),
+    );
   };
 
-  const queuedRows = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
-    ...(await store.queuedPayments(memory.askAll)).map((row) => ({
+  /** Keeps those of the rows the queue had before for the next run, whatever run that is. */
+  const owe = (items: readonly Submittable[]) =>
+    items.filter(({ row }) => row.submitted_at !== null).forEach(({ row }) => memory.owed.add(row.id));
+
+  const queuedRows = async (
+    store: WaystoneSharedStore,
+    grants: WaystoneGrantStore,
+    owed: readonly string[],
+  ): Promise<Submittable[]> => [
+    ...(await store.queuedPayments(memory.askAll, owed)).map((row) => ({
       kind: 'payment' as const,
       row,
       submitted: (tip: StoredBlock) => store.submitted(row.id, tip),
       rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
-    ...(grantsEnabled ? await grants.queued(memory.askAll) : []).map((row) => ({
+    ...(grantsEnabled ? await grants.queued(memory.askAll, owed) : []).map((row) => ({
       kind: 'grant' as const,
       row,
       submitted: (tip: StoredBlock) => grants.submitted(row.id, tip),
@@ -865,11 +887,14 @@ export function waystoneSharedJob(
         if (items.length > 0) {
           run.after(queueNotBefore - now());
         }
+        owe(items);
       } else {
         let unclear = false;
+        let answered = 0;
         try {
           for (const item of items) {
             let clear = true;
+            memory.owed.delete(item.row.id);
             try {
               await submit(answers.refused, item, scanned, caughtUp);
             } catch (error) {
@@ -878,6 +903,7 @@ export function waystoneSharedJob(
               }
               clear = false;
               unclear = true;
+              owe([item]);
               log.warn('waystone submission queue gave no clear answer: stays queued', {
                 [item.kind]: item.row.id,
                 reason: error.message,
@@ -885,6 +911,7 @@ export function waystoneSharedJob(
             }
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
+            answered++;
             if (caughtUp && clear) {
               answers.answered.push(item.row.id);
             }
@@ -894,12 +921,14 @@ export function waystoneSharedJob(
           }
           answers.all = memory.askAll && caughtUp && !unclear;
           // As many first submissions as one kind has slots, all answered: more of them may wait. After an unclear answer
-          // the next run comes after the backoff, with the ones not asked for yet first.
+          // the next run comes after the backoff, with the ones not asked for yet first. The same for the rows it owes.
           const first = items.filter((item) => item.row.submitted_at === null).length;
-          if (caughtUp && !unclear && first >= SHARED_SUBMIT_BATCH) {
+          if (caughtUp && !unclear && (first >= SHARED_SUBMIT_BATCH || memory.owed.size > 0)) {
             run.again();
           }
         } catch (error) {
+          // No answer for this one, and the rest was not asked for.
+          owe(items.slice(answered));
           if (error instanceof SubmitBusyError) {
             queueNotBefore = now() + error.retryAfterSeconds * 1000;
             run.after(error.retryAfterSeconds * 1000);
@@ -977,7 +1006,7 @@ export function waystoneSharedJob(
     }
     let ended: Answers | null;
     const before = memory;
-    memory = { ...before, asked: new Set(before.asked) };
+    memory = { ...before, asked: new Set(before.asked), owed: new Set(before.owed) };
     /**
      * Back to what the last committed run knew. That the reserve is too small is not kept either: the lock was with
      * another process, which may have freed some of it, or the commit came through and only its answer was lost.

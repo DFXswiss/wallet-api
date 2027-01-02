@@ -1357,6 +1357,108 @@ describe('the way from a recorded block to the chain of the node', () => {
         expect(linked).toEqual(at(100));
       });
 
+      // More rows than two batches, so a row can be tried and then be beyond the batch of the runs after it.
+      describe('with more payments than a run works off', () => {
+        const store = (count: number) => {
+          payments = Array.from({ length: count }, (_, n) => {
+            const signed_tx = `02${String(n).padStart(2, '0')}`;
+            const row = { ...payment, id: `payment-${n}`, txid: mockTxid(`txid-of-${signed_tx}`), signed_tx };
+            return { ...row, ...attempt() };
+          });
+          return payments;
+        };
+        const refuse = (rows: typeof payments) =>
+          rows.forEach(({ signed_tx }) => node.rejects.set(signed_tx, 'bad-txns-inputs-missingorspent'));
+        const confirmed = () => payments.filter(({ status }) => status === 'confirmed').length;
+        /** Goes on as long as a run asks for the next one, at once or after the backoff; the interval never comes. */
+        const drive = async (job: ReturnType<typeof single>) => {
+          for (let n = 0; n < 40; n++) {
+            const { again, planned } = await job.run();
+            if (!again && planned.length === 0) {
+              return;
+            }
+          }
+          throw new Error('the runs never come to an end');
+        };
+
+        it('confirms each one although runs that tried them were rolled back', async () => {
+          store(2 * WAYSTONE_BATCH + 1);
+          scripts = [SCRIPT];
+          const { scantxoutset } = node.handlers;
+          let scans = 0;
+          node.handlers.scantxoutset = (params) => {
+            if ([1, 3].includes(++scans)) {
+              throw new MockRpcError('Out of memory');
+            }
+            return scantxoutset(params);
+          };
+          await drive(single());
+          expect(states.at(-1)?.[0]).toBe('ok');
+          expect(confirmed()).toBe(payments.length);
+          expect(minedPayments()).toBe(payments.length);
+        });
+
+        it('tries one again after the backoff that an error answer left behind a batch of waiting ones', async () => {
+          const rows = store(2 * WAYSTONE_BATCH + 1);
+          refuse(rows.slice(0, -1));
+          const last = rows[rows.length - 1];
+          const { generateblock } = node.handlers;
+          let failures = 1;
+          node.handlers.generateblock = (params) => {
+            if ((params[1] as string[])[0] === last.signed_tx && failures-- > 0) {
+              throw new MockRpcError('the node says no', -1);
+            }
+            return generateblock(params);
+          };
+          await drive(single());
+          expect([last.status, confirmed()]).toEqual(['confirmed', 1]);
+        });
+
+        it('tries every waiting one again after the one block that lifts all refusals', async () => {
+          const rows = store(WAYSTONE_BATCH + 2);
+          refuse(rows);
+          const job = single();
+          await drive(job);
+          expect(confirmed()).toBe(0);
+          node.rejects.clear();
+          job.wake.block(node.mineTxids([]));
+          await drive(job);
+          expect(confirmed()).toBe(rows.length);
+        });
+
+        it('pauses before the next run when every one ends with an error answer', async () => {
+          store(WAYSTONE_BATCH + 1);
+          node.handlers.generateblock = () => {
+            throw new MockRpcError('the node says no', -1);
+          };
+          const job = single();
+          const next = [await job.run(), await job.run(), await job.run()];
+          expect(next).toEqual([
+            { again: true, planned: [500] },
+            { again: false, planned: [1_000] },
+            { again: false, planned: [2_000] },
+          ]);
+        });
+
+        it('pauses also when the node names no tip for the attempts, and lets every one have its turn', async () => {
+          store(WAYSTONE_BATCH + 1).forEach((row) => Object.assign(row, { attempt_height: null, attempt_hash: null }));
+          const { getblockchaininfo } = node.handlers;
+          let asked = 0;
+          // The check of the run and its end get their answer, the rows between them none.
+          node.handlers.getblockchaininfo = (params) => {
+            if (asked++ % (WAYSTONE_BATCH + 2) === 0 || asked % (WAYSTONE_BATCH + 2) === 0) {
+              return getblockchaininfo(params);
+            }
+            throw new MockRpcError('the node says no');
+          };
+          const job = single();
+          expect([(await job.run()).again, (await job.run()).again]).toEqual([true, false]);
+          node.handlers.getblockchaininfo = getblockchaininfo;
+          await drive(job);
+          expect(confirmed()).toBe(payments.length);
+        });
+      });
+
       it.each(['faucet request', 'payment'] as const)(
         'searches for a %s over several runs, mines nothing before the last one, and finds what is there',
         async (kind) => {

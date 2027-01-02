@@ -1039,7 +1039,8 @@ describe('the Waystone jobs on the event path', () => {
         };
         wake = new WaystoneWake(() => (asked = true), log, { timers });
         const bounds = { clock: () => time, scanPauseMs: 0 };
-        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, reserve !== null, bounds, wake);
+        const now = () => Date.now();
+        const job = waystoneSharedJob(db, client, submit, log, now, reserve, reserve !== null, bounds, wake);
         settle = async () => {
           while (asked) {
             asked = false;
@@ -1229,6 +1230,116 @@ describe('the Waystone jobs on the event path', () => {
         wake.wake();
         await settle();
         expect(queue.entries.has(txid)).toBe(true);
+      });
+
+      describe('a submitted payment', () => {
+        /** Stores payments the queue has, and lets the time of the next full run come. */
+        const submitted = async (count: number) => {
+          for (let n = 1; n <= count; n++) {
+            pay(n);
+          }
+          await settle();
+          expect(queue.entries.size).toBe(count);
+          time += FULL_PAUSE_MS;
+          scans();
+        };
+        const event = async () => {
+          wake.wake();
+          await settle();
+        };
+
+        it('the queue has lost is handed over again by the short run after a 503', async () => {
+          await submitted(1);
+          queue.forget();
+          queue.answer = (method) => (method === 'POST' ? { status: 503, body: '{}' } : undefined);
+          await event();
+          expect(scans()).toEqual([[OTHER_SCRIPT]]);
+          queue.answer = undefined;
+          await retry();
+          // That run was short: it read no outputs.
+          expect(scans()).toEqual([]);
+          expect(queue.entries.size).toBe(1);
+          // Answered: the next short run asks for nothing.
+          queue.requests.splice(0);
+          await event();
+          expect(queue.requests).toEqual([]);
+        });
+
+        it('the queue has lost is handed over again at the end of the Retry-After', async () => {
+          await submitted(1);
+          queue.forget();
+          queue.answer = () => ({ status: 429, body: '{"error":"queue-full"}', headers: { 'retry-after': '4' } });
+          await event();
+          queue.answer = undefined;
+          // Another event meanwhile keeps the end of the wait.
+          await event();
+          expect(queue.entries.size).toBe(0);
+          const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 4_000);
+          try {
+            await retry();
+          } finally {
+            clock.mockRestore();
+          }
+          expect(queue.entries.size).toBe(1);
+        });
+
+        it('the queue has lost is handed over at the end of a wait that began without it', async () => {
+          pay(1);
+          await settle();
+          queue.forget();
+          queue.answer = () => ({ status: 429, body: '{"error":"queue-full"}', headers: { 'retry-after': '4' } });
+          // A short run asks for the new payment alone; the full run comes during the wait.
+          pay(2);
+          await settle();
+          time += FULL_PAUSE_MS;
+          await event();
+          queue.answer = undefined;
+          const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 4_000);
+          try {
+            await retry();
+          } finally {
+            clock.mockRestore();
+          }
+          expect(queue.entries.size).toBe(2);
+        });
+
+        it('is asked for again with all others without a clear answer, also when they are more than a batch', async () => {
+          const all = SHARED_SUBMIT_BATCH + 2;
+          await submitted(all);
+          queue.forget();
+          queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+          await event();
+          time += FULL_PAUSE_MS;
+          await event();
+          queue.answer = undefined;
+          scans();
+          await retry();
+          expect(scans()).toEqual([]);
+          expect(queue.entries.size).toBe(all);
+        });
+
+        it('is refused once the scan has caught up although its turn was in the run before', async () => {
+          await submitted(SHARED_SUBMIT_BATCH + 2);
+          const { txid } = payments[SHARED_SUBMIT_BATCH - 1];
+          Object.assign(queue.entries.get(txid)!, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
+          // The chain moves while its first new block is read, after the check of the tip, and the block leaves again.
+          const { getblock } = node.handlers;
+          let reads = 0;
+          node.handlers.getblock = (params) => {
+            const block = { ...(getblock(params) as object), previousblockhash: OTHER_100 };
+            if (++reads === 2) {
+              node.handlers.getblock = getblock;
+              node.invalidate(101);
+            }
+            return block;
+          };
+          mine();
+          await settle();
+          expect(chain.at(-1)?.height).toBe(100);
+          expect(log.messages('warn')).toContain('waystone shared chain moved during the scan');
+          expect(payments.map((payment) => payment.txid)).not.toContain(txid);
+          expect(payments).toHaveLength(SHARED_SUBMIT_BATCH + 1);
+        });
       });
 
       describe('a pending grant', () => {

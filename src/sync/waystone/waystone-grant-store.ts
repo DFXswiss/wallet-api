@@ -155,10 +155,10 @@ export class WaystoneGrantStore {
    * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
    * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
    * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
-   * transaction, never signed again with other inputs (which could pay the account twice). `all` as for the payments.
+   * transaction, never signed again with other inputs (which could pay the account twice). `all` and `owed` as for the payments.
    */
-  queued(all = false): Promise<SharedPayment[]> {
-    return submissionSlots(this.tx, 'waystone_grant', all, 'AND "signed_at" < now()');
+  queued(all: boolean, owed: readonly string[]): Promise<SharedPayment[]> {
+    return submissionSlots(this.tx, 'waystone_grant', all, owed, 'AND "signed_at" < now()');
   }
 
   async queueChecked(id: string): Promise<void> {

@@ -31,7 +31,6 @@ import {
   IsolatedWork,
   QueuedFaucetRequest,
   QueuedPayment,
-  WAYSTONE_BATCH,
   WaystoneSyncStore,
   WaystoneTransactions,
 } from './waystone-store';
@@ -137,8 +136,10 @@ type Kept = {
   checked?: NodeTip;
   /** The height above which a payment may have been confirmed since. */
   checkedAbove: number;
-  /** The queued payments the node refused for now, so each is logged once; a block may lift that. */
-  waiting: Set<string>;
+  /** The queued payments the node refused for now (each is logged once), with the tip of that: a block may lift it. */
+  waiting: Map<string, string>;
+  /** The queued rows whose last try ended with an error answer of the node: each is tried again after the backoff. */
+  failed: Set<string>;
   /** The block up to which the event path knows how the blocks hang together (`linkedBlock`). */
   linked?: NodeTip;
 };
@@ -150,6 +151,8 @@ type Pass = {
   kept: Kept;
   /** The blocks this run mined, in their order. */
   own: string[];
+  /** The queued rows the run saw and did not close, of both kinds and also those beyond its batch (`leave`). */
+  open: Set<string>;
   /** The one row the run works off, when the run before was rolled back. */
   only?: string;
   /** Why the outputs were left out, if they were. */
@@ -202,9 +205,9 @@ type Stretch = { start: NodeTip; end: NodeTip; own: boolean };
  * mature.
  *
  * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
- * "Events of the Waystone jobs"). A run that recorded an attempt, that worked off a full batch, or whose outputs were read
- * at another block than the tip it ends with, starts the next one itself; one that left work queued after an error
- * answer plans the next.
+ * "Events of the Waystone jobs"). A run that leaves a row it did not come to, or whose outputs were read at another block
+ * than the tip it ends with, starts the next one itself; one that leaves a row whose last try ended with an error answer
+ * plans the next (`leave`). Only a payment the chain refused at the very tip the run ends with waits for the next block.
  *
  * To judge the events of blocks the event path needs to know how the blocks hang together. A run reads that only after
  * its commit (`link`), a bounded number of blocks from where the last one stopped, and keeps its place in the database. So
@@ -226,13 +229,17 @@ export function waystoneJob(
   let share = 1;
   const node = nodeClient.within(() => left(share));
   const facts = new BlockFacts(node);
-  let memory: Kept = { checkedAbove: 0, waiting: new Set() };
+  let memory: Kept = { checkedAbove: 0, waiting: new Map(), failed: new Set() };
   /**
    * The queued rows the job tried to work off with their kind, least recently first: they come after all others, so none
    * holds another back. This is no fact about the chain, so a run that is rolled back counts as well: its row may be what
-   * ended it.
+   * ended it. It is the order alone: that a row was tried never says that it is done with (`leave`).
    */
   const tried = new Map<string, IsolatedWork>();
+  const toTheBack = (id: string, kind: IsolatedWork) => {
+    tried.delete(id);
+    tried.set(id, kind);
+  };
   const triedOf = (kind: IsolatedWork) => [...tried].flatMap(([id, of]) => (of === kind ? [id] : []));
   /**
    * Whether the run before was rolled back. The next one then works off one row alone, so a row that ends every run it is
@@ -317,11 +324,11 @@ export function waystoneJob(
 
   /**
    * Works off the queued requests or payments of a run. For a row without an attempt it only records one, and the next
-   * run goes on. An error answer of the node leaves the row it came for queued for the next run. A full batch with a row
-   * that was not tried before may have left more behind, and so has a run that works off one row alone.
+   * run goes on. An error answer of the node leaves the row it came for queued for the next run. What becomes of the rows
+   * the run leaves, `leave` says at its end.
    */
   const workOff = async <T extends { id: string; attempt_height: number | null }>(
-    { run, store, only }: Pass,
+    { run, store, kept, open: unclosed, only }: Pass,
     kind: IsolatedWork,
     queued: T[],
     attempt: (id: string, tip: NodeTip) => Promise<void>,
@@ -330,29 +337,27 @@ export function waystoneJob(
     // Read after the batch, so everything the run may work off is named.
     const open = new Set([...queued.map((item) => item.id), ...(await store.queuedIds(kind))]);
     run.open(kind, open);
+    open.forEach((id) => unclosed.add(id));
     for (const id of triedOf(kind)) {
       if (!open.has(id)) {
         tried.delete(id);
       }
     }
     const batch = only === undefined ? queued : queued.filter((item) => item.id === only);
-    const more = queued.length === WAYSTONE_BATCH && queued.some((item) => !tried.has(item.id));
-    if (more || batch.length < queued.length) {
-      run.again();
-    }
     for (const [n, item] of batch.entries()) {
       if (n > 0 && left(WORK_SHARE) <= 0) {
-        run.again();
         break;
       }
+      kept.failed.delete(item.id);
       try {
         if (item.attempt_height === null) {
           await attempt(item.id, await provenTip());
-          run.again();
         } else {
-          tried.delete(item.id);
-          tried.set(item.id, kind);
+          toTheBack(item.id, kind);
           await work(item);
+          if (!kept.waiting.has(item.id)) {
+            unclosed.delete(item.id);
+          }
         }
       } catch (error) {
         if (error instanceof SearchUnfinished) {
@@ -364,8 +369,26 @@ export function waystoneJob(
         if (!(error instanceof NodeRpcError)) {
           throw error;
         }
-        run.retry();
+        // Also when it has no attempt yet: a row that fails again and again holds no other back.
+        toTheBack(item.id, kind);
+        kept.failed.add(item.id);
         log.warn(`waystone ${kind} stays queued`, { id: item.id, reason: error.message });
+      }
+    }
+  };
+
+  /**
+   * Asks for the run that goes on with the rows this one leaves queued, in its batch or beyond it, so none waits for the
+   * interval. One whose last try ended with an error answer is tried again after the backoff. A payment the chain refused
+   * at `end` waits for the next block, whose event starts a run. Any other is due at once: no run that was kept has tried
+   * it, or only at another tip, or it has its attempt now.
+   */
+  const leave = ({ run, kept, open }: Pass, end: NodeTip) => {
+    for (const id of open) {
+      if (kept.failed.has(id)) {
+        run.retry();
+      } else if (kept.waiting.get(id) !== end.hash) {
+        run.again();
       }
     }
   };
@@ -484,9 +507,9 @@ export function waystoneJob(
     // No block up to this tip holds it, so the next search starts there.
     await store.paymentAttempt(payment.id, tip);
     if (!kept.waiting.has(payment.id)) {
-      kept.waiting.add(payment.id);
       log.warn('waystone payment waits for the chain', { id: payment.id, reason });
     }
+    kept.waiting.set(payment.id, tip.hash);
   };
 
   /** The block the payment is in, found or mined; undefined when the node refused it and no block holds it. */
@@ -644,6 +667,7 @@ export function waystoneJob(
     const scanned = await scan(pass);
     const end = tipOf(await node.getBlockchainInfo());
     await facts.tip(end);
+    leave(pass, end);
     if (scanned && scanned.hash !== end.hash) {
       // The tip changed under the run: the next one reads the outputs again at the tip there is then.
       run.late([scanned.hash]);
@@ -685,11 +709,11 @@ export function waystoneJob(
       usable = true;
       const start = tipOf(info);
       await facts.tip(start);
-      const kept: Kept = { ...memory, waiting: new Set(memory.waiting) };
+      const kept: Kept = { ...memory, waiting: new Map(memory.waiting), failed: new Set(memory.failed) };
       begun = true;
       const { stretch, leftOut } = await inTransaction(
         async (store) => {
-          const pass: Pass = { run, store, kept, own: [] };
+          const pass: Pass = { run, store, kept, own: [], open: new Set() };
           return { stretch: await work(pass, start), leftOut: pass.outputsLeftOut };
         },
         () => left(1),

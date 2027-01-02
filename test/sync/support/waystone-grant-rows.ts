@@ -16,18 +16,18 @@ type GrantRow = {
 };
 
 /** The rows in the order and the bounds of `submissionSlots`, of which `sql` and `params` are the statement. */
-export function slotsOf<T extends { submitted_at: Date | null; checked: number | null }>(
+export function slotsOf<T extends { id: string; submitted_at: Date | null; checked: number | null }>(
   rows: readonly T[],
   sql: string,
   params: readonly unknown[],
 ): T[] {
-  const [batch, , all] = params as [number, number, boolean];
+  const [batch, , all, owed] = params as [number, number, boolean, string[]];
   const last = (row: T) => Number(sql.includes('ORDER BY "submitted_at" IS NOT NULL') && row.submitted_at !== null);
   const turns = (part: T[]) =>
     part
       .sort((a, b) => last(a) - last(b) || (a.checked ?? -1) - (b.checked ?? -1))
       .map((row, n) => ({ row, turn: n + 1 }))
-      .filter(({ row, turn }) => turn <= batch || (all && row.submitted_at !== null));
+      .filter(({ row, turn }) => turn <= batch || (all && row.submitted_at !== null) || owed.includes(row.id));
   const parts = sql.includes('PARTITION BY "submitted_at" IS NULL')
     ? [rows.filter((row) => row.submitted_at === null), rows.filter((row) => row.submitted_at !== null)]
     : [[...rows]];
