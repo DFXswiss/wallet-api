@@ -14,6 +14,7 @@ import {
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
 import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import {
   PAYMENT_BLOCK_COLUMNS,
   ROLL_BACK_PAYMENTS,
@@ -251,6 +252,35 @@ describe('the statements of the account data', () => {
     const isNoted = PAYMENT_BLOCK_COLUMNS.noted.some((each) => each === column);
     expect([decided, noted].map((sql) => sql.includes(`o."${column}" > $2::bigint`))).toEqual([!isNoted, isNoted]);
     expect(noted.includes(`"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`)).toBe(isNoted);
+  });
+
+  it('take the notes of the payments back in parts, each behind the last payment of the one before', async () => {
+    const top = '9007199254740993';
+    const full = Array.from({ length: ROLL_BACK_PAYMENTS }, (_, at) => ({ id: at === 7 ? top : String(at + 1) }));
+    const parts = [full, [{ id: '9007199254740994' }]];
+    const db = new RecordingDb((sql) => (sql.startsWith('WITH touched') ? parts.shift() : []));
+    await rollBackPayments(db, 'Base', 50);
+    const statements = db.calls.map(({ sql }) => /^(WITH touched|SELECT|UPDATE "evm_address")/.exec(sql)[1]);
+    // The nonces of the addresses go after the last part: by them each part finds its payments.
+    expect(statements).toEqual(['SELECT', 'WITH touched', 'WITH touched', 'UPDATE "evm_address"']);
+    const noted = db.calls.filter(({ sql }) => sql.startsWith('WITH touched'));
+    expect(noted.map(({ params }) => params)).toEqual([
+      ['Base', 50, '0'],
+      ['Base', 50, top],
+    ]);
+    expect(noted.every(({ sql }) => sql.includes(`LIMIT ${ROLL_BACK_PAYMENTS} FOR UPDATE`))).toBe(true);
+  });
+
+  it('are taken up for a look only while the head of the run is on the chain', async () => {
+    const head = { height: 60, hash: HASH, time: TIME };
+    for (const isThere of [false, true]) {
+      const db = new RecordingDb((sql) => (sql.includes('FROM "evm_block"') && isThere ? [{}] : []));
+      const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+      const store = new EvmPaymentSyncStore({ query: db.query.bind(db), transaction } as never);
+      expect(await store.takeDue('Base', head, 50, 5_000, 10)).toEqual([]);
+      expect(db.calls[0].params).toEqual(['Base', 60, HASH]);
+      expect(db.calls.slice(1).map(({ sql }) => sql.startsWith('WITH due'))).toEqual(isThere ? [true] : []);
+    }
   });
 
   it('take the payments back in parts, each with every version the block had decided', async () => {

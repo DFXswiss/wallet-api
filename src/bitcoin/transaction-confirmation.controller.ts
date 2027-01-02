@@ -108,7 +108,7 @@ export class TransactionConfirmationController {
       'e-mail account, feature `emailPasswordLogin`): the challenge of the e-mail login and its `keyParameters`, ' +
       'if any, passed through as its provider answered them (README.md, "Transaction confirmation"). Both carry ' +
       '`challenge`, `challengeId`, `prepareId` and `txid`; the challenge is bound to this prepared payment and this ' +
-      'session, short-lived, single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
+      'session, short-lived (`expiresAt` of `passkey`), single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
       '`PrepareAlreadySubmitted`, `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key signs ' +
       'in again); 410 `PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of ' +
       'its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
@@ -165,6 +165,7 @@ export class TransactionConfirmationController {
       challengeId: result.challengeId,
       prepareId: target.prepareId,
       txid: target.txid,
+      expiresAt: result.expiresAt.toISOString(),
     };
     return answer;
   }

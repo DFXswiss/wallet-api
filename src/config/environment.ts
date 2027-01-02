@@ -1,6 +1,7 @@
 import { readEmailLoginSecrets } from './email-login-secrets';
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
 import { readWalletFeatures } from './wallet-features';
+import { readWalletLifetimes } from './wallet-lifetimes';
 import { readWalletLookups } from './wallet-lookups';
 import { readWalletNetworks } from './wallet-networks';
 
@@ -83,6 +84,7 @@ export function readWalletRuntimeConfig(env: NodeJS.ProcessEnv = process.env): W
   readWalletFeatures(profile);
   // The networks of a local run stay those of loc, so their switches come from the file of ENVIRONMENT itself.
   readWalletNetworks(environment);
+  readWalletLifetimes(profile, environment, env);
   return { environment, profile, databaseUrl, sessionSecret, port: parsedPort, walletFamilies };
 }
 
@@ -96,6 +98,7 @@ export function validateEnvironment(config: Record<string, unknown>): Record<str
   readWalletLookups(profile);
   readWalletFeatures(profile);
   readWalletNetworks(parseEnvironment(config.ENVIRONMENT));
+  readWalletLifetimes(profile, parseEnvironment(config.ENVIRONMENT), config);
   if (typeof config.DATABASE_URL !== 'string' || config.DATABASE_URL.length === 0) {
     throw new Error('DATABASE_URL is required');
   }

@@ -18,6 +18,7 @@ const NO_OPTIONAL_KEY: Equal<EnvironmentConfig, RequiredSections<EnvironmentConf
 const SECTIONS = {
   walletFamilies: true,
   walletFeatures: true,
+  walletLifetimes: true,
   walletLookups: true,
   walletNetworks: true,
 } satisfies Record<keyof EnvironmentConfig, true>;
@@ -81,6 +82,7 @@ const CONFIG_DIRECTORY = join(ROOT, 'src/config/environments');
 const ACCESSORS = [
   'src/config/wallet-families.ts',
   'src/config/wallet-features.ts',
+  'src/config/wallet-lifetimes.ts',
   'src/config/wallet-lookups.ts',
   'src/config/wallet-networks.ts',
 ];
@@ -155,8 +157,14 @@ describe('environment configuration files', () => {
     expect(keyPaths({ walletFamilies: { bitcoin: true, spark: null } })).toContain('walletFamilies.spark: null');
   });
 
-  it.each(WALLET_ENVIRONMENTS)('sets only boolean switches in %s', (environment) => {
-    const paths = keyPaths(ENVIRONMENT_CONFIGS[environment] as unknown as Record<string, unknown>);
+  // The lifetimes are settings in seconds, not switches (CONTRIBUTING.md, "Feature configuration").
+  it.each(WALLET_ENVIRONMENTS)('sets only boolean switches and lifetimes in seconds in %s', (environment) => {
+    const { walletLifetimes, ...switches } = ENVIRONMENT_CONFIGS[environment];
+    expect(keyPaths({ ...walletLifetimes })).toEqual([
+      'keyProofChallengeSeconds: number',
+      'transactionConfirmationSeconds: number',
+    ]);
+    const paths = keyPaths(switches as unknown as Record<string, unknown>);
     expect(paths.length).toBeGreaterThan(0);
     expect(paths.filter((path) => !path.endsWith(': boolean'))).toEqual([]);
   });
