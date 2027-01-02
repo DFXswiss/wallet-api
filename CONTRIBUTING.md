@@ -66,9 +66,11 @@ row of an internal transfer (coins a contract moves inside a call): its source s
 sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
 in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and only three kinds of routes let the user ask for a comparison with the source (reload, point 4).
+no notification, and only four kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
 chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
+reload of the price and the price history of an asset ([docs/asset-prices.md](docs/asset-prices.md#reload)) runs at most ten
+times a minute for one account and within a limit of requests a day for all. The
 reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
@@ -283,8 +285,9 @@ locally:
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick` and
-  `1799460000000-PriceQuoteSimulated`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick`,
+  `1799460000000-PriceQuoteSimulated` and `1799535000000-AssetPrice`), of the reload of an asset (its route, the job, and the
+  migration `1799561500000-AssetReload`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
@@ -1720,6 +1723,8 @@ Interpretation (the owner may correct it):
   Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"); Production never runs it.
   Its current prices are stored as simulated (`price_quote.simulated`). New code that reads a current price to compute or
   to answer a rate for an amount of a mainnet asset refuses a simulated one with 503 `PricesNotSynced`.
+  `GET /v1/wallet/assets/:asset/price`, which computes no amount, withholds the simulated current price of a real asset
+  as `null` with the reason `simulated`, so code that reads it through `AssetPriceService` gets no price to compute with.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
