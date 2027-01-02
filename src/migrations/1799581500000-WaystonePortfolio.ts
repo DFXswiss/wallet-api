@@ -31,12 +31,52 @@ export const WAYSTONE_PORTFOLIO_TRIGGERS: readonly (readonly [table: string, tri
   ['sync_job_state', 'waystone_portfolio_scan'],
 ];
 
+/**
+ * The tables with a trigger, in the order a scan writes them, so `up` waits for a running scan and never in a circle with
+ * it; the one of the addresses last, so nobody waits with a registration while `up` waits for a scan.
+ */
+export const WAYSTONE_PORTFOLIO_LOCKED = [
+  'waystone_address_scan',
+  'sync_job_state',
+  'waystone_utxo',
+  'waystone_node_state',
+  'waystone_live_address',
+] as const;
+
 const SCAN_STATE_ROW = 'waystone.utxos';
 /** The age up to which wallet-api takes the state of the node and the last scan for current. */
 const FRESH = `interval '60 seconds'`;
 
 /** Whether the last check of this row of `waystone_node_state` found a usable node. */
 const foundUsable = (row: string) => `(${row}."status" = 'ok' AND ${row}."rules_checked_at" = ${row}."checked_at")`;
+
+/**
+ * SQL: removes the changes of the scripts `scripts` names that are no live address any more and hold no stored output.
+ * They add up to 0 and nobody can read them; the same address registered again starts with the outputs its scan stores.
+ */
+const dropChangesSql = (scripts: string): string => `DELETE FROM "waystone_balance_change" c
+          USING (SELECT DISTINCT r."rules_version", r."script_pubkey" FROM "${scripts}" r) g
+          WHERE c."rules_version" = g."rules_version" AND c."script_pubkey" = g."script_pubkey"
+            AND NOT EXISTS (SELECT 1 FROM "waystone_live_address" l
+              WHERE l."script_pubkey" = g."script_pubkey" AND l."rules_version" = g."rules_version")
+            AND NOT EXISTS (SELECT 1 FROM "waystone_utxo" u
+              WHERE u."script_pubkey" = g."script_pubkey" AND u."rules_version" = g."rules_version");`;
+
+/** The function of `1799561400000-WaystoneAddressScan` a scan calls once per run, with what it removes first. */
+const scanForgetFunction = (
+  first: string,
+): string => `CREATE OR REPLACE FUNCTION "waystone_scan_forget"() RETURNS integer
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+      DECLARE
+        "gone" integer;
+      BEGIN
+        ${first}
+        DELETE FROM "waystone_address_scan" s
+         WHERE NOT EXISTS (SELECT 1 FROM "waystone_live_address" a WHERE a."registration" = s."registration");
+        GET DIAGNOSTICS "gone" = ROW_COUNT;
+        RETURN "gone";
+      END
+    $$`;
 
 /**
  * The balance of the Waystone test network for the stored portfolio (README.md, "Portfolio"; docs/sync-service.md,
@@ -46,14 +86,20 @@ const foundUsable = (row: string) => `(${row}."status" = 'ok' AND ${row}."rules_
  *   The outputs hold no time and the ones that were spent are gone, so this is the only record of the history of a
  *   balance. The trigger on `waystone_utxo` writes it in the transaction that changes the outputs, in both modes alike:
  *   a payment with change, whose output goes and comes back smaller, is one change by what it cost. The changes of a
- *   script add up to its stored outputs. Each stored balance starts with one change at the time of this migration. No
- *   role reads or writes the table itself.
+ *   script add up to its stored outputs. Each stored balance starts with one change at the time of this migration, which
+ *   locks out the scans before it reads the outputs: none can change them between that and the trigger. The changes of a
+ *   script go once it is no live address and holds no output: with its last output, or with the next scan of all
+ *   addresses (`waystone_scan_forget`), so the table holds at most one row per change of an address that is still live.
+ *   No role reads or writes the table itself.
+ * - `waystone_address_read`: one row per registration a scan has read, and since when. Unlike its proof in
+ *   `waystone_address_scan` it stays when a later scan leaves the address out, so its last balance is known to be one,
+ *   also when it was 0. It goes with the registration, by `waystone_scan_forget`. No role reads or writes it.
  * - `waystone_portfolio_wallets(account, rules)`: the live address of the account, or of every account with null, in a
  *   rules generation, as its registration (migration `1799561400000-WaystoneAddressScan`), which another address of the
- *   account does not share and the same address registered again keeps.
- * - `waystone_portfolio_state(account, rules)`: the sum of its stored outputs, whether a scan read the address, and since
- *   when the sum is known at least: null while no scan read the address and no output of it is stored, because then
- *   nothing says that the balance is 0.
+ *   account does not share and the same address registered again keeps. It does not answer the script.
+ * - `waystone_portfolio_state(account, rules)`: the sum of its stored outputs, whether the last scan read the address, and
+ *   since when the sum is known at least: null while no scan ever read the address and no output of it is stored, because
+ *   then nothing says that the balance is 0.
  * - `waystone_portfolio_changes(account, rules)`: the changes of its script.
  * - `waystone_portfolio_current(rules)`: whether the node and the last scan of all live addresses are current, by the
  *   rule of `balanceStale` of `GET live/account`, when that scan ended, and whether both count apart from their age
@@ -63,7 +109,7 @@ const foundUsable = (row: string) => `(${row}."status" = 'ok' AND ${row}."rules_
  *   scan counts. A check or a scan that ends as the one before sends nothing. The sync service that computes the
  *   portfolio listens, also when an isolated worker runs the Waystone job.
  *
- * The functions that read an account, and the one that records a change, run with the rights of the schema owner
+ * The functions that read an account, and the ones that record a change or a read, run with the rights of the schema owner
  * (`SECURITY DEFINER`, a fixed `search_path` that ends with `pg_temp`): the sync role may not read which account an
  * address belongs to, and the role of an isolated worker neither that nor the balances. `EXECUTE` is revoked from
  * `PUBLIC` and granted to the roles of `WAYSTONE_PORTFOLIO_READS`, so a worker gets no new right and needs none: revoking
@@ -76,6 +122,11 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
 
+    // No scan may commit between the look at its rows and the triggers below: its change would be in no record. Creating
+    // the triggers would lock out writes anyway, and reads go on.
+    await queryRunner.query(
+      `LOCK TABLE ${WAYSTONE_PORTFOLIO_LOCKED.map((table) => `"${table}"`).join(', ')} IN SHARE ROW EXCLUSIVE MODE`,
+    );
     await queryRunner.query(`CREATE TABLE "waystone_balance_change" (
       "rules_version" smallint NOT NULL,
       "script_pubkey" text NOT NULL,
@@ -85,6 +136,24 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     )`);
     await queryRunner.query(`INSERT INTO "waystone_balance_change"
       SELECT "rules_version", "script_pubkey", now(), sum("amount_sats") FROM "waystone_utxo" GROUP BY 1, 2`);
+    await queryRunner.query(`CREATE TABLE "waystone_address_read" (
+      "registration" uuid NOT NULL,
+      "rules_version" smallint NOT NULL,
+      "script_pubkey" text NOT NULL,
+      "scanned_at" timestamptz NOT NULL,
+      CONSTRAINT "PK_waystone_address_read" PRIMARY KEY ("registration")
+    )`);
+    await queryRunner.query(`INSERT INTO "waystone_address_read"
+      SELECT l."registration", l."rules_version", l."script_pubkey", s."scanned_at"
+      FROM "waystone_address_scan" s JOIN "waystone_live_address" l ON l."registration" = s."registration"`);
+    await queryRunner.query(
+      scanForgetFunction(`WITH "left" AS (
+          DELETE FROM "waystone_address_read" r
+           WHERE NOT EXISTS (SELECT 1 FROM "waystone_live_address" a WHERE a."registration" = r."registration")
+          RETURNING r."rules_version", r."script_pubkey"
+        )
+        ${dropChangesSql('left')}`),
+    );
 
     await this.createReads(queryRunner);
     await this.createEvents(queryRunner);
@@ -93,10 +162,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
   private async createReads(queryRunner: QueryRunner): Promise<void> {
     const definer = `SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`;
     // Two statements, so the one of a single account is planned with the key of the account.
-    const wallets = `SELECT l."wallet_account_id", l."registration", l."script_pubkey"
+    const wallets = `SELECT l."wallet_account_id", l."registration"
           FROM "waystone_live_address" l WHERE l."rules_version" = "rules"`;
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_wallets"("of_account" uuid, "rules" smallint)
-      RETURNS TABLE ("account" uuid, "registration" uuid, "script" text) LANGUAGE plpgsql STABLE ${definer} AS $$
+      RETURNS TABLE ("account" uuid, "registration" uuid) LANGUAGE plpgsql STABLE ${definer} AS $$
       BEGIN
         IF "of_account" IS NULL THEN
           RETURN QUERY ${wallets};
@@ -110,24 +179,29 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       LANGUAGE sql STABLE ${definer} AS $$
         SELECT b."account", b."sats", b."scanned_at" IS NOT NULL, CASE
             WHEN b."scanned_at" IS NOT NULL THEN b."scanned_at"
-            WHEN b."sats" > 0 THEN (SELECT max(c."changed_at") FROM "waystone_balance_change" c
-              WHERE c."rules_version" = "rules" AND c."script_pubkey" = b."script")
+            WHEN b."read_at" IS NOT NULL OR b."sats" > 0 THEN greatest(b."read_at",
+              (SELECT max(c."changed_at") FROM "waystone_balance_change" c
+                WHERE c."rules_version" = "rules" AND c."script_pubkey" = b."script"))
           END
         FROM (
-          SELECT w."account", w."script",
+          SELECT w."account", l."script_pubkey" AS "script",
             (SELECT coalesce(sum(u."amount_sats"), 0)::bigint FROM "waystone_utxo" u
-              WHERE u."script_pubkey" = w."script" AND u."rules_version" = "rules") AS "sats",
+              WHERE u."script_pubkey" = l."script_pubkey" AND u."rules_version" = "rules") AS "sats",
             (SELECT s."scanned_at" FROM "waystone_address_scan" s
-              WHERE s."registration" = w."registration") AS "scanned_at"
+              WHERE s."registration" = w."registration") AS "scanned_at",
+            (SELECT r."scanned_at" FROM "waystone_address_read" r
+              WHERE r."registration" = w."registration") AS "read_at"
           FROM "waystone_portfolio_wallets"("of_account", "rules") w
+            JOIN "waystone_live_address" l ON l."registration" = w."registration"
         ) b
     $$`);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_changes"("of_account" uuid, "rules" smallint)
       RETURNS TABLE ("account" uuid, "changed_at" timestamptz, "amount_sats" bigint)
       LANGUAGE sql STABLE ${definer} AS $$
         SELECT w."account", c."changed_at", c."amount_sats"
-        FROM "waystone_portfolio_wallets"("of_account", "rules") w JOIN "waystone_balance_change" c
-          ON c."rules_version" = "rules" AND c."script_pubkey" = w."script"
+        FROM "waystone_portfolio_wallets"("of_account", "rules") w
+          JOIN "waystone_live_address" l ON l."registration" = w."registration"
+          JOIN "waystone_balance_change" c ON c."rules_version" = "rules" AND c."script_pubkey" = l."script_pubkey"
         WHERE c."amount_sats" <> 0
     $$`);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_current"("rules" smallint)
@@ -163,6 +237,9 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         IF FOUND THEN
           ${notify}
         END IF;
+        IF TG_OP = 'DELETE' THEN
+          ${dropChangesSql('changed_rows')}
+        END IF;
         RETURN NULL;
       END
     $$`);
@@ -176,8 +253,15 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_proof"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_proof"() RETURNS trigger LANGUAGE plpgsql
+      SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
       BEGIN
+        IF TG_OP = 'INSERT' THEN
+          INSERT INTO "waystone_address_read" ("registration", "rules_version", "script_pubkey", "scanned_at")
+          SELECT l."registration", l."rules_version", l."script_pubkey", NEW."scanned_at"
+          FROM "waystone_live_address" l WHERE l."registration" = NEW."registration"
+          ON CONFLICT ("registration") DO UPDATE SET "scanned_at" = EXCLUDED."scanned_at";
+        END IF;
         ${notify}
         RETURN NULL;
       END
@@ -237,6 +321,8 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
     ]) {
       await queryRunner.query(`DROP FUNCTION ${signature}`);
     }
+    await queryRunner.query(scanForgetFunction(''));
+    await queryRunner.query(`DROP TABLE "waystone_address_read"`);
     await queryRunner.query(`DROP TABLE "waystone_balance_change"`);
   }
 }

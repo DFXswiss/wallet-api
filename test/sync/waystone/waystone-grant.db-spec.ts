@@ -1082,6 +1082,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `SELECT waystone_outputs_changed()`,
         // What the portfolio of the sync service reads of these rows, and the record of the changes its own writes left.
         `SELECT 1 FROM "waystone_balance_change"`,
+        `SELECT 1 FROM "waystone_address_read"`,
         `SELECT 1 FROM "waystone_portfolio_wallets"(NULL, 3::smallint)`,
         `SELECT 1 FROM "waystone_portfolio_state"(NULL, 3::smallint)`,
         `SELECT 1 FROM "waystone_portfolio_changes"(NULL, 3::smallint)`,

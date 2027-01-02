@@ -160,6 +160,7 @@ describe('wallet schema safety', () => {
       'deuro_savings_account',
       'balance_reload',
       'waystone_balance_change',
+      'waystone_address_read',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

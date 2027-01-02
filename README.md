@@ -5376,9 +5376,10 @@ The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
 `1799561400000-WaystoneAddressScan`, `1799561961000-WaystoneRulesVersion` and `1799581500000-WaystonePortfolio`; they go
 with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
-transaction may be mined), the proof that a scan read an address, which the next scan of all live addresses removes once
-its registration is gone, and the changes of the balances (`waystone_balance_change`): a script, an amount and a time,
-without the account. Once the account is gone nothing connects them with it, and no role reads the table itself.
+transaction may be mined), and except what the next scan of all live addresses removes once the address is gone: the proof
+that a scan read it, the record that one ever did (`waystone_address_read`), and with its outputs the changes of its
+balance (`waystone_balance_change`): a script, an amount and a time, without the account. No role reads these last two
+tables itself.
 
 ## DFX history
 

@@ -1,0 +1,41 @@
+import type { QueryRunner } from 'typeorm';
+import {
+  WAYSTONE_PORTFOLIO_LOCKED,
+  WAYSTONE_PORTFOLIO_TRIGGERS,
+  WaystonePortfolio1799581500000,
+} from '../../src/migrations/1799581500000-WaystonePortfolio';
+
+// The statements of the migration; on a database, also beside a scan: test/portfolio/portfolio-waystone.db-spec.ts.
+describe('the migration of the Waystone balance in the portfolio', () => {
+  async function statementsOf(direction: 'up' | 'down'): Promise<string[]> {
+    const statements: string[] = [];
+    const runner = { query: async (sql: string) => void statements.push(sql.replace(/\s+/g, ' ').trim()) };
+    await new WaystonePortfolio1799581500000()[direction](runner as unknown as QueryRunner);
+    return statements;
+  }
+
+  it('locks every table that gets a trigger before it reads or creates anything, in the order a scan writes', async () => {
+    const statements = await statementsOf('up');
+    const lock = statements.findIndex((sql) => sql.startsWith('LOCK TABLE'));
+    expect(statements[lock]).toBe(
+      'LOCK TABLE "waystone_address_scan", "sync_job_state", "waystone_utxo", "waystone_node_state", ' +
+        '"waystone_live_address" IN SHARE ROW EXCLUSIVE MODE',
+    );
+    // Before it only the check that the roles exist.
+    expect(statements.slice(0, lock).filter((sql) => /waystone|CREATE (TABLE|FUNCTION|TRIGGER)/.test(sql))).toEqual([]);
+    expect([...WAYSTONE_PORTFOLIO_LOCKED].sort()).toEqual(
+      [...new Set(WAYSTONE_PORTFOLIO_TRIGGERS.map(([table]) => table))].sort(),
+    );
+  });
+
+  it('answers no script to a role, and gives back the function of the scan it extends', async () => {
+    const wallets = (await statementsOf('up')).find((sql) =>
+      sql.startsWith('CREATE FUNCTION "waystone_portfolio_wallets"'),
+    );
+    expect(wallets).toContain('RETURNS TABLE ("account" uuid, "registration" uuid) ');
+    expect(wallets).not.toContain('script');
+    const forget = (statements: string[]) => statements.filter((sql) => sql.includes('"waystone_scan_forget"'));
+    expect(forget(await statementsOf('up'))).toEqual([expect.stringContaining('"waystone_address_read"')]);
+    expect(forget(await statementsOf('down'))).toEqual([expect.not.stringContaining('"waystone_address_read"')]);
+  });
+});

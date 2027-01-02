@@ -174,7 +174,9 @@ asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address 
 (migration `1799561961000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The exceptions are `waystone_outputs_changed` and
 `waystone_node_changed`, which run with the rights of the schema owner and a fixed `search_path`: an output names only a
-script and the node nobody, and the roles that write them may not read which account holds an address. That keeps the
+script and the node nobody, and the roles that write them may not read which account holds an address. (For the portfolio
+the sync role reads of each account the balance of its Waystone address and its changes with their times, never the
+script: section "Portfolio". It reads the outputs by script as well, so equal amounts can still suggest a link.) That keeps the
 table closed, not the link: a role that also listens on `wallet_account_changed` hears the account IDs of every event,
 so after its own write of an output it learns which accounts hold that script, and after a new height or status of the
 node every account with an address. When the node becomes usable or stops being it, the event is `*:chain` and names no
@@ -770,14 +772,18 @@ minutes.
 `waystone` (`src/sync/waystone/waystone-portfolio-source.ts`), only while the network `Waystone` is effective in this service
 (`waystone` of the job's configuration): one holding `Waystone:BTC`, a test value, for the live address of the account. The
 job reads it through the functions `waystone_portfolio_*` of the migration `1799581500000-WaystonePortfolio`, because the
-sync role may not read which account an address belongs to.
+sync role may not read which account an address belongs to; they answer no script.
 
 - Balance: the stored outputs of the address. `syncing` until a scan read the address, without holding back the other
   holdings of the account; `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
-live/account`.
+live/account`, also when a later scan had to leave the address out: `waystone_address_read` keeps that it was read, so a
+  last balance of 0 stays known.
 - History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
   trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. The migration starts
-  it with the balances stored then.
+  it with the balances stored then. The changes of a script go once no account has it as its live address and no output
+  of it is stored: with its last output, or with the next scan of all addresses (`waystone_scan_forget`). Those of a live
+  address stay, because they are its history: at most one row per transaction of a scan that changed its outputs, without
+  a fixed bound while it is in use.
 - Event: triggers send `NOTIFY waystone_portfolio`, without a payload, in the transaction of a write that changes an output,
   the live address, the proof of its scan, or whether the node or the last scan counts. The module listens
   (`DatabaseListener`) and requests the job `portfolio`. A check or a scan that ends as the one before sends nothing. The

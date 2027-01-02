@@ -24,6 +24,7 @@ import { waystoneHoldings } from '../../src/sync/waystone/waystone-portfolio-sou
 import {
   WaystoneUtxo,
   forgetScanOf,
+  forgetScannedScripts,
   recordScannedScripts,
   recordUtxoScan,
   storeNodeState,
@@ -77,8 +78,8 @@ describe('the Waystone test network in the portfolio', () => {
   beforeEach(async () => {
     await owner.query(
       `TRUNCATE "wallet_account", "portfolio_account", "waystone_utxo", "waystone_balance_change", "waystone_address_scan",
-         "waystone_node_state", "sync_job_state", "price_quote", "price_point", "btc_chain_tip", "btc_watched_address",
-         "btc_wallet_descriptor" CASCADE`,
+         "waystone_address_read", "waystone_node_state", "sync_job_state", "price_quote", "price_point", "btc_chain_tip",
+         "btc_watched_address", "btc_wallet_descriptor" CASCADE`,
     );
     await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
       PRF,
@@ -264,6 +265,101 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await state()).toEqual(['stale', '21000']);
     const [{ changed }] = await owner.query(`SELECT max("changed_at") AS "changed" FROM "waystone_balance_change"`);
     expect((await stored(PRF)).synced_at).toEqual(changed);
+  });
+
+  it('keeps a balance of 0 as stale when a later scan leaves the address out, and syncs only one never read', async () => {
+    await register(PRF);
+    await scan([]);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('synced', '0', 0));
+    await forgetScanOf(db, [SCRIPT]);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('stale', '0', 0));
+    await expect(service().portfolio(PRF, 'chf')).resolves.toMatchObject({ state: 'stale', total: 0 });
+    await scan([]);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('synced', '0', 0));
+    // The same script, registered again after another one: no scan has read this registration.
+    await register(PRF, SCRIPT_2);
+    await register(PRF);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('syncing', null, null));
+  });
+
+  it('leaves out the address and the outputs of another rules generation', async () => {
+    await register(PRF);
+    await scan([output('11', 21_000)]);
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp521r1', 'aa', 'bcrt1z', $2, 'bb', 'cc', 66, 2)`,
+      [PASSWORD, SCRIPT],
+    );
+    await owner.query(
+      `INSERT INTO "waystone_utxo" ("rules_version", "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
+       VALUES (2, $1, 0, $2, 700, 5, false)`,
+      ['77'.repeat(32), SCRIPT],
+    );
+    const read = async (name: string, column: string, rules: number) =>
+      (
+        await db.query<{ account: string; value: string }>(
+          `SELECT "account", ${column}::text AS "value" FROM "waystone_portfolio_${name}"(NULL, $1::smallint)`,
+          [rules],
+        )
+      ).map(({ account, value }) => [account, value]);
+    for (const [rules, account, sats] of [
+      [3, PRF, '21000'],
+      [2, PASSWORD, '700'],
+    ] as const) {
+      expect((await read('wallets', '"registration"', rules)).map(([of]) => of)).toEqual([account]);
+      expect(await read('state', '"balance_sats"', rules)).toEqual([[account, sats]]);
+      expect(await read('changes', '"amount_sats"', rules)).toEqual([[account, sats]]);
+    }
+    const current = (rules: number) =>
+      db.query(`SELECT "current", "usable" FROM "waystone_portfolio_current"(${rules}::smallint)`);
+    expect(await current(3)).toEqual([{ current: true, usable: true }]);
+    expect(await current(2)).toEqual([{ current: false, usable: false }]);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('synced', '21000', 10.5));
+    expect(await holdings(PASSWORD)).toEqual([]);
+  });
+
+  it('removes the changes of an address once it is gone and holds nothing, and keeps those of a live one', async () => {
+    const kept = async () => {
+      const scripts = (table: string) =>
+        owner
+          .query(`SELECT DISTINCT "script_pubkey" AS "script" FROM "${table}" ORDER BY 1`)
+          .then((rows: { script: string }[]) => rows.map(({ script }) => script));
+      return [await scripts('waystone_balance_change'), await scripts('waystone_address_read')];
+    };
+    /** The full scan of the job: what is gone is forgotten before the outputs are stored. */
+    const fullScan = (utxos: WaystoneUtxo[], scripts: string[]) =>
+      db.transaction(async (tx) => {
+        await forgetScannedScripts(tx);
+        await recordScannedScripts(tx, scripts);
+        await recordUtxoScan(tx, null);
+        await storeUtxos(tx, utxos);
+      });
+    await register(PRF);
+    await register(PASSWORD);
+    await fullScan([output('11', 21_000)], [SCRIPT]);
+    // Another account still has the address.
+    await register(PRF, SCRIPT_2);
+    await fullScan([output('11', 21_000), output('22', 500, SCRIPT_2)], [SCRIPT, SCRIPT_2]);
+    expect(await kept()).toEqual([
+      [SCRIPT, SCRIPT_2],
+      [SCRIPT, SCRIPT_2],
+    ]);
+    // Gone with its last output, in the scan that finds no address for it.
+    await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [PASSWORD]);
+    await fullScan([output('22', 500, SCRIPT_2)], [SCRIPT_2]);
+    expect(await kept()).toEqual([[SCRIPT_2], [SCRIPT_2]]);
+    // Spent before it was replaced: the live address keeps its history, the replaced one goes with the next scan.
+    await fullScan([], [SCRIPT_2]);
+    expect(await kept()).toEqual([[SCRIPT_2], [SCRIPT_2]]);
+    await register(PRF);
+    await fullScan([], [SCRIPT]);
+    expect(await kept()).toEqual([[], [SCRIPT]]);
   });
 
   it('makes no account due by a scan without news, and syncs again with another address', async () => {
@@ -490,6 +586,7 @@ describe('the Waystone test network in the portfolio', () => {
         for (const sql of [
           `SELECT 1 FROM "waystone_balance_change"`,
           `INSERT INTO "waystone_balance_change" VALUES (3, 's', now(), 1)`,
+          `SELECT 1 FROM "waystone_address_read"`,
         ]) {
           await expect(connection.query(sql)).rejects.toThrow('permission denied');
         }
@@ -500,13 +597,16 @@ describe('the Waystone test network in the portfolio', () => {
            FROM pg_proc WHERE "proname" LIKE 'waystone\\_portfolio\\_%' AND "prosecdef" ORDER BY 1`,
       );
       expect(definers).toEqual(
-        ['changes', 'outputs', 'state', 'wallets'].map((name) => ({ name: `waystone_portfolio_${name}`, fixed: true })),
+        ['changes', 'outputs', 'proof', 'state', 'wallets'].map((name) => ({
+          name: `waystone_portfolio_${name}`,
+          fixed: true,
+        })),
       );
     });
 
-    it('goes down and up again, and starts the history with the stored balances', async () => {
+    it('goes down and up again, and starts the history with the stored balances, also those of a scan under way', async () => {
       await register(PRF);
-      await scan([output('11', 20_000), output('12', 1_000)]);
+      await scan([output('11', 20_000)]);
       const objects = async () => {
         const [row] = await owner.query(
           `SELECT to_regclass('waystone_balance_change')::text AS "table",
@@ -523,11 +623,27 @@ describe('the Waystone test network in the portfolio', () => {
       expect(await objects()).toEqual(there);
       const migration = new WaystonePortfolio1799581500000();
       const runner = owner.createQueryRunner();
+      const scanning = owner.createQueryRunner();
       try {
         await migration.down(runner);
         expect(await objects()).toEqual({ table: null, triggers: 0, functions: 0 });
-        await migration.up(runner);
+        // A scan has stored an output and not committed yet: `up` waits for it, before it reads what is stored.
+        await scanning.startTransaction();
+        await storeUtxos(scanning, [output('11', 20_000), output('12', 1_000)]);
+        await runner.startTransaction();
+        const up = migration.up(runner);
+        await pollUntil(async () => {
+          const [{ waits }] = await owner.query(
+            `SELECT count(*)::int AS "waits" FROM pg_locks
+              WHERE NOT "granted" AND "relation" = '"waystone_utxo"'::regclass AND "mode" = 'ShareRowExclusiveLock'`,
+          );
+          return waits === 1;
+        });
+        await scanning.commitTransaction();
+        await up;
+        await runner.commitTransaction();
       } finally {
+        await scanning.release();
         await runner.release();
       }
       expect(await objects()).toEqual(there);
