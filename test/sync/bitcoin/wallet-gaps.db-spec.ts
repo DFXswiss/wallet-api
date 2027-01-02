@@ -1,8 +1,16 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
-import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../../src/bitcoin/bitcoin-limits';
+import {
+  MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  WAITING_REQUESTS_WINDOW_HOURS,
+} from '../../../src/bitcoin/bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS } from '../../../src/bitcoin/chain/address-request';
-import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
+import {
+  ChainStore,
+  WAITING_REQUESTS,
+  WAITING_REQUESTS_OF_ALL,
+  requestWatchedAddresses,
+} from '../../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, fillXpubGap, topUpXpubWallet } from '../../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
@@ -205,6 +213,60 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
     await owner.query(`UPDATE "btc_watched_address" SET "electrum_status" = 'older'`);
     await pay(key.address(0, 0));
     expect(await marks()).toEqual([]);
+  });
+
+  it('keeps the newest request of an address for every writer of a request: wallet-api, an earlier image, the job', async () => {
+    /**
+     * The waiting requests by their definition and as the count of wallet-api reads them, the addresses whose column is not
+     * the newest request they have, and all requests.
+     */
+    const waiting = async () => {
+      const [row] = await owner.query(
+        `SELECT (SELECT count(*)::int FROM (${WAITING_REQUESTS}) d) AS "defined",
+                (SELECT count(*)::int FROM (${WAITING_REQUESTS_OF_ALL}) c) AS "counted",
+                (SELECT count(*)::int FROM "btc_watched_address" w
+                 WHERE w."newest_request_at" IS DISTINCT FROM (
+                   SELECT max(r."first_requested_at") FROM "btc_address_request" r
+                   WHERE r."blockchain" = w."blockchain" AND r."address" = w."address")) AS "stale",
+                (SELECT count(*)::int FROM "btc_address_request") AS "requests"
+         WHERE $2::int = 0`,
+        [REGTEST, 0, WAITING_REQUESTS_WINDOW_HOURS],
+      );
+      return row;
+    };
+    // wallet-api, as role wallet_api: the first addresses of a new wallet, none synced yet.
+    const id = await wallet();
+    const first = 2 * XPUB_GAP_LIMIT;
+    expect(await waiting()).toEqual({ defined: first, counted: first, stale: 0, requests: first });
+    // The sync service, as role wallet_sync: a sync ends the wait of an address, and the job records the requests of the
+    // addresses behind it. They wait like those of wallet-api, and wallet-api counts them.
+    await pay(key.address(0, 5));
+    expect(await waiting()).toEqual({ defined: first - 1, counted: first - 1, stale: 0, requests: first });
+    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+    expect(await last(id)).toBe(5 + XPUB_GAP_LIMIT);
+    expect(await waiting()).toEqual({ defined: first + 5, counted: first + 5, stale: 0, requests: first + 6 });
+    // An earlier image of wallet-api beside the new one: its statements name no column of this count.
+    await api.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+           "last_requested_at")
+         SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
+         ON CONFLICT ("blockchain", "address") DO UPDATE
+           SET "last_requested_at" = GREATEST("btc_watched_address"."last_requested_at", now())`,
+        [REGTEST, OTHER, ['earlier-image', key.address(0, 5)]],
+      );
+      await tx.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address") ORDER BY a."address"`,
+        [REGTEST, OTHER, ['earlier-image', key.address(0, 5)]],
+      );
+    });
+    expect(await waiting()).toEqual({ defined: first + 7, counted: first + 7, stale: 0, requests: first + 8 });
+    // The triggers run with the rights of the writer: wallet-api still cannot write what a sync writes.
+    await expect(api.query(`UPDATE "btc_watched_address" SET "synced_at" = now()`)).rejects.toThrow(
+      'permission denied',
+    );
   });
 
   it('extends the wallet of the key when an address wallet of the account holds the used address', async () => {

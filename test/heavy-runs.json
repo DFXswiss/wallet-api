@@ -214,7 +214,8 @@
         "test/sync/dfx-swap-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
-        "test/sync/ultra-multisig-migration.db-spec.ts"
+        "test/sync/ultra-multisig-migration.db-spec.ts",
+        "test/sync/waiting-request-migration.db-spec.ts"
       ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",

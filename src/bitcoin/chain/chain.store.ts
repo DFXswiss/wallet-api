@@ -174,7 +174,7 @@ export async function capRoomAt(runner: Queryable, blockchain: string, walletAcc
  * lookups use the hash index on the address (migration `1799480000000-WatchedAddressLookup`). Read with a condition on
  * the account, for its own requests alone; {@link WAITING_REQUESTS_OF_ALL} gives the same rows for all accounts.
  */
-const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
+export const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
   CROSS JOIN LATERAL (
     SELECT watched."synced_at" FROM "btc_watched_address" watched
     WHERE watched."blockchain" = r."blockchain" AND watched."address" = r."address" LIMIT 1
@@ -192,9 +192,10 @@ const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
  * the window and after the last sync (`GREATEST` leaves out a sync that is null), from
  * `IDX_btc_address_request_address_first`: each of them waits, and the newest one of the address is among them. So
  * every row the statement reads is a waiting request or the address of one, whatever the number of requests of a day,
- * of synced addresses, or of older requests of one address. `OFFSET 0` keeps the lookup per address.
+ * of synced addresses, or of older requests of one address. `OFFSET 0` keeps the lookup per address. The tests compare
+ * its rows with those of {@link WAITING_REQUESTS}, the definition.
  */
-const WAITING_REQUESTS_OF_ALL = `SELECT 1 FROM "btc_watched_address" w
+export const WAITING_REQUESTS_OF_ALL = `SELECT 1 FROM "btc_watched_address" w
   CROSS JOIN LATERAL (
     SELECT 1 FROM "btc_address_request" r
     WHERE r."blockchain" = w."blockchain" AND r."address" = w."address"

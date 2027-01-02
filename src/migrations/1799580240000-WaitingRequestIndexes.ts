@@ -6,7 +6,7 @@ import { outsideTransaction } from '../database/outside-transaction';
 export const NEWEST_REQUEST_BATCH = 5_000;
 
 /** The index {@link REQUESTS_OF_ADDRESS_INDEX} takes the place of: it has the same first two columns. */
-const EARLIER_INDEX = {
+export const EARLIER_INDEX = {
   name: 'IDX_btc_address_request_address',
   on: `"btc_address_request" ("blockchain", "address")`,
 };
@@ -50,7 +50,8 @@ export const WAITING_ADDRESSES_INDEX = {
  * Repeatable: one that is interrupted is not recorded, and the next start runs it again. The backfill finds its rows
  * again and changes none that is filled, a valid index stays, and an invalid one is built again.
  *
- * `down` brings the earlier index back and drops the others, concurrently, and is repeatable as well.
+ * `down` brings the earlier index back and drops the others, concurrently, and is repeatable as well. The `down` of
+ * `1799580180000-WaitingRequestBound` does the same for a schema in which this migration did a part and is not recorded.
  */
 export class WaitingRequestIndexes1799580240000 implements MigrationInterface {
   name = 'WaitingRequestIndexes1799580240000';

@@ -1,6 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE } from '../database/database-roles';
-import { TableLock, lockTables } from '../database/migration-steps';
+import { TableLock, isInvalidIndex, lockTables } from '../database/migration-steps';
+import { EARLIER_INDEX, REQUESTS_OF_ADDRESS_INDEX } from './1799580240000-WaitingRequestIndexes';
 
 /** The tables whose catalog entries change; `down` drops triggers and needs the exclusive lock of both. */
 const LOCKS: readonly TableLock[] = [
@@ -93,8 +94,14 @@ export class WaitingRequestBound1799580180000 implements MigrationInterface {
     for (const fn of FUNCTIONS) {
       await queryRunner.query(`DROP FUNCTION "${fn}"()`);
     }
-    // The index of `1799580240000-WaitingRequestIndexes` on the column goes with it, also where that migration did only
-    // a part of its work and is not recorded.
+    // The `down` of `1799580240000-WaitingRequestIndexes` did the rest already. Where that migration only did a part of
+    // its work and is not recorded, its indexes go here (the one on the column with the column) and the earlier one
+    // comes back, under the locks above; one an interrupted build left invalid is built again.
     await queryRunner.query(`ALTER TABLE "btc_watched_address" DROP COLUMN "newest_request_at"`);
+    await queryRunner.query(`DROP INDEX IF EXISTS "${REQUESTS_OF_ADDRESS_INDEX.name}"`);
+    if (await isInvalidIndex(queryRunner, EARLIER_INDEX.name)) {
+      await queryRunner.query(`DROP INDEX "${EARLIER_INDEX.name}"`);
+    }
+    await queryRunner.query(`CREATE INDEX IF NOT EXISTS "${EARLIER_INDEX.name}" ON ${EARLIER_INDEX.on}`);
   }
 }
