@@ -679,10 +679,13 @@ them and wallet-api.
   history does not count.
 - **EVM** makes the address due, so it is read at the newest block, or at the next one when it was read at that already. A
   token that does not answer keeps the reload open. An address whose reload is open for 5 min is made due once more. The
-  transfer index is not asked.
-- **Spark** can ask the operators only through the wallet a device opened. A session whose wallet is not open yet, or
-  whose sync fails, keeps the reload open until a sync succeeds or the session ends. Without a session nothing can be
-  compared, and waiting for a device would leave the reload of every closed wallet open for good, so the source answers.
+  reload itself asks for no look at the transfer index. Its read is a read of the address like any other, so it can open
+  the look an open difference of the native coin is due for, which `evm.<network>.index` then asks.
+- **Spark** can ask the operators only through the wallet a device opened. A sync that began before the reload does not
+  answer it: when that sync has stored what it read, the next one follows at once, without a run of a job in between. A
+  session whose wallet is not open yet, or whose sync fails, keeps the reload open until a sync succeeds or the session
+  ends. Without a session nothing can be compared, and waiting for a device would leave the reload of every closed wallet
+  open for good, so the source answers.
 
 A source that cannot be read, as a server that is down or an EVM provider that is not configured while the family is on,
 never answers: the reload stays open and the other sources are stored all the same. What is answered is kept in the

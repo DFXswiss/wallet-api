@@ -1223,6 +1223,7 @@ describe('the account data of an EVM network', () => {
     await source.query(`UPDATE "evm_balance" SET "amount" = "amount" + 1 WHERE "asset_id" = $1`, [nativeAsset(net.id)]);
     const wrong = (await net.balances(other.address))[nativeAsset(net.id)];
     const index = indexed();
+    const { looks } = net.jobs.state;
     isSilent = true;
     isOpen = true;
     await net.jobs.addresses.run();
@@ -1236,8 +1237,12 @@ describe('the account data of an EVM network', () => {
     await net.jobs.addresses.run();
     expect(answered).toEqual([`${accountId}:1`]);
     await net.expectExact(address);
-    // Only the account that asked is read, and the transfer index is not asked.
+    // Only the account that asked is read.
     expect((await net.balances(other.address))[nativeAsset(net.id)]).toBe(wrong);
+    // The reload asks for no look at the transfer index: the chain and the ledger agree, so its reads opened none, and
+    // the index job, which alone asks the index, has nothing to ask.
+    expect([net.jobs.state.looks, net.jobs.index.isOpen()]).toEqual([looks, false]);
+    await net.jobs.index.run();
     expect(indexed()).toBe(index);
   });
 
