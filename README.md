@@ -4117,17 +4117,22 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations** (app `develop` ca62b9b2). The app's home takes every amount of an asset from `holdings`, on Mainnet and
-on Testnet; a network without an answer shows a notice without an amount. While the asset list is off, the home says
-"Assets not available" and names no amount of an asset. What is left:
+**Known deviations** (app `develop` ff854bbe). The asset list of the app's home takes every amount from `holdings`, on
+Mainnet and on Testnet; a test network without an answer shows a notice without an amount. While the asset list is off,
+the home shows "Assets not available" in its place and no amount from another source: on Testnet where the list stands, on
+Mainnet in the details of the card ("Show wallet"), in both once `GET /v1/wallet/config` has answered. Apart from the list,
+with it on or off, Mainnet shows the cash balances in EUR and CHF from `GET /v1/wallet/fiat` while `fiatBalances` is on.
+What is left:
 
 - While the feature `portfolioHistory` is off, this service answers no total over the assets. The app's home then shows
   the value of the Bitcoin account as the total, with its chart, but only where that account is the whole asset: while
   Lightning is off and no other network of the same asset is offered (`partOfAsset` in
   `src/components/home/wallet/passkey-desk.tsx`). Otherwise it shows neither.
 - `holdings` has no balance of Waystone yet: it is answered only by `GET /v1/wallet/waystone/regtest/live/account`. Its
-  asset is stated in the registry (`test:BTC`). The app adds nothing itself: while the wallet holds coins there, its
-  Testnet home says that some test coins are not in the list yet.
+  asset is stated in the registry (`test:BTC`). The app adds nothing itself. While the wallet holds coins there, its
+  Testnet home says below the list that some test coins are not in it yet; where the list has no row, for example because
+  the wallet's only test coins are on Waystone, it says "Assets not available" instead once the test networks have
+  answered (`src/components/home/wallet/passkey-testnet-assets.tsx`).
 
 ### `GET portfolio`
 
