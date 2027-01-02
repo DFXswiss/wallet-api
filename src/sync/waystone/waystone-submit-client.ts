@@ -1,5 +1,4 @@
-import { readFile } from 'node:fs/promises';
-import { WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
+import { ReadLogin, WaystoneStopped, boundedCall, loopbackCall, readLogin } from './waystone-http';
 import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
@@ -135,7 +134,7 @@ export class WaystoneSubmitClient {
     private readonly port: number,
     private readonly tokenPath: string,
     private readonly call: HttpCall = httpCall,
-    private readonly readToken: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
+    private readonly readToken: ReadLogin = readLogin,
     private readonly timeoutMs = SUBMIT_TIMEOUT_MS,
     private readonly stop?: AbortSignal,
     private readonly remainingMs: () => number = () => Infinity,

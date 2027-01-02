@@ -76,6 +76,16 @@ export const UTXO_SHARE = 9 / 10;
 /** Why a full run fails when grants wait for blocks the node did not give behind the run before; the reason follows. */
 export const GRANT_BLOCKS_NOT_READ =
   'the blocks that prove the change of the grants were not read: grants stay pending';
+/** Why a full run fails when the node did not say in time which tip it has before a grant was signed from change. */
+export const GRANT_TIP_NOT_CHECKED =
+  'the tip of the node was not checked before the grants were signed: grants stay pending';
+/** The reason of `GRANT_BLOCKS_NOT_READ` when no reading behind a run had the time for a block. */
+export const READ_OVERTAKEN = 'each next run came before the node gave a block';
+/**
+ * From how many tries in a row that brought nothing on the full runs fail: readings the next run ended before one block
+ * came, and looks at the tip without an answer. Fewer are the pace of events, or a single call that was late.
+ */
+export const STALLED_TRIES = 3;
 /**
  * The time of the look at the tip before a grant is signed from change. The run holds what it confirmed meanwhile, so the
  * look costs an event this much at most; without an answer by then nothing is signed.
@@ -140,8 +150,9 @@ type QueuedRow = { kind: 'payment' | 'grant'; id: string };
 /**
  * What a run got from the queue: the rows it answered for with the scan caught up, whether these were all it was asked,
  * and the rows of earlier runs it refused without a block; why the outputs were left out (null when they were not), and
- * the block the stored ones were read at; whether grants wait because the reserve could not be read; and the blocks to
- * read behind the run, from `tip` down to `first`, before the known change of the grants is proven (null for none).
+ * the block the stored ones were read at; whether grants wait because the reserve could not be read; the blocks to
+ * read behind the run, from `tip` down to `first`, before the known change of the grants is proven (null for none); and
+ * whether no grant waits for the node any more, neither for its blocks nor for its tip.
  */
 type Answers = {
   answered: string[];
@@ -151,6 +162,7 @@ type Answers = {
   utxosAt: string | null;
   reserveNotRead: boolean;
   readAhead: { tip: StoredBlock; first: number } | null;
+  settled: boolean;
 };
 
 /**
@@ -215,6 +227,8 @@ export type SharedJobBounds = {
   fullPauseMs?: number;
   /** The bound of `ChainSpends`. */
   spendsLimit?: number;
+  /** The time of the look at the tip before a grant is signed from change. */
+  tipCheckMs?: number;
 };
 
 /**
@@ -328,6 +342,7 @@ export function waystoneSharedJob(
     scanPauseMs = SCAN_PAUSE_MS,
     fullPauseMs = FULL_PAUSE_MS,
     spendsLimit,
+    tipCheckMs = TIP_CHECK_MS,
   }: SharedJobBounds = {},
   wake = new WaystoneWake(),
 ): SyncJob {
@@ -337,7 +352,7 @@ export function waystoneSharedJob(
   const left = (share: number) => startedAt + limitMs * share - clock();
   const node = nodeClient.within(() => left(1));
   const scanner = nodeClient.within(() => left(UTXO_SHARE));
-  const tipChecker = nodeClient.within(() => Math.min(TIP_CHECK_MS, left(UTXO_SHARE)));
+  const tipChecker = nodeClient.within(() => Math.min(tipCheckMs, left(UTXO_SHARE)));
   const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
@@ -364,6 +379,11 @@ export function waystoneSharedJob(
   /** Why the last reading failed, until one gets through or no grant waits for it; and the pause before the next try. */
   let readFailure: string | null = null;
   let readPauseMs = RETRY_MIN_MS;
+  /** The readings in a row the next run ended before one block came. */
+  let overtaken = 0;
+  /** The looks at the tip in a row without an answer, and why the last one had none. */
+  let missedLooks = 0;
+  let lookFailure = '';
   /** The scripts (live ones and the reserve) whose own outputs were more than one answer takes at their last scan. */
   const oversized = new Set<string>();
   /** When the next run is full (`clock`), and the pause before it after a full run that failed. */
@@ -723,24 +743,30 @@ export function waystoneSharedJob(
 
   /**
    * Whether the node still has `tip`, which the run has read, asked with one call of `TIP_CHECK_MS`. No block is read for
-   * another tip: its hash alone says that it is another one, and the next run judges it. Without a usable answer in time
-   * the answer is no as well, and the next run comes after the pause of a retry; what this run confirmed is kept.
+   * another tip: its hash alone says that it is another one, and the next run judges it. Without an answer in time, or with
+   * a refusal, it is no as well, and the next run comes after the pause of a retry; what this run confirmed is kept. An
+   * answer that contradicts what the run knows ends the run, like every other such answer.
    */
   const tipStays = async (run: WaystoneRun, tip: StoredBlock): Promise<boolean> => {
+    let current: NodeTip;
     try {
-      const current = tipOf(await tipChecker.getBlockchainInfo());
-      if (current.hash === tip.hash && current.height !== tip.height) {
-        throw new NodeResultError(`the node names the block ${tip.hash} at two heights`);
-      }
-      return !tipMoved(run, tip, current);
+      current = tipOf(await tipChecker.getBlockchainInfo());
     } catch (error) {
-      if (!(error instanceof NodeUnreachableError || error instanceof NodeRpcError)) {
+      const unusable = error instanceof NodeUnreachableError || error instanceof NodeRpcError;
+      if (!unusable || error instanceof NodeResultError) {
         throw error;
       }
-      log.warn('waystone grant tip not checked: grants stay pending', { reason: error.message });
+      missedLooks++;
+      lookFailure = error.message;
+      log.warn('waystone grant tip not checked: grants stay pending', { reason: lookFailure });
       run.retry();
       return false;
     }
+    missedLooks = 0;
+    if (current.hash === tip.hash && current.height !== tip.height) {
+      throw new NodeResultError(`the node names the block ${tip.hash} at two heights`);
+    }
+    return !tipMoved(run, tip, current);
   };
 
   /**
@@ -802,6 +828,8 @@ export function waystoneSharedJob(
         run.after(
           hourly <= 0 ? await grants.budgetFreeIn(GRANTS_PER_HOUR, 3600) : await grants.openFreeIn(GRANTS_OPEN, 3600),
         );
+      } else {
+        answers.settled = true;
       }
       return;
     }
@@ -811,6 +839,7 @@ export function waystoneSharedJob(
       pending.map((grant) => grant.id),
     );
     if (pending.length === 0) {
+      answers.settled = true;
       return;
     }
     const reserveScan = await scanReserve(signer);
@@ -865,6 +894,7 @@ export function waystoneSharedJob(
         });
         memory.lowTip = tip.hash;
         answers.reserveNotRead = !reserveScan;
+        answers.settled = true;
         return;
       }
       if (reserveScan) {
@@ -882,6 +912,7 @@ export function waystoneSharedJob(
       // Only a later run hands it out.
       run.again();
     }
+    answers.settled = true;
   };
 
   /** Hands one row to the queue or looks it up; `news` takes the refusals of rows an earlier run handed over. */
@@ -1074,6 +1105,7 @@ export function waystoneSharedJob(
       utxosAt,
       reserveNotRead: false,
       readAhead: null,
+      settled: false,
     };
     try {
       if (!(await store.tryLock())) {
@@ -1235,24 +1267,29 @@ export function waystoneSharedJob(
    * this reading (`end`), as the stop of the service does. So a run finds the kept blocks at rest: a block that was read is
    * there, one under way is not, and nothing is added to them under a run or after it forgot them. Nothing here undoes the
    * last run or makes the node unavailable, and the blocks count only in a later run, which checks everything again. It
-   * never fails: an error is logged, the next run comes after a pause, and a full run then fails with the reason.
+   * never fails: an error is logged, the next run comes after a pause, and a full run then fails with the reason. So it
+   * does after `STALLED_TRIES` readings in a row that the next run ended before one block came.
    */
   const readBehind = async ({ tip, first }: { tip: StoredBlock; first: number }, end: AbortSignal) => {
+    let blocks = 0;
     try {
       await spends.read(
         nodeClient.within(() => READ_BLOCK_MS, end),
         tip,
         first,
+        () => blocks++,
       );
       readFailure = null;
+      overtaken = 0;
       readPauseMs = RETRY_MIN_MS;
       wake.wake();
     } catch (error) {
       if (error instanceof WaystoneStopped) {
+        overtaken = blocks > 0 ? 0 : overtaken + 1;
         return;
       }
-      if (error instanceof NodeRpcError) {
-        // An answer that contradicts another one: which of them was wrong is open.
+      if (error instanceof NodeResultError) {
+        // An answer that contradicts another one: which of them was wrong is open. A plain refusal says nothing about them.
         spends.forget();
       }
       readFailure = (error as Error).message;
@@ -1334,6 +1371,11 @@ export function waystoneSharedJob(
       failures.push(new Error(`the UTXOs of the live addresses were not read: ${ended.utxosLeftOut}`));
     }
     toRead = ended.readAhead;
+    if (ended.settled) {
+      readFailure = null;
+      overtaken = 0;
+      missedLooks = 0;
+    }
     return true;
   };
 
@@ -1373,9 +1415,7 @@ export function waystoneSharedJob(
       reading?.end.abort();
       await reading?.done;
       await wake.run((run) => paced(run, failures));
-      if (toRead === null) {
-        readFailure = null;
-      } else {
+      if (toRead !== null) {
         const end = new AbortController();
         reading = { end, done: readBehind(toRead, end.signal) };
         if (!wake.paced) {
@@ -1392,8 +1432,14 @@ export function waystoneSharedJob(
       if (full && reserveNotRead) {
         throw new Error(RESERVE_NOT_READ);
       }
-      if (full && readFailure !== null) {
-        throw new Error(`${GRANT_BLOCKS_NOT_READ} (${readFailure})`);
+      // These stay until a reading gets through or no grant waits for the node: a run that did not get so far, because the
+      // node was away or the limits of the grants are used up, says nothing about them.
+      const notRead = readFailure ?? (overtaken >= STALLED_TRIES ? READ_OVERTAKEN : null);
+      if (full && !skipped && notRead !== null) {
+        throw new Error(`${GRANT_BLOCKS_NOT_READ} (${notRead})`);
+      }
+      if (full && !skipped && missedLooks >= STALLED_TRIES) {
+        throw new Error(`${GRANT_TIP_NOT_CHECKED} (${lookFailure})`);
       }
       // Only a full run is a success of the job: the runs of the grants in between never hide that the full ones fail.
       // Nor does a run that did nothing because another process holds the lock: it read no block and no address, so the

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
 import { readAnswer } from './waystone-answer';
@@ -13,6 +14,41 @@ export class WaystoneStopped extends Error {
 export class AnswerLateError extends Error {}
 
 const CALL_ENDED = 'the call was ended';
+
+/** Reads the login or token file of a client. */
+export type ReadLogin = (path: string) => Promise<string>;
+
+/**
+ * From this number of open reads on a file that has one gets no further one. With the two files of the clients at most
+ * three are open at once: one fewer than the threads Node.js has for the file and DNS work of the whole process.
+ */
+export const MAX_OPEN_READS = 2;
+
+/**
+ * `read` with a bound on the reads that are open at once. A call that ends (`boundedCall`) leaves its read behind, because
+ * a read the system holds cannot be ended. The next call may start one more, so a single read that hangs stops nobody;
+ * after that the calls of a file wait for its newest read instead of adding to them.
+ */
+export function boundedReads(read: ReadLogin): ReadLogin {
+  const open: { path: string; text: Promise<string> }[] = [];
+  return (path) => {
+    const own = open.filter((reading) => reading.path === path).at(-1);
+    if (own && open.length >= MAX_OPEN_READS) {
+      return own.text;
+    }
+    const text = read(path).finally(() =>
+      open.splice(
+        open.findIndex((reading) => reading.text === text),
+        1,
+      ),
+    );
+    open.push({ path, text });
+    return text;
+  };
+}
+
+/** The reads of both clients, bounded together. */
+export const readLogin = boundedReads((path) => readFile(path, 'utf8'));
 
 /**
  * Everything a client does for one call, the read of its login file included, within `timeoutMs` and until `signal`. It
