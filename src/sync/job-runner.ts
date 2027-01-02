@@ -3,17 +3,35 @@ import { SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 
 /**
- * What a run reports: the lag of the data it keeps, in seconds, when the job knows it. `partial` is a run that did only
- * a part of the job's work, between two whole ones: it is no success of the job, so the last success, the last error and
- * the health stay those of the last whole run.
+ * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
+ * although they were due, for a job that has a budget. `partial` is a run that did only a part of the job's work, between
+ * two whole ones: it is no success of the job, so the last success, the last error and the health stay those of the last
+ * whole run.
  */
-export type JobResult = { lagSeconds?: number; partial?: boolean } | void;
+export type JobResult = { lagSeconds?: number; leftOut?: number; partial?: boolean } | void;
+
+/**
+ * What a trigger tells a job: which of its events it was, and which input it was about, by a number that the stored input
+ * has too, for example its time. `mark` tells two inputs of the same number apart where that can happen: two states of
+ * one block time.
+ */
+export type JobEvent = { name: string; at: number; mark?: string };
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
   name: string;
   intervalMs: number;
   run(): Promise<JobResult>;
+  /**
+   * False for a job whose failure must not make the sync service unhealthy: `health` leaves it out. `sync_job_state`, the
+   * metrics and the log have it like every other.
+   */
+  inHealth?: boolean;
+  /**
+   * Called for every trigger, with the event it names. A job whose interval is only the safety net beside its events
+   * notes them here: a run that finds a new input without the event of exactly that input logs that it was missed.
+   */
+  triggered?(event?: JobEvent): void;
   /**
    * For a job with work that takes many runs, or one long run, before its data is complete (the subscriptions after a
    * start): Unix milliseconds of the last advance while such work is open, null otherwise. While it is open, the last
@@ -91,12 +109,13 @@ export class JobRunner {
     }
   }
 
-  /** Runs the job now (or right after its current run). Unknown names are ignored. */
-  trigger(name: string): void {
+  /** Runs the job now (or right after its current run), and tells it so. Unknown names are ignored. */
+  trigger(name: string, event?: JobEvent): void {
     const slot = this.slots.get(name);
     if (!slot || this.stopped) {
       return;
     }
+    slot.job.triggered?.(event);
     if (slot.running) {
       slot.again = true;
       return;
@@ -117,11 +136,12 @@ export class JobRunner {
 
   /**
    * Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start; a job with open
-   * long work (`advancedAt`) while that work advanced within the same time.
+   * long work (`advancedAt`) while that work advanced within the same time. Jobs with `inHealth: false` are left out.
    */
   health(): JobHealth[] {
     const now = this.now();
-    return [...this.slots.values()].map(({ job, lastSuccessAt, lastError }) => {
+    const slots = [...this.slots.values()].filter(({ job }) => job.inHealth !== false);
+    return slots.map(({ job, lastSuccessAt, lastError }) => {
       const limit = Math.max(this.staleAfterMs, 3 * job.intervalMs);
       return {
         job: job.name,
@@ -157,6 +177,10 @@ export class JobRunner {
     await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
     try {
       const result = await slot.job.run();
+      if (result && typeof result.leftOut === 'number') {
+        const help = 'Due series that the last run of a sync job that did not fail left out.';
+        this.metrics.set('wallet_sync_job_left_out_series', help, { job: name }, result.leftOut);
+      }
       if (result && result.partial) {
         this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', {
           job: name,

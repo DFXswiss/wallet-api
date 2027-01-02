@@ -1783,7 +1783,9 @@ describe('the way from a recorded block to the chain of the node', () => {
         await expect(job.run()).rejects.toThrow('the UTXOs of the live addresses were not read: ');
         expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
         expect([states, outputs]).toEqual([[['ok', null, null]], []]);
-        expect(log.messages('warn')).toEqual(['waystone regtest scan left out: the node is busy or slow']);
+        expect(log.messages('warn')).toEqual([
+          'waystone regtest scan left out: the node is busy or slow, or its answer is too large',
+        ]);
         node.handlers.scantxoutset = scantxoutset;
         await job.run();
         expect([states.at(-1)?.[0], outputs]).toEqual(['ok', [[]]]);

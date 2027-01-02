@@ -67,6 +67,7 @@ import { DfxSwap1799512000000 } from '../migrations/1799512000000-DfxSwap';
 import { DfxSwapIndexes1799512100000 } from '../migrations/1799512100000-DfxSwapIndexes';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
+import { AssetPrice1799535000000 } from '../migrations/1799535000000-AssetPrice';
 import { EvmAccounts1799541600000 } from '../migrations/1799541600000-EvmAccounts';
 import { EvmReceive1799548800000 } from '../migrations/1799548800000-EvmReceive';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
@@ -78,6 +79,7 @@ import { EvmLiveHeads1799557300000 } from '../migrations/1799557300000-EvmLiveHe
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { WaystoneAddressScan1799561400000 } from '../migrations/1799561400000-WaystoneAddressScan';
+import { AssetReload1799561500000 } from '../migrations/1799561500000-AssetReload';
 import { BalanceReload1799561600000 } from '../migrations/1799561600000-BalanceReload';
 import { WaystoneRulesVersion1799561961000 } from '../migrations/1799561961000-WaystoneRulesVersion';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
@@ -90,6 +92,7 @@ import { EvmPayments1799580060000 } from '../migrations/1799580060000-EvmPayment
 import { EvmSend1799580120000 } from '../migrations/1799580120000-EvmSend';
 import { KeySets1799581200000 } from '../migrations/1799581200000-KeySets';
 import { KeySetIndexes1799581260000 } from '../migrations/1799581260000-KeySetIndexes';
+import { WaystonePortfolio1799581500000 } from '../migrations/1799581500000-WaystonePortfolio';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -173,6 +176,7 @@ export const WALLET_MIGRATIONS = [
   DfxSwapIndexes1799512100000,
   EvmAssets1799520000000,
   EvmChain1799531400000,
+  AssetPrice1799535000000,
   EvmAccounts1799541600000,
   EvmReceive1799548800000,
   OpenCryptoPay1799552160000,
@@ -184,6 +188,7 @@ export const WALLET_MIGRATIONS = [
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
   WaystoneAddressScan1799561400000,
+  AssetReload1799561500000,
   BalanceReload1799561600000,
   WaystoneRulesVersion1799561961000,
   DeuroFrankencoinReloadTime1799562000000,
@@ -196,4 +201,5 @@ export const WALLET_MIGRATIONS = [
   EvmSend1799580120000,
   KeySets1799581200000,
   KeySetIndexes1799581260000,
+  WaystonePortfolio1799581500000,
 ];

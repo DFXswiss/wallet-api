@@ -1,6 +1,6 @@
 import type { SyncDatabase } from '../../../src/sync/database';
 import { waystoneJob } from '../../../src/sync/waystone/waystone-job';
-import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import { NODE_TIMEOUT_MS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import {
   FULL_PAUSE_MS,
@@ -690,8 +690,10 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
  * the jobs.
  */
 describe('the Waystone jobs on the event path', () => {
+  /** The time of the looks at the tip in these tests: no slow machine fails one. */
+  const WIDE_LOOKS = { tipCheckMs: NODE_TIMEOUT_MS };
   /** Every run of the shared job is a full one, whatever started it. */
-  const AT_ONCE = { fullPauseMs: 0 };
+  const AT_ONCE = { fullPauseMs: 0, ...WIDE_LOOKS };
   type Payment = QueuedPayment & { submitted_at: Date | null; checked: number };
   let node: WaystoneNodeMock;
   let queue: WaystoneQueueMock;
@@ -1038,7 +1040,7 @@ describe('the Waystone jobs on the event path', () => {
           clearTimeout: backoff.clearTimeout,
         };
         wake = new WaystoneWake(() => (asked = true), log, { timers });
-        const bounds = { clock: () => time, scanPauseMs: 0 };
+        const bounds = { clock: () => time, scanPauseMs: 0, ...WIDE_LOOKS };
         const now = () => Date.now();
         const job = waystoneSharedJob(db, client, submit, log, now, reserve, reserve !== null, bounds, wake);
         settle = async () => {
@@ -1812,11 +1814,13 @@ describe('the Waystone jobs on the event path', () => {
         // As the node has them only the second one is mature, and it is the one that is spent.
         node.handlers.scantxoutset = scan;
         await expect(job.run()).rejects.toThrow();
-        expect(node.calls.slice(-3)).toEqual([
+        expect(node.calls.slice(-4)).toEqual([
           { method: 'getblock', params: [node.blockHash(1), 2] },
           { method: 'getblockhash', params: [1] },
           // The best chain the node was asked for is the one of the scan.
           { method: 'getblockhash', params: [100] },
+          // The look at the tip before the signature.
+          { method: 'getblockchaininfo', params: [] },
         ]);
       });
 
@@ -1992,15 +1996,17 @@ describe('the Waystone jobs on the event path', () => {
       expect(stored()).toEqual(['ok', 101, null]);
     });
 
-    it.each<[string, () => unknown[]]>([
-      ['another process holds the lock', () => [{ locked: false }]],
+    it.each<[string, () => unknown[], string[]]>([
+      ['another process holds the lock', () => [{ locked: false }], []],
       [
         'the database fails',
         () => {
           throw new Error('database gone');
         },
+        // The run was a full one: its missed scan is recorded, in a transaction of its own.
+        ['statement_timeout', 'INSERT INTO "sync_job_state"'],
       ],
-    ])('tries again soon when %s, and keeps the event', async (_case, answer) => {
+    ])('tries again soon when %s, and keeps the event', async (_case, answer, recorded) => {
       pay(1);
       // The first statement of a run, after the bound on it, takes the lock.
       const original = db.query.bind(db);
@@ -2013,6 +2019,7 @@ describe('the Waystone jobs on the event path', () => {
       expect(query.mock.calls.map(([sql]) => sql)).toEqual([
         expect.stringContaining('statement_timeout'),
         expect.stringContaining('pg_try_advisory_xact_lock'),
+        ...recorded.map((sql) => expect.stringContaining(sql)),
       ]);
       query.mockRestore();
       expect(queue.submitted()).toEqual([]);
