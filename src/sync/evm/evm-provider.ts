@@ -91,6 +91,8 @@ export type EvmBlockTransactions = {
   hash: Hex;
   parentHash: Hex;
   time: Date;
+  /** It holds more authorizations than are read, so `authorities` lacks signers; absent when it names all of them. */
+  hasMoreAuthorities?: true;
   transactions: {
     hash: Hex;
     from: Hex;

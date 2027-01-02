@@ -1,0 +1,8 @@
+3d2bf8a5,2027-01-01T23:02:02Z,39.1,1,pass,,architecture
+3d2bf8a5,2027-01-01T22:48:57Z,19.1,1,pass,,bitcoin accounts and receipts
+3d2bf8a5,2027-01-01T22:51:53Z,142.5,1,pass,,bitcoin regtest
+3d2bf8a5,2027-01-01T22:56:59Z,29.7,1,pass,,bitcoin sync
+3d2bf8a5,2027-01-01T22:55:30Z,16.3,1,pass,,database schema and roles
+3d2bf8a5,2027-01-01T22:58:39Z,33.8,1,pass,,evm sync
+3d2bf8a5,2027-01-01T22:37:44Z,49.5,1,pass,,portfolio and prices
+3d2bf8a5,2027-01-01T23:00:31Z,21.6,1,pass,,spark sync and lnurl lookups

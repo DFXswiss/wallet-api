@@ -60,7 +60,7 @@ describe('the channel payload', () => {
     }
   });
 
-  it.each(['chain', 'history', 'fiat', 'portfolio', 'contacts'])(
+  it.each(['chain', 'history', 'fiat', 'portfolio', 'contacts', 'balanceReload'])(
     'takes %s for one account only, never for all',
     (kind) => {
       expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
