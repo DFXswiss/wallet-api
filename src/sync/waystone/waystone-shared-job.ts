@@ -79,11 +79,16 @@ export const GRANT_BLOCKS_NOT_READ =
 /** Why a full run fails when the node did not say in time which tip it has before a grant was signed. */
 export const GRANT_TIP_NOT_CHECKED =
   'the tip of the node was not checked before the grants were signed: grants stay pending';
+/** Why a full run fails when a new block came before the first signature in each of the last runs. */
+export const GRANT_TIP_MOVES = 'a new block came each time before a grant was signed: grants stay pending';
+/** Why an answer of the node to a look at the tip does not count. */
+export const LOOK_LATE = 'the answer of the node came too late';
 /** The reason of `GRANT_BLOCKS_NOT_READ` when no reading behind a run had the time for a block. */
 export const READ_OVERTAKEN = 'each next run came before the node gave a block';
 /**
  * From how many tries in a row that brought nothing on the full runs fail: readings the next run ended before one block
- * came, and looks at the tip without an answer. Fewer are the pace of events, or a single call that was late.
+ * came, and runs that signed nothing because the node did not say its tip in time or had a new one. Fewer are the pace of
+ * events and blocks, or a single call that was late.
  */
 export const STALLED_TRIES = 3;
 /**
@@ -395,9 +400,13 @@ export function waystoneSharedJob(
   let readPauseMs = RETRY_MIN_MS;
   /** The readings in a row the next run ended before one block came. */
   let overtaken = 0;
-  /** The looks at the tip in a row without an answer, and why the last one had none. */
-  let missedLooks = 0;
-  let lookFailure = '';
+  /** The runs in a row that signed nothing because of the tip (no answer in time, or a new block), and why the last did. */
+  let tipStalls = 0;
+  let tipStall = '';
+  const stalled = (reason: string) => {
+    tipStalls++;
+    tipStall = reason;
+  };
   /** The scripts (live ones and the reserve) whose own outputs were more than one answer takes at their last scan. */
   const oversized = new Set<string>();
   /** When the next run is full (`clock`), and the pause before it after a full run that failed. */
@@ -806,36 +815,48 @@ export function waystoneSharedJob(
    * Whether the node still has `tip`, which the run has read, asked with one call in what is left of `TIP_CHECK_MS`. No
    * block is read for another tip: its hash alone says that it is another one, and the next run judges it. Without an
    * answer in time, or with a refusal, it is no as well, and the next run comes after the pause of a retry; what this run
-   * confirmed is kept. When the time of the looks ends after one was answered, it is no without a warning: the grant
-   * signed after that one starts the next run, which has its own time. An answer that contradicts what the run knows
-   * ends the run, like every other such answer.
+   * confirmed is kept. An answer that came after the time is none: the timer of a call may fire after its answer when the
+   * process was busy. When the time ends after the run has signed a grant (`signed`), it is no without a warning: that
+   * grant starts the next run, which has its own time. An answer that contradicts what the run knows ends the run, like
+   * every other such answer.
    */
-  const tipStays = async (run: WaystoneRun, tip: StoredBlock): Promise<boolean> => {
+  const tipStays = async (run: WaystoneRun, tip: StoredBlock, signed: number): Promise<boolean> => {
     let current: NodeTip;
-    const further = lookMs < tipCheckMs;
     const asked = clock();
+    const allowedMs = Math.min(lookMs, left(UTXO_SHARE));
     try {
       current = tipOf(await tipChecker.getBlockchainInfo());
-      lookMs -= clock() - asked;
+      const tookMs = clock() - asked;
+      if (tookMs >= allowedMs) {
+        throw new RunOverError(LOOK_LATE);
+      }
+      lookMs -= tookMs;
     } catch (error) {
       const unusable = error instanceof NodeUnreachableError || error instanceof NodeRpcError;
       if (!unusable || error instanceof NodeResultError) {
         throw error;
       }
-      if (further && error instanceof RunOverError) {
+      if (signed > 0 && error instanceof RunOverError) {
         return false;
       }
-      missedLooks++;
-      lookFailure = error.message;
-      log.warn('waystone grant tip not checked: grants stay pending', { reason: lookFailure });
+      if (signed === 0) {
+        stalled(`${GRANT_TIP_NOT_CHECKED} (${error.message})`);
+      }
+      log.warn('waystone grant tip not checked: grants stay pending', { reason: error.message });
       run.retry();
       return false;
     }
-    missedLooks = 0;
     if (current.hash === tip.hash && current.height !== tip.height) {
       throw new NodeResultError(`the node names the block ${tip.hash} at two heights`);
     }
-    return !tipMoved(run, tip, current);
+    if (tipMoved(run, tip, current)) {
+      if (signed === 0) {
+        stalled(GRANT_TIP_MOVES);
+      }
+      return false;
+    }
+    tipStalls = 0;
+    return true;
   };
 
   /**
@@ -923,6 +944,7 @@ export function waystoneSharedJob(
     if (reserveScan) {
       await inScanTime(() => facts.tip(reserveScan));
       if (tipMoved(run, tip, reserveScan)) {
+        stalled(GRANT_TIP_MOVES);
         return;
       }
       mature = spendableOutputs(reserveScan, signer.scriptPubKey, new Set()).length;
@@ -930,7 +952,7 @@ export function waystoneSharedJob(
       spendable = [...scanned];
     } else {
       const change = await provenChange(grants, signer, tip);
-      if (!(await tipStays(run, tip))) {
+      if (!(await tipStays(run, tip, 0))) {
         return;
       }
       unread = change.ended ? null : change.first;
@@ -974,7 +996,7 @@ export function waystoneSharedJob(
         await inScanTime(() => facts.coins(spent, reserveScan, chain));
       }
       // The first grant from change follows the look after its proof at once.
-      if ((reserveScan || index > 0) && !(await tipStays(run, tip))) {
+      if ((reserveScan || index > 0) && !(await tipStays(run, tip, index))) {
         return;
       }
       const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
@@ -1448,7 +1470,7 @@ export function waystoneSharedJob(
       readFailure = null;
       readPauseMs = RETRY_MIN_MS;
       overtaken = 0;
-      missedLooks = 0;
+      tipStalls = 0;
     }
     return true;
   };
@@ -1512,8 +1534,8 @@ export function waystoneSharedJob(
       if (full && !skipped && notRead !== null) {
         throw new Error(`${GRANT_BLOCKS_NOT_READ} (${notRead})`);
       }
-      if (full && !skipped && missedLooks >= STALLED_TRIES) {
-        throw new Error(`${GRANT_TIP_NOT_CHECKED} (${lookFailure})`);
+      if (full && !skipped && tipStalls >= STALLED_TRIES) {
+        throw new Error(tipStall);
       }
       // Only a full run is a success of the job: the runs of the grants in between never hide that the full ones fail.
       // Nor does a run that did nothing because another process holds the lock: it read no block and no address, so the

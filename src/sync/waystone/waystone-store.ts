@@ -27,6 +27,9 @@ export type QueuedPayment = StoredAttempt & { id: string; txid: string; signed_t
 /** UTXOs one statement of `storeUtxos` removes or inserts at most. */
 export const UTXO_WRITE_BATCH = 1_000;
 
+/** Stored UTXOs `storeUtxos` holds at once at most, about 5 MiB. */
+export const UTXO_READ_BATCH = 10_000;
+
 type UtxoRow = {
   txid: string;
   vout: number;
@@ -103,6 +106,10 @@ export async function forgetScannedScripts(tx: Queryable): Promise<void> {
  * changed: it removes the outputs that are gone or differ (a reorg moves one to another height) and inserts the new
  * ones, each in batches. A scan without news writes nothing and sends no live event. With `scripts`, the ones the scan
  * asked for, it compares and changes only the outputs of these.
+ *
+ * The stored ones are read in parts through a cursor of the transaction, and each part is compared and its rows removed
+ * before the next one: the outputs of scripts that scans left out stay stored, so there may be far more of them than a
+ * scan keeps. The cursor sees the rows as they were when it was opened, so what is removed meanwhile does not move it.
  */
 export async function storeUtxos(
   tx: Queryable,
@@ -110,24 +117,30 @@ export async function storeUtxos(
   scripts?: readonly string[],
 ): Promise<void> {
   const missing = new Map(utxos.map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo]));
-  const stored = await tx.query<UtxoRow>(
-    `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
+  await tx.query(
+    `DECLARE "waystone_utxo_stored" NO SCROLL CURSOR FOR
+     SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
       WHERE "rules_version" = $1${scripts ? ` AND "script_pubkey" = ANY($2)` : ''}`,
     scripts ? [WAYSTONE_RULES_VERSION, scripts] : [WAYSTONE_RULES_VERSION],
   );
-  const gone = stored.filter((row) => {
-    const outpoint = `${row.txid}:${row.vout}`;
-    const utxo = missing.get(outpoint);
-    // An unchanged output is neither gone nor missing.
-    return utxo === undefined || !sameUtxo(row, utxo) || !missing.delete(outpoint);
-  });
-  for (const batch of utxoBatches(gone)) {
-    await tx.query(
-      `DELETE FROM "waystone_utxo" u USING unnest($2::text[], $3::int[]) AS g("txid", "vout")
-        WHERE u."rules_version" = $1 AND u."txid" = g."txid" AND u."vout" = g."vout"`,
-      [WAYSTONE_RULES_VERSION, batch.map((row) => row.txid), batch.map((row) => row.vout)],
-    );
+  for (let more = true; more; ) {
+    const stored = await tx.query<UtxoRow>(`FETCH ${UTXO_READ_BATCH} FROM "waystone_utxo_stored"`);
+    more = stored.length === UTXO_READ_BATCH;
+    const gone = stored.filter((row) => {
+      const outpoint = `${row.txid}:${row.vout}`;
+      const utxo = missing.get(outpoint);
+      // An unchanged output is neither gone nor missing.
+      return utxo === undefined || !sameUtxo(row, utxo) || !missing.delete(outpoint);
+    });
+    for (const batch of utxoBatches(gone)) {
+      await tx.query(
+        `DELETE FROM "waystone_utxo" u USING unnest($2::text[], $3::int[]) AS g("txid", "vout")
+          WHERE u."rules_version" = $1 AND u."txid" = g."txid" AND u."vout" = g."vout"`,
+        [WAYSTONE_RULES_VERSION, batch.map((row) => row.txid), batch.map((row) => row.vout)],
+      );
+    }
   }
+  await tx.query('CLOSE "waystone_utxo_stored"');
   for (const batch of utxoBatches([...missing.values()])) {
     await tx.query(
       `INSERT INTO "waystone_utxo" ("rules_version", "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")

@@ -39,7 +39,7 @@ import {
   WaystoneSharedStore,
 } from '../../../src/sync/waystone/waystone-shared-store';
 import { STATEMENT_LIMIT_MS } from '../../../src/sync/waystone/waystone-statements';
-import { UTXO_WRITE_BATCH, storeUtxos } from '../../../src/sync/waystone/waystone-store';
+import { UTXO_READ_BATCH, UTXO_WRITE_BATCH, storeUtxos } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
@@ -1045,7 +1045,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
           return storeUtxos(counted, list);
         });
       await store(utxos);
-      expect(statements).toEqual(['SELECT', 'INSERT', 'INSERT']);
+      expect(statements).toEqual(['DECLARE', 'FETCH', 'CLOSE', 'INSERT', 'INSERT']);
       expect(
         await owner.query(
           `SELECT count(*)::int AS "n", min("amount_sats") AS "sats", count(*) FILTER (WHERE "coinbase")::int AS "coinbase"
@@ -1053,9 +1053,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         ),
       ).toEqual([{ n: count, sats: '2100000000000000', coinbase: 1 }]);
       await store(utxos);
-      expect(statements).toEqual(['SELECT']);
+      expect(statements).toEqual(['DECLARE', 'FETCH', 'CLOSE']);
       await store([]);
-      expect(statements).toEqual(['SELECT', 'DELETE', 'DELETE']);
+      expect(statements).toEqual(['DECLARE', 'FETCH', 'DELETE', 'DELETE', 'CLOSE']);
       expect(await storedNumbers()).toEqual([]);
     });
 
@@ -1416,6 +1416,50 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       await job.run();
       expect(await storedNumbers()).toEqual([1, 2, 3, 4, 5, 6]);
       expect(SCAN_OUTPUTS).toBe(400_000);
+    });
+
+    it('reads the stored outputs of an address in parts once it fits again, however many it kept while left out', async () => {
+      await addresses(2);
+      /** The largest number of rows one statement of a run answered. */
+      let largest = 0;
+      const counting = Object.assign(Object.create(db) as SyncDatabase, {
+        transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
+          db.transaction((tx) =>
+            work({
+              query: async <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => {
+                const rows = await tx.query<R>(sql, params);
+                largest = Math.max(largest, rows.length);
+                return rows;
+              },
+            }),
+          ),
+      });
+      const job = jobWith({ scanOutputs: 3 }, counting);
+      await job.run();
+      const count = async () =>
+        (await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_utxo" WHERE "script_pubkey" = $1`, [scriptOf(1)]))[0]
+          .n;
+      // What earlier scans stored of the first address; those after them leave it out.
+      const kept = 2 * UTXO_READ_BATCH + 5;
+      await owner.query(
+        `INSERT INTO "waystone_utxo" ("rules_version", "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
+         SELECT 3, lpad(n::text, 64, 'c'), 0, $1, 1000, 80, false FROM generate_series(1, $2::int) n`,
+        [scriptOf(1), kept],
+      );
+      const fitting = node.unspents;
+      node.unspents = [...fitting, ...[1, 2, 3].map((vout) => ({ ...unspent(1), vout }))];
+      const other = (await stored()).get(2);
+      largest = 0;
+      await job.run();
+      expect(log.messages('warn')).toEqual(['waystone shared scan left addresses out: they have too many outputs']);
+      expect(await count()).toBe(kept + 1);
+      expect(largest).toBeLessThan(UTXO_READ_BATCH);
+
+      node.unspents = fitting;
+      await job.run();
+      expect(largest).toBe(UTXO_READ_BATCH);
+      expect(await count()).toBe(1);
+      expect((await stored()).get(2)).toBe(other);
     });
 
     it('keeps to that number after every answer, also of a call that is asked for again in halves', async () => {
