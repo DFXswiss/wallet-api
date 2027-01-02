@@ -4,6 +4,10 @@ import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confi
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/1799280000000-WaystoneTripleKey';
 import {
+  ADDRESS_SCAN_FUNCTIONS,
+  ADDRESS_SCAN_TRIGGER_FUNCTIONS,
+} from '../../../src/migrations/1799561400000-WaystoneAddressScan';
+import {
   WAYSTONE_EVENT_FUNCTIONS,
   WAYSTONE_EVENT_TRIGGERS,
   WaystoneRulesVersion1799561961000,
@@ -724,12 +728,18 @@ describe('the key and the rules generations of the live path in the database', (
     });
   });
 
+  /** The functions of the migration 1799561400000-WaystoneAddressScan, two of which are its triggers as well. */
+  const ADDRESS_SCAN_NAMES = [...ADDRESS_SCAN_FUNCTIONS, ...ADDRESS_SCAN_TRIGGER_FUNCTIONS].map(
+    (name) => name.split('(')[0],
+  );
+
   /** The triggers and functions of the live account events of migration 1799561961000 that exist now. */
   const events = async () => ({
     triggers: (
       await owner.query(
         `SELECT c.relname AS "table", t.tgname AS "name" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-          WHERE t.tgname LIKE 'waystone%'`,
+          WHERE t.tgname LIKE 'waystone%' AND t.tgname <> ALL($1::text[])`,
+        [ADDRESS_SCAN_NAMES],
       )
     )
       .map((row: { table: string; name: string }) => `${row.table} ${row.name}`)
@@ -737,7 +747,8 @@ describe('the key and the rules generations of the live path in the database', (
     functions: (
       await owner.query(
         `SELECT p.proname AS "name", p.prosecdef AS "definer", has_function_privilege('${SYNC_ROLE}', p.oid, 'EXECUTE') AS "open"
-           FROM pg_proc p WHERE p.proname LIKE 'waystone%' ORDER BY p.proname`,
+           FROM pg_proc p WHERE p.proname LIKE 'waystone%' AND p.proname <> ALL($1::text[]) ORDER BY p.proname`,
+        [ADDRESS_SCAN_NAMES],
       )
     ).map((row: { name: string; definer: boolean; open: boolean }) => [row.name, row.definer, row.open]),
   });

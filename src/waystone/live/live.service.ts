@@ -10,7 +10,7 @@ import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
 import { verifyP2mrInput } from '../p2mr-verify';
-import { WAYSTONE_WORK_CHANNEL, WaystoneMode, WaystoneWorkKind, workPayload } from './live-config';
+import { WAYSTONE_UTXO_STATE, WAYSTONE_WORK_CHANNEL, WaystoneMode, WaystoneWorkKind, workPayload } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
@@ -113,6 +113,20 @@ export type LiveAccountAnswer = Ruled & {
   address: string | null;
   keyType: LiveKeyType | null;
   balanceSats: number;
+  /**
+   * True while `balanceSats` and `utxos` may be old, so they still count what a payment spent or miss what came in: the
+   * sync service missed its last scan of the live addresses, its last one is older than `NODE_STATE_MAX_AGE_SECONDS`, no
+   * scan has read this address yet (it was registered after the last one chose its addresses), or the node is
+   * unavailable. It says nothing about the node. False without an address. Every change of it that a run of the sync
+   * service causes is pushed as `chain` over `GET /v1/wallet/events`; only the age of the last scan passes silently,
+   * which `balanceSyncedAt` lets the client see.
+   */
+  balanceStale: boolean;
+  /**
+   * When the sync service last scanned all live addresses, or null: none yet, no address, or no scan that read this
+   * address.
+   */
+  balanceSyncedAt: string | null;
   utxos: { txid: string; vout: number; amountSats: number; height: number; confirmations: number }[];
   faucet: {
     /** Whether the faucet is offered at all: true in the isolated mode, false in the shared mode. */
@@ -214,7 +228,8 @@ type NodeRow = {
  * a statement that judges outputs by the height reads both itself: two statements may see two such transactions.
  */
 const NODE_STATE = `SELECT "status" AS "node_status", "height" AS "node_height",
-         "checked_at" > clock_timestamp() - make_interval(secs => $1) AS "node_fresh"
+         "checked_at" > clock_timestamp() - make_interval(secs => $1) AND "checked_at" <= clock_timestamp()
+           AS "node_fresh"
          FROM "waystone_node_state" WHERE "id" = 1 AND "rules_version" = $2 AND "rules_checked_at" = "checked_at"`;
 const NODE_PARAMS = [NODE_STATE_MAX_AGE_SECONDS, WAYSTONE_RULES_VERSION];
 
@@ -270,7 +285,9 @@ export class WaystoneLiveService {
    * The node as the sync service last saw it; unavailable without a check within the last minute. Only a check of the
    * current rules generation counts: a sync service of an earlier one writes `checked_at` without `rules_checked_at`, so
    * its `ok` for a node of the earlier chain, and that chain's height, are none. The age is judged at the time of the
-   * statement, so a transaction that waited for a lock never takes a state that grew old meanwhile.
+   * statement, so a transaction that waited for a lock never takes a state that grew old meanwhile. A check in the
+   * future of the database clock is none: after the clock was set back it would keep a stopped sync service looking
+   * alive for longer than that minute.
    */
   async nodeState(manager: EntityManager = this.dataSource.manager): Promise<LiveNodeState> {
     const [row] = (await manager.query(NODE_STATE, NODE_PARAMS)) as NodeRow[];
@@ -292,6 +309,38 @@ export class WaystoneLiveService {
    */
   private async wakeSync(manager: EntityManager, kind: WaystoneWorkKind, id: string): Promise<void> {
     await manager.query(`SELECT pg_notify($1, $2)`, [WAYSTONE_WORK_CHANNEL, workPayload(kind, id)]);
+  }
+
+  /**
+   * The last scan of all live addresses that got through (the sync service's row `WAYSTONE_UTXO_STATE`); `fresh` while it
+   * is as young as the state of the node has to be, not in the future of the database clock, and no scan after it was
+   * missed. Apart from `nodeState`, so an old balance is marked while every route goes on.
+   */
+  private async utxoScan(manager: Queryable): Promise<{ syncedAt: Date | null; fresh: boolean }> {
+    const [row] = (await manager.query(
+      `SELECT "last_success_at" AS "syncedAt",
+         COALESCE("last_error" IS NULL AND "last_success_at" > clock_timestamp() - make_interval(secs => $2)
+           AND "last_success_at" <= clock_timestamp(), false) AS "fresh"
+         FROM "sync_job_state" WHERE "job" = $1`,
+      [WAYSTONE_UTXO_STATE, NODE_STATE_MAX_AGE_SECONDS],
+    )) as { syncedAt: Date | null; fresh: boolean }[];
+    return row ?? { syncedAt: null, fresh: false };
+  }
+
+  /**
+   * Whether a scan has read the live address the account holds now in this rules generation (migration `1799561400000-WaystoneAddressScan`). A
+   * scan reads the addresses that were registered when it chose them, so without this proof the stored outputs of an
+   * address say nothing about its coins, however current the last scan of the others is.
+   */
+  private async scanned(manager: Queryable, walletAccountId: string): Promise<boolean> {
+    const [row] = (await manager.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM "waystone_live_address" a
+           JOIN "waystone_address_scan" s ON s."registration" = a."registration"
+          WHERE a."wallet_account_id" = $1 AND a."rules_version" = $2) AS "scanned"`,
+      [walletAccountId, WAYSTONE_RULES_VERSION],
+    )) as { scanned: boolean }[];
+    return row.scanned;
   }
 
   /**
@@ -515,6 +564,9 @@ export class WaystoneLiveService {
   /**
    * The live account from the database: address, UTXOs, faucet, payments, and the node. All of it is read in one snapshot,
    * so every confirmation is counted with the height its output, payment or grant was stored with.
+   * A run of the sync service writes the outputs, the proof that it read the address and how its scan ended in one
+   * transaction, so the answer holds all of that run or nothing of it, and never the outputs from before a run beside
+   * the marks from after it.
    */
   account(
     walletAccountId: string,
@@ -583,11 +635,17 @@ export class WaystoneLiveService {
           [address.script_pubkey, walletAccountId, INCOMING_LIST_LIMIT, WAYSTONE_RULES_VERSION],
         )) as { txid: string; vout: number; amount_sats: string; height: number; grant: boolean; own: boolean }[])
       : [];
+    const scan = address ? await this.utxoScan(manager) : null;
+    // Current only with the proof that a scan read this address: one registered after the last scan chose its addresses
+    // has no outputs stored and no scan behind that, whatever the last scan says of the others.
+    const scanned = address ? await this.scanned(manager, walletAccountId) : false;
     return {
       rulesVersion: WAYSTONE_RULES_VERSION,
       address: address?.address ?? null,
       keyType: address?.key_type ?? null,
       balanceSats: utxos.reduce((sum, utxo) => sum + Number(utxo.amount_sats), 0),
+      balanceStale: scan !== null && !(scan.fresh && scanned && node.status === 'ok'),
+      balanceSyncedAt: iso(scanned ? (scan?.syncedAt ?? null) : null),
       utxos: utxos.map((utxo) => ({
         txid: utxo.txid,
         vout: utxo.vout,

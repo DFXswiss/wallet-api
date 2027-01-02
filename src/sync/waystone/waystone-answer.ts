@@ -1,5 +1,8 @@
 import type { ClientRequest, IncomingMessage } from 'node:http';
 
+/** The other side sent more than the call takes. */
+export class AnswerTooLargeError extends Error {}
+
 /**
  * Reads the answer of `call` as text and hands it to `done`, or its failure to `failed`. An answer of more than
  * `maxBytes` ends the call at the chunk that goes over it, so what the other side sends never fills the memory of the
@@ -17,7 +20,7 @@ export function readAnswer(
   response.on('data', (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > maxBytes) {
-      failed(new Error(`the answer is larger than ${maxBytes} bytes`));
+      failed(new AnswerTooLargeError(`the answer is larger than ${maxBytes} bytes`));
       call.destroy();
       return;
     }

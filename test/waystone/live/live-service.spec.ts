@@ -401,6 +401,7 @@ describe('the height of the node and the coins of the live path', () => {
       ['FROM "waystone_faucet_request"', () => []],
       ['FROM "waystone_payment"', () => []],
       ['FROM "waystone_incoming"', () => []],
+      ['FROM "sync_job_state"', () => []],
       ['TRANSACTION', () => []],
       ['COMMIT', () => []],
       ['AS "stable"', () => [{ stable: false }]],
