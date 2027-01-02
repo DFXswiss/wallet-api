@@ -132,9 +132,7 @@ export class KeySets1799581200000 implements MigrationInterface {
       CONSTRAINT "PK_account_wallet_held_address" PRIMARY KEY ("wallet_id", "chain", "derivation_index"),
       CONSTRAINT "CHK_account_wallet_held_address_public_key" CHECK ("public_key" ~ '^0[23][0-9a-f]{64}$')
     )`);
-    await queryRunner.query(
-      `GRANT SELECT, INSERT ON "account_wallet_held_address" TO "${API_ROLE}", "${SYNC_ROLE}"`,
-    );
+    await queryRunner.query(`GRANT SELECT, INSERT ON "account_wallet_held_address" TO "${API_ROLE}", "${SYNC_ROLE}"`);
 
     await this.events(queryRunner);
   }

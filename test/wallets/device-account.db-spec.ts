@@ -461,6 +461,21 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await service.bindDevice(ACCOUNT, wallet.id, body)).device).toEqual({ bound: true });
     });
 
+    it('answers 404 when the wallet is removed between the binding and the read of its view', async () => {
+      const { id } = await watch();
+      const body = await proof(ACCOUNT, id);
+      const bindDevice = store.bindDevice.bind(store);
+      const binding = jest.spyOn(store, 'bindDevice').mockImplementationOnce(async (...args) => {
+        const bound = await bindDevice(...args);
+        await service.remove(ACCOUNT, id);
+        return bound;
+      });
+      expect(await failure(service.bindDevice(ACCOUNT, id, body))).toBe('404 WalletNotFound');
+      binding.mockRestore();
+      expect(await owner.query(`SELECT * FROM "account_wallet_binding"`)).toEqual([]);
+      expect(await listed(id)).toBeUndefined();
+    });
+
     it('stays bound when the same account proves the key again', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0));
@@ -1378,8 +1393,12 @@ describe('the device account (Postgres, role wallet_api)', () => {
     };
 
     /** The sync service derives the receive address `index` for the descriptor. */
-    const derive = (account: string, descriptorId: string, index: number, sync = syncStore()) =>
-      sync.addDerived(
+    const derive = async (account: string, descriptorId: string, index: number, sync = syncStore()) => {
+      const [{ next }] = await owner.query(
+        `SELECT ARRAY["next_receive_index", "next_change_index"] AS "next" FROM "btc_wallet_descriptor" WHERE "id" = $1`,
+        [descriptorId],
+      );
+      return sync.addDerived(
         descriptorId,
         [
           {
@@ -1391,8 +1410,10 @@ describe('the device account (Postgres, role wallet_api)', () => {
             index,
           },
         ],
+        next,
         [index + 1, 0],
       );
+    };
 
     /** Runs `between` after each of the first top-ups of the next list, before the addresses are read. */
     const afterTopUp = (...between: (() => Promise<unknown>)[]) => {
@@ -1612,6 +1633,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
             chain: 0 as const,
             index,
           })),
+          [0, 0],
           [2, 0],
         );
         deriving.catch(() => undefined);

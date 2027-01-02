@@ -590,10 +590,17 @@ export class WalletsService {
     return items.find((item) => item.id === id) as WalletView;
   }
 
-  /** The view of the `xpub` wallet a proof just bound: the one of the list, but for what the job `.gaps` still adds. */
+  /**
+   * The view of the `xpub` wallet a proof just bound: the one of the list, but for what the job `.gaps` still adds. 404
+   * `WalletNotFound` when another request removed the wallet, and its binding with it, after the proof was stored.
+   */
   private async proven(walletAccountId: string, id: string, derived: RequestAddresses): Promise<WalletView> {
     const { items } = await this.all(walletAccountId, derived, false, id);
-    return items.find((item) => item.id === id) as WalletView;
+    const bound = items.find((item) => item.id === id);
+    if (!bound) {
+      throw walletError(404, 'WalletNotFound');
+    }
+    return bound;
   }
 
   /**

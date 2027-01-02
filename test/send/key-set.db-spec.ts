@@ -2,6 +2,7 @@ import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
@@ -14,7 +15,7 @@ import { MAX_KEY_SET_OUTPUTS_IN_VIEW, UltraService } from '../../src/bitcoin/ult
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { WalletFeatures, readWalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { syncKeySets } from '../../src/sync/bitcoin/key-sets';
+import { presentKeySetWork, syncKeySets } from '../../src/sync/bitcoin/key-sets';
 import { SyncDatabase } from '../../src/sync/database';
 import { RECEIVE_MISSING, differences } from '../key-set-contract';
 import {
@@ -29,6 +30,7 @@ import {
   proofOf,
   withChecksum,
 } from '../key-set.fixtures';
+import { pollUntil } from '../support/poll';
 import { MemoryLogger } from '../sync/support/fakes';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { cosign, cosigners, previousTransactionTo, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
@@ -1189,6 +1191,154 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
         expect([removed, await holders(), await send.countLive(ACCOUNT)]).toEqual([null, [], 0]);
         expect(['ProofRequired', 'DescriptorNotRegistered']).toContain(prepared);
       }
+    });
+  });
+
+  // CONTRIBUTING.md, "Hard rule": the transaction of the change tells every account that sees it, and wakes the job.
+  describe('its events', () => {
+    const LIVE = 'wallet_account_changed';
+    const REQUESTED = 'btc_address_requested';
+    const KEYS = 'btc_wallet_keys';
+    const MARKERS = 'key_set_events_test_marker';
+    let listen: Client;
+    let received: { channel: string; payload: string }[] = [];
+    let markersSent = 0;
+    let lastMarker = 0;
+
+    beforeAll(async () => {
+      listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      listen.on('notification', ({ channel, payload = '' }) => {
+        if (channel === MARKERS) {
+          lastMarker = Number(payload);
+        } else {
+          received.push({ channel, payload });
+        }
+      });
+      for (const channel of [LIVE, REQUESTED, KEYS, MARKERS]) {
+        await listen.query(`LISTEN "${channel}"`);
+      }
+    });
+
+    afterAll(async () => {
+      await listen?.end();
+    });
+
+    /** Waits until the notifications of every committed write arrived: Postgres delivers them in the order of the commits. */
+    async function settle(): Promise<void> {
+      markersSent += 1;
+      const sent = markersSent;
+      await listen.query('SELECT pg_notify($1, $2)', [MARKERS, String(sent)]);
+      await pollUntil(() => lastMarker >= sent);
+    }
+
+    /** What `write` sent: the accounts told, and the ids of the work of the two jobs. */
+    async function notified(write: () => Promise<unknown>) {
+      await settle();
+      received = [];
+      await write();
+      await settle();
+      const named = (channel: string) =>
+        received
+          .filter((each) => each.channel === channel)
+          .map(({ payload }) => payload.slice(REGTEST.length + 1))
+          .sort();
+      return {
+        accounts: [
+          ...new Set(received.filter(({ channel }) => channel === LIVE).map(({ payload }) => payload.split(':')[0])),
+        ].sort(),
+        requested: named(REQUESTED),
+        keys: named(KEYS),
+      };
+    }
+
+    const requests = async (): Promise<string[]> =>
+      (
+        await owner.query(`SELECT "id" FROM "address_request_work" WHERE "blockchain" = $1 ORDER BY "id"`, [REGTEST])
+      ).map(({ id }: { id: string }) => id);
+
+    beforeEach(async () => {
+      await owner.query(`DELETE FROM "address_request_work"`);
+    });
+
+    it('tell the account of a registration and wake the job that scans it, with a proof and without', async () => {
+      const registered = await notified(() => register());
+      expect(registered).toEqual({ accounts: [ACCOUNT], requested: await requests(), keys: [] });
+      expect(registered.requested).toHaveLength(1);
+      // The key set is there already: only the binding is new.
+      const bound = await notified(() => bind());
+      expect(bound).toEqual({ accounts: [ACCOUNT], requested: [], keys: [] });
+      await owner.query(`DELETE FROM "btc_wallet_descriptor"`);
+      await owner.query(`DELETE FROM "address_request_work"`);
+      const both = await notified(() => bind());
+      expect(both).toEqual({ accounts: [ACCOUNT], requested: await requests(), keys: [] });
+      expect(both.requested).toHaveLength(1);
+    });
+
+    it('tell nobody of a refused registration', async () => {
+      await bind();
+      expect(await notified(() => register(OTHER).catch(() => undefined))).toEqual({
+        accounts: [],
+        requested: [],
+        keys: [],
+      });
+    });
+
+    it('tell both accounts of a move', async () => {
+      await funded();
+      const { accounts } = await notified(() => bind(OTHER, [WALLET_KEY, DEVICE_A]));
+      expect(accounts).toEqual([ACCOUNT, OTHER]);
+    });
+
+    it('tell the account of a removal and wake the job that takes the key set apart, and the one that scans it again', async () => {
+      const id = await funded();
+      const removed = await notified(() => ultra.removeDescriptor(ACCOUNT, REGTEST, id));
+      expect(removed).toMatchObject({ accounts: [ACCOUNT], requested: [] });
+      expect(removed.keys).toContain(id);
+      expect(await presentKeySetWork(sync, REGTEST)).toEqual([id]);
+      const again = await notified(() => register());
+      expect(again.accounts).toEqual([ACCOUNT]);
+      expect(again.requested).toHaveLength(1);
+      expect(await presentKeySetWork(sync, REGTEST)).toEqual([]);
+    });
+
+    it('wake the job for an address without its keys, and tell the account when it waits no more', async () => {
+      const { id } = await bind();
+      const target = address(0, 0);
+      const added = await notified(() =>
+        owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+             "status", "synced_at") VALUES ($1, $2, $3, 0, 0, 'synced', now())`,
+          [REGTEST, target, id],
+        ),
+      );
+      expect(new Set(added.keys)).toEqual(new Set([`${id}:${target}`]));
+      expect(await presentKeySetWork(sync, REGTEST)).toEqual([`${id}:${target}`]);
+      const filled = await notified(() => syncKeySets(sync, NETWORK));
+      expect(filled.accounts).toEqual([ACCOUNT]);
+      expect(await presentKeySetWork(sync, REGTEST)).toEqual([]);
+      // Nothing is left, so the next run says nothing.
+      expect(await notified(() => syncKeySets(sync, NETWORK))).toEqual({ accounts: [], requested: [], keys: [] });
+    });
+
+    it('tell the account when the scan ends and when it begins again, and not in between', async () => {
+      const { id } = await bind();
+      const set = (scannedAt: string) =>
+        notified(() =>
+          owner.query(
+            `UPDATE "btc_wallet_descriptor" SET "scanned_at" = ${scannedAt},
+               "first_scanned_at" = COALESCE("first_scanned_at", ${scannedAt}) WHERE "id" = $1`,
+            [id],
+          ),
+        );
+      expect((await set('now()')).accounts).toEqual([ACCOUNT]);
+      expect((await set('now()')).accounts).toEqual([]);
+      expect((await set('NULL')).accounts).toEqual([ACCOUNT]);
+    });
+
+    it('tell the account of a prepared payment', async () => {
+      const id = await funded();
+      expect((await notified(() => prepare(id))).accounts).toEqual([ACCOUNT]);
     });
   });
 });

@@ -166,7 +166,7 @@ describe('the migrations KeySets1799581200000 and KeySetIndexes1799581260000', (
       [WALLET, REGTEST, 'wsh(x)'],
       [WALLET, REGTEST, null],
       [null, null, 'wsh(x)'],
-    ] as const) {
+    ] as [string | null, string | null, string | null][]) {
       await expect(challenge(...subject)).rejects.toThrow('CHK_key_proof_challenge_subject');
     }
     await challenge(WALLET, null, null);

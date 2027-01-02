@@ -153,12 +153,18 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
        VALUES ($1, $2, 'tr(another)', $3) RETURNING "id"`,
       [REGTEST, account, 'cd'.repeat(65)],
     );
-    return (address: string, index: number) =>
-      new BitcoinStore(db, REGTEST).addDerived(
+    return async (address: string, index: number) => {
+      const [{ next }] = await owner.query(
+        `SELECT ARRAY["next_receive_index", "next_change_index"] AS "next" FROM "btc_wallet_descriptor" WHERE "id" = $1`,
+        [descriptorId],
+      );
+      return new BitcoinStore(db, REGTEST).addDerived(
         descriptorId,
         [{ address, scripthash: address, walletAccountId: account, descriptorId, chain: 0, index }],
+        next,
         [index + 1, 0],
       );
+    };
   };
 
   /** The database of the sync service, whose next transaction runs `before` between its last statement and its commit. */

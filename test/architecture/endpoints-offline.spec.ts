@@ -2682,6 +2682,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         );
       const proof = await context().deviceProofBody();
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
+      // The proof leaves the addresses of the wallet to the sync service, which does not run here; the list stores them.
+      // So the case needs none of an earlier one, and measure.js can run it alone.
+      const list = await fetch(`${baseUrl}/v1/wallet/wallets`, { headers: { authorization: `Bearer ${keeperToken}` } });
+      expect(list.status).toBe(200);
       const dataSource = app.get(DataSource);
       const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
       // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.

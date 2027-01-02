@@ -43,6 +43,7 @@ describe('the key sets in the job of the keys (Postgres, role wallet_sync)', () 
       'btc_address_request',
       'btc_watched_address',
       'btc_wallet_descriptor',
+      'account_key_address',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }
@@ -127,6 +128,8 @@ describe('the key sets in the job of the keys (Postgres, role wallet_sync)', () 
       for (const table of ['btc_utxo', 'btc_address_transaction']) {
         expect(await count(table, `"key_id" = '${KEY_ID}'`)).toBe(MARK_BATCH + 1);
       }
+      // Which key derives an address is stored with it, so the account the key set is bound to owns it.
+      expect(await count('account_key_address', `"key_id" = '${KEY_ID}'`)).toBe(5);
       // Nothing waits: the next run is one read.
       const query = jest.spyOn(sync, 'query');
       await fillKeySetAddresses(sync, regtest);
