@@ -146,7 +146,8 @@ describe('the EVM chain tables', () => {
     const provider = {
       block: async (at: 'latest' | number) => {
         const height = at === 'latest' ? head : at;
-        return height === 1001 && isBehind ? block(height) : onChain(height);
+        const answer = height === 1001 && isBehind ? block(height) : onChain(height);
+        return { ...answer, parentHash: onChain(height - 1).hash };
       },
       fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: null }),
       l1DataFee: async () => 0n,
