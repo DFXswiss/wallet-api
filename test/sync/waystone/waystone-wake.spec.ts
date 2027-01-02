@@ -1318,6 +1318,25 @@ describe('the Waystone jobs on the event path', () => {
           expect(queue.entries.size).toBe(all);
         });
 
+        it('is asked for with all others by the retry when the run of a block was rolled back', async () => {
+          const all = SHARED_SUBMIT_BATCH + 2;
+          await submitted(all);
+          const { scantxoutset } = node.handlers;
+          node.handlers.scantxoutset = () => {
+            throw new MockRpcError('Out of memory');
+          };
+          wake.block(node.mineTxids([payments[9].txid]));
+          await settle();
+          expect(stored()?.[0]).toBe('unavailable');
+          node.handlers.scantxoutset = scantxoutset;
+          calls.splice(0);
+          queue.requests.splice(0);
+          await retry();
+          const closed = calls.filter((call) => call.sql.includes(`"waystone_payment" SET "status" = 'confirmed'`));
+          expect(closed.map((call) => call.params[0])).toContain(payments[9].id);
+          expect(new Set(queue.requests.map((request) => request.path)).size).toBe(all);
+        });
+
         it('is refused once the scan has caught up although its turn was in the run before', async () => {
           await submitted(SHARED_SUBMIT_BATCH + 2);
           const { txid } = payments[SHARED_SUBMIT_BATCH - 1];
@@ -1444,6 +1463,35 @@ describe('the Waystone jobs on the event path', () => {
           lockHeld = false;
           await retry();
           expect(counts()).toEqual([0, 1, 1]);
+        });
+
+        it('that is the tenth of twelve handed out is confirmed by the retry when the run of its block was rolled back', async () => {
+          await start(GRANTS_OPEN + 4, GRANTS_OPEN + 2);
+          await settle();
+          // The first ten are older than an hour, so two more are signed.
+          table.rows.forEach((row) => row.signedAt && (row.signedAt -= 3_600_000));
+          wake.wake();
+          await settle();
+          expect(counts()).toEqual([0, 12, 0]);
+          expect(queue.entries.size).toBe(12);
+          const { scantxoutset } = node.handlers;
+          node.handlers.scantxoutset = (params) => {
+            if ((params[1] as { desc: string }[]).some(({ desc }) => desc.includes(OTHER_SCRIPT))) {
+              throw new MockRpcError('Out of memory');
+            }
+            return scantxoutset(params);
+          };
+          const tenth = table.rows[9];
+          wake.block(node.mineTxids([tenth.txid as string]));
+          await settle();
+          expect(counts()).toEqual([0, 12, 0]);
+          node.handlers.scantxoutset = scantxoutset;
+          queue.requests.splice(0);
+          await retry();
+          expect(table.rows[9].status).toBe('confirmed');
+          expect(counts()).toEqual([0, 11, 0]);
+          // The queue was asked for every other one after the block.
+          expect(new Set(queue.requests.map((request) => request.path)).size).toBe(11);
         });
 
         it('waits for the end of the hour of the oldest open one when no block comes, not for the interval', async () => {

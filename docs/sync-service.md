@@ -1753,8 +1753,9 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   recently tried. So every waiting one has its turn, and none holds a later one back. Every run says at its end what
   becomes of the ones it leaves queued, also those beyond its batch: one whose last try ended with an error answer comes
   again after the short pause, a payment the chain refused at the tip the run ends with waits for the next block, and any
-  other starts the next run at once. A try of a run that was rolled back does not count, and neither does a refusal at
-  another tip.
+  other starts the next run at once. So the runs after a block or a retry follow each other until every queued one has been
+  tried at the tip; the turns are the order alone. A refusal at another tip does not count, and a run that was rolled back
+  leaves the turns as they were, but for the one it ended at, which goes to the back.
 - **What closes a row.** A block, and one block proves one thing. The coinbase of a payout pays one faucet request: the
   request claims the block once that coinbase has proved it, no other request can have it (the unique index
   `UQ_waystone_faucet_request_block`), and it must have come after the request's own attempt and pay its address, so two

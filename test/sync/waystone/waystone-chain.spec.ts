@@ -1398,6 +1398,92 @@ describe('the way from a recorded block to the chain of the node', () => {
           expect(minedPayments()).toBe(payments.length);
         });
 
+        /** The next scan of the outputs fails, which rolls its run back after the rows were worked off. */
+        const failNextScan = () => {
+          scripts = [SCRIPT];
+          const { scantxoutset } = node.handlers;
+          node.handlers.scantxoutset = () => {
+            node.handlers.scantxoutset = scantxoutset;
+            throw new MockRpcError('Out of memory');
+          };
+        };
+
+        it('confirms the tenth of twelve tried ones by its block although the run that found it was rolled back', async () => {
+          const rows = store(12);
+          refuse(rows);
+          const job = single();
+          await drive(job);
+          const mining = () =>
+            node.calls
+              .splice(0)
+              .filter((call) => call.method === 'generateblock')
+              .map((call) => (call.params[1] as string[])[0]);
+          // The first run tried ten, the second the last two and eight of the ten again: now the ninth comes first.
+          const turns = [...rows.slice(8), ...rows.slice(0, 8)];
+          const tenth = turns[9];
+          const hash = node.mine(tenth.signed_tx);
+          failNextScan();
+          job.wake.block(hash);
+          mining();
+          expect(await job.run()).toEqual({ again: false, planned: [500] });
+          // It came to the tenth, found it in the block and mined for the nine before it.
+          expect(mining()).toEqual(turns.slice(0, 9).map((row) => row.signed_tx));
+          expect(states.at(-1)?.[0]).toBe('unavailable');
+          expect(tenth.status).toBe('queued');
+          // The turns are those of the last commit: the retry begins with the first one again, not with the eleventh.
+          expect((await job.run()).again).toBe(true);
+          expect(mining()).toEqual([turns[0].signed_tx]);
+          await drive(job);
+          expect(tenth).toMatchObject({ status: 'confirmed', block_hash: hash, height: 101 });
+          // Every other one was tried at the new tip as well, and waits for the next block.
+          const others = rows.filter((row) => row !== tenth);
+          expect(others.map((row) => [row.status, row.attempt_hash])).toEqual(others.map(() => ['queued', hash]));
+        });
+
+        it('pays the tenth of twelve tried faucet requests by its block although that run was rolled back', async () => {
+          requests = Array.from({ length: 12 }, (_, n) => ({
+            ...faucet,
+            id: `faucet-${n}`,
+            address: n === 5 ? ADDRESS_2 : ADDRESS,
+            ...attempt(),
+          }));
+          // After the two runs below the ninth comes first, so this one is the tenth in turn.
+          const tenth = requests[5];
+          const { generatetoaddress } = node.handlers;
+          node.handlers.generatetoaddress = () => {
+            throw new MockRpcError('the node says no', -1);
+          };
+          const job = single();
+          expect([(await job.run()).again, (await job.run()).again]).toEqual([true, false]);
+          const [hash] = generatetoaddress([1, ADDRESS_2]) as string[];
+          mineGap(FAUCET_MATURING_BLOCKS);
+          failNextScan();
+          job.wake.block(node.blockHash(node.height));
+          for (let n = 0; n < 10 && tenth.status === 'queued'; n++) {
+            const { again, planned } = await job.run();
+            // Something but the interval starts the next run.
+            expect(again || planned.length > 0).toBe(true);
+          }
+          expect(tenth).toMatchObject({ status: 'paid', block_hash: hash, height: 101 });
+        });
+
+        it('goes on with the others however many at the front end every run they are in', async () => {
+          const rows = store(WAYSTONE_BATCH + 2);
+          const poison = new Set(rows.slice(0, WAYSTONE_BATCH).map((row) => row.signed_tx));
+          const { generateblock } = node.handlers;
+          node.handlers.generateblock = (params) => {
+            if (poison.has((params[1] as string[])[0])) {
+              throw new Error('crash');
+            }
+            return generateblock(params);
+          };
+          const job = single();
+          for (let n = 0; n < 2 * WAYSTONE_BATCH; n++) {
+            await job.run();
+          }
+          expect(confirmed()).toBe(2);
+        });
+
         it('tries one again after the backoff that an error answer left behind a batch of waiting ones', async () => {
           const rows = store(2 * WAYSTONE_BATCH + 1);
           refuse(rows.slice(0, -1));
