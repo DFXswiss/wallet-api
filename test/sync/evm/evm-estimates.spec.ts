@@ -37,7 +37,7 @@ describe('the estimates of the prepared payments', () => {
         network: EVM_NETWORKS.Base,
         chainId: EVM_NETWORKS.Base.chainId,
         store: {
-          estimating: async () => [payment],
+          estimating: jest.fn(async () => [] as unknown[]).mockResolvedValueOnce([payment]),
           funds: async () => ({
             nativeAssetId: NATIVE,
             balances: new Map([[NATIVE, 10n ** 18n]]),
@@ -52,8 +52,14 @@ describe('the estimates of the prepared payments', () => {
         wake: { in: (ms) => void wakes.push(ms) },
         metrics,
         log,
+        now: () => 0,
       });
       await job.run();
+      await job.flights.landed();
+      // The landing starts the job again, which goes by what it noted of the payment.
+      expect(wakes.splice(0)).toEqual([0]);
+      await job.run();
+      expect(saveEstimate).toHaveBeenCalledTimes(1);
       expect(saveEstimate.mock.calls[0][2]).toMatchObject({ refusal: null });
       const labels = { network: 'Base', result: 'prepared' };
       expect(metrics.get('wallet_sync_evm_estimates_total', labels)).toBe(count);
