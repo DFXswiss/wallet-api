@@ -61,26 +61,31 @@ export class BitcoinController {
       walletAccountId,
       blockchain,
       dto,
-      async (db, wallet, read) => ({
-        outgoing: await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
-        unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
-        // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, and what the incoming route reads of the
-        // parents of the history, on the same snapshot (not answered).
-        reserved: await this.send.speedUpReservations(walletAccountId, blockchain, db),
-        parents: await this.send.speedUpParents(blockchain, read, db),
+      async (db, wallet, read, reads) => {
+        const outgoing = await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db);
+        const unresolvedPayment = await this.send.unresolved(walletAccountId, blockchain, db);
+        // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, an output of each unconfirmed transaction of
+        // the history that can still be spent (`utxos` of the answer are a page and may not hold it), and what the incoming
+        // route reads of the parents of the history, on the same snapshot (not answered).
+        const reserved = await this.send.speedUpReservations(walletAccountId, blockchain, db);
+        const unconfirmed = read.history.filter((entry) => !entry.confirmed).map((entry) => entry.txid);
+        const coins = reserved && unconfirmed.length > 0 ? await reads.unspentOf(unconfirmed, reserved) : [];
+        const parents = await this.send.speedUpParents(blockchain, read, db);
         // The sales of the account's sent transactions (README.md "Sales"), on the same snapshot (not answered).
-        sales: await this.send.sales(walletAccountId, blockchain, db),
+        const sales = await this.send.sales(walletAccountId, blockchain, db);
         // Feature `dfxSwap`: the swaps they pay (README.md "Swap"), in the same way.
-        swaps: await this.send.swaps(walletAccountId, blockchain, db),
-      }),
+        const swaps = await this.send.swaps(walletAccountId, blockchain, db);
+        return { outgoing, unresolvedPayment, reserved, coins, parents, sales, swaps };
+      },
     );
-    const { reserved, parents, sales, swaps, ...extra } = alongside as NonNullable<typeof alongside>;
+    const { reserved, coins, parents, sales, swaps, ...extra } = alongside as NonNullable<typeof alongside>;
     // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
-    const spedUp = this.send.historyWithSpeedUp(view, extra.outgoing, reserved, parents);
+    const rows = { history: view.history, utxos: coins };
+    const spedUp = this.send.historyWithSpeedUp(rows, extra.outgoing, reserved, parents);
     // A row of a sale names its sale, so the wallet never shows it as a payment to a recipient (no feature switch).
     // A row of a swap names its swap in the same way, while the feature `dfxSwap` is on.
     const history = historyWithSwaps(historyWithSales(spedUp.history, sales), swaps);
-    const plain = { ...spedUp, history, ...extra };
+    const plain = { ...view, history, ...extra };
     // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.
     const answer = this.historyIds ? await this.historyIds.withAccountIds(walletAccountId, blockchain, plain) : plain;
     if (!receive) {

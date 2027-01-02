@@ -6,11 +6,7 @@ import { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { AccountLimiter } from '../../src/bitcoin/account-limiter';
 import { BitcoinController } from '../../src/bitcoin/bitcoin.controller';
 import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import {
-  MAX_LIVE_PREPARES,
-  MAX_REORG_DEPTH_BLOCKS,
-  MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
-} from '../../src/bitcoin/bitcoin-limits';
+import { MAX_LIVE_PREPARES, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
@@ -2281,13 +2277,15 @@ describe('the device account (Postgres, role wallet_api)', () => {
          VALUES ($1, $2, $3, 0, 400, 100)`,
         [REGTEST, deviceAddress(0, 0), paid],
       );
-      await owner.query(`UPDATE "btc_address_transaction" SET "block_time" = now() - interval '1 day'`);
       for (const table of ['btc_utxo', 'btc_address_transaction']) {
         await owner.query(`UPDATE "${table}" SET "block_height" = NULL WHERE "txid" = $1`, [open]);
       }
-      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 100 WHERE "txid" <> $1`, [open]);
-      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 99 WHERE "txid" = $1`, [early]);
-      await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = 99 WHERE "txid" = $1`, [early]);
+      // The rows of the addresses take the block of their transaction over (migration `AddressTransactionHeight`).
+      await owner.query(
+        `UPDATE "btc_transaction" SET "block_time" = now() - interval '1 day',
+           "block_height" = CASE WHEN "txid" = $2 THEN 99 ELSE 100 END WHERE "txid" <> $1`,
+        [open, early],
+      );
       await owner.query(
         `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
            "amount", "fee", "destination", "status") VALUES ($1, $2, $3, '00', $4, 1, 1, 'x', 'queued')`,
@@ -2332,7 +2330,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       );
     });
 
-    it('count a transaction once whatever height each of its addresses shows', async () => {
+    it('count a transaction once, in the block it is in, with each of its addresses', async () => {
       const id = await everything();
       await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
       const addresses = (await listed(id)).addresses.map((row) => row.address);
@@ -2350,92 +2348,213 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const open = await txidOf(deviceAddress(1, 0));
 
       type Height = number | null;
-      /** The height of a transaction, and the one each of its addresses shows. */
-      type Heights = { tx: Height; rows: Height[] };
-      const show = async (txid: string, at: string[], { tx, rows }: Heights) => {
-        await owner.query(`UPDATE "btc_transaction" SET "block_height" = $2 WHERE "txid" = $1`, [txid, tx]);
-        for (const [index, height] of rows.entries()) {
-          await owner.query(
-            `UPDATE "btc_address_transaction" SET "block_height" = $3 WHERE "txid" = $1 AND "address" = $2`,
-            [txid, at[index], height],
-          );
-        }
+      /** The transaction comes into a block or out of it; no address is read again. */
+      const show = async (txid: string, height: Height) => {
+        const time = height === null ? null : new Date(1_700_000_000_000 + height);
+        await owner.query(`UPDATE "btc_transaction" SET "block_height" = $2, "block_time" = $3 WHERE "txid" = $1`, [
+          txid,
+          height,
+          time,
+        ]);
+        const rows: { block_height: Height; block_time: Date | null }[] = await owner.query(
+          `SELECT DISTINCT "block_height", "block_time" FROM "btc_address_transaction" WHERE "txid" = $1`,
+          [txid],
+        );
+        expect(rows).toEqual([{ block_height: height, block_time: time }]);
       };
-      const settled = (height: Height): Heights => ({ tx: height, rows: [height] });
-      const cases: { paid: Heights; early?: Heights; queued?: Heights }[] = [
-        // One address is read again, the other one is not yet, or neither is.
-        { paid: { tx: 100, rows: [null, 100] } },
-        { paid: { tx: 100, rows: [100, null] } },
-        { paid: { tx: 98, rows: [98, null] } },
-        { paid: { tx: 100, rows: [null, null] } },
-        { paid: { tx: 100, rows: [null, 100] }, early: { tx: 99, rows: [null] } },
-        // A reorg moved the transaction to another block, and only one address shows it there.
-        ...[98, 101].flatMap((other) =>
-          [100, other].flatMap((tx) => [{ paid: { tx, rows: [100, other] } }, { paid: { tx, rows: [other, 100] } }]),
-        ),
-        // It took the transaction out of its block.
-        { paid: { tx: null, rows: [null, 100] } },
-        { paid: { tx: null, rows: [101, 100] } },
-        // Only an address of another wallet shows the block the transaction is in now.
-        { paid: { tx: 100, rows: [100, 100] }, early: { tx: 101, rows: [99] } },
-        { paid: { tx: 102, rows: [101, 100] }, early: { tx: 103, rows: [98] }, queued: { tx: 99, rows: [100] } },
-        // More unconfirmed transactions than the limit.
-        { paid: { tx: null, rows: [null, null] }, early: settled(null), queued: settled(null) },
+      const cases: { paid: Height; early: Height; queued: Height }[] = [
+        { paid: 100, early: 99, queued: 100 },
+        // A reorg moves the one of two addresses to another block, or out of one.
+        { paid: 98, early: 99, queued: 100 },
+        { paid: 101, early: 99, queued: 100 },
+        { paid: null, early: 99, queued: 100 },
+        { paid: 102, early: 103, queued: 99 },
+        // All in one block, and more unconfirmed ones than the limit.
+        { paid: 100, early: 100, queued: 100 },
+        { paid: null, early: null, queued: null },
       ];
-      // The second tip is the highest one a reorg can still take block 98 away from.
-      for (const tip of [105, 98 + MAX_REORG_DEPTH_BLOCKS - 1]) {
-        await owner.query(`UPDATE "btc_chain_tip" SET "height" = $1, "node_height" = $1`, [tip]);
-        for (const oldest of [null, 97]) {
-          await show(open, [deviceAddress(1, 0)], settled(oldest));
-          for (const heights of cases) {
-            await show(paid, [deviceAddress(0, 1), deviceAddress(0, 0)], heights.paid);
-            await show(early, [deviceAddress(0, 0)], heights.early ?? settled(99));
-            await show(queued, [deviceAddress(0, 2)], heights.queued ?? settled(100));
-            const now = Date.now();
-            for (const historyLimit of [1, 2, 3, 4]) {
-              const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit }, undefined, now);
-              const byAddress = await chain().account(ACCOUNT, REGTEST, { addresses, historyLimit }, undefined, now);
-              const shape = { tip, oldest, heights, historyLimit };
-              expect({ ...shape, view }).toEqual({ ...shape, view: byAddress });
-              expect({ ...shape, entries: view.history.length, complete: view.historyComplete }).toEqual({
-                ...shape,
-                entries: historyLimit,
-                complete: historyLimit === 4,
-              });
-            }
+      for (const oldest of [null, 97]) {
+        await show(open, oldest);
+        for (const heights of cases) {
+          await show(paid, heights.paid);
+          await show(early, heights.early);
+          await show(queued, heights.queued);
+          const now = Date.now();
+          for (const historyLimit of [1, 2, 3, 4]) {
+            const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit }, undefined, now);
+            const byAddress = await chain().account(ACCOUNT, REGTEST, { addresses, historyLimit }, undefined, now);
+            const shape = { oldest, heights, historyLimit };
+            expect({ ...shape, view }).toEqual({ ...shape, view: byAddress });
+            expect({ ...shape, entries: view.history.length, complete: view.historyComplete }).toEqual({
+              ...shape,
+              entries: historyLimit,
+              complete: historyLimit === 4,
+            });
           }
         }
       }
-
-      // The unconfirmed one comes after many rows without a height whose transactions are in a block by now.
-      await show(open, [deviceAddress(1, 0)], settled(null));
-      await show(paid, [deviceAddress(0, 1), deviceAddress(0, 0)], { tx: 100, rows: [100, 100] });
-      await show(early, [deviceAddress(0, 0)], settled(99));
-      await show(queued, [deviceAddress(0, 2)], settled(100));
-      await owner.query(
-        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
-           "synced_at", "unconfirmed_parents")
-         SELECT $1, lpad(i::text, 64, '0'), '00', 1, 200, 150, 'confirmed', now(), false FROM generate_series(1, 50) i`,
-        [REGTEST],
-      );
-      await owner.query(
-        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "key_id")
-         SELECT a."blockchain", a."address", lpad(i::text, 64, '0'), 1000, 0, a."key_id"
-         FROM "btc_address_transaction" a, generate_series(1, 50) i WHERE a."txid" = $1 AND a."address" = $2`,
-        [queued, deviceAddress(0, 2)],
-      );
-      await owner.query(`UPDATE "account_wallet_address" SET "tx_count" = "tx_count" + 50 WHERE "address" = $1`, [
-        deviceAddress(0, 2),
-      ]);
-      for (const historyLimit of [1, 2, 3]) {
-        const now = Date.now();
-        const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit }, undefined, now);
-        const byAddress = await chain().account(ACCOUNT, REGTEST, { addresses, historyLimit }, undefined, now);
-        expect({ historyLimit, view }).toEqual({ historyLimit, view: byAddress });
-        expect(view.history.map((entry) => entry.txid)).toContain(open);
-        expect(view.history).toHaveLength(historyLimit);
-      }
     }, 120_000);
+
+    describe('with more coins than a page', () => {
+      type Coin = { txid: string; vout: number; value: number };
+      type Page = { importId?: string; addresses?: string[]; utxoLimit: number };
+      const name = ({ txid, vout }: { txid: string; vout: number }) => `${txid}:${vout}`;
+
+      /** Transaction `n` with an output per value, in a block or (null) in the mempool, as the sync service writes it. */
+      const write = async (n: number, address: string, values: number[], height: number | null): Promise<Coin[]> => {
+        const txid = n.toString(16).padStart(64, '0');
+        await owner.query(
+          `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "vsize", "status", "synced_at")
+           VALUES ($1, $2, '00', $3, 1, $4, now())`,
+          [REGTEST, txid, height, height === null ? 'mempool' : 'confirmed'],
+        );
+        await owner.query(
+          `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+           SELECT $1, $2, v.n - 1, $3, v.value, '00', $5, now() FROM unnest($4::bigint[]) WITH ORDINALITY v(value, n)`,
+          [REGTEST, txid, address, values, height],
+        );
+        await transaction(address, txid, height);
+        return values.map((value, vout) => ({ txid, vout, value }));
+      };
+
+      /** Every page of the request, with `between` after each one but the last. */
+      const pages = async (request: Page, between: (page: number) => Promise<void> = async () => undefined) => {
+        const found: Coin[][] = [];
+        for (let utxoCursor: string | undefined; ; ) {
+          const view = await chain().account(ACCOUNT, REGTEST, { ...request, utxoCursor });
+          found.push(view.utxos.map(({ txid, vout, value }) => ({ txid, vout, value })));
+          if (view.utxosNextCursor === null) {
+            return found;
+          }
+          expect(view.utxos).toHaveLength(request.utxoLimit);
+          await between(found.length);
+          utxoCursor = view.utxosNextCursor;
+        }
+      };
+
+      /** Coins of equal and of different values, in and out of a block, one address of them read on its own. */
+      const coins = async (): Promise<{ id: string; addresses: string[]; all: Coin[] }> => {
+        await new ChainStore(api).requestAddresses(REGTEST, OTHER, [deviceAddress(0, 0)], 1_000);
+        await syncPass();
+        const all = await write(1, deviceAddress(0, 0), [500, 700, 500], 90);
+        const { id } = await device();
+        all.push(...(await write(2, deviceAddress(0, 1), [500, 500, 900, 500], 91)));
+        all.push(...(await write(3, deviceAddress(1, 0), [500, 800], null)));
+        all.push(...(await write(4, deviceAddress(0, 2), [500, 1], null)));
+        await owner.query(
+          `UPDATE "btc_watched_address" w SET "confirmed_balance" = COALESCE(
+             (SELECT sum(u."value") FROM "btc_utxo" u WHERE u."address" = w."address"), 0)`,
+        );
+        await syncPass();
+        await listed(id);
+        await syncPass();
+        return { id, addresses: (await listed(id)).addresses.map((row) => row.address), all };
+      };
+
+      it('answers each coin once over the pages, the largest first, with the balance of all in each', async () => {
+        const { id, addresses, all } = await coins();
+        const total = all.reduce((sum, { value }) => sum + value, 0);
+        const order = [...all].sort((a, b) => b.value - a.value || (name(a) < name(b) ? -1 : 1)).map(name);
+        for (const keys of ['one address on its own', 'every address by its key']) {
+          for (const utxoLimit of [1, 2, 3, 4, 10, 11, 1_000]) {
+            const byKey = await pages({ importId: id, utxoLimit });
+            const shape = { keys, utxoLimit };
+            expect({ ...shape, pages: byKey.map((page) => page.map(name).sort()) }).toEqual({
+              ...shape,
+              pages: Array.from({ length: Math.ceil(order.length / utxoLimit) }, (_v, index) =>
+                order.slice(index * utxoLimit, (index + 1) * utxoLimit).sort(),
+              ),
+            });
+            expect({ ...shape, pages: await pages({ addresses, utxoLimit }) }).toEqual({ ...shape, pages: byKey });
+            const { balance } = await chain().account(ACCOUNT, REGTEST, { importId: id, utxoLimit });
+            expect({ ...shape, total: balance.total }).toEqual({ ...shape, total });
+          }
+          await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+        }
+      }, 60_000);
+
+      it('has no gap and no coin twice while a sync writes between the pages', async () => {
+        const { id, all } = await coins();
+        const at = deviceAddress(0, 1);
+        const writes: (() => Promise<unknown>)[] = [
+          // The unconfirmed ones come into a block, which moves them in the index.
+          async () => {
+            await owner.query(`UPDATE "btc_transaction" SET "block_height" = 104 WHERE "block_height" IS NULL`);
+            await owner.query(`UPDATE "btc_utxo" SET "block_height" = 104 WHERE "block_height" IS NULL`);
+          },
+          // A larger coin than the last one answered and a smaller one arrive.
+          () => write(5, at, [950, 2], null),
+          // The key of every coin is stored, and a reorg takes blocks away.
+          () => fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest),
+          async () => {
+            await owner.query(`UPDATE "btc_transaction" SET "block_height" = NULL WHERE "block_height" > 90`);
+            await owner.query(`UPDATE "btc_utxo" SET "block_height" = NULL WHERE "block_height" > 90`);
+          },
+        ];
+        const answered = await pages({ importId: id, utxoLimit: 2 }, async (page) => {
+          await writes[page - 1]?.();
+        });
+        const found = answered.flat().map(name);
+        expect(new Set(found).size).toBe(found.length);
+        expect(found).toEqual(expect.arrayContaining(all.map(name)));
+        // Of the new ones the smaller one, which comes behind the page it was written after.
+        expect(found.filter((coin) => !all.map(name).includes(coin))).toEqual([`${'5'.padStart(64, '0')}:1`]);
+      });
+
+      it('leaves out a coin spent or reserved meanwhile', async () => {
+        const { id, all } = await coins();
+        const [first, ...rest] = await pages({ importId: id, utxoLimit: 1 }, async (page) => {
+          if (page === 1) {
+            await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = 'x' WHERE "value" = 800`);
+            await owner.query(
+              `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+                 "amount", "fee", "destination", "status") VALUES ($1, $2, $3, '00', $4, 1, 1, 'x', 'queued')`,
+              [REGTEST, 'd2'.repeat(32), OTHER, JSON.stringify([{ txid: all[1].txid, vout: 1 }])],
+            );
+          }
+        });
+        expect(first.map((coin) => coin.value)).toEqual([900]);
+        // Without the one of 800, which is spent, and the one of 700, which is reserved.
+        expect(rest.flat().map((coin) => coin.value)).toEqual([500, 500, 500, 500, 500, 500, 500, 1]);
+        expect(all).toHaveLength(11);
+      });
+
+      it('finds an unspent output of each unconfirmed transaction whatever the page holds', async () => {
+        const { id, addresses } = await coins();
+        const [three, four] = [3, 4].map((n) => String(n).padStart(64, '0'));
+        const unspent = async (request: object, reserved: string[]) => {
+          const view = await chain().account(
+            ACCOUNT,
+            REGTEST,
+            { ...request, utxoLimit: 1 },
+            async (_db, _wallet, _read, reads) => reads.unspentOf([three, four, 'ff'.repeat(32)], new Set(reserved)),
+          );
+          expect(view.utxos.map((coin) => coin.value)).toEqual([900]);
+          return view.alongside?.sort((a, b) => (a.txid < b.txid ? -1 : 1));
+        };
+        for (const request of [{ importId: id }, { addresses }]) {
+          expect((await unspent(request, []))?.map((coin) => [coin.txid, coin.confirmed])).toEqual([
+            [three, false],
+            [four, false],
+          ]);
+          expect(await unspent(request, [`${three}:0`, `${four}:0`, `${four}:1`])).toEqual([
+            { txid: three, vout: 1, confirmed: false },
+          ]);
+        }
+      });
+
+      it('refuses a limit and a cursor that are none', async () => {
+        const { id } = await device();
+        for (const utxoLimit of [0, 1_001, 1.5]) {
+          expect(await failure(chain().account(ACCOUNT, REGTEST, { importId: id, utxoLimit }))).toBe(
+            '400 UtxoLimitInvalid',
+          );
+        }
+        expect(await failure(chain().account(ACCOUNT, REGTEST, { importId: id, utxoCursor: 'x' }))).toBe(
+          '400 UtxoCursorInvalid',
+        );
+      });
+    });
 
     it('see nothing another account’s watch brought before the account sees the address', async () => {
       await new ChainStore(api).requestAddresses(REGTEST, OTHER, [deviceAddress(0, 0)], 1_000);

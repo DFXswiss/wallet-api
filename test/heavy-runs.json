@@ -207,6 +207,7 @@
         "test/sync/schema.db-spec.ts",
         "test/sync/roles.db-spec.ts",
         "test/sync/descriptor-account-key.db-spec.ts",
+        "test/sync/address-transaction-height-migration.db-spec.ts",
         "test/sync/bitcoin-cancel-migration.db-spec.ts",
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",

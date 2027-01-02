@@ -1,14 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
-import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './account-view';
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_UTXO_LIMIT } from './account-view';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 import { BitcoinSaleDto, PaymentSwapDto } from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 import { BitcoinOutgoingDto, HISTORY_ID_DESCRIPTION } from './bitcoin-submit.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
-// BitcoinService, which answers the documented codes (`AddressInvalid`, `HistoryLimitInvalid`).
+// ChainService, which answers the documented codes (`AddressInvalid`, `HistoryLimitInvalid`, `UtxoLimitInvalid`,
+// `UtxoCursorInvalid`).
 export class BitcoinAccountRequestDto {
   @ApiPropertyOptional({
     description:
@@ -43,6 +44,24 @@ export class BitcoinAccountRequestDto {
   @IsAbsentOr()
   @IsNumber()
   historyLimit?: number;
+
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: MAX_UTXO_LIMIT,
+    default: MAX_UTXO_LIMIT,
+    type: 'integer',
+    description: 'The most unspent outputs of the answer.',
+  })
+  @IsAbsentOr()
+  @IsNumber()
+  utxoLimit?: number;
+
+  @ApiPropertyOptional({
+    description: '`utxosNextCursor` of the answer before: `utxos` go on behind its last output.',
+  })
+  @IsAbsentOr()
+  @IsString()
+  utxoCursor?: string;
 
   @ApiPropertyOptional({
     format: 'uuid',
@@ -205,8 +224,20 @@ export class BitcoinAccountResponseDto {
   @ApiProperty({ type: [BitcoinAddressViewDto] })
   addresses: BitcoinAddressViewDto[];
 
-  @ApiProperty({ type: [BitcoinUtxoDto] })
+  @ApiProperty({
+    type: [BitcoinUtxoDto],
+    description:
+      'The unspent outputs, at most `utxoLimit`. A wallet with more answers the largest first, page by page ' +
+      '(`utxosNextCursor`). Their sum is not the balance.',
+  })
   utxos: BitcoinUtxoDto[];
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'The `utxoCursor` of the next page of `utxos`; null when no output follows.',
+  })
+  utxosNextCursor: string | null;
 
   @ApiProperty({ type: [BitcoinHistoryEntryDto], description: 'Unconfirmed first, then newest first.' })
   history: BitcoinHistoryEntryDto[];

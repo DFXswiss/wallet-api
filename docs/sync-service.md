@@ -189,6 +189,15 @@ next receive address the wallet list computes when a transaction arrives during 
 container of the earlier image, and the row comes with the next top-up. Coins an earlier sync service writes carry no
 key; the job `.keys` marks them.
 
+**The block of a transaction in the rows of its addresses, and the rollout of `AddressTransactionHeight1799580180000`.**
+A row of `btc_address_transaction` carries `block_height` and `block_time` of its `btc_transaction`. The trigger
+`bitcoin_transaction_height` writes them into every row of a transaction with the statement that changes them there, so
+a transaction of several addresses changes its block at once for all of them, also before the other addresses are read
+again. `POST account` reads the newest transactions by these columns alone, and the balance history and the portfolio read
+them as well. The migration takes its one table lock as above, creates the trigger, and then corrects the rows from before
+in batches outside the transaction of the run, each transaction on its own; a repeated run finishes an interrupted one.
+An API or sync container of an earlier image may run beside the new one: the trigger follows its writes too.
+
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the

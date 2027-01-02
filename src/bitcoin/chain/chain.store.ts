@@ -1,8 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
+import type { HistoryCoin } from '../account-view';
 import {
-  MAX_REORG_DEPTH_BLOCKS,
   MAX_WAITING_REQUESTS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
@@ -35,10 +35,29 @@ export type AddressRow = {
 
 export type UtxoRow = { txid: string; vout: number; address: string; value: number; blockHeight: number | null };
 
-/** One row per address and transaction, with the transaction's columns. */
+/**
+ * A coin's place in the order the coins are paged in: the largest value first, then by txid and output. Nothing of it ever
+ * changes, unlike the confirmation of a coin, so a page goes on where the one before ended whatever a sync writes between
+ * them.
+ */
+export type UtxoKey = Pick<UtxoRow, 'value' | 'txid' | 'vout'>;
+
+/** The first `limit` coins behind `after` (null: from the start) in the order of {@link UtxoKey}. */
+export type UtxoPage = { after: UtxoKey | null; limit: number };
+
+const compareUtxoKeys = (a: UtxoKey, b: UtxoKey): number =>
+  b.value - a.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout);
+
+/** The parameters of a page: the place to go on from, in front of every coin for the first page, and the limit. */
+const pageParams = ({ after, limit }: UtxoPage): unknown[] =>
+  after ? [after.value, after.txid, after.vout, limit] : ['9223372036854775807', '', 0, limit];
+
+/**
+ * What the addresses of the wallet together received and sent in a transaction, with the transaction's columns. The rows of
+ * one transaction add up: there are two when some of the wallet's addresses are read by the key and others on their own.
+ */
 export type HistoryRow = {
   txid: string;
-  address: string;
   received: number;
   sent: number;
   blockHeight: number | null;
@@ -326,9 +345,12 @@ export type XpubWallet = { id: string; blockchain: string; scriptType: Descripto
 export type WalletReads = {
   addresses: readonly string[];
   rows: AddressRow[];
-  utxos(): Promise<UtxoRow[]>;
+  /** One page of the unspent outputs, in the order of {@link UtxoKey}. */
+  utxos(page: UtxoPage): Promise<UtxoRow[]>;
   /** The rows of (at least) the newest `limit` transactions. */
   history(limit: number): Promise<HistoryRow[]>;
+  /** Of each of the unconfirmed transactions `txids` one unspent output that is not in `reserved` (`txid:vout`), if any. */
+  unspentOf(txids: readonly string[], reserved: ReadonlySet<string>): Promise<HistoryCoin[]>;
   /** The net change of the addresses together by block time; `time` null for transactions whose time is unknown. */
   confirmedNets(): Promise<Pick<ConfirmedNetRow, 'time' | 'net'>[]>;
 };
@@ -344,6 +366,9 @@ const ofWallet = (address: string) => `CROSS JOIN LATERAL (
   SELECT 1 FROM "account_wallet_address" f WHERE f."wallet_id" = $3 AND f."address" = ${address} AND ${readByKey('f')}
   LIMIT 1) own_address`;
 
+/** SQL: above the height of every block (the largest value of the column). */
+const MAX_HEIGHT = 2_147_483_647;
+
 const utxoRow = (row: Record<string, unknown>): UtxoRow => ({
   txid: row.txid as string,
   vout: row.vout as number,
@@ -354,7 +379,6 @@ const utxoRow = (row: Record<string, unknown>): UtxoRow => ({
 
 const historyRow = (row: Record<string, unknown>): HistoryRow => ({
   txid: row.txid as string,
-  address: row.address as string,
   received: number(row.received),
   sent: number(row.sent),
   blockHeight: row.block_height as number | null,
@@ -370,13 +394,18 @@ const netRow = (row: Record<string, unknown>): ConfirmedNetRow => ({
 });
 
 /**
- * SQL: no queued or broadcast outgoing transaction spends the output `u` (step 6): its input is reserved until the chain
- * sync shows the spend.
+ * SQL: the outputs of the blockchain `$1` that a queued or broadcast outgoing transaction spends (step 6): an input is
+ * reserved until the chain sync shows the spend. {@link NOT_RESERVED} reads the list once (`NOT IN`), whatever the number of
+ * coins: a join would depend on how many of them the planner expects, and after many rows were written it expects one.
  */
-const NOT_OUTGOING = `NOT EXISTS (
-  SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-  WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
-    AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`;
+const RESERVED = `"reserved" AS MATERIALIZED (
+  SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout"
+  FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+  WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+    AND i->>'txid' IS NOT NULL AND i->>'vout' IS NOT NULL)`;
+
+/** SQL: the output `u` is not in the list of {@link RESERVED}. */
+const NOT_RESERVED = `(u."txid", u."vout") NOT IN (SELECT "txid", "vout" FROM "reserved")`;
 
 /**
  * The reads (and the request writes) of the Bitcoin routes on the tables the sync service fills
@@ -540,36 +569,69 @@ export class ChainStore {
   /**
    * Unspent outputs. An output a mempool transaction spends already is left out, and so is an input of a queued or
    * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent.
+   * With `page` only these; the statement still reads every coin of the addresses, to find the largest ones.
    */
-  async utxos(blockchain: string, addresses: readonly string[]): Promise<UtxoRow[]> {
+  async utxos(blockchain: string, addresses: readonly string[], page?: UtxoPage): Promise<UtxoRow[]> {
     const rows = await this.db.query(
-      `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+      `WITH ${RESERVED}
+       SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
-         AND ${NOT_OUTGOING}`,
-      [blockchain, addresses],
+         AND ${NOT_RESERVED} ${
+           page
+             ? `AND (u."value" < $3::bigint OR (u."value" = $3 AND (u."txid", u."vout") > ($4::text, $5::int)))
+                ORDER BY u."value" DESC, u."txid", u."vout" LIMIT $6`
+             : ''
+         }`,
+      [blockchain, addresses, ...(page ? pageParams(page) : [])],
     );
     return rows.map(utxoRow);
   }
 
   /**
-   * The rows of the newest `limit` transactions of the addresses, in the order of the account view (unconfirmed
-   * first, then by height, newest first, then by txid); older transactions are not read.
+   * Of each of the unconfirmed transactions `txids` one unspent output at `addresses` that no payment spends or reserves,
+   * if there is any: `reserved` names those of the prepared payments (`txid:vout`). The outputs are read by the transaction,
+   * before the addresses are compared (`OFFSET 0`): the planner would otherwise look up every address per transaction.
+   */
+  async unspentOf(
+    blockchain: string,
+    addresses: readonly string[],
+    txids: readonly string[],
+    reserved: ReadonlySet<string>,
+  ): Promise<HistoryCoin[]> {
+    const rows: { txid: string; vout: number }[] = await this.db.query(
+      `WITH ${RESERVED}
+       SELECT t."txid", c."vout" FROM unnest($2::text[]) AS t("txid")
+       CROSS JOIN LATERAL (
+         SELECT u."vout" FROM (
+           SELECT x."txid", x."vout", x."address" FROM "btc_utxo" x
+           WHERE x."blockchain" = $1 AND x."txid" = t."txid" AND x."spent_by_txid" IS NULL AND x."block_height" IS NULL
+           OFFSET 0) u
+         WHERE u."address" = ANY($3::text[]) AND (u."txid" || ':' || u."vout") <> ALL($4::text[]) AND ${NOT_RESERVED}
+         LIMIT 1) c`,
+      [blockchain, txids, addresses, [...reserved]],
+    );
+    return rows.map(({ txid, vout }) => ({ txid, vout, confirmed: false }));
+  }
+
+  /**
+   * The newest `limit` transactions of the addresses, in the order of the account view (unconfirmed first, then by height,
+   * newest first, then by txid), by the height the rows of the addresses carry: it is the one of the transaction
+   * (migration `1799580180000-AddressTransactionHeight`), so no other transaction is looked up.
    */
   async history(blockchain: string, addresses: readonly string[], limit: number): Promise<HistoryRow[]> {
     const rows = await this.db.query(
       `WITH "newest" AS (
-         SELECT a."txid" FROM "btc_address_transaction" a
-         JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"
+         SELECT a."txid", sum(a."received") AS "received", sum(a."sent") AS "sent"
+         FROM "btc_address_transaction" a
          WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[])
          GROUP BY a."txid"
-         ORDER BY (max(t."block_height") IS NOT NULL), max(t."block_height") DESC, a."txid"
+         ORDER BY (max(a."block_height") IS NOT NULL), max(a."block_height") DESC, a."txid"
          LIMIT $3
        )
-       SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
-       FROM "btc_address_transaction" a
-       JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"
-       WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[]) AND a."txid" IN (SELECT "txid" FROM "newest")
-       ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, a."txid", a."address"`,
+       SELECT n."txid", n."received", n."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
+       FROM "newest" n
+       JOIN "btc_transaction" t ON t."blockchain" = $1 AND t."txid" = n."txid"
+       ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, n."txid"`,
       [blockchain, addresses, limit],
     );
     return rows.map(historyRow);
@@ -618,8 +680,9 @@ export class ChainStore {
     return {
       addresses,
       rows: await this.addresses(blockchain, read),
-      utxos: () => this.utxos(blockchain, read),
+      utxos: (page) => this.utxos(blockchain, read, page),
       history: (limit) => this.history(blockchain, read, limit),
+      unspentOf: (txids, reserved) => this.unspentOf(blockchain, read, txids, reserved),
       confirmedNets: () => this.confirmedNets(blockchain, read),
     };
   }
@@ -669,114 +732,80 @@ export class ChainStore {
         txCount: number(row.tx_count),
       }));
     const key = [blockchain, wallet.keyId, wallet.id, late];
-    const byKey = new Set(rows.map((row) => row.address));
+    const byKey = rows.map((row) => row.address);
     return {
       addresses: stored.map((row) => row.address),
       rows: [...rows, ...(await also(() => this.addresses(blockchain, seen)))],
-      utxos: async () => {
-        // Every coin of the key; which of them are at an address read by its key, the addresses read above say, so no coin
-        // needs a lookup of its own. The reserved outputs are one list the statement reads once (`NOT IN`): a join would
-        // depend on how many coins the planner expects, and after many rows were written it expects one.
-        const own: Record<string, unknown>[] = await this.db.query(
-          `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
-           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL
-             AND (u."txid", u."vout") NOT IN (
-               SELECT i->>'txid', (i->>'vout')::int
-               FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-               WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
-                 AND i->>'txid' IS NOT NULL AND i->>'vout' IS NOT NULL)`,
-          [blockchain, wallet.keyId],
+      utxos: async (page) => {
+        // `IDX_btc_utxo_key` holds the coins of the key in the order of the page, the confirmed ones and the others each in a
+        // section of its own. From each section come the coins of the value the page before ended with, behind its last one,
+        // and then the smaller ones: each part starts at its place in the index and ends at the limit, so a page costs the
+        // same whatever the number of coins. Each coin read looks up its address in the wallet.
+        const part = (section: 0 | 1, behind: string) => `(
+             SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+             ${ofWallet('u."address"')}
+             WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."address" <> ALL($4::text[]) AND u."spent_by_txid" IS NULL
+               AND CASE WHEN u."block_height" IS NULL THEN 1 ELSE 0 END = ${section}
+               AND ${behind} AND ${NOT_RESERVED}
+             ORDER BY u."value" DESC, u."txid", u."vout" LIMIT $8)`;
+        const same = `u."value" = $5::bigint AND (u."txid", u."vout") > ($6::text, $7::int)`;
+        const smaller = `u."value" < $5::bigint`;
+        const own = await this.db.query(
+          `WITH ${RESERVED}
+           SELECT c.* FROM (
+             ${[part(0, same), part(0, smaller), part(1, same), part(1, smaller)].join(' UNION ALL ')}) c
+           ORDER BY c."value" DESC, c."txid", c."vout" LIMIT $8`,
+          [...key, ...pageParams(page)],
         );
-        return [
-          ...own.filter((row) => byKey.has(row.address as string)).map(utxoRow),
-          ...(await also(() => this.utxos(blockchain, seen))),
-        ];
+        return [...own.map(utxoRow), ...(await also(() => this.utxos(blockchain, seen, page)))]
+          .sort(compareUtxoKeys)
+          .slice(0, page.limit);
       },
       history: async (limit) => {
-        // The newest by the height of the transaction itself, each once, as `history` reads them. Each address is synced on
-        // its own, so the row of an address may hold another height than the transaction: none while the address is not
-        // read again yet, or one of the blocks a reorg took away until the rollback. Each of the four parts goes by the
-        // height of the transaction (none comes first), and the limit applies to all of them together:
-        // - `unconfirmed`: no height in the row nor in the transaction, among the first rows without a height in the order
-        //   of the txid. Bounded by ten times the limit.
-        // - `waiting`: every row without a height, whatever the transaction has. Read only when `unconfirmed` does not
-        //   reach the limit, as nothing comes before those. Bounded by the rows of the key without a height; they have to
-        //   be read all, as only the transaction says which of them is the newest.
-        // - `confirmed`: the same height in both, so a transaction counts once. Read from the highest block down, up to
-        //   the limit.
-        // - `moved`: another height in the row than in the transaction, or none there. Only blocks a reorg can take away
-        //   have such rows (`MAX_REORG_DEPTH_BLOCKS`), so it is bounded by the transactions of the key in these blocks.
-        // All four come from `IDX_btc_address_transaction_key`, with one look at the transaction by its primary key per
-        // row. `waiting` and `moved` are ranked before the address of a row is looked up in the wallet, so only the rows up
-        // to the limit need that lookup. The rows of each of the newest transactions come from
-        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps these steps in their order: as a plain join the planner may
-        // look up every address first, or read every transaction of the key for each of the newest.
-        const transactionOf = `CROSS JOIN LATERAL (
-               SELECT b."block_height" FROM "btc_transaction" b
-               WHERE b."blockchain" = $1 AND b."txid" = a."txid" LIMIT 1) t`;
-        const ofKey = `a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
-               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END`;
-        const ranked = (condition: string) => `SELECT r."txid", r."block_height" FROM (
-               SELECT a."txid", a."address", t."block_height" FROM "btc_address_transaction" a
-               ${transactionOf}
-               WHERE ${ofKey} ${condition}
-               ORDER BY t."block_height" DESC, a."txid" OFFSET 0) r
-             ${ofWallet('r."address"')}
-             GROUP BY r."block_height", r."txid"
-             ORDER BY r."block_height" DESC, r."txid"
-             LIMIT $5`;
+        // The rows of the key carry the height of their transaction (migration `1799580180000-AddressTransactionHeight`), so
+        // `IDX_btc_address_transaction_key` holds them in the order of the account view: first those without a height
+        // (section 0), then from the highest block down (section 1), each by txid. A transaction has as many rows as it has
+        // addresses of the key, which can be thousands, so each step goes from one transaction to the next by its place in
+        // the index: the next without a height, else the next of the same block, else the first of a lower one. That is at
+        // most three looks per transaction, up to the limit, whatever the number of transactions and of their rows. Before
+        // the first block the height is the highest there is. The sums come from the rows of each of these transactions
+        // (`IDX_btc_address_transaction_txid`); `OFFSET 0` keeps the planner from reading every one of the key for each.
+        const next = (section: 0 | 1, behind: string) => `(
+             SELECT ${section} AS "section", a."block_height", a."txid" FROM "btc_address_transaction" a
+             ${ofWallet('a."address"')}
+             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = ${section} AND ${behind}
+             ORDER BY a."block_height" DESC, a."txid" LIMIT 1)`;
         const own = await this.db.query(
-          `WITH "unconfirmed" AS (
-             SELECT a."txid" FROM (
-               SELECT a."txid", a."address" FROM "btc_address_transaction" a
-               WHERE ${ofKey} = 0
-               ORDER BY a."block_height" DESC, a."txid"
-               LIMIT $5::int * 10) a
-             ${ofWallet('a."address"')}
-             ${transactionOf}
-             WHERE t."block_height" IS NULL
-             GROUP BY a."txid"
-             ORDER BY a."txid"
-             LIMIT $5
-           ), "waiting" AS (
-             ${ranked('= 0 AND (SELECT count(*) FROM "unconfirmed") < $5')}
-           ), "confirmed" AS (
-             SELECT a."txid", a."block_height" FROM "btc_address_transaction" a
-             ${ofWallet('a."address"')}
-             ${transactionOf}
-             WHERE ${ofKey} = 1 AND t."block_height" = a."block_height"
-             GROUP BY a."block_height", a."txid"
-             ORDER BY a."block_height" DESC, a."txid"
-             LIMIT $5
-           ), "moved" AS (
-             ${ranked(`= 1
-                 AND a."block_height" > (
-                   SELECT COALESCE(max(c."height"), 0) - ${MAX_REORG_DEPTH_BLOCKS} FROM "btc_chain_tip" c
-                   WHERE c."blockchain" = $1)
-                 AND t."block_height" IS DISTINCT FROM a."block_height"`)}
-           ), "newest" AS (
-             SELECT c."txid" FROM (
-               SELECT "txid", NULL::int AS "block_height" FROM "unconfirmed"
-               UNION SELECT "txid", "block_height" FROM "waiting"
-               UNION SELECT "txid", "block_height" FROM "confirmed"
-               UNION SELECT "txid", "block_height" FROM "moved") c
-             ORDER BY (c."block_height" IS NOT NULL), c."block_height" DESC, c."txid"
-             LIMIT $5
+          `WITH RECURSIVE "newest" AS (
+             SELECT 0 AS "place", 0 AS "section", ${MAX_HEIGHT} AS "height", ''::text AS "txid"
+             UNION ALL
+             SELECT n."place" + 1, s."section", COALESCE(s."block_height", ${MAX_HEIGHT}), s."txid"
+             FROM "newest" n CROSS JOIN LATERAL (
+               SELECT c.* FROM (
+                 ${next(0, `n."section" = 0 AND a."block_height" IS NULL AND a."txid" > n."txid"`)} UNION ALL
+                 ${next(1, `a."block_height" = n."height" AND a."txid" > n."txid"`)} UNION ALL
+                 ${next(1, `a."block_height" < n."height"`)}) c
+               ORDER BY c."section", c."block_height" DESC, c."txid" LIMIT 1) s
+             WHERE n."place" < $5::int
            )
-           SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
+           SELECT n."txid", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
            FROM "newest" n
            CROSS JOIN LATERAL (
-             SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
-             WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
-           ${ofWallet('a."address"')}
+             SELECT sum(r."received") AS "received", sum(r."sent") AS "sent" FROM (
+               SELECT x."address", x."received", x."sent", x."key_id" FROM "btc_address_transaction" x
+               WHERE x."blockchain" = $1 AND x."txid" = n."txid" OFFSET 0) r
+             ${ofWallet('r."address"')}
+             WHERE r."key_id" = $2 AND r."address" <> ALL($4::text[])) a
            CROSS JOIN LATERAL (
              SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
              WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
-           WHERE a."key_id" = $2 AND a."address" <> ALL($4::text[])`,
+           WHERE n."place" > 0`,
           [...key, limit],
         );
         return [...own.map(historyRow), ...(await also(() => this.history(blockchain, seen, limit)))];
       },
+      unspentOf: (txids, reserved) => this.unspentOf(blockchain, [...byKey, ...seen], txids, reserved),
       confirmedNets: async () => {
         const own = await this.db.query(
           `SELECT sum(a."received" - a."sent") AS "net", extract(epoch FROM a."block_time")::bigint AS "time"

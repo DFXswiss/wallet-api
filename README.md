@@ -2820,8 +2820,9 @@ the DFX Web Wallet's own wallet; an import never reaches it, its fifth descripto
 
 ### `POST account`
 
-Request: `{ "addresses"?: string[1..50], "receiveAddresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: string,
-"scriptType"?: string }` (default 50), at most one of `addresses` and `receiveAddresses` (both answer 400
+Request: `{ "addresses"?: string[1..50], "receiveAddresses"?: string[1..50], "historyLimit"?: 1..100, "utxoLimit"?: 1..1000,
+"utxoCursor"?: string, "importId"?: string, "scriptType"?: string }` (`historyLimit` 50 and `utxoLimit` 1000 by default;
+`utxoCursor` asks for the next page of `utxos`, below), at most one of `addresses` and `receiveAddresses` (both answer 400
 `AddressInvalid`). Without either the account answers from the addresses of the registered descriptors (`POST
 descriptor`) of one wallet: without `importId` those of the DFX Web Wallet's own wallet, with `importId` only that imported seed's, and with
 `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`; only with `importId`) only its descriptor of that type. `importId` may
@@ -2885,6 +2886,14 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   `queued` or `broadcast` transaction of `outgoing` is left out until the chain sync shows its spend; `balance` stays the
   chain's. A zero-value UTXO is
   listed with `value: 0`; it is valid on chain, anyone can send one to a known address, and prepare never spends it.
+  An answer names at most `utxoLimit` of them: of a wallet with more, the largest. Their sum is then not the balance;
+  `balance` always counts every output.
+- `utxosNextCursor`: null when `utxos` holds the last output, which it does for every wallet with at most `utxoLimit` of
+  them. Otherwise the opaque text to send as `utxoCursor` in the same request for the next page. The pages go from the
+  largest value to the smallest, equal values by `txid` and `vout`, an order no sync changes: an output that is unspent
+  all the while comes exactly once, whether or not it is confirmed between two pages. One that arrives meanwhile comes
+  only when its place is still ahead, and one that is spent meanwhile no longer comes. Everything else of the answer is
+  the same on every page and of the moment of that page. `prepare` chooses its outputs itself and needs no page.
 - `history[]`: `{ txid, confirmed, height, time, confirmations, netAmount, fee, direction }`, unconfirmed first, then
   newest first. `netAmount` is what the given addresses received minus what they spent, so an outgoing payment
   includes its fee. `direction` is `incoming`, `outgoing`, or `self`. `fee` is the whole transaction fee.
@@ -2932,11 +2941,13 @@ cancellation }`, and `expiresAt` on a `prepared` row alone. `status` is `prepare
 
 Errors:
 
-- 400 `BadRequest`: `addresses` or `receiveAddresses` not an array of strings (including `null`); `historyLimit` not a
-  number (including `null`); `importId` or `scriptType` not a string (including `null`).
+- 400 `BadRequest`: `addresses` or `receiveAddresses` not an array of strings (including `null`); `historyLimit` or
+  `utxoLimit` not a number (including `null`); `utxoCursor`, `importId` or `scriptType` not a string (including `null`).
 - 400 `AddressInvalid`: `addresses` or `receiveAddresses` with no address, more than 50, or one that is not P2WPKH on
   the network (including a wrong length); both fields in one request.
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
+- 400 `UtxoLimitInvalid`: `utxoLimit` not an integer from 1 to 1000.
+- 400 `UtxoCursorInvalid`: `utxoCursor` not a `utxosNextCursor` of this route.
 - 400 `ImportIdInvalid`: `importId` not a lower-case UUID.
 - 400 `WalletSelectorInvalid`: `scriptType` without `importId` or not one of the four types, or `importId` together
   with `addresses` or `receiveAddresses`.

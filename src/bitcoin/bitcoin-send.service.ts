@@ -42,7 +42,7 @@ import { PaymentSwap, assertSwapOffered, parsePaymentSwap, storedSwap } from '..
 import { SWAP_NETWORKS } from '../swap/swap-networks';
 import { SwapService } from '../swap/swap.service';
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
-import type { HistoryView, UtxoView } from './account-view';
+import type { HistoryCoin, HistoryView } from './account-view';
 import {
   SpeedUpParents,
   childInputs,
@@ -1429,9 +1429,10 @@ export class BitcoinSendService {
   /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
    * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
-   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are.
+   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are. `utxos`
+   * hold an unspent output of every unconfirmed row that still has one of the wallet, so never a page of the outputs.
    */
-  historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
+  historyWithSpeedUp<T extends { history: HistoryView[]; utxos: readonly HistoryCoin[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
     reserved: ReadonlySet<string> = new Set(),

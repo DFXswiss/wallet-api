@@ -1,6 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
-import type { HistoryView, UtxoView } from './account-view';
+import type { HistoryCoin, HistoryView } from './account-view';
 import { CancelOutgoingStatus, INCREMENTAL_RELAY_SAT_PER_VB } from './bitcoin-cancel';
 import { MAX_PAYMENT_VERSIONS } from './bitcoin-limits';
 import { DUST_THRESHOLD } from './bitcoin-network';
@@ -944,8 +944,8 @@ export type SpeedUpParents = {
  * answers 404 `PaymentNotFound`: the answer cannot tell an outgoing row older than the recent ones from a payment not
  * sent through this service); another unconfirmed outgoing one was not sent through this service (404
  * `PaymentNotFound` on the route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
- * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
- * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
+ * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` hold one of every such
+ * row that has one (`ChainStore.unspentOf`, never a page of the answer's outputs) and leave out what a mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
  * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
  * answers `ParentReplaced` (`parents.stale`), then `OutputAlreadySpent`, then `TooManyUnconfirmedAncestors`
  * (`parents.tooManyAncestors`), then `AncestryUnknown` (`parents.ancestryUnknown`). What needs the fee rate, and the
@@ -954,7 +954,7 @@ export type SpeedUpParents = {
 export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
-  utxos: readonly UtxoView[],
+  utxos: readonly HistoryCoin[],
   reserved: ReadonlySet<string> = new Set(),
   parents: SpeedUpParents = { stale: new Set(), tooManyAncestors: new Set(), ancestryUnknown: new Set() },
 ): HistorySpeedUpView[] {
