@@ -123,6 +123,10 @@ export const PAYMENT_BLOCK_COLUMNS = {
   noted: ['nonce_height', 'named_height', 'ahead_height'],
 } as const;
 
+/** An update answers its rows in no order, and a `bigint` can be above what a number holds. */
+const highestId = (rows: readonly { id: string }[]): string =>
+  rows.reduce((top, { id }) => (BigInt(id) > top ? BigInt(id) : top), 0n).toString();
+
 const isAnyAbove = (columns: readonly string[]): string =>
   columns.map((column) => `o."${column}" > $2::bigint`).join(' OR ');
 
@@ -153,24 +157,29 @@ export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, for
   const notes = PAYMENT_BLOCK_COLUMNS.noted.map(
     (column) => `"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`,
   );
-  // Before the nonces of the addresses go: by them it finds the payments something was counted for.
-  await tx.query(
-    `WITH touched AS MATERIALIZED (
-       SELECT o."id" FROM "evm_outgoing_transaction" o
-       WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND (
-         ${isAnyAbove(PAYMENT_BLOCK_COLUMNS.noted)} OR EXISTS (
-           SELECT 1 FROM "evm_address" e
-           WHERE e."network_id" = $1 AND e."address" = o."from" AND e."chain_nonce_height" > $2::bigint
-         )
-       ) ORDER BY o."id" FOR UPDATE
-     )
-     UPDATE "evm_outgoing_transaction" o SET ${notes.join(', ')},
-       "next_look_at" = CASE WHEN o."next_look_at" IS NOT NULL THEN ${newsAt('o."next_look_at"', '0')} END,
-       "is_told" = o."is_told" OR o."next_look_at" IS NOT NULL,
-       "updated_at" = greatest(o."updated_at", clock_timestamp())
-     FROM touched WHERE o."id" = touched."id"`,
-    [network, forkHeight],
-  );
+  // Before the nonces of the addresses go: by them it finds the payments something was counted for. Those stay found after
+  // their part, so each part goes on behind the last payment of the one before.
+  let last: string | null = '0';
+  while (last !== null) {
+    const noted: { id: string }[] = await tx.query<{ id: string }>(
+      `WITH touched AS MATERIALIZED (
+         SELECT o."id" FROM "evm_outgoing_transaction" o
+         WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."id" > $3::bigint AND (
+           ${isAnyAbove(PAYMENT_BLOCK_COLUMNS.noted)} OR EXISTS (
+             SELECT 1 FROM "evm_address" e
+             WHERE e."network_id" = $1 AND e."address" = o."from" AND e."chain_nonce_height" > $2::bigint
+           )
+         ) ORDER BY o."id" LIMIT ${ROLL_BACK_PAYMENTS} FOR UPDATE
+       )
+       UPDATE "evm_outgoing_transaction" o SET ${notes.join(', ')},
+         "next_look_at" = CASE WHEN o."next_look_at" IS NOT NULL THEN ${newsAt('o."next_look_at"', '0')} END,
+         "is_told" = o."is_told" OR o."next_look_at" IS NOT NULL,
+         "updated_at" = greatest(o."updated_at", clock_timestamp())
+       FROM touched WHERE o."id" = touched."id" RETURNING o."id"::text AS "id"`,
+      [network, forkHeight, last],
+    );
+    last = noted.length === ROLL_BACK_PAYMENTS ? highestId(noted) : null;
+  }
   // A nonce of the lost blocks can be too high: nothing is known of it until it is read again.
   let addresses: unknown[];
   do {

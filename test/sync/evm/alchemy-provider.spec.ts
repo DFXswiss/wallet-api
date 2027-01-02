@@ -740,7 +740,7 @@ describe('the Alchemy client with answers of its own', () => {
     );
   });
 
-  it('reads a bounded number of the authorizations of a block, and leaves out what is none', async () => {
+  describe('the authorizations of a block', () => {
     const entry = ALICE.authorize('Ethereum', 0);
     const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
     const read = async (...lists: unknown[][]) => {
@@ -750,19 +750,24 @@ describe('the Alchemy client with answers of its own', () => {
       const { hasMoreAuthorities } = answer;
       return { found: answer.transactions.map(({ authorities }) => authorities), hasMoreAuthorities };
     };
-    const broken = [{}, { ...entry, address: '0x1' }, { ...entry, yParity: '0x5' }, { ...entry, r: '0x0' }];
-    expect(await read([...broken, entry], broken, [])).toEqual({ found: [[ALICE.address], undefined, undefined] });
+
+    it('are read without what is none', async () => {
+      const broken = [{}, { ...entry, address: '0x1' }, { ...entry, yParity: '0x5' }, { ...entry, r: '0x0' }];
+      expect(await read([...broken, entry], broken, [])).toEqual({ found: [[ALICE.address], undefined, undefined] });
+    });
+
+    // A test of its own for each: every one recovers as many signers as a block may cost.
     const most = Array(MAX_AUTHORIZATIONS_PER_BLOCK - 1).fill(entry);
-    for (const [lists, lengths, hasMore] of [
-      [[most, [entry], []], [most.length, 1, undefined], undefined],
+    it.each<[string, unknown[][], true | undefined]>([
+      ['all of them at the bound', [most, [entry], []], undefined],
       // It says so when one of them was left out.
-      [[most, [entry, entry], []], [most.length, 1, undefined], true],
-      [[most, [entry], [entry]], [most.length, 1, undefined], true],
-    ] as const) {
-      const { found, hasMoreAuthorities } = await read(...(lists as unknown as unknown[][]));
-      expect(found.map((signers) => signers?.length)).toEqual(lengths);
+      ['not the one beyond it in the same transaction', [most, [entry, entry], []], true],
+      ['not the one beyond it in the next transaction', [most, [entry], [entry]], true],
+    ])('are read up to a bound: %s', async (_name, lists, hasMore) => {
+      const { found, hasMoreAuthorities } = await read(...lists);
+      expect(found.map((signers) => signers?.length)).toEqual([most.length, 1, undefined]);
       expect(hasMoreAuthorities).toBe(hasMore);
-    }
+    });
   });
 
   it('finds the authorization that used a nonce behind any number of others, a page at a time', async () => {
@@ -784,8 +789,10 @@ describe('the Alchemy client with answers of its own', () => {
     expect(await read([...many, mine])).toEqual(answer);
     // One of another nonce or none at all says nothing of this one, and costs no place.
     const [later, broken] = [ALICE.authorize('Ethereum', 1), { ...mine, nonce: 'x' }];
-    const page = Array(AUTHORIZATIONS_PER_PAGE).fill(foreign);
-    const full = [later, broken, { ...mine, r: '0x0' }, ...page.slice(1), mine];
+    // One whose signature is none costs a place like any other, but no recovery: a page of real ones takes long.
+    const unsigned = { ...mine, r: '0x0' };
+    const page = [foreign, ...Array(AUTHORIZATIONS_PER_PAGE - 1).fill(unsigned)];
+    const full = [later, broken, ...page, mine];
     expect(await read(full)).toEqual({ ...answer, user: null, next: AUTHORIZATIONS_PER_PAGE });
     expect(await read(full, AUTHORIZATIONS_PER_PAGE)).toEqual(answer);
     expect(await read([...page, foreign], AUTHORIZATIONS_PER_PAGE)).toEqual({ ...answer, user: null });

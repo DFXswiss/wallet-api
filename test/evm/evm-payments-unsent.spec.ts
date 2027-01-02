@@ -326,6 +326,52 @@ describe('the state of a payment whose transaction another one sent', () => {
   });
 });
 
+describe('a replacement of a replacement', () => {
+  const FIRST = '99999999-2222-4333-8444-555555555555';
+  const NEXT = '77777777-2222-4333-8444-555555555555';
+
+  it.each<[string, Partial<EvmPaymentRow>]>([
+    ['is not estimated yet', { state: 'estimating' }],
+    ['was refused by its estimate', { state: 'refused', refusal: { code: 'WouldRevert' } as EvmPaymentRow['refusal'] }],
+  ])('that %s has the action of the payment that was sent', async (_name, rest) => {
+    const first = row({
+      id: FIRST,
+      kind: 'payment',
+      replacesId: null,
+      version: 0,
+      submitted: true,
+      status: 'broadcast',
+    });
+    const named = row({ kind: 'speedUp', params: first.result, result: null, ...rest });
+    const rows = new Map([first, named].map((each) => [each.id, each]));
+    const inside = {
+      payment: async (_account: string, id: string) => rows.get(id) ?? null,
+      release: async () => undefined as void,
+      prepare: async (_account: string, { kind, replacesId, params }: EvmPaymentRow) => {
+        // As the database does it: what is there is the request, and no result before the estimate.
+        rows.set(NEXT, row({ id: NEXT, kind, replacesId, params, state: 'estimating', result: null }));
+        return NEXT;
+      },
+    };
+    const store = {
+      payment: async (_account: string, _network: string, id: string) => rows.get(id) ?? null,
+      underLock: (_network: string, _address: string, work: (tx: object) => unknown) => work(inside),
+    };
+    const payments = new EvmPayments(store as never, {} as never, {} as never, { get: () => 'dev' } as never);
+    const fees = { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, transferL1Fee: 0n, syncedAt: new Date(0) };
+    jest.spyOn(payments as never as { spending(): Promise<object> }, 'spending').mockResolvedValue({ fees });
+    for (const kind of ['speedUp', 'cancel'] as const) {
+      expect(await payments.replace('account', 'Base', ID, kind, 'normal')).toMatchObject({
+        prepareId: NEXT,
+        state: 'estimating',
+        kind,
+        replaces: FIRST,
+        action: { type: 'transfer', assetId: 'Base:ETH', amount: '5' },
+      });
+    }
+  });
+});
+
 describe('the funds at a submit', () => {
   const USDC = { assetId: 'Base:USDC', recipient: TO, amount: '500' };
   const payment = (rest: Partial<EvmPaymentRow> = {}) =>
