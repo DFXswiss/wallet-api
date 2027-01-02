@@ -733,9 +733,10 @@ describe('PriceWriter', () => {
     const atClock = writerWith();
     await atClock.writer.prices.saveQuotes([unread(clock)]);
     expect(atClock.tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [clock], false, [clock]]);
-    // A time ahead of the clock: no time of this write stands in for it, so nothing of the asset is stored.
+    // A time ahead of the clock: no time of this write stands in for it, so nothing of the asset is stored, and the
+    // write answers no sync time: it was none.
     const ahead = writerWith();
-    await expect(ahead.writer.prices.saveQuotes([unread(new Date(clock.getTime() + 1))])).resolves.toEqual(clock);
+    await expect(ahead.writer.prices.saveQuotes([unread(new Date(clock.getTime() + 1))])).resolves.toBeNull();
     expect(verbs(ahead.tx.calls)).toEqual(['SELECT now()']);
     // Beside an asset whose answer has its time, only the one ahead is left out.
     const mixed = writerWith();

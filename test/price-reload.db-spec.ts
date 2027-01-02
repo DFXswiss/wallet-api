@@ -10,10 +10,15 @@ import {
 } from '../src/migrations/1799561700000-AssetPriceReload';
 import { PriceReloadStore } from '../src/prices/price-reload.store';
 import { SyncDatabase } from '../src/sync/database';
+import { UNLIMITED } from '../src/sync/prices/history-budget';
+import type { SourceAnswer } from '../src/sync/prices/http-json';
+import { readPriceSyncConfig } from '../src/sync/prices/price-config';
 import { NO_RELOADS, PriceReloadSyncStore, PriceReloads, RELOAD_BOUND_MS } from '../src/sync/prices/price-reloads';
+import { PriceWriter } from '../src/sync/prices/price-writer';
+import { QUOTE_JOB, priceJobs } from '../src/sync/prices/prices.module';
 import { pollUntil } from './support/poll';
 import { freshSchema, testDatabaseUrl } from './sync/support/database';
-import { MemoryLogger } from './sync/support/fakes';
+import { MemoryLogger, MemoryRequests } from './sync/support/fakes';
 
 const TABLE = '"asset_price_reload"';
 const PRF = '00000000-0000-4000-8000-0000000000f1';
@@ -338,6 +343,63 @@ describe('the table of the price reloads', () => {
       expect(await during(() => tracker.complete(run))).toEqual(eventOf(PRF));
       expect(await reloads.newest(PRF)).toMatchObject({ result: 'changed', reason: null });
       expect(log.entries).toEqual([]);
+    });
+
+    it('ends no request on a run whose write stored nothing, and takes that run as no sync', async () => {
+      const config = readPriceSyncConfig({
+        WALLET_PRICE_URL: 'https://prices.example/simple?ids=bitcoin',
+        WALLET_PRICE_HISTORY_URL: 'https://prices.example/coins/bitcoin/chart?c={currency}&d={days}',
+        WALLET_PRICE_HOSTS: 'prices.example',
+      })!;
+      const seconds = Math.floor(Date.now() / 1000);
+      const every = (price: number, time: number) => ({
+        bitcoin: { chf: price, eur: price, usd: price, last_updated_at: time },
+      });
+      let answer: SourceAnswer = { body: every(70_000, seconds - 5), cache: 'fresh' };
+      const client = { getJson: async () => answer.body, getAnswer: async () => answer };
+      /** The quote job of an instance that just started: its record of the requests holds none of an earlier one. */
+      const quoteJob = () =>
+        priceJobs(config, client, new PriceWriter(sync), {
+          budget: UNLIMITED,
+          requests: new MemoryRequests(),
+          log,
+          retry: () => undefined,
+          reloads: tracker,
+        }).find((job) => job.name === QUOTE_JOB)!;
+      /** Everything stored of Bitcoin: the current prices with their times, the ticks and the points. */
+      const kept = async () => [
+        await source.query(`SELECT * FROM "price_quote" WHERE "asset" = 'btc' ORDER BY "currency"`),
+        await source.query(`SELECT * FROM "price_tick" WHERE "asset" = 'btc' ORDER BY "currency", "time"`),
+        await source.query(
+          `SELECT * FROM "price_point" WHERE "asset" = 'btc' ORDER BY "currency", "resolution", "time"`,
+        ),
+      ];
+      try {
+        // The source answers the run: the price is stored, and the run is a sync with its lag.
+        expect(await quoteJob().run()).toEqual({ lagSeconds: expect.any(Number) });
+        const before = await kept();
+        expect(before[0].map((row: { price: number }) => row.price)).toEqual([70_000, 70_000, 70_000]);
+        await reloads.request(PRF);
+        // An answer out of a cache nobody here noted the fill of, which names a time half an hour ahead of the clock of
+        // the database: nothing of it is stored. The run is no sync, tells nobody anything and ends no request.
+        answer = { body: every(71_000, seconds + 1800), cache: 'hit' };
+        expect(await during(async () => expect(await quoteJob().run()).toEqual({ partial: true }))).toEqual([]);
+        expect(await kept()).toEqual(before);
+        expect(await reloads.newest(PRF)).toEqual(running);
+        expect(await pendingKeys()).toHaveLength(1);
+        // The writer itself answers no sync time for such a write.
+        const unread = { asset: 'btc', quotes: [{ currency: 'chf' as const, price: 72_000 }], readAt: null };
+        const ahead = new Date((seconds + 1800) * 1000);
+        expect(await new PriceWriter(sync).saveQuotes([{ ...unread, sourceTime: ahead }])).toBeNull();
+        expect(await kept()).toEqual(before);
+        // The next answer of the source is stored again, and that run is a sync.
+        answer = { body: every(71_000, seconds - 1), cache: 'fresh' };
+        expect(await quoteJob().run()).toEqual({ lagSeconds: expect.any(Number) });
+        expect((await kept())[0].map((row: { price: number }) => row.price)).toEqual([71_000, 71_000, 71_000]);
+      } finally {
+        await source.query(`DELETE FROM "price_tick" WHERE "asset" = 'btc'`);
+        await source.query(`DELETE FROM "price_point" WHERE "asset" = 'btc'`);
+      }
     });
 
     it('ends nothing under the name of a late request the account replaced, and says nothing of it', async () => {

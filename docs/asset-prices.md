@@ -320,7 +320,11 @@ which have a fixed limit of their own for all customers together.
     the point alike. That time is the same at every read of the answer, by every job and instance and after every
     restart, so one answer of the source leaves at most one tick, and the answer of the source that follows it with
     the same time leaves none beside it. While the time the source names is still ahead of the clock of the database,
-    nothing of that asset is stored; the first read after it has come stores it.
+    nothing of that asset is stored; the first read after it has come stores it. A write that stored nothing is no
+    sync (`PriceWriter.saveQuotes` answers `null` for it): the run of `price-quotes` counts as `partial` and leaves the
+    last success, the lag and the health of the job as the last run that stored the price left them, no event of a
+    write is told, `price-quotes-assets` does the same when nothing of its assets was stored, and no reload of the
+    current prices ends as compared on such a run.
 
     The sync time of such a price is another column, names no price and may differ from read to read. It is a time at
     which the source certainly still named the price: the clock of the database when the request was begun, less the
@@ -542,9 +546,10 @@ asset ("Routes", "Reload"), which has its own routes, table, job and limits.
   that answer is stored and `price-quotes-assets` has stored the prices of the other assets of the same answer: as
   `changed` when the stored current market prices (price and source time of every asset with a market source, per
   currency) differ from those the run read before it asked, else as `unchanged`. A run whose answer is malformed,
-  whose prices the database refuses, or that asked for Bitcoin alone because the list of the assets could not be read,
-  ends none so: the reloads stay pending and the next run finds them. A reload asked for after the run read the
-  pending ones is not ended by it either.
+  whose prices the database refuses, whose write stored nothing (an answer without a read time that names a source
+  time ahead of the clock of the database; "Request budget"), or that asked for Bitcoin alone because the list of the
+  assets could not be read, ends none so: the reloads stay pending and the next run finds them. A reload asked for
+  after the run read the pending ones is not ended by it either.
 - **Bound.** The source answers a request of the job once the 60 s of the cache have run out, and the job asks every
   30 s: a reload usually ends within a minute of its request, with the next `MISS`. One that is still pending more than
   180 s after its request (`RELOAD_BOUND_MS`: two cache lifetimes and two intervals of the job, which leaves room for a

@@ -359,7 +359,10 @@ defect against the hard rule; it also has a push, which this service does not us
 hard rule"). A reload of the current prices an account asked for starts no run and sends no request:
 `price-quotes` reads the pending ones before it asks, and the next answer the source itself gives (`MISS` of the proxy,
 never a `HIT` out of its cache) ends them as `changed` or `unchanged` once its prices are stored; a reload without such
-an answer for more than 180 s ends as `failed` (asset-prices.md, "Reload of the current prices").
+an answer for more than 180 s ends as `failed` (asset-prices.md, "Reload of the current prices"). A run of
+`price-quotes` or `price-quotes-assets` whose write stored nothing, because its answer has no read time and names a
+source time ahead of the clock of the database, is a `partial` run: last success, lag and health stay those of the last
+run that stored a price, no event is told, and no reload ends as compared (asset-prices.md, "Request budget").
 
 | Job                     | Interval             | Writes                                                                                                                            |
 | ----------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |

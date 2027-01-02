@@ -1,5 +1,6 @@
 import { SyncDatabase } from '../../src/sync/database';
-import type { JobEvent } from '../../src/sync/job-runner';
+import { JobEvent, JobRunner } from '../../src/sync/job-runner';
+import { JobStateStore } from '../../src/sync/job-state.store';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { UNLIMITED } from '../../src/sync/prices/history-budget';
 import { HttpJsonClient, SourceAnswer, StaleAnswerError } from '../../src/sync/prices/http-json';
@@ -31,6 +32,7 @@ import {
 import { ReadStatus, SOURCE_CACHE_MS } from '../../src/sync/prices/source-requests';
 import type { SyncContext } from '../../src/sync/sync-app';
 import { FakeListenClient, MemoryLogger, MemoryRequests, RecordingDb } from './support/fakes';
+import { ManualTimers } from './support/timers';
 
 const NOW = 1_800_000_000_000;
 const ENV = {
@@ -315,7 +317,8 @@ describe('the quote job with reloads', () => {
     const client = cache ? { getJson, getAnswer } : { getJson };
     const writer = {
       sources: jest.fn(async () => sources),
-      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]) => new Date(clock)),
+      // The sync time of the write, or null when it stored nothing.
+      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]): Promise<Date | null> => new Date(clock)),
       series: jest.fn(async () => []),
       addPoints: jest.fn(async () => undefined),
       prune: jest.fn(async () => undefined),
@@ -334,15 +337,18 @@ describe('the quote job with reloads', () => {
     const log = new MemoryLogger();
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
     const retry = jest.fn((name: string, _afterMs: number, event?: JobEvent) => job(name).triggered?.(event));
+    // The event of a write of the other assets.
+    const stored = jest.fn((_syncedAt: Date) => undefined);
     const jobs = priceJobs(config, client, writer, {
       budget: UNLIMITED,
       requests,
       log,
       retry,
       reloads,
+      stored,
       now: () => clock,
     });
-    return { getJson, getAnswer, writer, reloads, requests, log, job };
+    return { getJson, getAnswer, writer, reloads, requests, log, stored, job };
   }
 
   it('reads the reloads before it asks the source, and ends them once the prices of every asset are stored', async () => {
@@ -527,6 +533,71 @@ describe('the quote job with reloads', () => {
     expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS]]);
     // An answer of the source that could not be stored is none for a reload that is late.
     expect(reloads.unanswered.mock.calls).toEqual([[OPEN]]);
+  });
+
+  it('takes a write that stored nothing of Bitcoin as no sync: no lag, and no reload ends as compared', async () => {
+    const { writer, reloads, stored, job } = setup();
+    // The writer stored nothing: the answer has no read time and names a source time that has not come yet.
+    writer.saveQuotes.mockResolvedValueOnce(null);
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ partial: true });
+    // Neither compared nor failed: the reloads stay pending, also for the job of the other assets.
+    expect(reloads.complete).not.toHaveBeenCalled();
+    expect(reloads.unanswered).not.toHaveBeenCalled();
+    await job(ASSET_QUOTE_JOB).run();
+    expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS]]);
+    // The next run, whose price is stored, finds them again and ends them.
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    await job(ASSET_QUOTE_JOB).run();
+    expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS], [RUN]]);
+    expect(stored).toHaveBeenCalledTimes(2);
+  });
+
+  it('records such a run as no success of the job: state, lag and health stay those of the last sync', async () => {
+    const { writer, job } = setup([BTC]);
+    let now = NOW;
+    const db = new RecordingDb(() => []);
+    const metrics = new SyncMetrics();
+    const timers = new ManualTimers();
+    const state = new JobStateStore(db);
+    const runner = new JobRunner([job(QUOTE_JOB)], state, metrics, new MemoryLogger(), 60_000, () => now, timers);
+    const count = (result: string) => metrics.get('wallet_sync_job_runs_total', { job: QUOTE_JOB, result });
+    const lastSuccess = () => metrics.get('wallet_sync_job_last_success_timestamp_seconds', { job: QUOTE_JOB });
+    runner.start();
+    await timers.fire();
+    // A run that stored the price: a success with its lag.
+    expect(db.calls.map((call) => call.params)).toEqual([[QUOTE_JOB], [QUOTE_JOB, 0]]);
+    const lastSuccessAt = new Date(NOW).toISOString();
+    expect(runner.health()).toEqual([{ job: QUOTE_JOB, lastSuccessAt, lastError: null, healthy: true }]);
+    // Two runs whose write stored nothing: only that they ran is written, no success and no lag.
+    const before = db.calls.length;
+    writer.saveQuotes.mockResolvedValue(null);
+    now += QUOTE_INTERVAL_MS;
+    await timers.fire();
+    expect(runner.health()).toEqual([{ job: QUOTE_JOB, lastSuccessAt, lastError: null, healthy: true }]);
+    // The job that stores nothing any more goes unhealthy by the age of its last sync, like one that fails.
+    now = NOW + 3 * QUOTE_INTERVAL_MS + 1;
+    await timers.fire();
+    expect(runner.health()).toEqual([{ job: QUOTE_JOB, lastSuccessAt, lastError: null, healthy: false }]);
+    expect(db.calls.slice(before).map((call) => call.params)).toEqual([[QUOTE_JOB], [QUOTE_JOB]]);
+    expect([count('ok'), count('partial')]).toEqual([1, 2]);
+    expect(lastSuccess()).toBe(NOW / 1000);
+    expect(metrics.get('wallet_sync_job_lag_seconds', { job: QUOTE_JOB })).toBe(0);
+    await runner.stop();
+  });
+
+  it('tells no event of a write of the other assets that stored nothing, and ends no reload on it', async () => {
+    const { writer, reloads, stored, job } = setup();
+    await job(QUOTE_JOB).run();
+    // Nothing of the other assets is stored, neither together nor after a refusal one by one.
+    writer.saveQuotes.mockResolvedValueOnce(null);
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toEqual({ partial: true });
+    expect(stored).not.toHaveBeenCalled();
+    expect(reloads.complete).not.toHaveBeenCalled();
+    // The next answer is stored: its event is told with its sync time, and the reloads end with it.
+    await job(QUOTE_JOB).run();
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toBeUndefined();
+    expect(stored.mock.calls).toEqual([[new Date(NOW)]]);
+    expect(reloads.complete.mock.calls).toEqual([[RUN]]);
   });
 
   it('takes an answer of the source that cannot be read as none', async () => {

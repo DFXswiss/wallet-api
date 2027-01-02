@@ -257,7 +257,14 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         }
         const { quotes: prices, sourceTime } = parsed;
         // The writer takes a source time ahead of the read time as that time.
-        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt, filledAfter }]);
+        const bitcoin: AssetQuotes = { asset: PRICE_ASSET, quotes: prices, sourceTime, readAt, filledAfter };
+        const synced = await writer.saveQuotes([bitcoin]);
+        if (synced === null) {
+          // Nothing of Bitcoin was stored: the answer has no read time and names a source time that has not come yet.
+          // That is no sync. The run is no success of the job and has no lag (`partial`): the state, the lag and the
+          // health stay those of the last run that stored a price, and no reload ends as compared on it.
+          return { partial: true };
+        }
         ended = served;
         if (others.length === 0) {
           // No other asset: the comparison is complete with the price of Bitcoin.
@@ -375,6 +382,8 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
   };
   // The error of the last batch the database refused, logged once as well.
   let batchError: string | null = null;
+  // Writes of the run under way that stored a price; a write that stored nothing is none, and tells no event.
+  let writes = 0;
   /** Stores the prices together, and one by one when that fails: one stops no other. Answers whether all were refused. */
   const save = async (prices: readonly AssetQuotes[], troubles: Map<string, string>): Promise<boolean> => {
     if (prices.length === 0) {
@@ -382,7 +391,10 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
     }
     const store = async (part: readonly AssetQuotes[]) => {
       const syncedAt = await writer.saveQuotes(part);
-      tools.stored?.(syncedAt);
+      if (syncedAt !== null) {
+        writes += 1;
+        tools.stored?.(syncedAt);
+      }
     };
     try {
       await store(prices);
@@ -440,6 +452,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
           troubles.set(asset, messageOf(error));
         }
       }
+      writes = 0;
       const allRefused = await save(prices, troubles);
       // Now, not at the start: the answer may have been taken up just before its start came.
       if (prices.length > 0 && !started.has(id)) {
@@ -450,6 +463,12 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (allRefused) {
         // Its reloads stay pending: the next run of the quote job finds them again.
         throw new Error(`no price of ${prices.length} assets stored: ${batchError}`);
+      }
+      if (prices.length > 0 && writes === 0) {
+        // The answer had prices and none was stored, because it has no read time and their source times have not come
+        // yet. Nothing was synced and nothing compared: the run is no success of the job, and the reloads that came
+        // along with an answer this one replaced stay pending for the next run of the quote job.
+        return { partial: true };
       }
       await tools.reloads?.complete(reloads);
     },
