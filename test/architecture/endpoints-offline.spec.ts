@@ -3105,29 +3105,33 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
     height,
     hash,
   ]);
-  await dataSource.query(
-    `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
+  // Without the triggers: each address of a write takes a lock of the table all locks share.
+  await dataSource.transaction(async (tx) => {
+    await tx.query('SET LOCAL session_replication_role = replica');
+    await tx.query(
+      `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
        holding_duration, height, block_hash, block_time)
      SELECT address, 0, 0, 0, true, 8000000, $1, $2, now() FROM (${addresses}) a`,
-    [height, hash],
-  );
-  await dataSource.query(
-    `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
+      [height, hash],
+    );
+    await tx.query(
+      `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
        non_compounding)
      SELECT address, version, 24998243000000000000, 2034723120000, 27687076085544140, 0, false
      FROM (${addresses}) a, unnest(ARRAY['v2', 'v3']) version`,
-  );
-  await dataSource.query(
-    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
+    );
+    await tx.query(
+      `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
      SELECT 'Ethereum', address, $1, now(), now() FROM (${addresses}) a`,
-    [height],
-  );
-  await dataSource.query(
-    `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
-     SELECT 'Ethereum', address, asset, 2000000000000000000, $1
+      [height],
+    );
+    await tx.query(
+      `INSERT INTO evm_balance (network_id, address, asset_id, amount, height, read_at)
+     SELECT 'Ethereum', address, asset, 2000000000000000000, $1, now()
      FROM (${addresses}) a, unnest(ARRAY['Ethereum:ETH', 'Ethereum:FPS', 'Ethereum:WFPS']) asset`,
-    [height],
-  );
+      [height],
+    );
+  });
   await dataSource.query('ANALYZE deuro_frankencoin_account, deuro_savings_account, evm_address, evm_balance');
 }
 

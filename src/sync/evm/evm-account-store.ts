@@ -1,10 +1,11 @@
+import { SHARE_ASSETS } from '../../deuro-frankencoin/shares';
 import { INDEX_SECONDS, REQUESTED_MINUTES, REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
 import { hasInternalIndex } from './alchemy-provider';
 import { ADJUST_AFTER_MS, EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
-import { lockHead, lockStates, saveMovements } from './evm-ledger-store';
+import { lockHead, lockShares, saveMovements } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** An address that is due. */
@@ -151,6 +152,19 @@ const INDEX_FREE_AT = `("index_asked_at" + make_interval(secs => ${INDEX_SECONDS
  */
 const INDEX_HELD = `(NOT "index_answered" AND coalesce(${INDEX_FREE_AT} > now(), false))`;
 
+const SHARE_IDS: readonly string[] = Object.values(SHARE_ASSETS);
+/**
+ * A balance the shares of `dEUROFrankencoin` need has no row yet, or nothing says when it was read, as after the migration
+ * `1799579400000-DeuroFrankencoinShares`. Before it the column is missing, and a row is enough.
+ */
+const SHARES_UNKNOWN = `(e."network_id" = 'Ethereum' AND EXISTS (
+  SELECT 1 FROM "wallet_asset" w WHERE w."id" IN (${SHARE_IDS.map((id) => `'${id}'`).join(', ')}) AND NOT EXISTS (
+    SELECT 1 FROM "evm_balance" b
+    WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."asset_id" = w."id"
+      AND coalesce(to_jsonb(b)->'read_at' <> 'null'::jsonb, true)
+  )
+))`;
+
 /** The scan a turn of the history job goes on with; none anymore once `BEGIN_HISTORY` or another process changed it. */
 const OF_SCAN = `"network_id" = $1 AND "address" = $2 AND "history_height" = $3 AND coalesce("history_from", 0) = $4
   AND ("history_registry_at" IS NULL) = $5 AND "history_scan_at" = $6::timestamptz`;
@@ -229,8 +243,8 @@ export class EvmAccountStore {
    * at once, and answers their addresses; a later request waits for the next such head, which it wakes the head job for.
    * The index may be asked for them without the pause of an open difference, at most once in `INDEX_SECONDS` for an
    * address however many accounts hold it (`INDEX_HELD`): the look of a request within them waits until they are over,
-   * the comparison with the chain does not. One that failed, lacks a token balance, has an open difference or was
-   * compared at this head already is due at once, the pause of its failures over; for the others `changes` says whether
+   * the comparison with the chain does not. One that failed, lacks a token balance, has an open difference, was
+   * compared at this head already, or whose shares on Ethereum are not known is due at once, the pause of its failures over; for the others `changes` says whether
    * there is something to read. A request is answered once its address is compared up to that head: the database
    * derives `comparing` from it and tells the accounts of the end.
    */
@@ -243,7 +257,7 @@ export class EvmAccountStore {
            OR EXISTS (
              SELECT 1 FROM "evm_balance" b
              WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."unexplained" IS NOT NULL
-           ) THEN now() ELSE e."due_at" END
+           ) OR ${SHARES_UNKNOWN} THEN now() ELSE e."due_at" END
        FROM (
          SELECT r."address", h."height", max(r."asked_at") AS "asked_at" FROM "evm_chain_head" h
          JOIN "evm_account_address" r ON r."asked_at" <= h."checked_at"
@@ -404,12 +418,13 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
-      await lockStates(
+      await lockShares(
         tx,
         network,
         snapshots.map(({ address }) => address),
       );
-      for (const snapshot of snapshots) {
+      // In the order of the addresses, in which a reorg takes their rows too.
+      for (const snapshot of [...snapshots].sort((a, b) => (a.address < b.address ? -1 : 1))) {
         await saveSnapshot(tx, network, head, registry, snapshot);
       }
       return true;
@@ -434,7 +449,7 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
-      await lockStates(tx, network, [address]);
+      await lockShares(tx, network, [address]);
       const [state] = await tx.query<AddressState & { mark: string }>(
         `SELECT "explained_height", "nonce_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done",
            "history_registry_at"::text AS "history_at", ${MARK} AS "mark"
@@ -792,7 +807,6 @@ async function saveComparison(
          ELSE now() + make_interval(
            secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} AND NOT $14::boolean THEN ${pause} END)) END,
        "incomplete_reads" = CASE WHEN $14::boolean THEN "incomplete_reads" WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END,
-       "lacks_token" = $17::boolean,
        "index_due" = CASE WHEN $14::boolean THEN "index_due" ELSE $7 END,
        "index_answered" = "index_answered" OR $15::boolean,
        "index_asked_at" = CASE WHEN $15::boolean OR ($14::boolean AND NOT $13::boolean) THEN now() ELSE "index_asked_at" END,
@@ -818,8 +832,6 @@ async function saveComparison(
       // The index answered, which also counts from when it may be asked for this address again; so does a look that opens.
       snapshot.index === 'asked',
       isHeld,
-      // Also while a look is open, which decides nothing of it: a token without a row is no balance of zero then.
-      lacksToken,
     ],
   );
 }
@@ -900,8 +912,12 @@ async function saveBalances(
   open: ReadonlyMap<string, EvmDifference>,
 ): Promise<void> {
   const read = [...balances].filter(([, amount]) => amount !== null);
-  // The native coin always has its row: `changes` compares with it.
-  const kept = read.filter(([assetId, amount]) => amount > 0n || open.has(assetId) || assetId === registry.native);
+  // The native coin always has its row: `changes` compares with it. So have FPS and WFPS, whose zero is told from a token
+  // that was not read.
+  const kept = read.filter(
+    ([assetId, amount]) =>
+      amount > 0n || open.has(assetId) || assetId === registry.native || SHARE_IDS.includes(assetId),
+  );
   await tx.query(`DELETE FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = ANY($3)`, [
     network,
     address,

@@ -203,7 +203,7 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
+    const counts = [1_000, 3, 0, 1_000, 1_000, 1];
     const db = new RecordingDb(() => [{ count: counts.shift() }]);
     await rollBackAccounts(db, 'Base', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
@@ -240,7 +240,7 @@ describe('the statements of the account data', () => {
       [last.height, last.address],
     ]);
     const written = writes.map(({ params }) => params[0] as string[]);
-    expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
+    expect(written.map(({ length }) => length)).toEqual([...Array.from({ length: 10 }, () => 1_000), 1]);
     expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
   });
 
@@ -248,7 +248,7 @@ describe('the statements of the account data', () => {
     ['Ethereum', [[[ME]]]],
     ['Base', []],
   ] as const)(
-    'hold on %s what dEUROFrankencoin answered of an address before they write its balances',
+    'take on %s the lock of an address before they write its balances, and keep a zero of FPS',
     async (network, held) => {
       const { db, store } = storeOn((sql) => {
         if (sql.includes('FOR UPDATE')) {
@@ -260,7 +260,11 @@ describe('the statements of the account data', () => {
         address: ME,
         historyAt: null,
         nonce: 1,
-        balances: new Map([[REGISTRY.native, 0n]]),
+        balances: new Map([
+          [REGISTRY.native, 0n],
+          ['Ethereum:FPS', 0n],
+          [REGISTRY.tokens.get(TOKEN), 0n],
+        ]),
         transactions: [],
         movements: [],
         gone: [],
@@ -271,7 +275,12 @@ describe('the statements of the account data', () => {
         toHistory: false,
       };
       expect(await store.saveSnapshots(network, head, REGISTRY, [snapshot])).toBe(true);
-      const isHeld = ({ sql }: { sql: string }) => /FROM "deuro_frankencoin_account"[^]*FOR SHARE/.test(sql);
+      const { params } = db.calls.find(({ sql }) => sql.includes('INSERT INTO "evm_balance"'));
+      expect(JSON.parse(params[2] as string).map(({ asset }: { asset: string }) => asset)).toEqual([
+        REGISTRY.native,
+        'Ethereum:FPS',
+      ]);
+      const isHeld = ({ sql }: { sql: string }) => sql.includes('pg_advisory_xact_lock');
       expect(db.calls.filter(isHeld).map(({ params }) => params)).toEqual(held);
       // After the checkpoint, which a reorg takes first, and before any row of the address.
       expect(db.calls.findIndex(isHeld)).toBe(held.length > 0 ? 1 : -1);
@@ -319,7 +328,7 @@ describe('the statements of the account data', () => {
       );
       const explained = isIncomplete ? 40 : 50;
       const isPending = index === 'pending';
-      // Then: a look, pending, answered by the index, held, a token is missing.
+      // Then: a look, pending, answered by the index, held.
       expect(params.slice(3)).toEqual([
         50,
         explained,
@@ -334,9 +343,7 @@ describe('the statements of the account data', () => {
         isPending,
         false,
         false,
-        isIncomplete,
       ]);
-      expect(sql).toContain('"lacks_token" = $17::boolean,');
       // Each of them is a parameter of its own.
       expect(sql).toContain('"index_answered" = "index_answered" OR $15::boolean,');
       expect(sql).toContain('coalesce($11::bigint, "nonce")');
@@ -418,8 +425,8 @@ describe('the statements of the account data', () => {
     };
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
-    // No look and nothing pending; the index answered, nothing is held, and no token is missing.
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false, false]);
+    // No look and nothing pending; the index answered, and nothing is held.
+    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
     // Above the last block up to which every payment is known.
     const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
     expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);

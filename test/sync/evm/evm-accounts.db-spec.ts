@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { SHARE_ASSETS } from '../../../src/deuro-frankencoin/shares';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EvmReadStore } from '../../../src/evm/evm-read.store';
@@ -112,7 +113,9 @@ describe('the account data of an EVM network', () => {
         };
         const held = Object.fromEntries(Object.entries(onChain).filter(([, amount]) => amount !== '0'));
         expect(Object.fromEntries(sums.map((row) => [row.asset_id, row.amount]))).toEqual(held);
-        expect(await this.balances(address)).toEqual({ [nativeAsset(id)]: onChain[nativeAsset(id)], ...held });
+        // FPS and WFPS keep their row at zero, which says that they were read.
+        const kept = id === 'Ethereum' ? { [SHARE_ASSETS.fps]: '0', [SHARE_ASSETS.wfps]: '0' } : {};
+        expect(await this.balances(address)).toEqual({ ...kept, [nativeAsset(id)]: onChain[nativeAsset(id)], ...held });
       },
     };
   }

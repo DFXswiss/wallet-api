@@ -191,7 +191,7 @@ export class SharesDto {
     type: String,
     nullable: true,
     description:
-      'When the balances were last read, ISO 8601; null before the first read. A new block without anything for the address starts no read.',
+      'When the balances were last read, ISO 8601; null before the first read, and after a reorg until the next one. A new block without anything for the address starts no read.',
   })
   balancesReadAt: string | null;
 

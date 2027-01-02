@@ -60,9 +60,9 @@ export async function insertRegistry(source: DataSource, network: EvmNetworkId):
 }
 
 /**
- * How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a read on Ethereum: it takes no lock on the
- * state of the address, sends nothing itself and writes none of the columns of that migration. `balances` are what it got;
- * with an open look at the index the read says nowhere that a token did not answer.
+ * How a wallet-sync of before `1799579400000-DeuroFrankencoinShares` stores a read on Ethereum: it takes no lock of the
+ * address, sends nothing itself and keeps no row of a token without a balance. `balances` are what it got; with an open
+ * look at the index the read says nowhere that a token did not answer.
  */
 export function saveReadBefore(
   db: Pick<SyncDatabase, 'transaction'>,
@@ -90,6 +90,16 @@ export function saveReadBefore(
     );
   });
 }
+
+/**
+ * Writes the rows of a test with many thousands of addresses in one statement, without the triggers: a write of the
+ * service has at most a few dozen, and each address takes a lock (`SHARES_ADVISORY_LOCK`) of the table all locks share.
+ */
+export const fillWithoutTriggers = (source: DataSource, work: (tx: Pick<DataSource, 'query'>) => Promise<unknown>) =>
+  source.transaction(async (tx) => {
+    await tx.query('SET LOCAL session_replication_role = replica');
+    await work(tx);
+  });
 
 /** A wallet account with an EVM address, asked for just now. */
 export async function insertAccount(source: DataSource, address: Hex): Promise<string> {

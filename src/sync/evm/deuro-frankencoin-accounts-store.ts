@@ -4,7 +4,7 @@ import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncDatabase } from '../database';
-import { lockHead } from './evm-ledger-store';
+import { lockHead, lockShares } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** What one savings contract holds of an address. The former one knows no claimable interest and always compounds. */
@@ -180,6 +180,11 @@ export class DeuroFrankencoinAccountsStore {
       if (!(await lockHead(tx, 'Ethereum', block))) {
         return null;
       }
+      await lockShares(
+        tx,
+        'Ethereum',
+        states.map(({ address }) => address),
+      );
       // In one order for every process and run, so two of them never wait for each other.
       const rows = await tx.query<{ address: Hex }>(
         `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",

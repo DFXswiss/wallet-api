@@ -1947,9 +1947,10 @@ same answer as a passkey account; the route needs no key.
   settled interest goes there instead of into the savings; `v2` knows neither, so they are 0 and false. `rate` is the
   entry of the contract in `GET savings/rates`, with a state of its own and null while the rates were never read. Its
   `actions` say what the contract is offered for: `v3` takes deposits, `v2` only pays out.
-- `shares`: `fps` and `wfps` are the balances, null while they are not known, which is no balance of zero: while a token
-  could not be read and has no earlier balance, and after a reorg took the block of the balance back, until that balance is
-  read again. They come from the balances of the EVM networks, last read at `balancesReadAt`, so they can be of another
+- `shares`: `fps` and `wfps` are the balances, null while they are not known, which is no balance of zero: until the balance
+  itself was read, after a reorg took its block back until it is read again, and for a balance stored before the migration
+  `1799579400000-DeuroFrankencoinShares`, of which nothing says whether its block is still on the chain. The next request of
+  the user has such a balance read. They come from the balances of the EVM networks, last read at `balancesReadAt`, so they can be of another
   block than `state`; that time stays while new blocks have nothing for the address. A token contract that does not answer
   keeps its last balance, and `balancesCurrent` is false then, as while one of the two is null. `redeemable` is the
   answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS, and null while it
@@ -6147,9 +6148,9 @@ data: {"kinds":["chain","portfolio"]}
   none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
   reload has ended; the progress tells which (section "Reload of the contract state"). They also get it when what the
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
-  savings, when that state was read for the first time or is fresh again after more than 60 seconds, when a reorg took it
-  or a balance back, when the address was registered, when its balances on Ethereum were read anew, and with the next
-  state after either (section "dEURO savings, FPS and WFPS of the account", which answers all but the allowances). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
+  savings, when that state was read for the first time or is fresh again after more than 60 seconds, when the address was registered, when its balances on Ethereum were read anew, and with the next
+  state after either (section "dEURO savings, FPS and WFPS of the account", which answers all but the allowances). A reorg that took such a state
+  or a balance back tells every open stream. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
 - The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
   address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and
@@ -6194,11 +6195,12 @@ Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 only `deuroFrankencoin`, `swapAssets`, `evmHead` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
 `balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
-on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. The one
-of `1799578800000-DeuroFrankencoinReorgEvents` does so when a reorg takes such a state back and when the next read replaces
-it, also with the same values. Those of `1799579400000-DeuroFrankencoinShares` do so for a new read of the balances of the
-address on Ethereum and for the first state after it, which change no value the others look at, and for a reorg that took a
-balance back; one on `evm_account_address` tells an account that its address was registered. Those of the
+on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those
+of `1799578800000-DeuroFrankencoinReorgEvents` send `*:deuroFrankencoin` when a reorg takes such a state back, and name
+the accounts when the next read replaces it, also with the same values. Those of `1799579400000-DeuroFrankencoinShares`
+name them for a new read of the balances of the address on Ethereum and for the first state after it, which change no value
+the others look at, and send `*:deuroFrankencoin` for a reorg that took a balance back; one on `evm_account_address` tells
+an account that its address was registered. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

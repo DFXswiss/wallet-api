@@ -10,6 +10,7 @@ import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
+import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { SyncDatabase } from '../../../src/sync/database';
 import { DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
@@ -298,8 +299,8 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     });
 
     await owner.query(
-      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at", "incomplete_reads")
-       VALUES ('Ethereum', $1, 2, now(), 1)`,
+      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at")
+       VALUES ('Ethereum', $1, 2, now())`,
       [address],
     );
     await owner.query(
@@ -307,10 +308,14 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
        VALUES ('Ethereum', $1, 'Ethereum:FPS', 100, 2), ('Ethereum', $1, 'Ethereum:ETH', 1, 2)`,
       [address],
     );
-    // A token could not be read, and WFPS has no row.
+    // WFPS has no row: it was not read, which is no balance of zero.
     const some = { fps: '100', wfps: null as null, balancesCurrent: false, redeemable: true };
     expect((await read(session)).shares).toMatchObject(some);
-    await owner.query(`UPDATE "evm_address" SET "incomplete_reads" = 0 WHERE "address" = $1`, [address]);
+    await owner.query(
+      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
+       VALUES ('Ethereum', $1, 'Ethereum:WFPS', 0, 2)`,
+      [address],
+    );
     expect((await read(session)).shares).toEqual({
       fps: '100',
       wfps: '0',
@@ -331,7 +336,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     };
     const shares = async () => (await read(session)).shares;
     const unknown = { redeemable: null as null, redeemableFrom: null as null };
-    await setRead(`"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE 1 END`);
+    await setRead(`"height" = 3, "amount" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 150 ELSE "amount" END`);
     expect(await shares()).toMatchObject({ fps: '150', balancesCurrent: true, ...unknown });
 
     // The contract was asked at that block: its answer counts as it is.
@@ -452,7 +457,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       [address],
     );
     expect(reads).toBe(0);
-    expect(await shares()).toMatchObject(unknown);
+    expect(await shares()).toMatchObject({ ...unknown, wfps: '0' });
     await saveRead(address, first, 0n);
     expect(await shares()).toMatchObject({ ...known, fps: '0', redeemable: false });
 
@@ -467,7 +472,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const other = await checkpoint(101, 1);
     await saveRead(address, other, null);
     await saveState(address, other);
-    expect(await shares()).toMatchObject(unknown);
+    expect(await shares()).toMatchObject({ ...unknown, wfps: '0' });
     await saveRead(address, other, 60n);
     const answered = await shares();
     expect(answered).toMatchObject({ ...known, fps: '60' });
@@ -479,7 +484,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     expect(await shares()).toEqual(answered);
   });
 
-  it.each(KINDS)('a %s account gets no zero from an open read of a wallet-sync of before', async (kind) => {
+  it.each(KINDS)('a %s account gets no zero from a read of a wallet-sync of before', async (kind) => {
     const { id, session } = await signUpAccount(kind);
     const address = randomAddress();
     await registerEvmAddress(owner, id, address);
@@ -490,12 +495,50 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const first = await checkpoint(100);
     await saveReadBefore(db, address, first, { 'Ethereum:ETH': 1n }, true);
     await saveState(address, first);
-    expect(await shares()).toMatchObject({ fps: null, wfps: null, balancesCurrent: false, redeemable: null });
+    const unknown = { fps: null as null, wfps: null as null, balancesCurrent: false, redeemable: null as null };
+    expect(await shares()).toMatchObject(unknown);
 
+    // Both answered zero, of which that wallet-sync keeps no row: only the one of now says so.
     const second = await checkpoint(101);
     await saveReadBefore(db, address, second, { 'Ethereum:ETH': 1n });
     await saveState(address, second);
+    expect(await shares()).toMatchObject(unknown);
+    await saveRead(address, second, 0n);
     expect(await shares()).toMatchObject({ fps: '0', wfps: '0', balancesCurrent: true, redeemable: false });
+  });
+
+  it.each(KINDS)('a %s account gets no balance from before the migration, whose block may be gone', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const address = randomAddress();
+    await registerEvmAddress(owner, id, address);
+    await addAddress(address);
+    const migration = new DeuroFrankencoinShares1799579400000();
+    const runner = owner.createQueryRunner();
+    let other: EvmBlock;
+    try {
+      await migration.down(runner);
+      await saveReadBefore(db, address, await checkpoint(100), { 'Ethereum:ETH': 1n, 'Ethereum:FPS': 100n });
+      // A reorg, and FPS does not answer at the other block of the same height: its balance is of the block that is gone.
+      await rollBackAccounts(db, 'Ethereum', 99);
+      other = await checkpoint(100, 1);
+      await saveReadBefore(db, address, other, { 'Ethereum:ETH': 1n });
+      await saveState(address, other);
+    } finally {
+      await migration.up(runner);
+      await runner.release();
+    }
+    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
+    const unknown = {
+      fps: null as null,
+      balancesCurrent: false,
+      redeemable: null as null,
+      redeemableFrom: null as null,
+    };
+    expect(await shares()).toEqual({ ...unknown, wfps: null, balancesReadAt: null });
+    await saveRead(address, other, null);
+    expect(await shares()).toEqual({ ...unknown, wfps: '0', balancesReadAt: expect.any(String) });
+    await saveRead(address, other, 60n);
+    expect(await shares()).toMatchObject({ fps: '60', wfps: '0', balancesCurrent: true, redeemable: true });
   });
 
   it.each(KINDS)('a %s account hears of its address, which was read for another account before', async (kind) => {

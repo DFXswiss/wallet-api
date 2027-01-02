@@ -1,3 +1,4 @@
+import { lockSharesSql } from '../../deuro-frankencoin/shares';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable } from '../database';
@@ -105,28 +106,31 @@ async function replaceStoredAdjustments(
 }
 
 /**
- * Before the balances of these addresses are written: holds what the contracts of `dEUROFrankencoin` answered of them until
- * the transaction ends. The trigger on the balances takes the same lock for each address, so that the later of two writes
- * sees the earlier one and tells the open apps (`1799579400000-DeuroFrankencoinShares`). Here they are taken in the order
- * of the addresses, which the writes of the states have too, so none of them wait for each other.
+ * Takes the locks of these addresses on Ethereum (`SHARES_ADVISORY_LOCK`), which the triggers of
+ * `1799579400000-DeuroFrankencoinShares` take one by one. The order of every write is: the checkpoint (`lockHead`), these
+ * locks, the rows of `evm_address`, those of `evm_balance`, those of the states. All of them come in one statement and in
+ * the order of their keys, so two writes of several addresses never wait for each other. A reorg takes none: it has the
+ * rows of `evm_address` before those of the states, and nobody who waits for a row of the states holds one of the former.
  */
-export async function lockStates(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
+export async function lockShares(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
   if (network === 'Ethereum') {
     await tx.query(
-      `SELECT 1 FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[]) ORDER BY "address" FOR SHARE`,
+      `SELECT ${lockSharesSql('k."address"')} FROM (
+         SELECT a."address" FROM unnest($1::text[]) AS a("address") ORDER BY hashtext(a."address") OFFSET 0
+       ) k`,
       [addresses],
     );
   }
 }
 
 /** Rows of one statement of a reorg, so none of them takes long however many addresses there are. */
-const ROLL_BACK_ROWS = 2_000;
+const ROLL_BACK_ROWS = 1_000;
 
 /**
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. On Ethereum a trigger marks those balances as taken back, until each of them
+ * next run of `changes` reads the new blocks. On Ethereum a trigger marks those balances as not known, until each of them
  * is read again (`1799579400000-DeuroFrankencoinShares`). What the contracts of `dEUROFrankencoin` held of an address above the block
  * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
  */
@@ -135,7 +139,8 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
     `"network_id" = $1 AND "${key}" IN (
        SELECT "${key}" FROM "${table}" WHERE "network_id" = $1 AND "${column}" > $2 LIMIT ${ROLL_BACK_ROWS}
      )`;
-  // Each one names its changed rows `changed`.
+  // Each one names its changed rows `changed`. Those of the addresses are taken in the order of the addresses, over all
+  // parts: what one part has set back is not above the block any more.
   const statements = [
     `changed AS (
        DELETE FROM "evm_transfer" WHERE "ctid" = ANY(ARRAY(
@@ -158,7 +163,10 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
            SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
              AND b."height" > $2
          ) THEN now() ELSE e."due_at" END
-       WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
+       WHERE "network_id" = $1 AND "address" IN (
+         SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "synced_height" > $2
+         ORDER BY "address" LIMIT ${ROLL_BACK_ROWS} FOR UPDATE
+       ) RETURNING 1
      )`,
   ];
   for (const statement of statements) {

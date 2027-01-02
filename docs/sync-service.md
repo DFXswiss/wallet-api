@@ -2315,7 +2315,7 @@ them.
   `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
   The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
   the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. It finds them in
-  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 2,000 in one. Their values
+  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 1,000 in one. Their values
   stay until then. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
@@ -2340,14 +2340,21 @@ redemption only what the contract answered at the block of the balances or later
 `1799579400000-DeuroFrankencoinShares` send the kind as well, also when no value changed: for each read of the balances on
 Ethereum, for a reorg that took the block of one back, for the first state after a read, and for the address of an
 account, which can have been read for another one before. The sync service sends none of these itself, so they also come
-for the writes of a wallet-sync of before during a rollout. A state and a read of the balances can be written at the same
-time. The trigger on the balances holds the row of the state, so one of the two waits for the other, the later one sees
-the earlier one, and its trigger tells of it, whichever commits first. The sync service takes these locks beforehand in
-the order of the addresses (`lockStates`), so that no two writes wait for each other. The same migration keeps in
-`evm_balance.taken_back` that a reorg took the block of a balance
-back, until this balance is read again, and in `evm_address.lacks_token` that the last read did not get every token: in
-both cases wallet-api answers that the balance is not known. A wallet-sync of before does not say what a read lacks; of
-its reads only one that leaves nothing to ask again counts as complete.
+for the writes of a wallet-sync of before during a rollout. A reorg sends `*:deuroFrankencoin` once, to every open app.
+
+Two writes of one address can overlap. So a read of its balances, a state and its registration for an account each take the
+lock of the address (`SHARES_ADVISORY_LOCK`, by the triggers) and hold it to their commit: the later one sees the earlier
+one, and its trigger tells of it, whichever commits first. Every writer takes its locks in one order, so none waits for
+another in a circle: the checkpoint in `evm_block`, the locks of the addresses, all at once (`lockShares`), the rows of
+`evm_address`, those of `evm_balance`, and the state; of several addresses always in one order. A reorg takes the checkpoint
+and the rows and needs none of the locks, and nobody who holds a row it needs waits for one of them. A wallet-sync of before
+takes the locks one by one with each write, by the triggers, in the order it writes.
+
+The same migration keeps in `evm_balance.read_at` when a balance was read. It is null for one a reorg took back and for one
+stored before the migration, until this balance is read again, and wallet-api answers then that it is not known. On Ethereum
+the sync service keeps the row of FPS and of WFPS also with a balance of zero, so a missing row says the same. A wallet-sync
+of before keeps none, so after its reads a balance of zero is not known. The sync service writes no column of this migration,
+so it may start before wallet-api has run it.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
