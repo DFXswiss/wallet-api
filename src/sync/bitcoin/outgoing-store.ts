@@ -1,4 +1,5 @@
 import type { Queryable, SyncDatabase } from '../database';
+import type { NextDue } from '../next-run';
 
 /**
  * The channel wallet-api notifies after it queued a transaction (`NOTIFY btc_outgoing, '<blockchain>'`). The same
@@ -66,6 +67,14 @@ const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing
   WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = COALESCE(o."replaces_txid", o."txid")
     AND r."txid" <> o."txid" AND r."status" IN (${statuses})
     AND (o."replaces_txid" IS NULL OR (r."created_at", r."id") > (o."created_at", o."id")))`;
+
+/** SQL: the outbox row `o` may have to be sent, now or later: no end state, and not its provider's to broadcast. */
+const WAITING = `o."status" IN ('queued', 'broadcast') AND o."handover_until" IS NULL`;
+
+/** SQL: the waiting row `o` is sent once it is due: the chain sync has not seen it, nor is a newer version out. */
+const SENDABLE = `NOT EXISTS (SELECT 1 FROM "btc_transaction" t
+    WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid" AND t."status" IN ('mempool', 'confirmed'))
+  AND NOT ${replacementIn(`'broadcast', 'confirmed'`)}`;
 
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 
@@ -196,12 +205,7 @@ export class OutgoingStore {
         `SELECT o."id", o."txid", o."raw_hex" AS "rawHex", o."status", o."attempts",
            (extract(epoch FROM now() - o."created_at") * 1000)::double precision AS "ageMs"
          FROM "btc_outgoing_transaction" o
-         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND o."next_attempt_at" <= now()
-           AND o."handover_until" IS NULL
-           AND NOT EXISTS (SELECT 1 FROM "btc_transaction" t
-                           WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid"
-                             AND t."status" IN ('mempool', 'confirmed'))
-           AND NOT ${replacementIn(`'broadcast', 'confirmed'`)}
+         WHERE o."blockchain" = $1 AND ${WAITING} AND o."next_attempt_at" <= now() AND ${SENDABLE}
          ORDER BY o."next_attempt_at", o."created_at"
          LIMIT 1 FOR UPDATE SKIP LOCKED`,
         [this.blockchain],
@@ -237,16 +241,21 @@ export class OutgoingStore {
     });
   }
 
-  /** The milliseconds until the next row comes due that is not due yet ({@link sendNext}); null without one. */
-  async nextAttemptMs(): Promise<number | null> {
-    const [row] = await this.db.query<{ ms: number | null }>(
-      `SELECT ceil(extract(epoch FROM min("next_attempt_at") - clock_timestamp()) * 1000)::float8 AS "ms"
-       FROM "btc_outgoing_transaction"
-       WHERE "blockchain" = $1 AND "status" IN ('queued', 'broadcast') AND "handover_until" IS NULL
-         AND "next_attempt_at" > now()`,
+  /**
+   * When the next row comes due, and the row that came due last of those {@link sendNext} would take now. One read by one
+   * clock: a row is in either of the two, so none that comes due around this read is missed.
+   */
+  async nextAttempt(): Promise<NextDue> {
+    const [row] = await this.db.query<NextDue>(
+      `SELECT ceil(extract(epoch FROM min(o."next_attempt_at") FILTER (WHERE o."next_attempt_at" > c."now")
+           - min(c."now")) * 1000)::float8 AS "ms",
+         (array_agg(o."id"::text || ' ' || o."next_attempt_at"::text ORDER BY o."next_attempt_at" DESC, o."id")
+           FILTER (WHERE o."next_attempt_at" <= c."now" AND ${SENDABLE}))[1] AS "overdue"
+       FROM "btc_outgoing_transaction" o CROSS JOIN (SELECT clock_timestamp() AS "now") c
+       WHERE o."blockchain" = $1 AND ${WAITING}`,
       [this.blockchain],
     );
-    return row?.ms ?? null;
+    return row ?? { ms: null, overdue: null };
   }
 
   /** Rows waiting for the node, and the age of the oldest queued one (the lag of the broadcaster). */

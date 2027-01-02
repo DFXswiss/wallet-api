@@ -4020,8 +4020,9 @@ master fingerprint; the wallet list then carries `device: { bound }`. The proof 
 - `POST /v1/wallet/wallets/:id/device/challenge` (no body): 200 with `{ challengeId, message, expiresAt }`. `message` has
   one fixed form, `DFX Web Wallet key proof <checksum> <nonce>`: the eight characters of the checksum of the wallet's
   descriptor and 32 lower-case hexadecimal characters. It is no text of a sign-in, and the device shows it. The
-  challenge belongs to this wallet account, this blockchain, and this registration, binds once, and lives as long as
-  `keyProofChallengeSeconds` of `walletLifetimes` says (section "Configuration", 5 minutes). An account holds at most five
+  challenge belongs to this wallet and is removed with it: it binds no other wallet, also none that registers the same
+  key later. It binds once, and lives as long as `keyProofChallengeSeconds` of `walletLifetimes` says (section
+  "Configuration", 5 minutes). An account holds at most five
   open ones over all of its wallets; the sixth answers 429 `ProofRateLimited` with `Retry-After` until the first expires.
 - `POST /v1/wallet/wallets/:id/device`: `{ challengeId, signature }`, the Bitcoin signed message over `message` by the
   P2WPKH key at `<account path>/0/0`, in the compact 65-byte form as base64. This service derives that public key from the
@@ -4057,10 +4058,10 @@ account moves it back. A payment released once stays released, whatever becomes 
 move to a third account, the removal), of the watch of the address (it expires, or goes with an imported seed), or of
 the wallets that held it: the job ends its lifetime while the binding blocks it, and for an address the wallet derives
 later the transaction that adds it does. What a binding blocked never comes back with its end, whether or not the job
-ran: a move ends in its own transaction what the new holder had prepared under the earlier binding, the binding of the
-new holder blocks the payments of every other account, and the removal ends the payments of all others before the
-binding goes. Both wait for a derivation of the key in progress first. A refused proof releases nothing. A wallet that
-is bound already stays as it is after another proof.
+ran: a move ends in its own transaction what the new holder had prepared under the earlier binding, after it waited for a
+derivation of the key in progress; the binding of the new holder blocks the payments of every other account; and a
+removal blocks what the binding blocked until the job has ended it (below, "Removal"). A refused proof releases nothing.
+A wallet that is bound already stays as it is after another proof.
 
 The answer of the proof is the wallet as the list shows it, from what is stored. It adds no address: one the wallet
 lacks is added by the sync service right after it (job `.gaps`, which the proof wakes as well), with a live event. Until
@@ -4075,7 +4076,7 @@ transaction that came during the request and one another wallet of the account h
 **Events.** What the wallet list and `outgoing` answer about these wallets changes with a live event `chain` (section
 "Live events") for every account that sees it, sent by the transaction that changes it: the proof, a move (to the
 earlier and to the new holder), the removal, a prepared payment of the wallet, and every payment that ends before its
-time, whichever account had prepared it (after a proof the transaction of the job `.releases`). So does an address that
+time, whichever account had prepared it (after a proof or a removal the transaction of the job `.releases`). So does an address that
 gets its public key, after which a payment answered 409 `AccountSyncPending` can go on. That a prepared payment reaches
 its end of life is no event: `expiresAt` in the answer names the moment.
 
@@ -4105,8 +4106,13 @@ one that is not bound (any more). `walletManagement` does not decide here, so sw
 
 **Removal.** `POST /v1/wallet/wallets/:id/delete` answers 409 `WalletPaymentPending` while a payment of a bound wallet is
 prepared and can still be submitted, or is queued, also one the account prepared by `addresses` before the proof. Else it ends the binding and with it the ownership and deletes the
-wallet with its addresses. The coins stay on the chain: whoever registers the key next starts without a proof, and an
-owner by a submitted payment from before the proof counts again.
+wallet with its addresses and its open challenges. The coins stay on the chain: whoever registers the key next starts
+without a proof, and an owner by a submitted payment from before the proof counts again. What another account had
+prepared from an address of the key before the removal and not submitted stays refused (410 `PrepareExpired`): the
+transaction of the removal leaves the work to the job `.releases` as a proof does, its row blocks these payments although
+the binding is gone, and goes with the transaction that has ended them all. Until then, moments later, a payment that
+names `addresses` counts their coins as reserved. What is prepared after the removal is free of it. The deletion of the
+whole account removes the binding in the same way.
 
 A password account binds, pays, and removes exactly like a passkey account: the device signs the proof and the payment,
 and no step uses the account's own seed.

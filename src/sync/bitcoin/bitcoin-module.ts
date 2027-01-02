@@ -57,12 +57,11 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
  * from the database alone keys (missing public keys and states of wallet addresses), gaps (the scan of `xpub` wallets
- * goes on behind a used address) and releases (the payments of others from a key a proof bound end), and the index and
- * subscription checks of `/health`. One database listener wakes the
- * jobs of a blockchain with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the
- * address job when an account asked for an address, keys and gaps by their marks, releases by a proof. The job gaps is also
- * woken when a request
- * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. A run of these five that fails or
+ * goes on behind a used address) and releases (the payments of others from a key a proof bound, or whose bound wallet was
+ * removed, end), and the index and subscription checks of `/health`. One database listener wakes the jobs of a blockchain
+ * with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the address job when an
+ * account asked for an address, keys and gaps by their marks, releases by a proof or a removal. The job gaps is also woken
+ * when a request leaves the cap of an account whose wallet the cap had stopped, a time it knows before. A run of these five that fails or
  * leaves work is repeated from there on with a growing, bounded pause (`NextRun`), and an address or a transaction that
  * waits for a time of its own starts its job then, so none of their intervals is the way of an event. No blockchain
  * configured: no jobs.
@@ -143,8 +142,9 @@ export function bitcoinModule(
       const broadcast = async (): Promise<JobResult> => {
         try {
           const result = await broadcaster.run();
-          // A transaction the node did not take yet is sent again at its own time, whatever the interval.
-          nextBroadcast.at(await outgoing.nextAttemptMs());
+          // A transaction the node did not take yet is sent again at its own time, whatever the interval, and one that came
+          // due while this run ended at once.
+          nextBroadcast.due(await outgoing.nextAttempt());
           nextBroadcast.succeeded();
           return result;
         } catch (error) {
@@ -198,8 +198,8 @@ export function bitcoinModule(
         if (sync.unfinished) {
           work.unfinished();
         }
-        // An address the server refused is read again when its pause ends.
-        job.wakeIn(await store.nextRetryMs());
+        // An address the server refused is read again when its pause ends; at once when that was while this run ended.
+        job.wakeDue(await store.nextRetry());
       };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },

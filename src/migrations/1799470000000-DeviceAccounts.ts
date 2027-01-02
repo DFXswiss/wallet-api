@@ -10,7 +10,7 @@ export const WALLETS_AT_ONCE = 20;
  * The channels that wake a job of the sync service in the moment its work is committed: `.addresses` (an account asked for
  * an address), `.keys` (a wallet address without its public key, or wallets whose copy of an address waits), `.gaps` (the
  * first transaction of an address, or the loss of its last one, so the gap behind it moved), `.releases` (a proof bound a
- * key or moved it). The payload is `<blockchain>:<id>`, one notification per row of work: the `id` of `address_request_work`,
+ * key or moved it, or its binding was removed). The payload is `<blockchain>:<id>`, one notification per row of work: the `id` of `address_request_work`,
  * `account_gap_work` and `key_release_work`, the mark `wallets_left` or `gaps_left`, the id of a new wallet (`extend_at`), or
  * `<wallet id>:<address>` of a missing key. So the job knows of every single row whether its event arrived (`WokenJob`).
  */
@@ -109,6 +109,12 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
     fn: 'FOR EACH ROW EXECUTE FUNCTION "key_bound"()',
   },
   {
+    table: 'account_wallet_binding',
+    name: 'key_unbound',
+    on: 'AFTER DELETE',
+    fn: 'FOR EACH ROW EXECUTE FUNCTION "key_unbound"()',
+  },
+  {
     // Every address, with or without \`key_id\`; not one that had no transaction and has none.
     table: 'btc_watched_address',
     name: 'wallet_view_gap_moved',
@@ -169,6 +175,7 @@ const EVENT_FUNCTIONS = [
   'wallet_view_address_removed',
   'wallet_view_bound',
   'key_bound',
+  'key_unbound',
   'wallet_view_gap_moved',
   'wallet_view_forgotten',
   'wallet_view_derived',
@@ -195,7 +202,7 @@ const GAP_GRANTS: readonly [string, string][] = [
   ['INSERT', 'btc_address_request'],
   ['UPDATE ("first_requested_at", "last_requested_at")', 'btc_address_request'],
   [
-    'SELECT ("id", "wallet_account_id", "blockchain", "inputs", "submitted_at", "expires_at")',
+    'SELECT ("id", "wallet_account_id", "blockchain", "inputs", "submitted_at", "expires_at", "created_at")',
     'bitcoin_prepared_payment',
   ],
   ['UPDATE ("expires_at")', 'bitcoin_prepared_payment'],
@@ -207,8 +214,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  *
  * - `account_wallet_binding`: one row per bound `xpub` wallet. A key is bound to one wallet account at a time
  *   (`blockchain`, `key_id`); a move rewrites the row. The row goes with its wallet.
- * - `key_proof_challenge`: the open challenges of the proofs, each bound to the wallet account, the blockchain and the
- *   registration (`descriptor`, the stored text). A row goes when a registration binds with it or once it expired.
+ * - `key_proof_challenge`: the open challenges of the proofs. A challenge belongs to its wallet and is removed with it; it
+ *   also goes when the wallet binds with it or once it expired.
  * - `account_wallet.scanned_at`: when the first scan of an `xpub` wallet ended; null until the wallet list sees it.
  * - `account_gap_work`: work of the job `.gaps`, one row per change that may give the `xpub` wallets of an account an
  *   address or room under its cap. Written by the transaction of the change without a look at the wallets: one that is
@@ -220,10 +227,13 @@ const GAP_GRANTS: readonly [string, string][] = [
  *   job deletes the rows it read before it looked for the addresses. So a request whose transaction began before a run
  *   and ended after it is found by the next one, whenever that is, also when its notification is lost: a comparison with
  *   the time of an earlier run would miss it, because a request carries the time its transaction began.
- * - `key_release_work`: work of the job `.releases`, one row per proof that bound a key or moved it (trigger `key_bound`),
- *   written by its transaction: the payments other accounts had prepared from the addresses of the key end for good. Their
- *   number and the number of addresses have no bound, so the proof does not wait for it; the binding blocks these payments
- *   from its commit on. The job deletes the rows it read. No foreign key: the binding may move or go before the job comes.
+ * - `key_release_work`: work of the job `.releases`, one row per proof that bound a key or moved it (trigger `key_bound`)
+ *   and per binding that is removed (trigger `key_unbound`, whoever removes it, also a cascade), written by its
+ *   transaction: the payments other accounts had prepared from the addresses of the key end for good. Their number and the
+ *   number of addresses have no bound, so neither request waits for it. The binding blocks these payments from its commit
+ *   on. The row of a removal names the account that held the key and the time of the removal (`released_at`), and blocks
+ *   what every other account had prepared until then, as long as it stands. The job deletes the rows it read, once the
+ *   payments have ended. No foreign key: the binding may move or go before the job comes.
  * - `account_wallet.extend_at`: when the job `.gaps` has to extend one `xpub` wallet: at once from its insert (the time
  *   `created_at`, by which the job tells it from a time it planned itself), at a later one where the account's cap of requested addresses stopped it (then the next request leaves the count), at
  *   `infinity` where only another change makes room; null when there is nothing to do.
@@ -294,8 +304,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  * one whose `gaps_left` the job did not follow yet), and a top-up that
  * finds an address used which was not when it measured the gap. Every `xpub` wallet is marked with its own insert
  * (`account_wallet.extend_at`), whoever writes it: work that is committed before the wallet finds none.
- * `1799578200000-DeviceAccountIndexes` leaves work for every account with an `xpub` wallet from before. A proof wakes the
- * job `.releases` (`key_release_work`).
+ * `1799578200000-DeviceAccountIndexes` leaves work for every account with an `xpub` wallet from before. A proof and
+ * the removal of a binding wake the job `.releases` (`key_release_work`).
  * For the job `.gaps` the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
@@ -336,15 +346,19 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
 
     await queryRunner.query(`CREATE TABLE "key_proof_challenge" (
       "id" uuid NOT NULL DEFAULT gen_random_uuid(),
-      "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
-      "blockchain" text NOT NULL,
-      "descriptor" text NOT NULL,
+      "wallet_id" uuid NOT NULL,
+      "wallet_account_id" uuid NOT NULL,
       "nonce" text NOT NULL,
       "created_at" timestamptz NOT NULL DEFAULT now(),
       "expires_at" timestamptz NOT NULL,
       CONSTRAINT "PK_key_proof_challenge" PRIMARY KEY ("id"),
-      CONSTRAINT "CHK_key_proof_challenge_nonce" CHECK ("nonce" ~ '^[0-9a-f]{32}$')
+      CONSTRAINT "CHK_key_proof_challenge_nonce" CHECK ("nonce" ~ '^[0-9a-f]{32}$'),
+      CONSTRAINT "FK_key_proof_challenge_wallet" FOREIGN KEY ("wallet_id", "wallet_account_id")
+        REFERENCES "account_wallet" ("id", "wallet_account_id") ON DELETE CASCADE
     )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_key_proof_challenge_wallet" ON "key_proof_challenge" ("wallet_id", "wallet_account_id")`,
+    );
     await queryRunner.query(
       `CREATE INDEX "IDX_key_proof_challenge_account" ON "key_proof_challenge" ("wallet_account_id", "expires_at")`,
     );
@@ -628,9 +642,12 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       "blockchain" text NOT NULL,
       "key_id" uuid NOT NULL,
       "id" uuid NOT NULL DEFAULT gen_random_uuid(),
-      CONSTRAINT "PK_key_release_work" PRIMARY KEY ("blockchain", "key_id", "id")
+      "wallet_account_id" uuid NULL,
+      "released_at" timestamptz NULL,
+      CONSTRAINT "PK_key_release_work" PRIMARY KEY ("blockchain", "key_id", "id"),
+      CONSTRAINT "CHK_key_release_work_removal" CHECK (("wallet_account_id" IS NULL) = ("released_at" IS NULL))
     )`);
-    await queryRunner.query(`GRANT INSERT ON "key_release_work" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT ON "key_release_work" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, DELETE ON "key_release_work" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`CREATE FUNCTION "key_bound"() RETURNS trigger LANGUAGE plpgsql AS $$
       DECLARE
@@ -638,6 +655,16 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       BEGIN
         INSERT INTO "key_release_work" ("blockchain", "key_id", "id") VALUES (NEW."blockchain", NEW."key_id", "work");
         PERFORM pg_notify('${KEY_RELEASES_CHANNEL}', concat_ws(':', NEW."blockchain", "work"));
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "key_unbound"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "work" uuid := gen_random_uuid();
+      BEGIN
+        INSERT INTO "key_release_work" ("blockchain", "key_id", "id", "wallet_account_id", "released_at")
+        VALUES (OLD."blockchain", OLD."key_id", "work", OLD."wallet_account_id", clock_timestamp());
+        PERFORM pg_notify('${KEY_RELEASES_CHANNEL}', concat_ws(':', OLD."blockchain", "work"));
         RETURN NULL;
       END
     $$`);

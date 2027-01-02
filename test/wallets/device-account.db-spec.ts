@@ -13,7 +13,7 @@ import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.st
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
-import { RELEASE_BATCH } from '../../src/bitcoin/chain/device-account';
+import { RELEASE_BATCH, keyProofMessage } from '../../src/bitcoin/chain/device-account';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -391,6 +391,52 @@ describe('the device account (Postgres, role wallet_api)', () => {
         expect(await failure(service.bindDevice(ACCOUNT, id, { challengeId, signature }))).toBe('400 ProofInvalid');
       }
       expect(await owner.query(`SELECT * FROM "account_wallet_binding"`)).toEqual([]);
+    });
+
+    it('takes a challenge for its wallet alone, and removes it with the wallet', async () => {
+      const path = "m/84'/1'/1'";
+      const first = await watch();
+      const second = await watch(
+        ACCOUNT,
+        `wpkh([${fingerprint()}/84h/1h/1h]${accountKey('t', path).publicExtendedKey}/<0;1>/*)`,
+      );
+      const { challengeId, message } = await service.deviceChallenge(ACCOUNT, first.id);
+      // Signed by the key of the other wallet, over the message a challenge of that wallet with this nonce would have.
+      const nonce = message.split(' ').pop() as string;
+      const signature = signMessage(
+        accountKey('t', path).deriveChild(0).deriveChild(0).privateKey as Uint8Array,
+        keyProofMessage(second.descriptor as string, nonce),
+      );
+      expect(await failure(service.bindDevice(ACCOUNT, second.id, { challengeId, signature }))).toBe(
+        '400 ProofInvalid',
+      );
+      const secondRow = (await store.xpubWallet(ACCOUNT, second.id))!;
+      expect(await store.bindDevice(ACCOUNT, secondRow, challengeId)).toBe('challenge-invalid');
+      const kept = await service.deviceChallenge(ACCOUNT, second.id);
+      const body = { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
+      await service.remove(ACCOUNT, first.id);
+      expect(await owner.query(`SELECT "id", "wallet_id" AS "wallet" FROM "key_proof_challenge"`)).toEqual([
+        { id: kept.challengeId, wallet: second.id },
+      ]);
+      // The same account registers the same key again: a new wallet, which needs a challenge of its own.
+      const again = await watch();
+      expect(again.id).not.toBe(first.id);
+      expect(await failure(service.bindDevice(ACCOUNT, again.id, body))).toBe('400 ProofInvalid');
+      expect(await owner.query(`SELECT * FROM "account_wallet_binding"`)).toEqual([]);
+      expect((await bind(ACCOUNT, again.id)).device).toEqual({ bound: true });
+    });
+
+    it('stores no challenge for a wallet that was deleted meanwhile, or of another account', async () => {
+      const { id } = await watch();
+      expect(await store.createProofChallenge(OTHER, id, 300)).toBe('not-found');
+      const create = store.createProofChallenge.bind(store);
+      const between = jest.spyOn(store, 'createProofChallenge').mockImplementationOnce(async (...args) => {
+        await service.remove(ACCOUNT, id);
+        return create(...args);
+      });
+      expect(await failure(service.deviceChallenge(ACCOUNT, id))).toBe('404 WalletNotFound');
+      between.mockRestore();
+      expect(await owner.query(`SELECT * FROM "key_proof_challenge"`)).toEqual([]);
     });
 
     it('changes nothing when the challenge or the wallet went between the check and the binding', async () => {
@@ -815,6 +861,56 @@ describe('the device account (Postgres, role wallet_api)', () => {
         await failure(send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) })),
       ).toBe('410 PrepareExpired');
       expect(await owner.query(`SELECT * FROM "btc_outgoing_transaction"`)).toEqual([]);
+      // No job ran until now. After it the payment has ended for good, and nothing needs to block it any more.
+      await releases();
+      expect(await openWork()).toBe(0);
+      expect(await ended(prepared.prepareId)).toBe(true);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+    });
+
+    it('stays released after the removal while what is prepared after it is free, whether the job ran or not', async () => {
+      await funded(OTHER);
+      const old = { prepareId: await insert(OTHER, first) };
+      await service.remove(ACCOUNT, await bound(ACCOUNT));
+      expect([await outcome(OTHER, old), await ended(old.prepareId)]).toEqual([RELEASED, false]);
+      const later = { prepareId: await insert(OTHER, first) };
+      const free = async () => (await prepares()).find((row) => row.id === later.prepareId)?.live;
+      expect(await free()).toBe(true);
+      // The job fails: the binding is gone, and the work alone still blocks the earlier payment.
+      const away = { query: syncDb.query.bind(syncDb), transaction: () => Promise.reject(new Error('away')) };
+      await expect(releaseBoundKeys(away as unknown as SyncDatabase, REGTEST)).rejects.toThrow('away');
+      expect([await outcome(OTHER, old), await ended(old.prepareId)]).toEqual([RELEASED, false]);
+      await releases();
+      expect([await outcome(OTHER, old), await ended(old.prepareId)]).toEqual([RELEASED, true]);
+      expect([await free(), await openWork()]).toEqual([true, 0]);
+    });
+
+    it('is not listed again for a device account whose key moved away, was removed there and came back', async () => {
+      const mine = await device(OTHER);
+      await fund(first);
+      const prepared = await send.prepare(OTHER, REGTEST, pay(mine.id));
+      const listedPayments = () => new BitcoinSendStore(api).preparedOfDevice(OTHER, REGTEST, mine.id, 10);
+      expect(await listedPayments()).toHaveLength(1);
+      await service.remove(ACCOUNT, await bound(ACCOUNT));
+      await bind(OTHER, mine.id);
+      expect([await outcome(OTHER, prepared), await ended(prepared.prepareId)]).toEqual([RELEASED, false]);
+      expect(await listedPayments()).toEqual([]);
+      await releases();
+      expect(await ended(prepared.prepareId)).toBe(true);
+      await settle();
+      await expect(send.prepare(OTHER, REGTEST, pay(mine.id))).resolves.toMatchObject({ amount: 40_000 });
+      expect(await listedPayments()).toHaveLength(1);
+    });
+
+    it('is blocked after the deletion of the whole account that held the key', async () => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      await bound(ACCOUNT);
+      await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [ACCOUNT]);
+      expect(await owner.query(`SELECT * FROM "account_wallet_binding"`)).toEqual([]);
+      expect([await outcome(OTHER, prepared), await ended(prepared.prepareId)]).toEqual([RELEASED, false]);
+      await releases();
+      expect([await outcome(OTHER, prepared), await ended(prepared.prepareId)]).toEqual([RELEASED, true]);
     });
 
     /** A live payment of the account from `address`, stored without the checks of a prepare; answers its id. */
@@ -901,6 +997,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
         await run();
         await end(id);
         expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+        await releases();
         expect(await ended(prepared.prepareId)).toBe(true);
         await job();
         expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
@@ -974,15 +1071,22 @@ describe('the device account (Postgres, role wallet_api)', () => {
     it.each(ends)('is released while the job writes the key of its address by %s', async (_name, end) => {
       const { id, prepared } = await preparedAfterProof();
       await whileJobWrites(() => end(id));
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      await releases();
       expect(await ended(prepared.prepareId)).toBe(true);
       expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
     });
 
-    it('frees its coins for everybody', async () => {
+    it('frees its coins for everybody, with the job the removal leaves work for', async () => {
       await funded(OTHER, THIRD);
       await prepare(OTHER);
       expect(await failure(prepare(THIRD))).toBe('422 InsufficientFunds');
-      await service.remove(ACCOUNT, await bound(ACCOUNT));
+      const id = await bound(ACCOUNT);
+      expect(await openWork()).toBe(1);
+      await service.remove(ACCOUNT, id);
+      expect(await openWork()).toBe(2);
+      expect(await failure(prepare(THIRD))).toBe('422 InsufficientFunds');
+      expect([await releases(), await openWork()]).toEqual([1, 0]);
       await expect(prepare(THIRD)).resolves.toMatchObject({ amount: 40_000 });
     });
 
@@ -1136,12 +1240,15 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await ended(missed)).toBe(false);
       expect((await prepares()).map((row) => row.live)).toEqual([false, true, false]);
       await service.remove(ACCOUNT, id);
-      expect(await ended(missed)).toBe(true);
-      expect((await prepares()).map((row) => [row.id === elsewhere, row.live])).toEqual([
+      const states = [
         [false, false],
         [true, true],
         [false, false],
-      ]);
+      ];
+      expect((await prepares()).map((row) => [row.id === elsewhere, row.live])).toEqual(states);
+      await releases();
+      expect(await ended(missed)).toBe(true);
+      expect((await prepares()).map((row) => [row.id === elsewhere, row.live])).toEqual(states);
     });
 
     it('is released whichever of the many addresses of the key it spends from', async () => {
@@ -1161,6 +1268,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [OTHER, REGTEST, spent],
       );
       await service.remove(ACCOUNT, id);
+      expect((await prepares()).filter((row) => row.live)).toHaveLength(1);
+      await releases();
       const live = await owner.query(
         `SELECT "inputs"->0->>'address' AS "address" FROM "bitcoin_prepared_payment" WHERE "expires_at" > now()`,
       );
@@ -1391,8 +1500,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await watched(far)).toBe(false);
       expect(await live(missed)).toBe(false);
       await service.remove(OTHER, theirs);
-      expect(await ended(missed)).toBe(true);
-      expect(await live(missed)).toBe(false);
+      expect([await live(missed), await ended(missed)]).toEqual([false, false]);
+      await releaseBoundKeys(syncDb, REGTEST);
+      expect([await live(missed), await ended(missed)]).toEqual([false, true]);
     });
 
     it('is the holder’s when only the descriptor of another account derived it so far', async () => {
@@ -1407,7 +1517,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const missed = await stored(THIRD, next);
       expect(await live(missed)).toBe(false);
       await service.remove(ACCOUNT, id);
-      expect(await ended(missed)).toBe(true);
+      expect(await live(missed)).toBe(false);
+      await releases();
+      expect([await live(missed), await ended(missed)]).toEqual([false, true]);
     });
 
     it('ends what the account of the descriptor had prepared from it before the proof', async () => {
@@ -1434,7 +1546,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await spenders(next)).toEqual([ACCOUNT]);
     });
 
-    it('is released by a removal that waits for the derivation in progress', async () => {
+    it('is released after a removal by the job, which waits for the derivation in progress', async () => {
       const { id } = await device();
       const descriptorId = await register(THIRD);
       const missed = await stored(THIRD, next);
@@ -1456,7 +1568,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await writes;
       let done = false;
       let waited = false;
-      const removal = service.remove(ACCOUNT, id).finally(() => (done = true));
+      // The request waits for no derivation.
+      await service.remove(ACCOUNT, id);
+      const releasing = releases().finally(() => (done = true));
       try {
         await pollUntil(async () => {
           waited = await waiting();
@@ -1465,9 +1579,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       } finally {
         open();
       }
-      await Promise.all([deriving, removal]);
+      await Promise.all([deriving, releasing]);
       expect(waited).toBe(true);
-      expect(await ended(missed)).toBe(true);
+      expect([await live(missed), await ended(missed)]).toEqual([false, true]);
     });
 
     it('is locked for a descriptor in address order, whatever the order of derivation', async () => {

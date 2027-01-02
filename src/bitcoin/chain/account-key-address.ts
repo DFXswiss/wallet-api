@@ -14,7 +14,7 @@ type Runner = { query(sql: string, parameters?: unknown[]): Promise<unknown> };
 
 /**
  * Locks the account key until the end of the caller's transaction. `shared` for whoever adds addresses of the key,
- * before it locks the row of any address; `exclusive` for the move, the removal and the job `.releases` after a proof,
+ * before it locks the row of any address; `exclusive` for the move and the job `.releases` after a proof or a removal,
  * which so wait for every addition in progress and then read the addresses of the key (`keyAddresses`). The exclusive
  * holder locks no row of an address afterwards, so the two never wait for each other in a circle.
  */

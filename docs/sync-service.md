@@ -128,8 +128,8 @@ what a request of wallet-api does: it reads the registrations of `account_wallet
 requests, renews request times, and ends prepared payments of other accounts (`expires_at` alone) from an address that
 belongs to a bound key, as after a proof (below, "Payments from a bound key"). It alone updates the mark `extend_at` of
 a wallet. Both services insert the work of that job (`account_gap_work`) and of the address job
-(`address_request_work`), wallet-api alone the work of a proof (`key_release_work`), and the sync service alone deletes
-all of it. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet
+(`address_request_work`), wallet-api alone the work of a proof and of the removal of a bound wallet (`key_release_work`),
+and the sync service alone deletes all of it. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet
 address from the descriptors of an imported seed it deletes (an expired request starts again with a new
 `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the
 owner of an address once, the account whose submit of a signed spend of it passed the signature check first
@@ -691,9 +691,13 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   one succeeds: after a last attempt the work would wait for the interval. Work that fails for the first time starts
   with the short pause again, whatever has been failing for long beside it, for example an address its descriptor does
   not derive. A run of `.addresses` that ends without a failure but leaves work (a timeout or a reconnect cut it short,
-  a suspect waits for its decision) is repeated the same way. What waits for a time of its own starts its job then: an
-  address in quarantine (`next_retry_at`) and a transaction the node did not take yet (`next_attempt_at`), as a wallet
-  with a planned time does. `test/wallets/wallet-events.db-spec.ts` shows each of them with the intervals switched off.
+  a suspect waits for its decision) is repeated the same way, and so is one of `.keys` that left out a row another
+  transaction held. What waits for a time of its own starts its job then: an address in quarantine (`next_retry_at`) and
+  a transaction the node did not take yet (`next_attempt_at`), as a wallet with a planned time does. The time is read
+  after the run, and one that came between the selection of the run and this read starts the next run at once
+  (`WokenJob.wakeDue`). Work that is due and that the next runs do not finish is asked for with the growing pause above,
+  not at once again and again. `test/wallets/wallet-events.db-spec.ts` shows each of them with the intervals switched
+  off.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
@@ -735,9 +739,11 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   (`src/sync/bitcoin/address-keys.ts`; every 60 seconds as its safety net) handles every address without a public key:
   those, the ones older than the column or derived by an instance of an earlier image, and those with coins from before
   a wallet derived them. It derives the keys from the descriptor stored with the address, reads 100 rows per statement,
-  marks at most 500 coins or transactions per transaction, leaves out the ones a sync is writing, and then writes the
-  note, only when no sync wrote the address meanwhile, and after it the public key, in two short transactions: each
-  writes the row of the wallet once, so neither waits in a circle with the removal of the wallet. It ends no prepared
+  marks at most 500 coins or transactions per transaction, leaves out the ones another transaction is writing, and then
+  writes the note, only when no sync wrote the address meanwhile and none of its rows lacks the key, and after it the
+  public key, in two short transactions: each writes the row of the wallet once, so neither waits in a circle with the
+  removal of the wallet. An address with a row left out gets neither: the work stays open and the run is repeated
+  ("Failed runs of the woken jobs"), also when the transaction that held the row rolls back and no event follows. It ends no prepared
   payment: that is the work of `.releases`, which goes by `account_key_address` and needs no `key_id`. Until then
   wallet-api answers a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such
   an address on its own for the account view, and derives nothing in the request. An address its descriptor does not
@@ -784,13 +790,18 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   goes last and only when it is still the same; a wallet that fails keeps it, and the run is repeated ("Failed runs of
   the woken jobs"). Its interval of 60 seconds is only the safety net ("Lost events of the woken jobs").
 - **Payments from a bound key.** The job `.releases` (`src/sync/bitcoin/key-releases.ts`) ends for good what other
-  accounts had prepared from the addresses of a key a proof bound or moved (README, "Hardware wallets"). The transaction
-  of the proof leaves one row of `key_release_work` (trigger `key_bound`) and wakes the job. From that commit on the
-  binding blocks these payments, so a late job lets none of them through; it frees their coins and tells their accounts,
-  each by the trigger on the payment. It reads the addresses of the key once (`account_key_address`), under the lock of
-  the key, and looks for the payments of 250 addresses per transaction, so no lock of a payment stands for the whole
-  key. Each of these statements reads the holder of the key anew: a key that moves meanwhile leaves work of its own, and
-  the payments of the new holder stay. A key that fails keeps its rows, the run goes on with the other keys and is
+  accounts had prepared from the addresses of a key a proof bound or moved, or whose bound wallet was removed (README,
+  "Hardware wallets"). The transaction of the proof leaves one row of `key_release_work` (trigger `key_bound`), the one of
+  the removal a row with the account that held the key and the time (`key_unbound`, also when the whole account is
+  deleted), and wakes the job. From that commit on the binding blocks these payments, and after a removal the row does
+  (`blockedByRemoval` in `src/bitcoin/chain/device-account.ts`): every payment of another account whose transaction began
+  before the removal. So a late job lets none of them through; it frees their coins and tells their accounts, each by the
+  trigger on the payment. It reads the addresses of the key (`account_key_address`), under the lock of the key, and looks
+  for the payments of 250 addresses per transaction, so no lock of a payment stands for the whole key. Each of these
+  statements reads the holder and the removals of the key anew: a key that moves meanwhile leaves work of its own, and the
+  payments of the new holder stay. The last transaction holds the lock of the key, looks at the addresses derived since,
+  and deletes the rows the run read, so a payment a removal blocked is ended before its row goes. A key that fails keeps
+  its rows, the run goes on with the other keys and is
   repeated ("Failed runs of the woken jobs"). Its interval of 60 seconds is only the safety net.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.

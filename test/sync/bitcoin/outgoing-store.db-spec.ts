@@ -114,6 +114,36 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], unreplaced: [] });
   });
 
+  it('names the next time, and of the overdue payments the last one a run would send', async () => {
+    const at = (ms: number) => new Date(Date.now() + ms);
+    await expect(store.nextAttempt()).resolves.toEqual({ ms: null, overdue: null });
+    await outgoing('a', { next_attempt_at: at(600_000) });
+    await outgoing('b', { next_attempt_at: at(60_000) });
+    const { ms, overdue } = await store.nextAttempt();
+    expect(overdue).toBeNull();
+    expect(ms).toBeGreaterThan(50_000);
+    expect(ms).toBeLessThanOrEqual(60_000);
+    await outgoing('c', { next_attempt_at: at(-20_000) });
+    await outgoing('d', { next_attempt_at: at(-10_000) });
+    // Later ones no run sends: in the mempool, replaced, final, or of another blockchain.
+    await outgoing('e', { status: 'broadcast', next_attempt_at: at(-1_000) });
+    await chain('e', 'mempool', null);
+    await outgoing('f', { status: 'broadcast', next_attempt_at: at(-1_000) });
+    await outgoing('1', { status: 'broadcast', next_attempt_at: at(600_000), replaces_txid: txid('f') });
+    await chain('1', 'mempool', null);
+    await outgoing('2', { status: 'rejected', next_attempt_at: at(-1_000) });
+    await outgoing('3', { next_attempt_at: at(-1_000) }, 'Bitcoin');
+    const due = await store.nextAttempt();
+    expect(due.overdue?.split(' ')[0]).toBe((await row('d')).id);
+    expect(due.ms).toBeGreaterThan(50_000);
+    // The same work is named the same again, and by another name once it is due at another time.
+    expect((await store.nextAttempt()).overdue).toBe(due.overdue);
+    await source.query(`UPDATE "btc_outgoing_transaction" SET "next_attempt_at" = now() WHERE "txid" = $1`, [
+      txid('d'),
+    ]);
+    expect((await store.nextAttempt()).overdue).not.toBe(due.overdue);
+  });
+
   it('does not send a payment again while its replacement is in the mempool or in a block', async () => {
     const sent: string[] = [];
     const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {

@@ -295,6 +295,52 @@ describe('WokenJob', () => {
       jest.advanceTimersByTime(1);
       expect(trigger).toHaveBeenCalledTimes(1);
     });
+
+    it('is started at once for work that came due while a run ended, and with a growing pause while it stays', () => {
+      const { trigger, job } = setup();
+      const pauses: number[] = [];
+      /** The run left `overdue`; the next work comes due in `ms`. */
+      const left = (overdue: string | null, ms: number | null = null) => {
+        trigger.mockClear();
+        job.wakeDue({ ms, overdue });
+        let waited = 0;
+        while (waited <= 60_000) {
+          jest.advanceTimersByTime(waited === 0 ? 0 : 500);
+          if (trigger.mock.calls.length > 0) {
+            break;
+          }
+          waited += 500;
+        }
+        pauses.push(waited);
+      };
+      left('a');
+      left('a');
+      left('a');
+      // The next time comes before the pause ends.
+      left('a', 1_000);
+      // Another one that came due is work of its own, also when it is the same row at another time.
+      left('b');
+      left('b');
+      left(null, 2_000);
+      left('b');
+      left(null);
+      expect(pauses).toEqual([0, 500, 1_000, 1_000, 0, 500, 2_000, 0, 60_500]);
+    });
+
+    it('waits no longer than the longest pause for work that stays overdue, and not after the service stopped', () => {
+      const { trigger, job } = setup();
+      for (let run = 0; run < 40; run += 1) {
+        job.wakeDue({ ms: null, overdue: 'held' });
+      }
+      jest.advanceTimersByTime(RETRY_MAX_MS - 1);
+      expect(trigger).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      job.wakeDue({ ms: null, overdue: 'new' });
+      job.stop();
+      jest.advanceTimersByTime(120_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('repeats a run without any event or interval', () => {

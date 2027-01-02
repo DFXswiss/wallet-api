@@ -10,6 +10,7 @@ import { MARK_BATCH, fillAddressKeys, followAddresses, syncAddressKeys } from '.
 import { WALLETS_AT_ONCE } from '../../../src/migrations/1799470000000-DeviceAccounts';
 import { BitcoinStore, ROLLBACK_BATCH } from '../../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../../src/sync/database';
+import { unjudged } from '../../../src/sync/woken-job';
 import { WalletsStore } from '../../../src/wallets/wallets.store';
 import { testAccount } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -279,9 +280,12 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     await writing.startTransaction();
     try {
       await writing.query(`UPDATE "btc_utxo" SET "synced_at" = now() WHERE "txid" = $1`, ['0'.repeat(64)]);
-      await fillAddressKeys(syncDb, regtest);
+      const work = { ...unjudged, done: jest.fn(), unfinished: jest.fn() };
+      await fillAddressKeys(syncDb, regtest, undefined, work);
       expect(await marked()).toEqual([1, 2]);
       expect((await seen()).key).toBeNull();
+      // Its work is not done: a run comes again, also when the other transaction rolls back without an event.
+      expect([work.done.mock.calls.length, work.unfinished.mock.calls.length]).toEqual([0, 1]);
     } finally {
       await writing.rollbackTransaction();
       await writing.release();
@@ -309,10 +313,13 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
       },
     };
     for (const between of [beforeNote, beforeKey]) {
-      await fillAddressKeys(between, regtest);
+      const work = { ...unjudged, done: jest.fn(), unfinished: jest.fn() };
+      await fillAddressKeys(between, regtest, undefined, work);
       expect((await seen()).key).toBeNull();
       expect(await marked()).toEqual([0, 3]);
-      await fillAddressKeys(syncDb, regtest);
+      expect([work.done.mock.calls.length, work.unfinished.mock.calls.length]).toEqual([0, 1]);
+      await fillAddressKeys(syncDb, regtest, undefined, work);
+      expect([work.done.mock.calls.length, work.unfinished.mock.calls.length]).toEqual([1, 1]);
       expect(await marked()).toEqual([3, 3]);
       expect(await seen()).toMatchObject({ state: 'synced', transactions: 3, key: hex(one, 0) });
       await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL`);

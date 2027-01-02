@@ -668,20 +668,32 @@ export class ChainStore {
         txCount: number(row.tx_count),
       }));
     const key = [blockchain, wallet.keyId, wallet.id, late];
+    const byKey = new Set(rows.map((row) => row.address));
     return {
       addresses: stored.map((row) => row.address),
       rows: [...rows, ...(await also(() => this.addresses(blockchain, seen)))],
       utxos: async () => {
-        const own = await this.db.query(
+        // Every coin of the key; which of them are at an address read by its key, the addresses read above say, so no coin
+        // needs a lookup of its own. The reserved outputs are one list the statement reads once (`NOT IN`): a join would
+        // depend on how many coins the planner expects, and after many rows were written it expects one.
+        const own: Record<string, unknown>[] = await this.db.query(
           `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
-           JOIN "account_wallet_address" f ON f."wallet_id" = $3 AND f."address" = u."address" AND ${readByKey('f')}
-           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."address" <> ALL($4::text[])
-             AND u."spent_by_txid" IS NULL AND ${NOT_OUTGOING}`,
-          key,
+           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL
+             AND (u."txid", u."vout") NOT IN (
+               SELECT i->>'txid', (i->>'vout')::int
+               FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+               WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+                 AND i->>'txid' IS NOT NULL AND i->>'vout' IS NOT NULL)`,
+          [blockchain, wallet.keyId],
         );
-        return [...own.map(utxoRow), ...(await also(() => this.utxos(blockchain, seen)))];
+        return [
+          ...own.filter((row) => byKey.has(row.address as string)).map(utxoRow),
+          ...(await also(() => this.utxos(blockchain, seen))),
+        ];
       },
       history: async (limit) => {
+        // The rows of each of the newest transactions come from `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the
+        // look per transaction: as a plain join the planner may read every transaction of the key for each of them.
         const own = await this.db.query(
           `WITH "newest" AS (
              SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
@@ -692,10 +704,14 @@ export class ChainStore {
            )
            SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
            FROM (SELECT DISTINCT "txid" FROM "newest") n
-           JOIN "btc_address_transaction" a ON a."blockchain" = $1 AND a."txid" = n."txid" AND a."key_id" = $2
-             AND a."address" <> ALL($4::text[])
+           CROSS JOIN LATERAL (
+             SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
+             WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
            ${ofWallet('a."address"')}
-           JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"`,
+           CROSS JOIN LATERAL (
+             SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
+             WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
+           WHERE a."key_id" = $2 AND a."address" <> ALL($4::text[])`,
           [...key, limit],
         );
         return [...own.map(historyRow), ...(await also(() => this.history(blockchain, seen, limit)))];

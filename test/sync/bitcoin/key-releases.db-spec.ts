@@ -124,8 +124,8 @@ describe('the release of bound keys (Postgres, role wallet_sync)', () => {
       ),
     ).toBe(1);
     expect(await live()).toEqual(['f1:k250', 'f2:elsewhere', 'f2:s0']);
-    // The addresses, and each look at the payments: none holds its locks for the whole key.
-    expect(transactions).toHaveLength(4);
+    // The addresses, each look at the payments, and the end of the work: none holds its locks for the whole key.
+    expect(transactions).toHaveLength(5);
     expect(await presentReleaseWork(syncDb, REGTEST)).toEqual([]);
     expect(await releaseBoundKeys(syncDb, REGTEST)).toBe(0);
   });
@@ -185,14 +185,54 @@ describe('the release of bound keys (Postgres, role wallet_sync)', () => {
     expect(await live()).toEqual(['f2:a']);
   });
 
-  it('has nothing to end for a key whose binding is gone', async () => {
+  it('ends what others had prepared until the binding was removed, and nothing they prepared after it', async () => {
+    await derive(['a', 'b', 'c']);
+    await derive(['s'], SECOND_KEY);
+    await pay(OTHER, 'a', 's');
+    await bind(ACCOUNT);
+    // A payment of the holder itself is none the binding blocked.
+    await pay(ACCOUNT, 'b');
+    await owner.query(`DELETE FROM "account_wallet" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+    await pay(OTHER, 'b');
+    await pay(THIRD, 'c');
+    // The work of the proof and of the removal, which a cascade left.
+    expect(await presentReleaseWork(syncDb, REGTEST)).toHaveLength(2);
+    expect(await releaseBoundKeys(syncDb, REGTEST)).toBe(1);
+    expect(await live()).toEqual(['f1:b', 'f2:b', 'f2:s', 'f3:c']);
+    expect(await presentReleaseWork(syncDb, REGTEST)).toEqual([]);
+  });
+
+  it('looks at an address the key derives while it works, before the work of the removal goes', async () => {
+    await derive(['a']);
+    await pay(OTHER, 'a', 'late');
+    await bind(ACCOUNT);
+    await owner.query(`DELETE FROM "account_wallet_binding"`);
+    let derived = false;
+    const deriving = watching(async (sql) => {
+      if (!derived && sql.includes('"bitcoin_payment_addresses"')) {
+        derived = true;
+        await derive(['late']);
+      }
+    });
+    expect(await releaseBoundKeys(deriving, REGTEST)).toBe(1);
+    expect(await live()).toEqual([]);
+    expect(await presentReleaseWork(syncDb, REGTEST)).toEqual([]);
+  });
+
+  it('leaves the work of a removal that comes while it works', async () => {
     await derive(['a']);
     await pay(OTHER, 'a');
     await bind(ACCOUNT);
-    await owner.query(`DELETE FROM "account_wallet_binding"`);
+    let removed = false;
+    const removing = watching(async (sql) => {
+      if (!removed && sql.includes('DELETE FROM "key_release_work"')) {
+        removed = true;
+        await owner.query(`DELETE FROM "account_wallet_binding"`);
+      }
+    });
+    await releaseBoundKeys(removing, REGTEST);
+    expect(await presentReleaseWork(syncDb, REGTEST)).toHaveLength(1);
     expect(await releaseBoundKeys(syncDb, REGTEST)).toBe(1);
-    // What such a payment is, the transaction that removed the binding decided (`releaseKey`).
-    expect(await live()).toEqual(['f2:a']);
     expect(await presentReleaseWork(syncDb, REGTEST)).toEqual([]);
   });
 });

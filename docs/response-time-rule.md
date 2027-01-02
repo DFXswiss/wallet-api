@@ -219,15 +219,13 @@ measures the whole request of every call on a new, small database and names each
   same top-up; it was not measured in this shape. What remains is work that every request repeats; storing the derived
   address of an index another wallet holds would end it. No pull request does that yet.
 
-- Known violation: `POST /v1/wallet/wallets/{id}/delete` of a bound device account, maximum 500 ms, for a key with
-  thousands of addresses while the table of the prepared payments holds many dead row versions. `releaseKey`
-  (`src/bitcoin/chain/device-account.ts`) looks for the payments of others once per 250 addresses, so 13 times in a row
-  for 3,040, and each look reads the dead versions of the payments it finds until a vacuum removes them. Measured on
-  2026-12-31 with 3,040 addresses, 150,000 rows per table, 20,000 live payments and 1,000 live payments of others from
-  the key, which every call ends and the measurement then revives, on a test VM of 2 cores shared with Postgres 16: a
-  removal took 512.6 ms, 306 ms of it the 13 looks (tr-d5136b39f065, `701cd612`). With a vacuum before each call none of
-  180 calls took more than 120.9 ms (tr-0e8e6d1fbd45). Production ends the payments of a key once per removal, not
-  dozens of times in a row, so it is not known to reach this state. No pull request repairs it yet.
+- Within the maximum since 2027-01-02: `POST /v1/wallet/wallets/{id}/delete` of a bound device account, maximum 500 ms.
+  The removal looked for the payments of others itself, once per 250 addresses of the key, and took 512.6 ms once
+  (2026-12-31, tr-d5136b39f065). Now it leaves that work to the job `.releases` of the sync service
+  ([Bitcoin](sync-service.md#bitcoin)), so its cost no longer grows with the key. Measured with 3,040 addresses, 300,000
+  rows per table and 1,000 live payments of others from the key, as a call of the service on a test VM of 2 cores shared
+  with Postgres 16 (tr-9cb75356d4e9), 60 calls, fastest, median and slowest in ms: 9.3 / 12.4 / 15.7. The job took at most
+  270.8 ms after each.
 - Cause unknown, not repeated: one `POST /v1/wallet/wallets/{id}/device` took 843.0 ms on the small database of
   `scripts/response-times/measure.js` (2026-12-31, tr-61c3a6e8184e), right after a measurement had filled the same
   Postgres. Its statements were not recorded, so nobody can say that the cause is gone. The call ends no payment of
@@ -237,12 +235,19 @@ measures the whole request of every call on a new, small database and names each
   and slowest in ms: a new account 11.3 / 19.0 / 28.3, with 950 addresses held by other wallets of the account 50.5 /
   57.7 / 70.7, a key with 3,040 addresses and 1,000 live payments of others 24.6 / 28.5 / 60.0, and a move of that key
   23.3 / 29.0 / 38.0.
-- Known violation, cause unknown: `POST /v1/wallet/bitcoin/{blockchain}/account`, maximum 500 ms, with the `importId` of
-  an `xpub` wallet of 940 or 3,040 addresses with 5 or 20 coins each. Measured on 2026-12-31 as a call of the service, on
-  a test VM of 2 cores shared with Postgres 16 and with 150,000 further rows per table, right after these were written
-  (test run tr-769885d18d11): 3 of 240 calls took 729.2, 827.1 and 935.2 ms on the state `79e5ed0d`, and 3 of 240 took
-  532.9, 860.7 and 798.6 ms with the change to the read of late copies that followed it. All six were in the first of two
-  turns; the medians were 15.3 to 136.1 ms. The statements of these calls were not recorded, and
-  `develop` was not measured beside the two. No pull request repairs it yet.
+- Within the maximum since 2027-01-02: `POST /v1/wallet/bitcoin/{blockchain}/account`, maximum 500 ms, with the `importId`
+  of an `xpub` wallet of 940 or 3,040 addresses with 5 or 20 coins each. On 2026-12-31 six of 480 calls took 532.9 to
+  935.2 ms (tr-769885d18d11), all right after the rows were written; their statements were not recorded. The plans of the
+  same calls (tr-2f930d29ad59, tr-b60430c06884) show two statements of `src/bitcoin/chain/chain.store.ts` whose cost came
+  from this state: before the tables are analyzed the planner expected 1 and 7 rows of a key with 60,000 coins. The one of
+  the coins then looked up the wallet's address once per coin (60,000 lookups, about 300,000 of its 361,000 buffers), and
+  the one of the history compared each of the newest 51 transactions with every row of the key (3,059,949 comparisons, and
+  a temporary file). In these runs the slowest of 720 calls took 480.2 ms, so a call over the maximum was not seen again
+  before the repair; that the six had this cause follows from the plans and the state, not from a record of them. Now the
+  coins are read by the key alone and matched with the addresses the request has already read, and the history looks up
+  each of its 51 transactions by its id, whatever the planner expects. Measured with 300,000 further rows per table, as
+  before, two thirds of the calls right after the rows were written, the others after an analyze (tr-9cb75356d4e9): the
+  slowest of 1,440 calls took 390.5 ms, with 3,040 addresses of 20 coins each, whose answer names 60,000 coins; that shape still
+  grows with the coins.
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.

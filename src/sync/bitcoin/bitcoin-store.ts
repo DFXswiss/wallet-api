@@ -1,5 +1,6 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import type { NextDue } from '../next-run';
 import { storeKeyAddresses } from '../../bitcoin/chain/account-key-address';
 import {
   HISTORY_TOO_LONG,
@@ -45,6 +46,10 @@ const CONFIRMED_ROW = (row = ''): string => {
   return `${prefix}"synced_at" IS NOT NULL AND ${prefix}"failed_attempts" = 0 AND ${prefix}"status" <> 'error'`;
 };
 const CONFIRMED = CONFIRMED_ROW();
+
+/** SQL: `row` is an address of this network on probation, whether its quarantine has ended or not. */
+const ON_PROBATION = (row: string): string => `NOT (${CONFIRMED_ROW(row)})
+  AND NOT (${row}."status" = 'error' AND ${row}."scripthash" IS NULL) AND NOT ${refused(row)}`;
 
 /**
  * SQL: the request row `request` (an alias of `btc_address_request`) is of a fixed address of a wallet of its own
@@ -581,8 +586,8 @@ export class BitcoinStore {
          SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
            w."failed_attempts", w."first_requested_at"
          FROM "btc_watched_address" w
-         WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
-           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
+         WHERE w."blockchain" = $1 AND ${ON_PROBATION('w')}
+           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now())
        ), "turns" AS (
          -- Turn, due time, and account of one and the same request: the address's earliest turn, the earlier due on a
          -- tie. A request is due at its time, or at its account's last read on probation if that was later.
@@ -662,14 +667,22 @@ export class BitcoinStore {
     );
   }
 
-  /** The milliseconds until the next pause of an address in quarantine ends; null without one. */
-  async nextRetryMs(): Promise<number | null> {
-    const [row] = await this.db.query<{ ms: number | null }>(
-      `SELECT ceil(extract(epoch FROM min("next_retry_at") - clock_timestamp()) * 1000)::float8 AS "ms"
-       FROM "btc_watched_address" WHERE "blockchain" = $1 AND "next_retry_at" > now() AND NOT ${refused()}`,
+  /**
+   * When the next pause of an address in quarantine ends, and the address whose pause ended last of those
+   * {@link probationAddresses} would answer now. One read by one clock: an address is in either of the two, so none whose
+   * pause ends around this read is missed.
+   */
+  async nextRetry(): Promise<NextDue> {
+    const [row] = await this.db.query<NextDue>(
+      `SELECT ceil(extract(epoch FROM min(w."next_retry_at") FILTER (WHERE w."next_retry_at" > c."now" AND NOT ${refused('w')})
+           - min(c."now")) * 1000)::float8 AS "ms",
+         (array_agg(w."address" || ' ' || w."next_retry_at"::text ORDER BY w."next_retry_at" DESC, w."address")
+           FILTER (WHERE w."next_retry_at" <= c."now" AND ${ON_PROBATION('w')}))[1] AS "overdue"
+       FROM "btc_watched_address" w CROSS JOIN (SELECT clock_timestamp() AS "now") c
+       WHERE w."blockchain" = $1 AND w."next_retry_at" IS NOT NULL`,
       [this.blockchain],
     );
-    return row?.ms ?? null;
+    return row ?? { ms: null, overdue: null };
   }
 
   /**

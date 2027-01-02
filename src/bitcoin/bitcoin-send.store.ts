@@ -13,7 +13,7 @@ import {
   SPEND_LOCK_TIMEOUT_MS,
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
-import { boundElsewhere } from './chain/device-account';
+import { blockedByRemoval, boundElsewhere } from './chain/device-account';
 import { fillXpubGap } from './chain/xpub-wallet';
 import type { StoredDerivation } from './hardware-wallet';
 import {
@@ -544,10 +544,15 @@ const spentOnwardColumn = (speedUp: boolean, condition: string) =>
 // a submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
 // it must see the prepare as ended. A payment from addresses whose key a proof bound to another account is ended too, for
 // good, right after the proof (`endForeignPrepares`); until then, and for one of an address first derived while the
-// binding stands, the look at the binding blocks it.
+// binding stands, the look at the binding blocks it, and once the binding is removed the look at the outstanding release.
 const PREPARED_LIVE = `("expires_at" > clock_timestamp() AND NOT ${boundElsewhere(
   '"bitcoin_prepared_payment"."blockchain"',
   '"bitcoin_prepared_payment"."wallet_account_id"',
+  '"bitcoin_prepared_payment"."inputs"',
+)} AND NOT ${blockedByRemoval(
+  '"bitcoin_prepared_payment"."blockchain"',
+  '"bitcoin_prepared_payment"."wallet_account_id"',
+  '"bitcoin_prepared_payment"."created_at"',
   '"bitcoin_prepared_payment"."inputs"',
 )})`;
 
@@ -635,7 +640,7 @@ const paysFromWallet = (wallet: string) => `(p."multisig_descriptor_id" IS NULL 
 /**
  * SQL: ends the live, unsubmitted prepared payments `p` of the account `$1` on the blockchain `$2` that match
  * `condition`: `expires_at` becomes the start of the transaction. It locks them in the order of their ids, as the release
- * of a device account's key does (`releaseKey`), which may end payments of any account at the same moment without the
+ * of a device account's key does (`endForeignPrepares`), which may end payments of any account at the same moment without the
  * lock of that account: so the two never wait for each other in a circle.
  */
 const endLivePrepares = (condition: string) => `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
@@ -1923,7 +1928,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * The live prepared payments of a bound device account of the account that were not submitted yet, newest first; none
    * for a wallet of another kind. A submit marks the prepared payment in the transaction that adds the outbox row, so on
    * one snapshot (`runner`) a payment is in this list or in the one of {@link outgoingOfAccount}, never in both. Read by
-   * `clock_timestamp()`, as `lockPrepared` reads `live`.
+   * `clock_timestamp()` and without what a removed binding still blocks, as `lockPrepared` reads `live`.
    */
   async preparedOfDevice(
     walletAccountId: string,
@@ -1941,6 +1946,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
          AND b."wallet_account_id" = p."wallet_account_id" AND b."blockchain" = p."blockchain"
        WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."encrypted_secret_id" = $3
          AND p."submitted_at" IS NULL AND p."expires_at" > clock_timestamp()
+         AND NOT ${blockedByRemoval('p."blockchain"', 'p."wallet_account_id"', 'p."created_at"', 'p."inputs"')}
        ORDER BY p."created_at" DESC, p."txid" LIMIT $4`,
       [walletAccountId, blockchain, walletId, limit],
     );

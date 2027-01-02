@@ -1,5 +1,5 @@
 import type { SyncLogger } from './logger';
-import { NextRun } from './next-run';
+import { NextDue, NextRun } from './next-run';
 
 /** How a run of a {@link WokenJob} reads its work and says what it followed. */
 export type Work = {
@@ -49,8 +49,8 @@ export type WokenJobHooks = {
  * Every other row lost its event. A change can be visible a moment before its notification is here, so a read that finds
  * such a row first has the notifications of everything committed until then arrive (`arrived`).
  *
- * Work that begins at a time known before, without a transaction, is planned ({@link wakeIn}). The time starts the job and
- * excuses no row: the read itself says which rows came due that way ({@link Work.read}).
+ * Work that begins at a time known before, without a transaction, is planned ({@link wakeIn}, {@link wakeDue}). The time
+ * starts the job and excuses no row: the read itself says which rows came due that way ({@link Work.read}).
  *
  * A run that fails, or that says it left work ({@link Work.unfinished}), is repeated from there on with a growing, bounded
  * pause ({@link NextRun}), so what an event announced never waits for the interval. Work that fails for the first time
@@ -94,6 +94,11 @@ export class WokenJob {
   /** Starts the job in `ms` milliseconds, in place of the time planned before; null for no time. */
   wakeIn(ms: number | null): void {
     this.next.at(ms);
+  }
+
+  /** Starts the job when the work its run left comes due, at once for work that is due already ({@link NextRun.due}). */
+  wakeDue(next: NextDue): void {
+    this.next.due(next);
   }
 
   /** Ends with the service: starts no planned and no repeated run any more. */

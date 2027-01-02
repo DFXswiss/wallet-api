@@ -57,11 +57,11 @@ const present = async (source: DataSource) => {
             to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
             (SELECT count(*)::int FROM pg_trigger
              WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched',
-               'key_bound') OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
+               'key_bound', 'key_unbound') OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
             (SELECT count(*)::int FROM pg_proc
              WHERE "proname" LIKE 'wallet_address_%' OR "proname" LIKE 'account_key_%'
                OR "proname" LIKE 'wallet_view_%' OR "proname" LIKE 'address_requested%'
-               OR "proname" IN ('bitcoin_payment_addresses', 'key_bound')) AS "functions",
+               OR "proname" IN ('bitcoin_payment_addresses', 'key_bound', 'key_unbound')) AS "functions",
             (SELECT count(*)::int FROM pg_constraint
              WHERE "conrelid" = 'account_wallet_address'::regclass AND NOT "convalidated") AS "unvalidated"`,
   );
@@ -110,8 +110,8 @@ const PRESENT = {
   indexes: 11,
   earlierIndex: false,
   keyAddresses: true,
-  triggers: 21,
-  functions: 23,
+  triggers: 22,
+  functions: 24,
   unvalidated: 0,
 };
 /** After the first migration alone: the index of its own new table, and the checks of the rows from before to come. */
@@ -146,8 +146,8 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
     // And for the address job.
     expect(await privileges(source, API_ROLE, 'address_request_work')).toEqual(['INSERT']);
     expect(await privileges(source, SYNC_ROLE, 'address_request_work')).toEqual(['SELECT', 'INSERT', 'DELETE']);
-    // And for the job that ends the payments of others from a bound key.
-    expect(await privileges(source, API_ROLE, 'key_release_work')).toEqual(['INSERT']);
+    // And for the job that ends the payments of others from a bound key; wallet-api reads what a removal still blocks.
+    expect(await privileges(source, API_ROLE, 'key_release_work')).toEqual(['SELECT', 'INSERT']);
     expect(await privileges(source, SYNC_ROLE, 'key_release_work')).toEqual(['SELECT', 'DELETE']);
     // But which wallet is bound with a key, and what the job of the gaps reads and ends as a top-up of wallet-api does.
     const columns = async (table: string, privilege: string): Promise<string[]> => {
@@ -178,6 +178,7 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
     // Not the transaction (`psbt`), its outputs or its amount.
     expect(await columns('bitcoin_prepared_payment', 'SELECT')).toEqual([
       'blockchain',
+      'created_at',
       'expires_at',
       'id',
       'inputs',
@@ -254,15 +255,35 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
     await source.query(insert, [other]);
   });
 
-  it('takes only a nonce of 32 lower-case hex characters', async () => {
-    const insert = (nonce: string) =>
+  it('takes only a nonce of 32 lower-case hex characters, for a wallet of the account, and removes it with the wallet', async () => {
+    const wallet = '00000000-0000-4000-8000-0000000000e4';
+    await source.query(
+      `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+       VALUES ($1, $2, 'xpub', 'BitcoinRegtest', 'wpkh(challenged)', 'challenged')`,
+      [wallet, ACCOUNT],
+    );
+    const insert = (nonce: string, id = wallet) =>
       source.query(
-        `INSERT INTO "key_proof_challenge" ("wallet_account_id", "blockchain", "descriptor", "nonce", "expires_at")
-         VALUES ($1, 'BitcoinRegtest', 'wpkh(key)', $2, now())`,
-        [ACCOUNT, nonce],
+        `INSERT INTO "key_proof_challenge" ("wallet_id", "wallet_account_id", "nonce", "expires_at")
+         VALUES ($1, $2, $3, now())`,
+        [id, ACCOUNT, nonce],
       );
     await insert('0a'.repeat(16));
     await expect(insert('0A'.repeat(16))).rejects.toThrow('CHK_key_proof_challenge_nonce');
+    await expect(insert('0b'.repeat(16), WALLET)).rejects.toThrow('FK_key_proof_challenge_wallet');
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet]);
+    expect(await source.query(`SELECT * FROM "key_proof_challenge"`)).toEqual([]);
+  });
+
+  it('names the holder and the time of a removal in its work, or neither', async () => {
+    const insert = (account: string | null, at: Date | null) =>
+      source.query(
+        `INSERT INTO "key_release_work" ("blockchain", "key_id", "wallet_account_id", "released_at")
+         VALUES ('BitcoinRegtest', gen_random_uuid(), $1, $2)`,
+        [account, at],
+      );
+    await expect(insert(ACCOUNT, null)).rejects.toThrow('CHK_key_release_work_removal');
+    await expect(insert(null, new Date())).rejects.toThrow('CHK_key_release_work_removal');
   });
 
   /** Which key derives the addresses, by address. */

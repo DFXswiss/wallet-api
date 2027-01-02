@@ -871,17 +871,19 @@ export class WalletsService {
 
   /**
    * The challenge a hardware wallet signs to bind an `xpub` wallet to the account (README, "Hardware wallets"):
-   * single-use, for this account, blockchain and registration. 429 `ProofRateLimited` with `retryAfter` while the account
+   * single-use, for this wallet alone, and removed with it. 429 `ProofRateLimited` with `retryAfter` while the account
    * holds five open ones.
    */
   async deviceChallenge(walletAccountId: string, rawId: string): Promise<DeviceChallenge> {
     const { wallet } = await this.deviceWallet(walletAccountId, rawId);
     const challenge = await this.store.createProofChallenge(
       walletAccountId,
-      wallet.blockchain,
-      wallet.descriptor,
+      wallet.id,
       this.lifetimes.seconds('keyProofChallengeSeconds'),
     );
+    if (challenge === 'not-found') {
+      throw walletError(404, 'WalletNotFound');
+    }
     if ('retryAfter' in challenge) {
       throw walletError(429, 'ProofRateLimited', { retryAfter: challenge.retryAfter });
     }
@@ -908,7 +910,7 @@ export class WalletsService {
     const { wallet, descriptor } = await this.deviceWallet(walletAccountId, rawId);
     const challengeId = body.challengeId.toLowerCase();
     const nonce = UUID.test(challengeId)
-      ? await this.store.proofNonce(walletAccountId, wallet, challengeId)
+      ? await this.store.proofNonce(walletAccountId, wallet.id, challengeId)
       : undefined;
     const derived = new RequestAddresses();
     const { publicKey } = deriveOnce(derived.of(wallet.id), descriptor, 0, 0);
@@ -927,8 +929,9 @@ export class WalletsService {
 
   /**
    * Removes a wallet of the account with its rows: a watch-only wallet with its addresses and descriptor, a bound `xpub`
-   * wallet also with its binding and the ownership of its addresses (refused with 409 `WalletPaymentPending` while a
-   * payment of it is prepared and can still be submitted, or is queued), a private-key
+   * wallet also with its binding, its open challenges and the ownership of its addresses (refused with 409
+   * `WalletPaymentPending` while a payment of it is prepared and can still be submitted, or is queued; the end of the
+   * payments others had prepared from its addresses is left to the job `.releases`), a private-key
    * wallet or an imported seed with its ciphertext, slots, addresses, and descriptors (refused with 409
    * `WalletPaymentPending` while a payment of it is live, as for the imported seeds). Never data of another account:
    * another account's id answers 404 `WalletNotFound` like an unknown one. The passkey wallet is not removed (409

@@ -40,12 +40,12 @@ export function keyProofMessage(descriptor: string, nonce: string): string {
 
 /**
  * SQL: whether an address of the JSON array `inputs` belongs to a key bound to another wallet account than `account` on
- * `blockchain` (SQL expressions): a payment from it is neither stored nor live. It holds while the binding stands; what
- * ends such a payment for good is the job `.releases` of the sync service ({@link endForeignPrepares}) right after the
- * proof, and {@link releaseKey} at the latest before the binding ends. Read as well, for an address
- * a descriptor of another account derives first while the binding stands, or that is derived while the payment is being
- * stored, which neither of the two transactions sees. `LIMIT 1`: one primary-key lookup per input. The aliases (`be_*`)
- * are used nowhere else.
+ * `blockchain` (SQL expressions): a payment from it is neither stored nor live. It holds while the binding stands, and
+ * {@link blockedByRemoval} takes over with the commit that removes it; what ends such a payment for good is the job
+ * `.releases` of the sync service ({@link endForeignPrepares}) right after the proof or the removal. Read as well, for an
+ * address a descriptor of another account derives first while the binding stands, or that is derived while the payment is
+ * being stored, which neither of the two transactions sees. `LIMIT 1`: one primary-key lookup per input. The aliases
+ * (`be_*`) are used nowhere else.
  */
 export const boundElsewhere = (blockchain: string, account: string, inputs: string) => `EXISTS (
   SELECT 1 FROM jsonb_array_elements(${inputs}) be_i
@@ -54,6 +54,21 @@ export const boundElsewhere = (blockchain: string, account: string, inputs: stri
     WHERE be_k."blockchain" = ${blockchain} AND be_k."address" = be_i->>'address' LIMIT 1) be_a
   JOIN "account_wallet_binding" be_b ON be_b."blockchain" = ${blockchain} AND be_b."key_id" = be_a."key_id"
   WHERE be_b."wallet_account_id" <> ${account})`;
+
+/**
+ * SQL: whether an address of the JSON array `inputs` belongs to a key whose binding to another wallet account than
+ * `account` was removed after `createdAt` (SQL expressions), while the release of its payments is outstanding: the trigger
+ * `key_unbound` leaves the row of work with the removal itself, so what the binding blocked stays blocked without a gap
+ * until the job `.releases` has ended it for good and takes the row away. A payment prepared after the removal is free.
+ * One that began to be prepared just before it counts as earlier and is refused. The aliases (`br_*`) are used nowhere else.
+ */
+export const blockedByRemoval = (blockchain: string, account: string, createdAt: string, inputs: string) => `EXISTS (
+  SELECT 1 FROM jsonb_array_elements(${inputs}) br_i
+  CROSS JOIN LATERAL (
+    SELECT br_k."key_id" FROM "account_key_address" br_k
+    WHERE br_k."blockchain" = ${blockchain} AND br_k."address" = br_i->>'address' LIMIT 1) br_a
+  JOIN "key_release_work" br_w ON br_w."blockchain" = ${blockchain} AND br_w."key_id" = br_a."key_id"
+  WHERE br_w."wallet_account_id" <> ${account} AND ${createdAt} <= br_w."released_at")`;
 
 /** Whether the `xpub` wallet is bound. */
 export async function isBound(runner: Queryable, walletId: string): Promise<boolean> {
@@ -76,8 +91,8 @@ export type BoundKey = { blockchain: string; keyId: string };
 /**
  * Ends for good what others prepared from addresses a wallet of the key derived just now, when the key is bound
  * ({@link endPrepares}); nothing for a key that is not. The sync service derives addresses for a registered descriptor
- * without it: what the binding then blocks is ended before the binding ends ({@link releaseKey}, with a move to its account
- * {@link endOwnPrepares}), so it is never live again.
+ * without it: what the binding then blocks stays blocked when the binding is removed ({@link blockedByRemoval}) and is
+ * ended by the job, or with a move to its account by {@link endOwnPrepares}, so it is never live again.
  */
 export async function releaseForeignPrepares(
   runner: Queryable,
@@ -109,15 +124,6 @@ export async function keyAddresses(runner: Queryable, key: BoundKey): Promise<st
 }
 
 /**
- * Ends for good what was prepared from any address of the key ({@link endPrepares}), but the payments of `holder`. Called
- * by the transaction that ends the binding of the key and holds its row: so no payment the binding ever blocked is live
- * again after it, whether or not the job `.releases` had ended it already.
- */
-export async function releaseKey(runner: Queryable, key: BoundKey, holder: string): Promise<void> {
-  await endPrepares(runner, key.blockchain, await keyAddresses(runner, key), holder);
-}
-
-/**
  * Ends for good, inside the caller's transaction, every live payment that spends from one of `addresses` and was not
  * submitted, whichever way it named its coins, but those of `holder`: `expires_at` becomes the start of the transaction,
  * so its coins are free. The payments come from `IDX_bitcoin_prepared_payment_inputs` (the expression below is the one of
@@ -144,9 +150,10 @@ async function endPrepares(
 }
 
 /**
- * {@link endPrepares} for at most {@link RELEASE_BATCH} addresses of a bound key, for the job that runs after the proof.
- * The holder is read by the statement that finds the payments: one read before it may have lost the key meanwhile, and
- * the payments of the new one would be ended. Nothing for a key that is bound no more: the removal ended everything.
+ * {@link endPrepares} for at most {@link RELEASE_BATCH} addresses of a key, for the job that runs after a proof or a
+ * removal: the payments the binding of another account blocks, and those the removal of such a binding still blocks
+ * ({@link blockedByRemoval}). Both are read by the statement that finds the payments: a holder read before it may have
+ * lost the key meanwhile, and the payments of the new one would be ended. What was prepared after a removal stays.
  */
 export async function endForeignPrepares(
   runner: Queryable,
@@ -154,11 +161,16 @@ export async function endForeignPrepares(
   addresses: readonly string[],
 ): Promise<void> {
   const rows: { id: string }[] = await runner.query(
-    `SELECT p."id" FROM "account_wallet_binding" b
-     JOIN "bitcoin_prepared_payment" p ON p."blockchain" = b."blockchain"
-       AND p."wallet_account_id" <> b."wallet_account_id"
-     WHERE b."blockchain" = $1 AND b."key_id" = $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-       AND "bitcoin_payment_addresses"(p."inputs") && ARRAY(SELECT unnest($3::text[]))`,
+    `SELECT p."id" FROM "bitcoin_prepared_payment" p
+     WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+       AND "bitcoin_payment_addresses"(p."inputs") && ARRAY(SELECT unnest($3::text[]))
+       AND (EXISTS (
+           SELECT 1 FROM "account_wallet_binding" b
+           WHERE b."blockchain" = $1 AND b."key_id" = $2 AND b."wallet_account_id" <> p."wallet_account_id")
+         OR EXISTS (
+           SELECT 1 FROM "key_release_work" w
+           WHERE w."blockchain" = $1 AND w."key_id" = $2 AND w."wallet_account_id" <> p."wallet_account_id"
+             AND p."created_at" <= w."released_at"))`,
     [key.blockchain, key.keyId, addresses],
   );
   await endLive(
@@ -214,7 +226,8 @@ async function endOwnPrepares(runner: Queryable, key: BoundKey, walletAccountId:
  * addresses ({@link boundElsewhere}). Its end for good grows with the addresses of the key, so it is no part of the
  * request: the trigger `key_bound` leaves the work with this commit, and the job `.releases` of the sync service does it
  * (`src/sync/bitcoin/key-releases.ts`). With a move the payments of this account, which the earlier binding blocked, end
- * here ({@link endOwnPrepares}). A wallet that is bound already stays as it is and leaves no work.
+ * here ({@link endOwnPrepares}); those a removed binding still blocks stay with that removal's work
+ * ({@link blockedByRemoval}). A wallet that is bound already stays as it is and leaves no work.
  */
 export async function bindDeviceAccount(
   runner: Queryable,

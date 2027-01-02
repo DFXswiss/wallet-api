@@ -19,8 +19,9 @@ export const ADDRESS_KEYS_BATCH = 100;
 export const MARK_BATCH = 500;
 
 /**
- * The interval of the jobs `.keys`, `.gaps` and `.releases`: only a safety net (`WokenJob`). A notification wakes them with the commit
- * that leaves them work, and again when a sync that held an address back ends.
+ * The interval of the jobs `.keys`, `.gaps` and `.releases`: only a safety net (`WokenJob`). A notification wakes them
+ * with the commit that leaves them work, and again when a sync that held an address back ends; a run that leaves work
+ * open is repeated.
  */
 export const WALLET_WORK_INTERVAL_MS = 60_000;
 
@@ -151,9 +152,13 @@ export async function fillAddressKeys(
     const derived = derivedKeys(network, rows);
     refused += rows.length - derived.length;
     for (const row of derived) {
-      await giveKey(db, network.blockchain, row);
-      // Also when a sync held it back: the end of that sync names the address again.
-      work.done([missingKey(row)]);
+      if (await giveKey(db, network.blockchain, row)) {
+        work.done([missingKey(row)]);
+      } else {
+        // Another transaction held one of its rows, or wrote it meanwhile. Whether that one ends with a notification or
+        // is rolled back without one, the address is tried again.
+        work.unfinished();
+      }
     }
     found += rows.length;
     after = rows[rows.length - 1];
@@ -178,8 +183,11 @@ export async function fillAddressKeys(
  *
  * It says nothing about who owns the address: which key derives it was stored with the wallet's row already
  * (`account_key_address`, `src/bitcoin/chain/account-key-address.ts`), and proofs read that, never the row it writes here.
+ *
+ * Answers whether the address has its key now: false when a row was left out because another transaction holds it
+ * ({@link markSome}), or a sync wrote the address in between. Its work stays open then.
  */
-async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Promise<void> {
+async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Promise<boolean> {
   const { address, keyId } = row;
   await db.query(
     `UPDATE "btc_watched_address" SET "key_id" = $3
@@ -207,7 +215,7 @@ async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Pro
     [blockchain, address, keyId],
   );
   if (state?.left) {
-    return;
+    return false;
   }
   await db.query(
     `UPDATE "btc_watched_address" SET "rows_synced_at" = "synced_at", "rows_key_id" = "key_id", "rows_tx_count" = $4,
@@ -215,7 +223,7 @@ async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Pro
      WHERE "blockchain" = $1 AND "address" = $2 AND "key_id" = $3 AND "synced_at" IS NOT DISTINCT FROM $5::timestamptz`,
     [blockchain, address, keyId, state?.transactions ?? 0, state?.syncedAt ?? null],
   );
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     // The row of the address first, as a sync writes it before its trigger writes the wallet's row.
     const [held] = await tx.query<{ marked: boolean }>(
       `SELECT w."key_id" = $3::uuid AND ${rowsMarked('w')} AS "marked" FROM "btc_watched_address" w
@@ -223,19 +231,21 @@ async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Pro
       [blockchain, address, keyId],
     );
     if (held && !held.marked) {
-      return;
+      return false;
     }
     await tx.query(`UPDATE "account_wallet_address" SET "public_key" = $3 WHERE "wallet_id" = $1 AND "address" = $2`, [
       row.walletId,
       address,
       row.publicKey,
     ]);
+    return true;
   });
 }
 
 /**
  * Marks at most `$4` rows of the address `$2` that do not carry the key `$3`, in a transaction of their own; answers how
- * many. A row a sync is writing at the moment is left out, so the two never wait on each other in a circle.
+ * many. A row a sync is writing at the moment is left out, so the two never wait on each other in a circle; the look after
+ * the marks finds it without its key ({@link giveKey}).
  */
 async function markSome(
   db: Queryable,

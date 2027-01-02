@@ -17,11 +17,18 @@ function context(env: Record<string, string>) {
   const triggered: string[] = [];
   // One transaction connection: the broadcaster finds one due row in it.
   const client = {
-    query: jest.fn(async (sql: string) => ({
-      rows: sql.includes('FOR UPDATE SKIP LOCKED')
-        ? [{ id: 'row', txid: 'ab'.repeat(32), rawHex: '00', status: 'queued', attempts: 0, ageMs: 1 }]
-        : [],
-    })),
+    query: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('DELETE FROM "key_release_work"')) {
+        const done = params[2] as string[];
+        releaseWork.splice(0, Infinity, ...releaseWork.filter((id) => !done.includes(id)));
+        during.taken?.('releases');
+      }
+      return {
+        rows: sql.includes('FOR UPDATE SKIP LOCKED')
+          ? [{ id: 'row', txid: 'ab'.repeat(32), rawHex: '00', status: 'queued', attempts: 0, ageMs: 1 }]
+          : [],
+      };
+    }),
     release: jest.fn(),
   };
   /** The rows of `address_request_work`. */
@@ -70,11 +77,6 @@ function context(env: Record<string, string>) {
       }
       if (sql.includes('SELECT "id"::text AS "id" FROM "key_release_work"')) {
         return { rows: releaseWork.map((id) => ({ id })) };
-      }
-      if (sql.includes('DELETE FROM "key_release_work"')) {
-        const done = params[2] as string[];
-        releaseWork.splice(0, Infinity, ...releaseWork.filter((id) => !done.includes(id)));
-        during.taken?.('releases');
       }
       if (sql.includes('DELETE FROM "address_request_work"')) {
         const done = params[1] as string[];
