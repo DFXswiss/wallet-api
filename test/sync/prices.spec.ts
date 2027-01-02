@@ -1,6 +1,16 @@
 import { PRICE_CURRENCIES, PRICE_PERIODS, PricePeriod } from '../../src/prices/price-periods';
 import { SyncDatabase } from '../../src/sync/database';
-import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
+import {
+  CacheStatus,
+  CoinNotFoundError,
+  HttpJsonClient,
+  StaleAnswerError,
+  SYNC_USER_AGENT,
+  cacheStatusOf,
+  discard,
+} from '../../src/sync/prices/http-json';
+import { SourceClient, readSource } from '../../src/sync/prices/market-source';
+import { SOURCE_CACHE_MS } from '../../src/sync/prices/source-requests';
 import {
   BudgetAnswer,
   HISTORY_REQUESTS_PER_DAY,
@@ -480,6 +490,52 @@ describe('HttpJsonClient', () => {
     expect(called).toBe(PROXY_QUOTE_URL);
   });
 
+  it.each<[string, string | null, string]>([
+    ['no header', null, 'fresh'],
+    ['an empty header', ' ', 'fresh'],
+    ['MISS', 'MISS', 'fresh'],
+    ['a miss in another case', ' miss ', 'fresh'],
+    ['HIT', 'HIT', 'hit'],
+    ['STALE', 'STALE', 'stale'],
+    ['a stale copy in another case', 'Stale', 'stale'],
+    ['a value the proxy does not have', 'REVALIDATED', 'hit'],
+  ])('reads where an answer with %s comes from', async (_case, header, cache) => {
+    expect(cacheStatusOf(header)).toBe(cache);
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (header !== null) {
+      headers['X-Cache-Status'] = header;
+    }
+    const client = new HttpJsonClient(async () => new Response('{"bitcoin":{"chf":1}}', { headers }));
+    const body = { bitcoin: { chf: 1 } };
+    await expect(client.getAnswer(new URL(PROXY_QUOTE_URL), hosts, 100)).resolves.toEqual({ body, cache });
+    // The document alone says nothing of it.
+    await expect(client.getJson(new URL(PROXY_QUOTE_URL), hosts, 100)).resolves.toEqual(body);
+  });
+
+  it('takes a stale copy of the price proxy as the failure of the source it stands for', async () => {
+    const config = readPriceSyncConfig(PROXY_ENV)!;
+    const target = new URL(PROXY_QUOTE_URL);
+    const answering = (cache: CacheStatus) => ({
+      getJson: jest.fn(),
+      getAnswer: jest.fn(async () => ({ body: { a: 1 }, cache })),
+    });
+    const stale = answering('stale');
+    const failure = readSource({ config, client: stale }, target, 100);
+    await expect(failure).rejects.toBeInstanceOf(StaleAnswerError);
+    await expect(failure).rejects.toThrow('10.206.0.30 answered a stale copy: the price source failed');
+    expect(stale.getAnswer).toHaveBeenCalledWith(target, config.access, 100);
+    for (const cache of ['fresh', 'hit'] as const) {
+      await expect(readSource({ config, client: answering(cache) }, target, 100)).resolves.toEqual({
+        body: { a: 1 },
+        cache,
+      });
+    }
+    // A client that says nothing of a cache has none: the simulator, which answers in the process.
+    const plain = { getJson: jest.fn(async () => [1]) };
+    await expect(readSource({ config, client: plain }, target, 100)).resolves.toEqual({ body: [1], cache: 'fresh' });
+    expect(plain.getJson).toHaveBeenCalledWith(target, config.access, 100);
+  });
+
   it.each([
     ['an http URL', 'http://prices.example/x'],
     ['a host that is not listed', 'https://other.example/x'],
@@ -626,11 +682,16 @@ describe('PriceWriter', () => {
     // chf 1d: the newest point is in the same step and gives way; 1w has a newer point and stays; a series without a
     // point (chf all, usd but 1d) is left to the history job.
     expect(tx.calls[4].params).toEqual([['btc'], ['chf'], ['1d'], [T + 60]]);
-    // A point at a source time it already holds keeps its price, like price_quote and price_tick.
+    // A point at a second it already holds takes the written price only when that is the current price now, which
+    // the order of price_quote decided: one order for both, so the newest point carries the current price.
     expect(tx.calls[5].sql).toContain(
-      'DO UPDATE SET "synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at")',
+      'DO UPDATE SET "synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at"), "price" = CASE WHEN EXISTS (',
     );
-    expect(tx.calls[5].sql).not.toContain('"price" = EXCLUDED."price"');
+    expect(tx.calls[5].sql).toContain(
+      `AND q."price" = EXCLUDED."price" AND date_trunc('second', q."source_time") = EXCLUDED."time"`,
+    );
+    expect(tx.calls[5].sql).toContain(') THEN EXCLUDED."price" ELSE "price_point"."price" END');
+    expect(tx.calls[5].sql).not.toContain(', "price" = EXCLUDED."price"');
     expect(tx.calls[5].params).toEqual([
       Array(4).fill('btc'),
       ['chf', 'chf', 'chf', 'usd'],
@@ -1143,17 +1204,28 @@ describe('price jobs', () => {
   function setup(
     answer: (url: URL) => unknown,
     stored: (currency: string, period: string, asset: string) => SeriesPoint[] = () => [],
-    { sources = [BTC], budget = UNLIMITED, using = config, clock = () => NOW, stopping } = {} as {
+    { sources = [BTC], budget = UNLIMITED, using = config, clock = () => NOW, stopping, cache } = {} as {
       sources?: PriceSource[];
       budget?: RequestBudget;
       using?: typeof config;
       clock?: () => number;
       stopping?: () => boolean;
+      /** The source is behind the price proxy, which says of each answer where it comes from. */
+      cache?: () => CacheStatus;
     },
   ) {
     const client = {
       getJson: jest.fn(async (url: URL, _access: PriceAccess, _maxBytes: number) => answer(url)),
     };
+    const asked: SourceClient = cache
+      ? {
+          ...client,
+          getAnswer: async (url, access, maxBytes) => ({
+            body: await client.getJson(url, access, maxBytes),
+            cache: cache(),
+          }),
+        }
+      : client;
     const writer = {
       sources: jest.fn(async () => sources),
       saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]) => new Date(clock())),
@@ -1169,7 +1241,7 @@ describe('price jobs', () => {
     const storedEvent = jest.fn();
     const requests = new MemoryRequests(clock);
     const tools = { budget, requests, log, retry, stopping, stored: storedEvent, now: clock };
-    const jobs = priceJobs(using, client, writer, tools);
+    const jobs = priceJobs(using, asked, writer, tools);
     const paths = () => client.getJson.mock.calls.map(([url]) => `${url.pathname.split('/')[4]}${url.search}`);
     /** The quote job, then the one it starts for the other assets; answers the result of the first. */
     const runQuotes = async () => {
@@ -1224,6 +1296,83 @@ describe('price jobs', () => {
       ['btc', new Date(NOW)],
       ['ETH', new Date(NOW)],
     ]);
+  });
+
+  it('takes a stale copy of the price proxy as a failed read in every job, and stores nothing of it', async () => {
+    const answer = (url: URL) =>
+      url.pathname.endsWith('price')
+        ? { bitcoin: every(88_000), ethereum: every(3000) }
+        : chart([NOW_S - 86_400 * 2, NOW_S - 86_400]);
+    const { client, writer, job, log, retry, requests } = setup(answer, undefined, {
+      sources: [BTC, ETH],
+      cache: () => 'stale',
+    });
+    const stale = 'prices.example answered a stale copy: the price source failed';
+    // The quote job: the run fails, so the prices go stale as they do while the source fails.
+    await expect(job(QUOTE_JOB).run()).rejects.toThrow(stale);
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    // The job of the other assets gets no answer to store either.
+    expect(retry).not.toHaveBeenCalled();
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toBeUndefined();
+    // The history of Bitcoin.
+    await expect(job('price-history-all').run()).rejects.toThrow(
+      `price history all not synced (chf: ${stale}; eur: ${stale}; usd: ${stale})`,
+    );
+    // The history of the other assets: each series fails, is logged and rests.
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
+    const failed = log.entries.filter((entry) => entry.message === 'price history of an asset not synced');
+    expect(failed).toHaveLength(PRICE_PERIODS.length * PRICE_CURRENCIES.length);
+    expect(failed.every((entry) => entry.fields.asset === 'ETH' && entry.fields.error === stale)).toBe(true);
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    // A failed read is ended as one: no answer is noted, and the URL is free for a fresh answer at once.
+    await expect(requests.beginFresh(client.getJson.mock.calls[0][0])).resolves.not.toBeNull();
+  });
+
+  it('stores a hit of the price proxy with the time of the read that filled its cache, so it renews no sync time', async () => {
+    let now = NOW;
+    let cache: CacheStatus = 'fresh';
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { writer, runQuotes, requests, client } = setup(() => answer, undefined, {
+      sources: [BTC, ETH],
+      clock: () => now,
+      cache: () => cache,
+    });
+    await runQuotes();
+    // Half a minute later the proxy answers from its cache: the same answer, read when it was read first.
+    now = NOW + QUOTE_INTERVAL_MS;
+    cache = 'hit';
+    await expect(runQuotes()).resolves.toEqual({ lagSeconds: 30 });
+    expect(writer.saveQuotes.mock.calls.map(([[price]]) => [price.asset, price.readAt])).toEqual([
+      ['btc', new Date(NOW)],
+      ['ETH', new Date(NOW)],
+      ['btc', new Date(NOW)],
+      ['ETH', new Date(NOW)],
+    ]);
+    // A hit notes no answer: the cache is as old as the read that filled it.
+    const url = client.getJson.mock.calls[0][0];
+    now = NOW + SOURCE_CACHE_MS - 1;
+    await expect(requests.beginFresh(url)).resolves.toBeNull();
+    now = NOW + SOURCE_CACHE_MS;
+    const fresh = (await requests.beginFresh(url))!;
+    await requests.failed(fresh);
+    // A cache another user of the proxy filled: read at the earliest time it can have been filled.
+    now = NOW + 10 * SOURCE_CACHE_MS;
+    await runQuotes();
+    expect(writer.saveQuotes.mock.lastCall![0][0].readAt).toEqual(new Date(now - SOURCE_CACHE_MS));
+  });
+
+  it('fills a series from a hit of the price proxy: its points are stored for their own times', async () => {
+    const points = [NOW_S - 86_400 * 2, NOW_S - 86_400];
+    const { writer, job } = setup(() => chart(points), undefined, { sources: [BTC, ETH], cache: () => 'hit' });
+    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400 });
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
+    const added = [
+      { time: points[0], price: 1 },
+      { time: points[1], price: 2 },
+    ];
+    expect(writer.addPoints).toHaveBeenCalledWith('btc', 'usd', 'all', added, 86_400);
+    expect(writer.addPoints).toHaveBeenCalledWith('ETH', 'usd', 'all', added, 86_400);
   });
 
   it('waits with the jobs of the other assets until the migration ran, and asks for Bitcoin alone until then', async () => {
@@ -2170,7 +2319,7 @@ describe('pricesModule', () => {
       }
       if (sql.includes('"price_source_request"')) {
         // The record of the requests notes each one and answers the time of the database.
-        return [{ asked_at: new Date().toISOString(), answered_at: new Date() }];
+        return [{ asked_at: new Date().toISOString(), read_at: new Date() }];
       }
       return sql.includes('"price_source"') ? listed : [];
     };
@@ -2226,7 +2375,7 @@ describe('pricesModule', () => {
   });
 
   it('sends no further request for the other assets once the service stops', async () => {
-    const getJson = jest.spyOn(HttpJsonClient.prototype, 'getJson');
+    const getJson = jest.spyOn(HttpJsonClient.prototype, 'getAnswer');
     const { value } = context(ENV, 'prd', [{ asset: 'ETH', market_id: 'ethereum', simulated_usd: 3000 }]);
     const { jobs, stopping } = await pricesModule(value);
     stopping!();
@@ -2242,7 +2391,7 @@ describe('pricesModule', () => {
     'before the migration writes Bitcoin as before it with %s, and every job of the new schema waits',
     async (_case, env, environment, others) => {
       const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: Math.floor(Date.now() / 1000) };
-      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin });
+      jest.spyOn(HttpJsonClient.prototype, 'getAnswer').mockResolvedValue({ body: { bitcoin }, cache: 'fresh' });
       try {
         const { value, query, schema, log } = context(env, environment);
         schema.migrated = false;
@@ -2345,7 +2494,7 @@ describe('pricesModule', () => {
 
     it('stores the prices of a configured source as real ones', async () => {
       const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: Math.floor(Date.now() / 1000) };
-      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin });
+      jest.spyOn(HttpJsonClient.prototype, 'getAnswer').mockResolvedValue({ body: { bitcoin }, cache: 'fresh' });
       const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
       const { jobs } = await pricesModule(context(ENV, environment).value);
       await jobs[0].run();

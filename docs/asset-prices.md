@@ -77,8 +77,10 @@ networks"). The job `price-contracts` derives the price from that row, without a
   they were converted from. A currency ZCHF has no current, real market price in stays `null`; without any, the answer is
   `unknown` with the reason `quote_unknown`. One ZCHF is never taken as one franc.
 - **A contract without a price.** Without equity or without shares `price()` answers a constant (`1e18` for FPS), which
-  is no price. Whether the contract has a price is asked of the stored `equity` and `total_supply`, never of the value of
-  the answer: a price of exactly one ZCHF is a price as any other. The run that finds the contract without a price stores
+  is no price; so a price of exactly one ZCHF with equity and shares is a price as any other. With both, the equity
+  divided by the shares can still round down to zero, which `frankencoin_state` stores: a stored price that is not a
+  positive finite number is no price either. One place decides all of it, the read of the stored state
+  (`ContractPriceStore.read`), before anything is written. The run that finds the contract without a price stores
   that in `price_contract_quote` (`price` is null: the contract was read and has none) and deletes the derived rows of
   `price_quote`, in the one transaction under the lock. The price route then answers `unknown` with the reason `no_price`,
   every currency and `contractPrice` null, never zero and never the last price until it grows old; the triggers tell the
@@ -233,6 +235,12 @@ of the current price and the fills of the history job and of a reload (`PriceWri
 of its own, so the statement after it sees what the holder before committed. Two fills at once, in one instance or two,
 leave one point in a step.
 
+**One order for the current price and the newest point.** The current price is ordered by the full time its answer is
+stored for; a point has whole seconds. Two answers stored for times within one second meet in one point. That point
+takes the price that is written exactly when that price is the current one after the write of `price_quote` in the same
+transaction, so the later stored time wins there as well, in whatever order the two are written: the newest point of a
+series carries the price of the current quote.
+
 A point of a history is malformed without a positive finite price, or with a time out of the same range, for example one
 in seconds instead of milliseconds. Its place would be 1970, and `all` would keep it for good.
 
@@ -283,8 +291,23 @@ which have a fixed limit of their own for all customers together.
   table holds no address of the source: when a request to it was last begun and has not ended (`asked_at`), and when one
   was last answered (`answered_at`). Every request of every job notes itself there before it is sent and when it ends:
   `price-quotes`, the history jobs and the reloads, of every instance. A failed request takes its note back, because it
-  filled no cache. The table costs two short statements per request and grows by one row per URL: one for the current
-  prices of each list of coins, and one per series, 555 with today's list.
+  filled no cache. Only an answer of the source itself is noted as answered; one out of the cache of the proxy is not.
+  The table costs two short statements per request and grows by one row per URL: one for the current prices of each
+  list of coins, and one per series, 555 with today's list.
+- **Cache status of an answer.** The pricing proxy says with the header `X-Cache-Status` where an answer with HTTP 200
+  comes from (DFXswiss/pricing-proxy, "Cache TTL"), and `HttpJsonClient` hands it on with every answer:
+  - `MISS`, or no header (the source asked directly, the simulator): the source answered this request. Only such an
+    answer is read at the time it came.
+  - `STALE`: the source failed, and the proxy answered with a copy that may be 15 minutes old. That is no answer of the
+    source. It is the failure of the request: nothing is stored, no sync time is renewed, the run of `price-quotes` or
+    the fill of the series fails as it does for an error of the source, and a reload ends as `failed` with
+    `source_failed`.
+  - `HIT`, and any other value: the answer of an earlier request, at most 60 s old. Its prices are stored for the time
+    that answer was read at: the time the record holds for the last answer of the source to that URL, and where the
+    record holds none of the last 60 s (another service filled the cache) 60 s before now, the earliest the cache can
+    have been filled. So a hit never makes a price look newer than the read it comes from, and a price that only hits
+    follow goes `stale` 60 s after that read. A reload ends the part it asked for as `failed` with `limit`. The points
+    of a history are stored for their own times whenever they are read, so the history jobs take a hit as it is.
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
@@ -468,7 +491,7 @@ Every answer has a `state`, and `reason` says why a price is not known:
     longer follows; that is not a current price.
   - `quote_unknown`: the price of a contract is stored, but its quote asset has no current market price to convert it,
     or the converted price is no positive finite number.
-  - `no_price`: the contract was read and has no price now: it has no equity or no shares ("Contract").
+  - `no_price`: the contract was read and has no price now: no equity, no shares or a price of zero ("Contract").
   - `simulated`: only a simulated price of a real asset is stored.
 
 ## Routes
@@ -582,10 +605,12 @@ Both give the same answer, with `Cache-Control: no-store`:
     than 15 minutes.
   - `no_price`: the source has no price of the asset in this currency, or no history of it, or the contract of the
     asset has no price now.
-  - `limit`: the source was not asked, so nothing was compared. Either the same thing was asked for less than 60 s ago,
-    by any job or instance, which is the time the proxy answers from its cache ("What is compared"), or the requests to
-    the source for reloads are used up until 00:00 UTC ("Request budget"). A reload never ends as `unchanged` from an
-    answer that was read before.
+  - `limit`: the price, the history or both were not compared, because the source had no new answer for that part.
+    Either the same thing was asked for less than 60 s ago, by any job or instance, which is the time the proxy answers
+    from its cache, or the proxy answered from its cache all the same ("What is compared"), or the requests to the
+    source for reloads are used up until 00:00 UTC ("Request budget"). The two parts are tried each for itself: the
+    other one may have been compared, and what it found new is stored although the reload ends as `failed`. A reload
+    never ends as `unchanged` or `changed` from an answer that was read before.
   - `not_stored`: the answer could not be stored.
 
 Errors: 401 `SessionRequired` and `SessionInvalid`, 400 `CurrencyInvalid` and `PeriodInvalid`, 404 `AssetNotFound`, 429
@@ -627,13 +652,21 @@ starts the job `price-reload`:
   answer from it whatever the source says now. That is decided by the record of the requests in the database
   (`price_source_request`, "Request budget"), which every job and every instance of the sync service writes: the reload
   is refused while any of them got an answer of that URL within 60 s, `price-quotes` and the history jobs included, or
-  while a request to it is under way (for at most 20 s, longer than a request can take). The decision and the note are
-  one statement, so of two instances that ask at once one sends the request. A reload that falls into the pause is not
-  compared for that part: it stores nothing and ends as `failed` with the reason `limit`, as one does that the budget of
-  the day has no request left for. No answer read before stands in for the request, neither that of an earlier reload nor
-  that of `price-quotes`. So `unchanged` always says that the source was asked for this reload and had nothing new, and a
-  reload never renews the time by which a route judges a price as fresh without an answer of the source. After a failed
-  request the next reload asks again at once.
+  while a request to it is under way. A request that neither ended nor failed holds its URL for 80 s: the 20 s a request
+  can take and the 60 s of the cache it may have filled before its process stopped. A regular job never takes the note
+  of a request that is under way. The decision and the note are one statement, so of two instances that ask at once one
+  sends the request. A reload that falls into the pause is not compared for that part: that part stores nothing, and the
+  reload ends as `failed` with the reason `limit`, as one does that the budget of the day has no request left for. The
+  other part (the price beside the history, or the history beside the price) is tried all the same, and what it finds
+  new is stored. After a failed request the next reload asks again at once.
+- The answer decides, not the record. The record only says when a request is worth sending; it cannot prove that an
+  answer is new, because a regular job may ask while the reload waits for its budget, a process may stop after the proxy
+  filled its cache, and other services use the same proxy. The proxy says where each answer comes from (`X-Cache-Status`,
+  "Cache status of an answer"). A reload compares only an answer the source gave to its own request. One out of the
+  cache ends that part as `failed` with `limit`, and a stale copy as `failed` with `source_failed`. No answer read before
+  stands in for the request, neither that of an earlier reload nor that of `price-quotes`. So `unchanged` always says
+  that the source was asked for this reload and had nothing new, and a reload never renews the time by which a route
+  judges a price as fresh without an answer of the source.
 - What follows for the current prices: `price-quotes` asks for them every 30 s, with the same URL. While it gets
   answers, a reload of a market asset finds an answer of the last 60 s in the record and ends as `failed` with `limit`;
   the price the job stored is then the newest one the proxy gives. Such a reload compares the current prices only while
@@ -641,7 +674,8 @@ starts the job `price-reload`:
 - FPS and WFPS: the market price of ZCHF is compared like that, and their price derived anew from the stored contract
   state, which the EVM jobs keep with every block ("Contract": a derivation stores only while what it read is still
   stored; the reload then reads and derives again, up to three times, and else ends as `not_stored`). A contract
-  without a price ends the reload as `failed` with `no_price`. No source has a history of them.
+  without a price ends the reload as `failed` with `no_price`, and so does a derivation that stored no price because the
+  product in one currency is none, whichever currency the reload asked for. No source has a history of them.
 - On the simulator the same runs without a limit of the day and without the pause: it answers in the process and has no
   cache, so nothing is recorded there.
 

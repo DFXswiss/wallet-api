@@ -1,10 +1,10 @@
 import { PRICE_ASSET, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import type { SyncLogger } from '../logger';
-import type { HttpJsonClient } from './http-json';
+import { HttpJsonClient, StaleAnswerError } from './http-json';
 import { PriceSyncConfig, historyUrl, quoteUrlOf } from './price-config';
 import { ParsedChart, parseMarketChart } from './price-parsers';
 import type { PriceSource } from './price-writer';
-import { SourceRequests, recorded } from './source-requests';
+import { ReadStatus, SourceRequests, recorded } from './source-requests';
 
 /** The value of `{days}` per period, asked when a series has a hole or is reloaded. */
 export const HISTORY_DAYS: Readonly<Record<PricePeriod, string>> = Object.freeze({
@@ -25,12 +25,43 @@ export const HISTORY_MAX_BYTES = 4 * 1024 * 1024;
  */
 export type MarketSource = {
   config: PriceSyncConfig;
-  client: Pick<HttpJsonClient, 'getJson'>;
+  client: SourceClient;
   requests: SourceRequests;
 };
 
-/** An answer of the source for the current prices, with the time of the database at which it was read. */
-export type QuotesAnswer = { body: unknown; readAt: Date };
+/**
+ * What answers a request to the source. `getAnswer` also says where the answer comes from; a client without it (the
+ * simulator, which answers in the process) has no cache, and each of its answers is fresh.
+ */
+export type SourceClient = Pick<HttpJsonClient, 'getJson'> & Partial<Pick<HttpJsonClient, 'getAnswer'>>;
+
+/** An answer that was read, and whether the source gave it to this request (`fresh`) or the cache of the proxy did. */
+export type ReadAnswer = { body: unknown; cache: ReadStatus };
+
+/**
+ * An answer of the source for the current prices, with the time of the database it counts as read at: for a fresh one
+ * the time it came, for a hit the time of the read that filled the cache (`SourceRequests.answered`).
+ */
+export type QuotesAnswer = ReadAnswer & { readAt: Date };
+
+/**
+ * One request to the source. A stale copy, which the price proxy answers with HTTP 200 while the source fails, is no
+ * answer of the source: it is an error, like the failure it stands for, and nothing is read from it.
+ */
+export async function readSource(
+  { config, client }: Pick<MarketSource, 'config' | 'client'>,
+  url: URL,
+  maxBytes: number,
+): Promise<ReadAnswer> {
+  if (!client.getAnswer) {
+    return { body: await client.getJson(url, config.access, maxBytes), cache: 'fresh' };
+  }
+  const { body, cache } = await client.getAnswer(url, config.access, maxBytes);
+  if (cache === 'stale') {
+    throw new StaleAnswerError(url.hostname);
+  }
+  return { body, cache };
+}
 
 /** The URL of the current prices of the coins. */
 export const quotesUrl = (config: PriceSyncConfig, marketIds: readonly string[]): URL =>
@@ -48,26 +79,28 @@ export const chartUrl = (
  * The current prices of the coins, in one request; `parseSimplePrice` reads the answer. The request is recorded, and the
  * answer carries the time it was read at.
  */
-export async function askQuotes(
-  { config, client, requests }: MarketSource,
-  marketIds: readonly string[],
-): Promise<QuotesAnswer> {
+export async function askQuotes(market: MarketSource, marketIds: readonly string[]): Promise<QuotesAnswer> {
+  const { config, requests } = market;
   const url = quotesUrl(config, marketIds);
-  return recorded(requests, await requests.begin(url), () => client.getJson(url, config.access, QUOTE_MAX_BYTES));
+  return recorded(requests, await requests.begin(url), () => readSource(market, url, QUOTE_MAX_BYTES));
 }
 
-/** The history of one coin, in one recorded request. */
+/**
+ * The history of one coin, in one recorded request. A hit is read like a fresh answer: a point of the past is stored
+ * for its own time and counts as synced at that time (`PriceWriter.addPoints`), so no read of it renews anything.
+ */
 export async function askChart(
-  { config, client, requests }: MarketSource,
+  market: MarketSource,
   { asset, marketId }: Pick<PriceSource, 'asset' | 'marketId'>,
   currency: PriceCurrency,
   period: PricePeriod,
   log: Pick<SyncLogger, 'warn'>,
   now: () => number,
 ): Promise<ParsedChart> {
+  const { config, requests } = market;
   const url = chartUrl(config, marketId, currency, period);
   const { body } = await recorded(requests, await requests.begin(url), () =>
-    client.getJson(url, config.access, HISTORY_MAX_BYTES),
+    readSource(market, url, HISTORY_MAX_BYTES),
   );
   return readChart(body, asset, currency, period, log, now);
 }

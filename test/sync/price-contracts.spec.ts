@@ -96,8 +96,12 @@ describe('ContractPriceStore', () => {
     // The state is that of this contract: its row in the list is found by the address the state is read from.
     expect(db.calls[0].params).toEqual([CONTRACTS.fps.address, PRICE_CURRENCIES, SOURCE_OUTDATED_MS]);
     expect(db.calls[0].sql).toContain('AND NOT q."simulated"');
-    // Whether there is a price is asked of the equity and the shares, and the mark names the whole state.
-    expect(db.calls[0].sql).toContain('NOT (f."equity" > 0 AND f."total_supply" > 0) AS "empty"');
+    // Whether there is a price is asked of the equity, the shares and the price itself, in this one place, and the mark
+    // names the whole state.
+    expect(db.calls[0].sql).toContain(
+      `NOT (f."equity" > 0 AND f."total_supply" > 0 AND f."price" > 0 AND f."price" < 'Infinity'::numeric)`,
+    );
+    expect(db.calls[0].sql).toMatch(/'Infinity'::numeric\)\s+AS "empty"/);
     expect(db.calls[0].sql).toContain(`concat_ws(':', f."price"::text, f."equity"::text, f."total_supply"::text)`);
     expect(db.calls[0].sql).not.toContain('empty_price');
   });
@@ -111,6 +115,8 @@ describe('ContractPriceStore', () => {
       time: ago(MINUTE),
       mark: MARK,
     });
+    // Equity and shares that divide to a price of zero: no price either, decided by the same answer of the statement.
+    await expect(read([{ ...state, ...none, price: '0', empty: true }]).answer).resolves.toMatchObject({ price: null });
   });
 
   it('has no rates without a market price, and nothing without a state', async () => {
@@ -441,7 +447,7 @@ describe('the contract prices in the sync service', () => {
       }
       if (sql.includes('"price_source_request"')) {
         // The record of the requests: each is noted, and read at the time of the database.
-        return [{ asked_at: time.toISOString(), answered_at: time }];
+        return [{ asked_at: time.toISOString(), read_at: time }];
       }
       if (sql.includes('SELECT now()')) {
         return [{ now: time }];
@@ -476,8 +482,8 @@ describe('the contract prices in the sync service', () => {
     const seconds = Math.floor(Date.now() / 1000);
     const price = { chf: 1, eur: 1, usd: 1, last_updated_at: seconds };
     const getJson = jest
-      .spyOn(HttpJsonClient.prototype, 'getJson')
-      .mockResolvedValue({ bitcoin: price, frankencoin: price });
+      .spyOn(HttpJsonClient.prototype, 'getAnswer')
+      .mockResolvedValue({ body: { bitcoin: price, frankencoin: price }, cache: 'fresh' });
     const { trigger, run, time } = await module('prd');
     await run('price-quotes');
     expect(trigger).not.toHaveBeenCalledWith(CONTRACT_PRICE_JOB, expect.anything());

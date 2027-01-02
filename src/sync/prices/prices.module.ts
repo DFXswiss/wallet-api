@@ -14,7 +14,7 @@ import {
   reloadBudget,
 } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
-import { MarketSource, askChart, askQuotes } from './market-source';
+import { MarketSource, SourceClient, askChart, askQuotes } from './market-source';
 import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
 import {
@@ -80,7 +80,7 @@ export const ASSET_HISTORY_JOB = 'price-history-assets';
 /** Only on the price simulator. */
 export const SIMULATED_MARKS_JOB = 'price-simulated-marks';
 
-type Client = Pick<HttpJsonClient, 'getJson'>;
+type Client = SourceClient;
 type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints' | 'prune' | 'dropOtherSource'>;
 
 /** What the price jobs use besides the source and the database. */
@@ -169,7 +169,9 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       });
       const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
       // The read time of every price of the answer, also of those the job of the other assets stores later: the time of
-      // the database when the answer came, read once. No later write and no clock of this process changes it.
+      // the database when the answer came, read once. No later write and no clock of this process changes it. An answer
+      // out of the cache of the price proxy counts as read when the cache was filled, so it renews no sync time, and a
+      // stale copy, which the proxy gives while the source fails, is the failure of this run (`readSource`).
       const { body, readAt } = await askQuotes(market, marketIds);
       tools.answered?.(body);
       try {

@@ -14,7 +14,9 @@ import { assetsEvent } from '../../src/live-events/live-events.stream';
 import { ASSET_EVENT_FUNCTIONS } from '../../src/migrations/1799535000000-AssetPrice';
 import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { AssetStateStore } from '../../src/prices/asset-states';
+import { PRICE_PERIODS } from '../../src/prices/price-periods';
 import { PriceStore } from '../../src/prices/price.store';
+import { PERIOD_STEP_SECONDS } from '../../src/sync/prices/price-series';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
 import { ContractPriceStore, contractPriceJob, deriveContractPrice } from '../../src/sync/prices/contract-prices';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
@@ -472,6 +474,52 @@ describe('price tables (step 4)', () => {
     }
   });
 
+  it.each([
+    ['the earlier one first', 'UNI', [100, 900]],
+    ['the later one first', 'MKR', [900, 100]],
+  ])(
+    'gives the newest point the current price when two answers of one second are written, %s',
+    async (_case, asset, order) => {
+      const db = syncDatabase();
+      const clean = async () => {
+        for (const table of ['price_quote', 'price_point', 'price_tick']) {
+          await source.query(`DELETE FROM "${table}" WHERE "asset" = $1`, [asset]);
+        }
+      };
+      try {
+        await clean();
+        const writer = new PriceWriter(db);
+        const service = new AssetPriceService(new PriceStore(source));
+        // A second that is over, and a point before it in every series, which the current price then extends.
+        const t = Math.floor(Date.now() / 1000) - 5;
+        for (const period of PRICE_PERIODS) {
+          const step = PERIOD_STEP_SECONDS[period];
+          await writer.addPoints(asset, 'chf', period, [{ time: t - step, price: 5 }], step);
+        }
+        // Two answers whose times differ within the second: the one of 900 ms is the later one, with the price 2.
+        for (const ms of order) {
+          const quotes = [{ currency: 'chf' as const, price: ms === 900 ? 2 : 1 }];
+          await writer.saveQuotes([{ asset, quotes, sourceTime: new Date(t * 1000 + ms) }]);
+        }
+        expect(
+          await source.query(`SELECT "price", "source_time" FROM "price_quote" WHERE "asset" = $1`, [asset]),
+        ).toEqual([{ price: 2, source_time: new Date(t * 1000 + 900) }]);
+        // One order for both: the newest point of every series is of that second and carries the current price.
+        for (const period of PRICE_PERIODS) {
+          expect((await writer.series(asset, 'chf', period)).slice(-1)).toEqual([{ time: t, price: 2 }]);
+        }
+        // So the price the route answers and the head of the chart it answers agree.
+        const current = await service.current(asset);
+        const chart = await service.history(asset, 'chf', '1d');
+        expect(current).toMatchObject({ state: 'known', chf: 2 });
+        expect(chart.points.slice(-1)).toEqual([{ time: t, price: current.chf }]);
+      } finally {
+        await clean();
+        await db.close();
+      }
+    },
+  );
+
   it('gives a step one point when two fills and the current price write it at once', async () => {
     const db = syncDatabase();
     const other = syncDatabase();
@@ -551,20 +599,29 @@ describe('price tables (step 4)', () => {
       // While that request is under way no other one asks afresh, and no other URL is held by it.
       await expect(instances[1].beginFresh(url)).resolves.toBeNull();
       await expect(instances[1].beginFresh(new URL(`${url}&x=1`))).resolves.not.toBeNull();
-      // A request that stopped without an end holds the URL no longer than a request can take.
-      await source.query(
-        `UPDATE "price_source_request" SET "asked_at" = "asked_at" - $1 * interval '1 millisecond' WHERE "request" = $2`,
-        [SOURCE_REQUEST_MS, claim.request],
-      );
+      const shift = (column: string, ms: number) =>
+        source.query(
+          `UPDATE "price_source_request" SET "${column}" = "${column}" - $1 * interval '1 millisecond'
+           WHERE "request" = $2`,
+          [ms, claim.request],
+        );
+      // Its process stopped, maybe after the proxy filled its cache with the answer: the URL stays held after the
+      // time a request can take, for the lifetime of the cache as well.
+      await shift('asked_at', 20_000);
+      await expect(instances[1].beginFresh(url)).resolves.toBeNull();
+      // The clock of the database runs on meanwhile: five seconds before the end, and then past it.
+      await shift('asked_at', SOURCE_REQUEST_MS - 25_000);
+      await expect(instances[1].beginFresh(url)).resolves.toBeNull();
+      await shift('asked_at', 5_000);
       const again = await instances[1].beginFresh(url);
       expect(again).not.toBeNull();
       // The answer of the first request: its time is that of the database, and the later request keeps its own note.
-      const readAt = await instances[0].answered(claim);
+      const readAt = await instances[0].answered(claim, 'fresh');
       const [{ now }]: { now: Date }[] = await source.query(`SELECT clock_timestamp() AS "now"`);
       expect(Math.abs(now.getTime() - readAt.getTime())).toBeLessThan(5000);
       expect(await row()).toMatchObject({ answered_at: readAt });
       expect((await row()).asked_at).not.toBeNull();
-      await instances[1].answered(again!);
+      await instances[1].answered(again!, 'fresh');
       expect((await row()).asked_at).toBeNull();
       // Within the cache of the proxy any answer is the stored one: the regular job asks, a fresh answer is refused.
       await expect(instances[0].beginFresh(url)).resolves.toBeNull();
@@ -587,6 +644,71 @@ describe('price tables (step 4)', () => {
         claim.request,
       ]);
       expect(request).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await source.query(`DELETE FROM "price_source_request"`);
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
+  it('leaves the note of a fresh request to a regular one that overtakes it, and reads a hit when its cache was filled', async () => {
+    const [first, second] = [syncDatabase(), syncDatabase()];
+    const url = new URL('https://prices.example/simple?ids=ethereum');
+    const row = async (of = url): Promise<{ asked_at: Date | null; answered_at: Date | null }> =>
+      (
+        await source.query(`SELECT "asked_at", "answered_at" FROM "price_source_request" WHERE "request" = $1`, [
+          requestKey(of),
+        ])
+      )[0];
+    const clock = async (): Promise<number> =>
+      (await source.query(`SELECT clock_timestamp() AS "now"`))[0].now.getTime();
+    try {
+      await source.query(`DELETE FROM "price_source_request"`);
+      const [reload, job] = [new SourceRequestStore(first), new SourceRequestStore(second)];
+      // A reload holds the URL for a fresh answer; the regular job asks the same URL on another connection.
+      const claim = (await reload.beginFresh(url))!;
+      const noted = (await row()).asked_at;
+      const regular = await job.begin(url);
+      // It takes no note: the one of the reload stays, and ending the regular request takes nothing back.
+      expect(regular).toEqual({ request: claim.request, askedAt: null, recorded: true });
+      await job.failed(regular);
+      expect(await row()).toEqual({ asked_at: noted, answered_at: null });
+      // The proxy answers the regular request first, from the source: that answer is the one that is noted.
+      const filled = await job.answered(regular, 'fresh');
+      expect(await row()).toEqual({ asked_at: noted, answered_at: filled });
+      // The reload then gets it out of the cache: read when the cache was filled, no answer noted, its note taken back.
+      await expect(reload.answered(claim, 'hit')).resolves.toEqual(filled);
+      expect(await row()).toEqual({ asked_at: null, answered_at: filled });
+      await expect(reload.beginFresh(url)).resolves.toBeNull();
+      // A hit long after the last answer that is noted: another user of the proxy filled the cache, at the earliest
+      // its lifetime ago. The noted answer stays as it is.
+      await source.query(`UPDATE "price_source_request" SET "answered_at" = "answered_at" - interval '10 minutes'`);
+      const old = (await row()).answered_at;
+      const before = await clock();
+      const hit = await job.answered(await job.begin(url), 'hit');
+      const after = await clock();
+      expect(hit.getTime()).toBeGreaterThanOrEqual(before - SOURCE_CACHE_MS - 1);
+      expect(hit.getTime()).toBeLessThanOrEqual(after - SOURCE_CACHE_MS);
+      expect(await row()).toEqual({ asked_at: null, answered_at: old });
+      // The same for a URL the record never held: the hit is read, and no answer is noted for it.
+      const unknown = new URL(`${url}&x=1`);
+      const claimless = { request: requestKey(unknown), askedAt: null, recorded: true };
+      const early = await job.answered(claimless, 'hit');
+      expect(early.getTime()).toBeLessThanOrEqual((await clock()) - SOURCE_CACHE_MS);
+      expect(await row(unknown)).toEqual({ asked_at: null, answered_at: null });
+      await expect(reload.beginFresh(unknown)).resolves.not.toBeNull();
+      // Both at once, on two connections: whichever is first, the URL has one note, never one written over the other.
+      for (let round = 0; round < 10; round += 1) {
+        const raced = new URL(`${url}&round=${round}`);
+        const [fresh, other] = await Promise.all([reload.beginFresh(raced), job.begin(raced)]);
+        const notes = [fresh?.askedAt ?? null, other.askedAt].filter((note) => note !== null);
+        expect(notes).toHaveLength(1);
+        // The note that is stored is that one, so the request that holds it can take it back.
+        const [{ same }] = await source.query(
+          `SELECT "asked_at" = $2::timestamptz AS "same" FROM "price_source_request" WHERE "request" = $1`,
+          [requestKey(raced), notes[0]],
+        );
+        expect(same).toBe(true);
+      }
     } finally {
       await source.query(`DELETE FROM "price_source_request"`);
       await Promise.all([first.close(), second.close()]);
@@ -1185,13 +1307,15 @@ describe('price tables (step 4)', () => {
         // The same again changes no answer.
         expect(await notified(derive)).toEqual([]);
 
-        // The contract loses its equity, or its shares: the derived prices are unknown at once, with the reason, and
-        // never zero. The open apps are told, and the points of the chart stay.
-        for (const [height, holdings, again] of [
-          [3, [0, 5], 1],
-          [5, [5, 0], 3],
-        ] as [number, [number, number], number][]) {
-          await state(ONE, height, now - 28 + height, holdings);
+        // The contract loses its equity, or its shares, or has both and a price of zero, which the equity divided by
+        // the shares rounds down to: the derived prices are unknown at once, with the reason, and never zero, and never
+        // the ones stored before. The open apps are told, and the points of the chart stay.
+        for (const [height, holdings, again, without] of [
+          [3, [0, 5], 1, ONE],
+          [5, [5, 0], 3, ONE],
+          [7, [1, 5], 4, '0'],
+        ] as [number, [number, number], number, string][]) {
+          await state(without, height, now - 28 + height, holdings);
           expect(await notified(derive)).toEqual(both);
           for (const asset of ['FPS', 'WFPS']) {
             expect(await service.current(asset)).toMatchObject({
@@ -1217,7 +1341,7 @@ describe('price tables (step 4)', () => {
         }
 
         // On an environment with the EVM simulator the state is invented, so the price is.
-        await state('1350000000000000000000', 7, now - 20);
+        await state('1350000000000000000000', 9, now - 15);
         await derive(true);
         expect(await service.current('FPS')).toMatchObject({ reason: 'simulated', contractPrice: null, ...none });
         expect((await service.history('FPS', 'chf', '1d')).simulated).toBe(true);

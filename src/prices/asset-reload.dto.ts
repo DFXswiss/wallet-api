@@ -47,9 +47,10 @@ export class AssetPriceReloadDto {
     description:
       'Set exactly while `state` is `failed`. `no_source`: the asset has no price source here. `not_synced`: the state of ' +
       'its contract was never read. `source_failed`: the source did not answer, or not with a valid answer. `no_price`: ' +
-      'the source has no price of it, or its contract has none now. `limit`: the source was not asked and nothing was ' +
-      'compared, because the same was asked for less than 60 seconds ago, by a reload or by the regular sync, or the ' +
-      'requests to the source for reloads are used up for today (UTC). ' +
+      'the source has no price of it, or its contract has none now. `limit`: the price, the history or both were not ' +
+      'compared, because the same was asked for less than 60 seconds ago, by a reload or by the regular sync, so the ' +
+      'source had no new answer for it, or because the requests to the source for reloads are used up for today (UTC). ' +
+      'The other of the two may have been compared and stored all the same. ' +
       '`not_stored`: the answer could not be stored.',
   })
   reason: AssetReloadReason | null;

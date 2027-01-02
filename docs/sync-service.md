@@ -347,7 +347,10 @@ of the sync service plays no part in it.
 
 Every request to the price source is noted in `price_source_request`, per URL, before it is sent and when it ends, by
 every job and every instance. A reload reads there whether an answer of a URL would come from the 60 s cache of the
-pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload").
+pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload"). Every answer carries what the
+proxy says of its cache (`X-Cache-Status`): a stale copy is the failure of the request and stores nothing, an answer out
+of the cache renews no sync time and ends no reload as compared, and only an answer of the source itself is read at the
+time it came (asset-prices.md, "Cache status of an answer").
 
 A price is a positive finite number: the writer refuses a write or a fill with anything else before its first statement,
 and the tables refuse zero, negative numbers, `Infinity` and `NaN`. Every transaction that adds points to a series holds

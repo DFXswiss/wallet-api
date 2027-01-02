@@ -568,6 +568,7 @@ describe('the reloads of an asset', () => {
     const second = Math.floor(started / 1000);
     let now = started;
     let isDown = false;
+    let cache: 'fresh' | 'hit' | 'stale' = 'fresh';
     let pending: PendingReload[] = [];
     const price = { chf: 71_000, eur: 76_000, usd: 88_000, last_updated_at: second };
     const chart = {
@@ -602,7 +603,8 @@ describe('the reloads of an asset', () => {
       // The record of the requests is that of the database, which every job and instance shares.
       source: {
         config,
-        client: { getJson },
+        // Behind the price proxy, which says of each answer where it comes from.
+        client: { getJson, getAnswer: async (url: URL) => ({ body: await getJson(url), cache }) },
         requests: new SourceRequestStore(sync),
         writer,
         budget: UNLIMITED_RELOADS,
@@ -675,7 +677,26 @@ describe('the reloads of an asset', () => {
       expect(getJson.mock.calls.length).toBeGreaterThan(2);
       expect(ended[2]).toEqual(['failed', 'source_failed']);
       expect(await route.prices(at110)).toEqual(after);
-      expect(await points()).toEqual(stored.map((point) => ({ ...point, synced_at: expect.any(Date) })));
+      const kept = stored.map((point) => ({ ...point, synced_at: expect.any(Date) }));
+      expect(await points()).toEqual(kept);
+      // The provider stays down for the proxy, which answers with HTTP 200 all the same: first out of its cache, then
+      // with a stale copy. Neither is an answer of the source to the reload: it fails and writes nothing.
+      isDown = false;
+      for (const [key, status, reason] of [
+        ['4', 'hit', 'limit'],
+        ['5', 'stale', 'source_failed'],
+      ] as const) {
+        cache = status;
+        await reload(key);
+        expect(ended[ended.length - 1]).toEqual(['failed', reason]);
+        expect(await route.prices(at110)).toEqual(after);
+        expect(await points()).toEqual(kept);
+      }
+      // Neither held the URL back: the next answer of the source itself is compared and stored.
+      cache = 'fresh';
+      await reload('6');
+      expect((ended[5] as unknown[])[1]).toBeNull();
+      expect((await route.prices()).stale).toBe(false);
     } finally {
       await clear();
     }
