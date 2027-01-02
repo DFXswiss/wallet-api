@@ -1238,6 +1238,58 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         figures[name] = only(figure);
       }
     }, 600_000);
+
+    // Anyone can send to the addresses of a key set, so nothing bounds its outputs and transactions.
+    it('answers the account and a payment of a key set of 1,000 addresses and 60,000 outputs', async () => {
+      const id = await keySet(500, 250);
+      const txid = `md5('k' || i) || md5('l' || i)`;
+      const count = 60_000;
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+           "synced_at", "unconfirmed_parents")
+         SELECT $1, ${txid}, repeat('00', 120), 100 + i / 600, 200, 150, 'confirmed', now(), false
+         FROM generate_series(0, $2::int - 1) i`,
+        [REGTEST, count],
+      );
+      // Each transaction pays one address; the mempool spends one output in a hundred.
+      const paid = `FROM generate_series(0, $2::int - 1) i JOIN "btc_watched_address" w
+        ON w."descriptor_id" = $3 AND w."chain" = i % 2 AND w."derivation_index" = i / 2 % 500`;
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+           "spent_by_txid", "synced_at", "key_id")
+         SELECT $1, ${txid}, 0, w."address", 1000 + i, '0020', 100 + i / 600,
+           CASE WHEN i % 100 = 0 THEN md5('m' || i) || md5('n' || i) END, now(), w."key_id" ${paid}`,
+        [REGTEST, count, id],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+           "block_time", "key_id")
+         SELECT $1, w."address", ${txid}, 1000 + i, 0, 100 + i / 600, now(), w."key_id" ${paid}`,
+        [REGTEST, count, id],
+      );
+      const account = () => call('POST', `${ULTRA}/account`, { id, historyLimit: 100 });
+      const prepare = () =>
+        call('POST', `${ULTRA}/prepare`, { id, destination: DESTINATION, feeRate: 2, amount: '99500000' });
+      for (const state of ['right after the rows were written', 'analyzed']) {
+        if (state === 'analyzed') {
+          for (const table of ['btc_transaction', 'btc_utxo', 'btc_address_transaction']) {
+            await owner.query(`VACUUM (ANALYZE) "${table}"`);
+          }
+        }
+        const answered = await timed(account, 200);
+        const [wallet] = answered.answer.body.wallets;
+        expect([wallet.addresses.length, wallet.utxos.length, wallet.utxosComplete, wallet.history.length]).toEqual([
+          1000,
+          1000,
+          false,
+          100,
+        ]);
+        figures[`POST ultra account, 60,000 outputs, ${state}`] = only(answered);
+        const prepared = await timed(prepare, 201, dropPayments);
+        expect(prepared.answer.body.inputs).toHaveLength(MAX_MULTISIG_INPUTS);
+        figures[`POST ultra prepare, 60,000 outputs, ${state}`] = only(prepared);
+      }
+    }, 600_000);
   });
 
   // Last, after every timed read and request (see the reads): the previous implementation of this branch's
