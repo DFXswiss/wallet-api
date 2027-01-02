@@ -35,7 +35,8 @@ export type EvmMethod = keyof typeof EVM_METHOD_COSTS;
 /** An answer of the node about the request itself, for example a revert. */
 export type EvmRpcError = { code: number; message: string };
 
-export type EvmRpcAnswer = { result: unknown } | { error: EvmRpcError };
+/** `isBadRequest`: the error came with HTTP status 400, so it need not be from the node. */
+export type EvmRpcAnswer = { result: unknown } | { error: EvmRpcError; isBadRequest?: true };
 
 /** Nothing is told after `onEnd`, nor once the subscription was ended by its owner. */
 export type EvmSubscriptionListener<T> = {
@@ -62,6 +63,8 @@ export type EvmRpcOptions = {
 };
 
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+/** The one request of the connection of a subscription. */
+const SUBSCRIBE_ID = 1;
 /** A request without an answer for this long is given up. */
 export const REQUEST_TIMEOUT_MS = 10_000;
 /** A request that was allowed but did not start within this time does not start anymore (`requestIf`). */
@@ -118,6 +121,8 @@ export class EvmRpcClient {
     const { network, url, key, onUnits } = this.options;
     onUnits?.(EVM_METHOD_COSTS[method].units);
     this.id += 1;
+    // Others are sent while this one waits, so it keeps its own.
+    const { id } = this;
     let status: number;
     let text: string;
     try {
@@ -129,7 +134,7 @@ export class EvmRpcClient {
           'user-agent': SYNC_USER_AGENT,
           ...(key === undefined ? {} : { authorization: `Bearer ${key}` }),
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id: this.id, method, params }),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
         redirect: 'error',
         signal: AbortSignal.timeout(this.options.timeoutMs ?? REQUEST_TIMEOUT_MS),
       });
@@ -150,7 +155,8 @@ export class EvmRpcClient {
     if (text === '') {
       throw this.unavailable(method, `status ${status}`);
     }
-    return this.parse(method, text);
+    const answer = this.parse(method, id, text);
+    return 'error' in answer && status === 400 ? { ...answer, isBadRequest: true } : answer;
   }
 
   /**
@@ -197,15 +203,20 @@ export class EvmRpcClient {
       }
       if (event !== undefined) {
         listener.onEvent(event);
-      } else if (message.error) {
-        if (Number(message.error.code) === 429) {
-          budget.block(network);
-        }
-        end(`error ${Number(message.error.code)}`);
-      } else if (typeof message.result !== 'string') {
+        return;
+      }
+      if (asksToWait(message)) {
+        budget.block(network);
+        end('error 429');
+        return;
+      }
+      const answer = answerTo(SUBSCRIBE_ID, message);
+      if (answer === null || ('result' in answer && typeof answer.result !== 'string')) {
         end('malformed answer');
+      } else if ('error' in answer) {
+        end(`error ${answer.error.code}`);
       } else {
-        subscription = message.result;
+        subscription = answer.result as string;
         clearTimeout(timer);
         listener.onOpen();
       }
@@ -222,7 +233,7 @@ export class EvmRpcClient {
       socket.addEventListener('open', () => {
         if (!ended) {
           onUnits?.(price.units);
-          socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [type] }));
+          socket.send(JSON.stringify({ jsonrpc: '2.0', id: SUBSCRIBE_ID, method, params: [type] }));
         }
       });
       socket.addEventListener('message', ({ data }) => read(data));
@@ -243,23 +254,42 @@ export class EvmRpcClient {
     return new EvmBudgetUsedUp(`${network} ${method}: ${reason}`);
   }
 
-  private parse(method: EvmMethod, text: string): EvmRpcAnswer {
-    let body: { result?: unknown; error?: { code?: unknown; message?: unknown } } | null;
+  private parse(method: EvmMethod, id: number, text: string): EvmRpcAnswer {
+    let body: unknown;
     try {
       body = JSON.parse(text);
     } catch {
-      body = null;
-    }
-    if (body?.error) {
-      const code = Number(body.error.code);
-      if (code === 429) {
-        throw this.askedToWait(method, 'error 429');
-      }
-      return { error: { code, message: String(body.error.message) } };
-    }
-    if (body?.result === undefined) {
       throw this.unavailable(method, 'malformed answer');
     }
-    return { result: body.result };
+    if (asksToWait(body)) {
+      throw this.askedToWait(method, 'error 429');
+    }
+    const answer = answerTo(id, body);
+    if (answer === null) {
+      throw this.unavailable(method, 'malformed answer');
+    }
+    return answer;
   }
+}
+
+/** A limit concerns every request, so it holds whatever request the answer names. */
+const asksToWait = (body: any): boolean => Number(body?.error?.code) === 429;
+
+/**
+ * The one outcome of the request with this id; null for anything else, which answers nothing: a list, another or no id,
+ * both outcomes or none, or an error without a code and a text.
+ */
+function answerTo(id: number, body: any): EvmRpcAnswer | null {
+  if (typeof body !== 'object' || body === null || Array.isArray(body) || body.jsonrpc !== '2.0' || body.id !== id) {
+    return null;
+  }
+  const { result, error } = body;
+  if ((result === undefined) === (error === undefined)) {
+    return null;
+  }
+  if (error === undefined) {
+    return { result };
+  }
+  const isComplete = Number.isInteger(error?.code) && typeof error.message === 'string';
+  return isComplete ? { error: { code: error.code, message: error.message } } : null;
 }

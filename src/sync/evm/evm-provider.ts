@@ -57,7 +57,8 @@ export interface EvmProvider {
    */
   l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
   /**
-   * `known` when the node has it already; `refused` only for an answer about the transaction itself. The wait for the
+   * `known` when the node has it already; `refused` only for an answer to this very request that is one of the closed list
+   * of definite refusals (`evm-send-refusals.ts`). The wait for the
    * budget can be long, so `mayGo` is asked after it and right before the request: `withheld` when it says no, or when
    * the request did not start soon after its yes, and nothing was sent then. Whatever is thrown after its yes, also
    * `EvmBudgetUsedUp`, can be about bytes that reached a node.
@@ -113,6 +114,7 @@ export type EvmBlockTransactions = {
     from: Hex;
     /** Null for the creation of a contract. */
     to: Hex | null;
+    nonce: number;
     value: bigint;
     /**
      * Who signed an authorization the transaction carries (EIP-7702); absent without one. The nonce of each of them can

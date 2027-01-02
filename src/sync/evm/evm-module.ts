@@ -10,7 +10,7 @@ import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
-import { ComputeBudget, ComputeUse } from './compute-budget';
+import { ComputeBudget, ComputeUse, SendsCap } from './compute-budget';
 import { DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
 import {
   DeuroFrankencoinAccountsJob,
@@ -28,6 +28,7 @@ import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
 import { EvmEstimatesJob } from './evm-estimates.job';
+import { EvmFollowJob } from './evm-follow.job';
 import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
@@ -124,6 +125,7 @@ export function evmModule(
           // Payments that came before it wait for this.
           trigger(estimates.name);
           trigger(broadcast.name);
+          trigger(follow.name);
         }
       };
       const confirmChain = () =>
@@ -150,13 +152,13 @@ export function evmModule(
         ...accounts('history'),
         gapProvider: providerFor('accounts'),
         onRead: readAddresses,
-        onStored: () => trigger(broadcast.name),
+        onStored: () => trigger(follow.name),
       });
       const index: EvmIndexJob = new EvmIndexJob({
         ...accounts('index'),
         onOpened: () => trigger(index.name),
         onHistory: () => trigger(history.name),
-        onStored: () => trigger(broadcast.name),
+        onStored: () => trigger(follow.name),
       });
       const addresses: EvmAddressesJob = new EvmAddressesJob({
         ...accounts('accounts'),
@@ -164,14 +166,14 @@ export function evmModule(
         onHistory: () => trigger(history.name),
         // Not an interval: one wake-up at the moment the look at the index of an address is due.
         onHeld: wakeIn(readAddresses),
-        onStored: () => trigger(broadcast.name),
+        onStored: () => trigger(follow.name),
         balanceReloads: context.balanceReloads?.source(`evm.${network.id}`, readAddresses),
       });
-      const paymentsFor = (wake: EvmWake) => ({
+      const paymentsFor = (wake: EvmWake, use: ComputeUse, charge?: () => void) => ({
         network,
         chainId,
         store: paymentStore,
-        provider: providerFor('payment'),
+        provider: providerFor(use, charge),
         parents,
         isConfirmed: () => guard.isConfirmed,
         wake,
@@ -180,8 +182,19 @@ export function evmModule(
       });
       const estimatesWake = new EvmWake(() => trigger(estimates.name));
       const broadcastWake = new EvmWake(() => trigger(broadcast.name));
-      const estimates: EvmEstimatesJob = new EvmEstimatesJob(paymentsFor(estimatesWake));
-      const broadcast: EvmBroadcastJob = new EvmBroadcastJob({ ...paymentsFor(broadcastWake), heads: accountStore });
+      const followWake = new EvmWake(() => trigger(follow.name));
+      const estimates: EvmEstimatesJob = new EvmEstimatesJob(paymentsFor(estimatesWake, 'payment'));
+      // Sending and following never wait for each other: two jobs, each with its own wake-up, requests and budget.
+      const sends = new SendsCap(network.id);
+      const broadcast: EvmBroadcastJob = new EvmBroadcastJob({
+        ...paymentsFor(broadcastWake, 'payment', () => sends.take()),
+        onSent: () => trigger(follow.name),
+      });
+      const follow: EvmFollowJob = new EvmFollowJob({
+        ...paymentsFor(followWake, 'follow'),
+        heads: accountStore,
+        onLost: () => trigger(broadcast.name),
+      });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
       // One cap for every request of the three jobs of the state per address, each in the share of its use. It bounds the
@@ -230,6 +243,8 @@ export function evmModule(
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
+        trigger(follow.name);
+        // A reorg can have opened a payment that was never sent.
         trigger(broadcast.name);
         // Looks the budget or a node stopped go on with it.
         if (index.isOpen()) {
@@ -296,8 +311,9 @@ export function evmModule(
         listener.onListening = (time) => contractState.listening(time);
       }
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
-      const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, ...frankencoin];
-      return { guard, confirm, heads, contractState, wakes: [estimatesWake, broadcastWake], jobs };
+      const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, follow, ...frankencoin];
+      const wakes = [estimatesWake, broadcastWake, followWake];
+      return { guard, confirm, heads, contractState, wakes, flights: [broadcast.flights, follow.flights], jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -316,13 +332,15 @@ export function evmModule(
         );
         listener.start();
       },
-      stop: () => {
+      stop: async () => {
+        // The jobs have ended, but what they began for single payments still writes: the database stays open for it.
+        const landed = parts.flatMap(({ flights }) => flights.map((open) => open.stop()));
         parts.forEach(({ heads, contractState, wakes }) => {
           heads.stop();
           wakes.forEach((wake) => wake.stop());
           contractState?.stop();
         });
-        return listener.stop();
+        await Promise.all([...landed, listener.stop()]);
       },
       checks: () => parts.map(({ guard }) => guard.check()),
     };

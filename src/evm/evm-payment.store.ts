@@ -100,7 +100,7 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
       ELSE greatest(coalesce(h."height", 0) - o."height" + 1, 1)::integer END AS "confirmations",
     coalesce((
       SELECT jsonb_agg(jsonb_build_object('version', x."version", 'kind', q."kind", 'status', x."status",
-        'height', x."height", 'maxFee', q."max_fee"::text, 'priorityFee', q."priority_fee"::text, 'raw', ${
+        'height', x."height", 'nonceUsed', x."nonce_height" IS NOT NULL, 'maxFee', q."max_fee"::text, 'priorityFee', q."priority_fee"::text, 'raw', ${
           raws ? `CASE WHEN p."kind" <> 'payment' AND p."state" = 'prepared' THEN x."raw" END` : 'NULL'
         }) ORDER BY x."version")
       FROM "evm_prepared_payment" q JOIN "evm_outgoing_transaction" x ON x."prepare_id" = q."id"
@@ -109,7 +109,7 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
     ), '[]'::jsonb) AS "versions",
     CASE WHEN coalesce(o."status", 'rejected') = 'rejected' AND p."signing_hash" IS NOT NULL THEN coalesce((
       SELECT jsonb_agg(jsonb_build_object('version', x."version", 'kind', q."kind", 'status', x."status",
-        'height', x."height") ORDER BY x."version")
+        'height', x."height", 'nonceUsed', x."nonce_height" IS NOT NULL) ORDER BY x."version")
       FROM "evm_outgoing_transaction" x JOIN "evm_prepared_payment" q ON q."id" = x."prepare_id"
       WHERE x."network_id" = p."network_id" AND x."from" = p."from" AND x."nonce" = p."nonce"
         AND x."status" <> 'rejected' AND EXISTS (

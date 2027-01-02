@@ -38,7 +38,6 @@ import {
   EvmProvider,
   EvmProviderUnavailable,
   EvmReceipt,
-  EvmRefusal,
   EvmTokenTransfer,
   EvmTransactionState,
   EvmTransferEvent,
@@ -46,6 +45,7 @@ import {
   RecentTransferQuery,
 } from './evm-provider';
 import { EvmMethod, EvmRpcAnswer, EvmRpcClient } from './evm-rpc-client';
+import { readRefusal } from './evm-send-refusals';
 
 /** Alchemy's endpoint of each network; the key is sent in a header (https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers). */
 export const ALCHEMY_URLS: Readonly<Record<EvmNetworkId, string>> = {
@@ -83,22 +83,6 @@ const atBlock = (blockHash: Hex) => ({ blockHash, requireCanonical: true });
 
 const nullable = <T>(value: unknown, parse: (value: unknown) => T): T | null =>
   value === null || value === undefined ? null : parse(value);
-
-// What nodes answer to a transaction they do not take (geth, bor, op-geth, nitro, BNB, erigon, nethermind). An answer
-// that matches none of them is no refusal: the transaction is then followed as one that may be on its way.
-const KNOWN = /already known|already imported|already exists|alreadyknown|^known transaction/i;
-const REFUSALS: readonly [EvmRefusal, RegExp][] = [
-  ['nonceTooLow', /nonce too low|nonce is too low|oldnonce/i],
-  [
-    'underpriced',
-    /underpriced|(?:fee per gas|fee cap|gas price) (?:less|lower) than block base fee|gas price too low|feetoolow/i,
-  ],
-  ['insufficientFunds', /insufficient funds|insufficientfunds|insufficient balance/i],
-  [
-    'invalid',
-    /invalid (?:sender|signature|chain id|transaction)|\brlp\b|intrinsic gas|exceeds block gas limit|oversized data|transaction type not supported|replay-protected|priority fee per gas higher than max fee/i,
-  ],
-];
 
 // How the clients of the OP Stack say that they hold no state of an old block anymore, all with the code -32000: op-geth
 // with either storage scheme, and op-reth. Whole sentences: a fee that is wrongly taken for unknown stays so.
@@ -164,6 +148,7 @@ export class AlchemyProvider implements EvmProvider {
         hash: parseHash(transaction.hash),
         from: parseAddress(transaction.from),
         to: nullable(transaction.to, parseAddress),
+        nonce: parseSmallQuantity(transaction.nonce),
         value: parseQuantity(transaction.value),
       };
       const all = (transaction.authorizationList ?? []) as Json[];
@@ -393,12 +378,10 @@ export class AlchemyProvider implements EvmProvider {
       this.parsed('eth_sendRawTransaction', () => same(parseHash(answer.result), hexOf(keccak256(bytesOf(raw)))));
       return 'accepted';
     }
-    if (KNOWN.test(answer.error.message)) {
-      return 'known';
-    }
-    const refusal = REFUSALS.find(([, pattern]) => pattern.test(answer.error.message));
-    if (refusal) {
-      return { refused: refusal[0] };
+    // With status 400 something before the node may have answered, which knows nothing of the transaction.
+    const meaning = answer.isBadRequest ? null : readRefusal(answer.error);
+    if (meaning !== null) {
+      return meaning;
     }
     throw this.rpc.unavailable('eth_sendRawTransaction', `error ${answer.error.code}`);
   }

@@ -194,7 +194,7 @@ describe('what the customer is answered', () => {
   /**
    * The rows of the first table "The states of a payment" of the document by their numbers: the versions, `speedUp` and
    * `cancel`, and what a speed-up and a cancellation that were not sent are answered. Rows 1 and 2, which have no
-   * version that counts, follow below. 7, 10 and 15 are answered as the rows their versions are in then.
+   * version that counts, follow below, and so does 7. 10 and 15 are answered as the rows their versions are in then.
    */
   it.each<[string, EvmPaymentKind[], string[], object, object, string, string]>([
     ['3, queued', PAID, ['queued'], no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'inProgress', 'inProgress'],
@@ -283,6 +283,28 @@ describe('what the customer is answered', () => {
       expect(possibleOf(given, isRejected)).toEqual({ speedUp, cancel });
     }
     expect([unsentAnswer('speedUp', given), unsentAnswer('cancel', given)]).toEqual([unsentSpeedUp, unsentCancel]);
+  });
+
+  /** Row 7: the chain counts the nonce as used, and nothing proves by what. */
+  it.each<[string, EvmPaymentKind[], string[]]>([
+    ['a queued one', PAID, ['queued']],
+    ['a sent one', PAID, ['broadcast']],
+    ['one being cancelled', CANCELLED, ['broadcast', 'queued']],
+  ])('says of %s that it is being checked while nobody knows what used its nonce', (_name, kinds, all) => {
+    const open = answered(kinds, ...all);
+    const checked = open.map((version) => ({ ...version, nonceUsed: true }));
+    const being = no('PaymentBeingChecked');
+    expect(possibleOf(checked, false)).toEqual({ speedUp: being, cancel: being });
+    for (const kind of ['payment', 'speedUp', 'cancel'] as const) {
+      expect(unsentAnswer(kind, checked)).toBe('PaymentBeingChecked');
+    }
+    // A block that is proven says more, and so does the end.
+    const [first, ...rest] = checked;
+    expect(outcomeOf([{ ...first, status: 'broadcast', height: 7 }, ...rest])).toMatchObject({ state: 'inBlock' });
+    expect(outcomeOf([{ ...first, status: 'confirmed', height: 7 }, ...rest])).toMatchObject({ state: 'ended' });
+    expect(outcomeOf(checked.map((version) => ({ ...version, status: 'replaced' as const })))).toEqual({
+      state: 'overtaken',
+    });
   });
 
   /** Rows 10 and 15: after a reorg the payment is answered as one that is on its way, whatever it was before. */

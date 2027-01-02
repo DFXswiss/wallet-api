@@ -27,10 +27,12 @@ export type EvmVersion = {
   status: EvmOutgoingState;
   /** The block it is in. */
   height: number | null;
+  /** The chain counts its nonce as used, and nothing proves yet which transaction did it. */
+  nonceUsed?: boolean;
 };
 
 /** A version as the sync service follows it. */
-export type EvmFollowedVersion = Omit<EvmVersion, 'kind'> & {
+export type EvmFollowedVersion = Omit<EvmVersion, 'kind' | 'nonceUsed'> & {
   id: string;
   /** A node has it, or can have it. */
   sent: boolean;
@@ -50,6 +52,7 @@ export type EvmSendStart = {
   isAlone: boolean;
 };
 
+/** `mined`, `ended` and `overtaken` need a proven transaction: the store accepts them with nothing else (`lockProof`). */
 export type EvmPaymentEvent =
   /** A node took it, or can have it. */
   | { type: 'sent'; id: string }
@@ -107,7 +110,7 @@ export function afterEvent(
     case 'refused':
       return only(event.id, (version) => (version.status === 'queued' ? { ...version, status: 'rejected' } : version));
     case 'mined':
-      // One that was given up as replaced too: a block of ours always wins.
+      // One that is stored as replaced too: a block of ours always wins.
       return versions.some(hasEndedInBlock)
         ? versions
         : only(event.id, (version) =>
@@ -178,18 +181,23 @@ export function settled(versions: readonly EvmFollowedVersion[]): readonly EvmFo
 
 /**
  * What is known of the whole payment: the one answer to "did anything leave the wallet?". `none`: no version that
- * counts, so nothing did. `open`: one can still be mined. `inBlock`: the winner is in a block that can still be
- * reorganised, so its result is not final. `ended`: the winner has the confirmed depth. `overtaken`: another transaction
- * used the nonce. `isCancel`: the winner is the cancellation, not the payment or a speed-up of it.
+ * counts, so nothing did. `open`: one can still be mined. `checking`: the chain counts the nonce as used and nothing
+ * proves by what, so it can be this payment or another transaction; nothing ends it but the proof. `inBlock`: the winner
+ * is in a block that can still be reorganised, so its result is not final. `ended`: the winner has the confirmed depth.
+ * `overtaken`: another transaction, which is proven, used the nonce. `isCancel`: the winner is the cancellation, not the
+ * payment or a speed-up of it.
  */
 export type EvmOutcome =
   | { state: 'none' }
   | { state: 'open' }
+  | { state: 'checking' }
   | { state: 'overtaken' }
   | { state: 'inBlock'; isCancel: boolean }
   | { state: 'ended'; isCancel: boolean; result: 'confirmed' | 'reverted' };
 
-export function outcomeOf(versions: readonly Pick<EvmVersion, 'kind' | 'status' | 'height'>[]): EvmOutcome {
+export function outcomeOf(
+  versions: readonly Pick<EvmVersion, 'kind' | 'status' | 'height' | 'nonceUsed'>[],
+): EvmOutcome {
   const winner = versions.find(hasEndedInBlock) ?? versions.find(isInBlock);
   if (winner !== undefined) {
     const isCancel = winner.kind === 'cancel';
@@ -197,11 +205,16 @@ export function outcomeOf(versions: readonly Pick<EvmVersion, 'kind' | 'status' 
       ? { state: 'ended', isCancel, result: winner.status as 'confirmed' | 'reverted' }
       : { state: 'inBlock', isCancel };
   }
-  return { state: versions.length === 0 ? 'none' : versions.some(isLive) ? 'open' : 'overtaken' };
+  const live = versions.filter(isLive);
+  if (live.length === 0) {
+    return { state: versions.length === 0 ? 'none' : 'overtaken' };
+  }
+  return { state: live.some(({ nonceUsed }) => nonceUsed === true) ? 'checking' : 'open' };
 }
 
-/** What became of a payment one of whose versions is in a block, each with a sentence that says it. */
+/** What became of a payment whose nonce is used, each with a sentence that says it. */
 export type EvmOutcomeCode =
+  | 'PaymentBeingChecked'
   | 'PaymentInBlock'
   | 'CancellationInBlock'
   | 'PaymentAlreadyConfirmed'
@@ -209,8 +222,13 @@ export type EvmOutcomeCode =
   | 'PaymentReverted'
   | 'PaymentCancelled';
 
-function outcomeCode(outcome: Extract<EvmOutcome, { isCancel: boolean }>, isCancelling: boolean): EvmOutcomeCode {
+function outcomeCode(
+  outcome: Exclude<EvmOutcome, { state: 'none' | 'open' | 'overtaken' }>,
+  isCancelling: boolean,
+): EvmOutcomeCode {
   switch (outcome.state) {
+    case 'checking':
+      return 'PaymentBeingChecked';
     case 'inBlock':
       return outcome.isCancel ? 'CancellationInBlock' : 'PaymentInBlock';
     case 'ended':
@@ -273,7 +291,7 @@ export function possibleOf(
   isRejected: boolean,
 ): { speedUp: Possible; cancel: Possible } {
   const outcome = outcomeOf(versions);
-  if (outcome.state === 'inBlock' || outcome.state === 'ended') {
+  if (outcome.state === 'checking' || outcome.state === 'inBlock' || outcome.state === 'ended') {
     return { speedUp: refused(outcomeCode(outcome, false)), cancel: refused(outcomeCode(outcome, true)) };
   }
   if (outcome.state === 'none' && !isRejected) {

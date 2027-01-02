@@ -204,6 +204,13 @@ describe.each(WAYS)('%s', (_name, plain, rest, work) => {
   // sentence says of paying again.
   it.each<[string, EvmPaymentRow['versions'], string, string, RegExp]>([
     [
+      'is being checked (7)',
+      [version({ nonceUsed: true })],
+      'PaymentBeingChecked',
+      'PaymentBeingChecked',
+      /^Your payment is being checked\. Please do not send it again\.$/,
+    ],
+    [
       'is in a block (8)',
       [version({ height: 7 })],
       'PaymentInBlock',

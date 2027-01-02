@@ -13,17 +13,22 @@ import {
 import { AlchemyProvider } from '../../../src/sync/evm/alchemy-provider';
 import type { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
-import { EvmBroadcastJob } from '../../../src/sync/evm/evm-broadcast.job';
+import type { EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
 import { SENDING_MS } from '../../../src/sync/evm/evm-payment-store';
-import type { EvmReceipt } from '../../../src/sync/evm/evm-provider';
+import type { EvmBroadcastAnswer, EvmProvider, EvmReceipt } from '../../../src/sync/evm/evm-provider';
 import { EvmRpcClient, REQUEST_START_MS } from '../../../src/sync/evm/evm-rpc-client';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
+import { paymentJobs } from './support/payment-jobs.fixtures';
 
-// What the broadcaster does with the answers it gets and in which order versions go out, with the store in memory. The
-// same against Postgres and the simulator is in evm-payments.db-spec.ts.
+// What the sender and the follower of payments do with the answers they get and in which order versions go out, with the
+// store in memory. The same against Postgres and the simulator is in evm-payments.db-spec.ts.
 
-const HEAD = { height: 100, hash: `0x${'aa'.repeat(32)}` as Hex, time: new Date(0) };
+/** The hash of the block of this height on the chain of the head. */
+const blockHash = (height: number): Hex => `0xaa${height.toString(16).padStart(62, '0')}`;
+const HEAD = { height: 100, hash: blockHash(100), time: new Date(0) };
+/** A block of the confirmed depth, which is 30 on Base. */
+const DEEP = 65;
 const FROM: Hex = `0x${'a1'.repeat(20)}`;
 const TO: Hex = `0x${'b2'.repeat(20)}`;
 const OTHER: Hex = `0x${'c3'.repeat(20)}`;
@@ -42,21 +47,63 @@ const cancellation: EvmFollowedVersion = { ...unsent, id: '2', version: 1 };
 /** The signed bytes of each version. */
 const RAW: Readonly<Record<string, Hex>> = { '1': '0x02', '2': '0x03' };
 const hashOf = (raw: Hex) => hexOf(keccak256(bytesOf(raw)));
+const provenAt = (height: number, hash = hashOf(RAW['1'])): EvmProvenTransaction => ({
+  hash,
+  block: { height, hash: blockHash(height), provenBelow: HEAD.hash },
+});
 
-type Answer = { result: unknown } | { error: { code: number; message: string } };
+/** What a node answers beside the protocol and the id of the request, which an answer can replace. */
+type Answer = { result?: unknown; error?: unknown; id?: unknown; jsonrpc?: string };
 const REFUSED: Answer = { error: { code: -32000, message: 'invalid sender' } };
+const NO_ANSWER: Answer = { error: { code: -32000, message: 'internal error' } };
+/** What a node says of the payment while it waits for a block. */
+const WAITING = {
+  hash: hashOf(RAW['1']),
+  from: FROM,
+  to: TO,
+  nonce: '0x1',
+  value: '0x0',
+  blockNumber: null as string | null,
+};
+
+/** The row of a payment as the store answers it. */
+const rowOf = (id: string, { status, sends, height }: EvmFollowedVersion) => ({
+  id,
+  hash: hashOf(RAW[id]),
+  raw: RAW[id],
+  from: FROM,
+  callTo: TO,
+  callValue: '0',
+  callData: '0x',
+  kind: 'cancel',
+  action: 'transfer',
+  result: null as unknown,
+  nonce: '1',
+  status,
+  attempts: 0,
+  sends,
+  height: height === null ? null : String(height),
+  ageMs: 0,
+  syncedHeight: null as string | null,
+  addressNonce: '1',
+  isNamed: false,
+  lookAt: 'now',
+});
+
+const log = { info: () => undefined, warn: () => undefined, error: () => undefined } as never;
+const heads = { head: async () => HEAD as never };
 
 /**
  * One payment in memory with the deployed client of the provider, which knows no transaction. `queue` are the versions
- * the next takes answer, `dropped` those that are looked for. Every `job()` is a service of its own on the same payment,
- * as two containers are during a deployment.
+ * the next takes of the sender answer, `due` those of the follower. Every `job()` is a service of its own on the same
+ * payment, as two containers are during a deployment.
  */
 function payment(versions: EvmFollowedVersion[]) {
   const sent: string[] = [];
   /** What became of each version that was taken. */
   const outcomes: unknown[] = [];
   const queue: string[] = [];
-  const dropped: string[] = [];
+  const due: string[] = [];
   const held: ((answer: Answer) => void)[] = [];
   const options = {
     isHeld: false,
@@ -65,33 +112,28 @@ function payment(versions: EvmFollowedVersion[]) {
     /** The receipts the provider answers, one after the other; none after the last. */
     receipts: [] as unknown[],
     /** What the provider says of the transaction of a payment. */
-    known: null as unknown,
+    known: { result: null } as Answer,
+    /** The block from which on the chain counts the nonce of the payment as used. */
+    usedAt: Infinity,
+    /** The transactions the provider has in that block. */
+    transactions: [] as object[],
   };
-  // Every block below the head has its hash, as far as a test names no other parent.
   const parents = new EvmParents();
-  parents.note(HEAD.hash, HEAD.hash);
+  for (let height = 1; height <= HEAD.height; height += 1) {
+    parents.note(blockHash(height), blockHash(height - 1));
+  }
   const metrics = new SyncMetrics();
-  const row = (id: string) => ({
-    id,
-    hash: hashOf(RAW[id]),
-    raw: RAW[id],
-    from: FROM,
-    callTo: TO,
-    callValue: '0',
-    callData: '0x',
-    kind: 'cancel',
-    action: 'transfer',
-    result: null as unknown,
-    nonce: '1',
-    status: find(id).status,
-    attempts: 0,
-    sends: find(id).sends,
-    ageMs: 0,
-  });
   const find = (id: string) => versions.find((version) => version.id === id);
+  const row = (id: string) => rowOf(id, find(id));
   const write = (id: string, change: Partial<EvmFollowedVersion>) => {
     const at = versions.findIndex((version) => version.id === id);
     versions[at] = { ...versions[at], ...change };
+  };
+  /** Carries an event out; answers how many versions changed. */
+  const change = (event: Parameters<typeof afterEvent>[1]): number => {
+    const before = [...versions];
+    versions.splice(0, versions.length, ...afterEvent(before, event));
+    return versions.filter((version, at) => version !== before[at]).length;
   };
   const endSend = async (_network: string, { id }: { id: string }, start: EvmSendStart, isSent: boolean) => {
     if (find(id)?.sends === start.number) {
@@ -99,11 +141,12 @@ function payment(versions: EvmFollowedVersion[]) {
     }
   };
   const end = jest.fn(async (..._decision: unknown[]) => true);
+  const saveHeight = jest.fn(
+    async (_network: string, _head: unknown, { id }: { id: string }, { block }: EvmProvenTransaction) =>
+      change({ type: 'mined', id, height: block.height }),
+  );
   const store = {
-    followBlocks: async () => 0,
     takeQueued: async () => (queue.length === 0 ? null : row(queue.shift())),
-    takeConfirmable: async () => null as unknown,
-    unseen: async () => dropped.splice(0).map(row),
     nextStep: async (_network: string, { id }: { id: string }) => nextStep(versions, id),
     startSend: async (_network: string, { id }: { id: string }): Promise<EvmSendStart | null> => {
       if (nextStep(versions, id) !== 'send') {
@@ -116,36 +159,38 @@ function payment(versions: EvmFollowedVersion[]) {
     },
     endSend,
     wait: async (_network: string, { id }: { id: string }) => void outcomes.push(`${id} waits`),
-    saveUnsent: async ({ id }: { id: string }, start: EvmSendStart | null, { nextMs }: { nextMs: number }) =>
-      void outcomes.push({ id, start: start?.number ?? null, nextMs }),
-    saveUnseen: async ({ id }: { id: string }, nextMs: number) => void outcomes.push({ id, nextMs }),
-    replace: async (
-      _network: string,
-      _head: unknown,
-      _payment: unknown,
-      _pauses: unknown,
-      { height }: { height: number },
+    saveUnsent: async (
+      { id }: { id: string },
+      start: EvmSendStart | null,
+      { nextMs, lookMs }: { nextMs: number; lookMs?: number },
     ) => {
-      const before = [...versions];
-      versions.splice(0, versions.length, ...afterEvent(before, { type: 'overtaken', height }));
-      return versions.filter((version, at) => version !== before[at]).length;
+      outcomes.push({ id, start: start?.number ?? null, nextMs });
+      if (lookMs === 0) {
+        due.push(id);
+      }
     },
     saveSent: async (network: string, { id }: { id: string }, start: EvmSendStart, { answer }: { answer: 'known' }) => {
       const event = sendEvent(versions, id, start, answer);
-      versions.splice(0, versions.length, ...afterEvent(versions, event));
+      change(event);
       await endSend(network, { id }, start, true);
       outcomes.push(`${id} ${event.type}`);
       return event.type;
     },
+    pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs: null as null }),
+    followBlocks: async () => undefined as void,
+    takeDue: async () => due.splice(0).map(row) as object[],
+    sendAgain: async ({ id }: { id: string }) => void queue.push(id),
+    saveUnseen: async ({ id }: { id: string }, nextMs: number) => void outcomes.push({ id, nextMs }),
     saveSeen: async (_network: string, { id }: { id: string }, nextMs: number) => {
-      const before = [...versions];
-      versions.splice(0, versions.length, ...afterEvent(before, { type: 'seen', id }));
       outcomes.push({ id, seen: nextMs });
-      return versions.some((version, at) => version !== before[at]);
+      return change({ type: 'seen', id }) > 0;
     },
-    versionsOf: async () => [] as unknown[],
+    versionsOf: async () => versions.map(({ id }) => row(id)),
+    replace: async (_network: string, _head: unknown, _payment: unknown, { block }: EvmProvenTransaction) =>
+      change({ type: 'overtaken', height: block.height }),
+    saveHeight,
     end,
-    pending: async () => ({ queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null as null }),
+    pendingLooks: async () => ({ broadcast: 0, nextMs: null as null }),
   };
   function job() {
     let next = '';
@@ -172,7 +217,7 @@ function payment(versions: EvmFollowedVersion[]) {
         } else if (method === 'eth_getTransactionReceipt') {
           answer = { result: options.receipts.shift() ?? null };
         } else if (method === 'eth_getTransactionByHash') {
-          answer = { result: options.known };
+          answer = options.known;
         }
         return new Response(JSON.stringify({ jsonrpc: '2.0', id, ...answer }));
       },
@@ -183,21 +228,31 @@ function payment(versions: EvmFollowedVersion[]) {
       return requestIf(method, params, isWanted);
     });
     const provider = new AlchemyProvider(EVM_NETWORKS.Base, rpc);
-    const broadcaster = new EvmBroadcastJob({
-      network: EVM_NETWORKS.Base,
-      chainId: EVM_NETWORKS.Base.chainId,
-      store: store as never,
-      provider,
-      parents,
-      isConfirmed: () => true,
-      wake: { in: () => undefined },
-      metrics,
-      log: { info: () => undefined, warn: () => undefined, error: () => undefined } as never,
-      heads: { head: async () => HEAD as never },
-    });
-    return { run: () => broadcaster.run(), provider };
+    jest
+      .spyOn(provider, 'nonce')
+      .mockImplementation(async (_address, hash) => (parseInt(hash.slice(-2), 16) >= options.usedAt ? 2 : 1));
+    jest.spyOn(provider, 'blockTransactions').mockImplementation(async (height) => ({
+      hash: blockHash(height),
+      parentHash: blockHash(height - 1),
+      time: new Date(0),
+      transactions: (height === options.usedAt ? options.transactions : []) as never,
+    }));
+    const jobs = paymentJobs(
+      {
+        network: EVM_NETWORKS.Base,
+        chainId: EVM_NETWORKS.Base.chainId,
+        store: store as never,
+        provider,
+        parents,
+        isConfirmed: () => true,
+        metrics,
+        log,
+      },
+      heads,
+    );
+    return { ...jobs, provider };
   }
-  return { versions, sent, outcomes, queue, dropped, held, options, parents, metrics, store, row, end, job };
+  return { versions, sent, outcomes, queue, due, held, options, metrics, store, row, end, saveHeight, job };
 }
 
 afterEach(() => jest.restoreAllMocks());
@@ -208,15 +263,14 @@ describe('the last decision before a payment is sent', () => {
     ['one that was never sent', unsent],
   ])('withholds %s once its cancellation is queued while it waits for the budget', async (_name, first) => {
     const own = payment([first]);
-    (first === unsent ? own.queue : own.dropped).push('1');
+    (first === unsent ? own.queue : own.due).push('1');
     own.options.inWait = () => void own.versions.push(cancellation);
     await own.job().run();
     expect(own.versions).toEqual([first, cancellation]);
     expect(own.sent).toEqual([]);
     // Nothing was tried: what was queued is taken again at once and follows the other one from then on.
-    expect(own.outcomes).toEqual([
-      first === unsent ? { id: '1', start: null, nextMs: 0 } : { id: '1', nextMs: 60_000 },
-    ]);
+    const withheld = { id: '1', start: null as null, nextMs: 0 };
+    expect(own.outcomes).toEqual(first === unsent ? [withheld] : [{ id: '1', nextMs: 60_000 }, withheld]);
   });
 
   it.each([
@@ -224,7 +278,7 @@ describe('the last decision before a payment is sent', () => {
     ['one that was never sent', unsent],
   ])('sends %s when nothing came in between', async (_name, first) => {
     const own = payment([first]);
-    (first === unsent ? own.queue : own.dropped).push('1');
+    (first === unsent ? own.queue : own.due).push('1');
     await own.job().run();
     expect(own.sent).toEqual([RAW['1']]);
     expect(own.versions).toEqual([{ ...original, sends: first.sends + 1 }]);
@@ -235,7 +289,7 @@ describe('a cancellation that is queued while the payment is on its way to a nod
   it('goes out only after that has arrived', async () => {
     const own = payment([original]);
     own.options.isHeld = true;
-    own.dropped.push('1');
+    own.due.push('1');
     const again = own.job().run();
     await pollUntil(() => own.held.length === 1);
     // The bytes of the payment have left and no node has answered yet.
@@ -243,7 +297,7 @@ describe('a cancellation that is queued while the payment is on its way to a nod
     own.queue.push('2');
     await own.job().run();
     expect(own.sent).toEqual([RAW['1']]);
-    expect(own.outcomes).toEqual(['2 waits']);
+    expect(own.outcomes.at(-1)).toBe('2 waits');
     own.held[0]({ result: hashOf(RAW['1']) });
     await again;
     own.options.isHeld = false;
@@ -255,7 +309,7 @@ describe('a cancellation that is queued while the payment is on its way to a nod
 
   it('is not overtaken by it when the process was paused between the permission and the request', async () => {
     const own = payment([original]);
-    own.dropped.push('1');
+    own.due.push('1');
     let now = 0;
     jest.spyOn(performance, 'now').mockImplementation(() => now);
     own.options.afterStart = () => {
@@ -276,11 +330,11 @@ describe('a cancellation that is queued while the payment is on its way to a nod
   it('waits for the whole time of a request without an answer', async () => {
     const own = payment([original]);
     own.options.isHeld = true;
-    own.dropped.push('1');
+    own.due.push('1');
     const again = own.job().run();
     await pollUntil(() => own.held.length === 1);
     own.versions.push(cancellation);
-    own.held[0]({ error: { code: -32000, message: 'internal error' } });
+    own.held[0](NO_ANSWER);
     await again;
     expect(nextStep(own.versions, '2')).toBe('wait');
   });
@@ -331,40 +385,19 @@ describe('the answer to a payment that was sent twice', () => {
     expect(refused.versions).toMatchObject([{ status: 'broadcast', sent: true }]);
   });
 
-  it('is one for the only start of it', async () => {
-    const own = payment([unsent]);
-    own.options.isHeld = true;
-    own.queue.push('1');
-    const run = own.job().run();
-    await pollUntil(() => own.held.length === 1);
-    own.held[0](REFUSED);
-    await run;
-    expect(own.versions).toMatchObject([{ status: 'rejected', sent: false }]);
-  });
-
   it('counts a request the provider asked to wait for after it was sent', async () => {
     const own = payment([unsent]);
-    own.options.isHeld = true;
-    own.queue.push('1');
-    const { run } = own.job();
-    const first = run();
-    await pollUntil(() => own.held.length === 1);
-    own.held[0]({ error: { code: 429, message: 'exceeded' } });
-    await first;
-    expect(own.outcomes).toEqual([{ id: '1', start: 1, nextMs: 5_000 }]);
+    await answered(own, { error: { code: 429, message: 'exceeded' } });
+    expect(own.outcomes[0]).toEqual({ id: '1', start: 1, nextMs: 5_000 });
     expect(own.versions).toMatchObject([{ status: 'queued', sends: 1 }]);
-    own.queue.push('1');
-    const second = own.job().run();
-    await pollUntil(() => own.held.length === 2);
-    own.held[1](REFUSED);
-    await second;
+    await answered(own, REFUSED);
     expect(own.versions).toMatchObject([{ status: 'broadcast', sent: true }]);
   });
 
   it('keeps the reason when a payment that is sent again is refused, and decides nothing', async () => {
     const own = payment([original]);
     own.options.isHeld = true;
-    own.dropped.push('1');
+    own.due.push('1');
     const endSend = jest.spyOn(own.store, 'endSend');
     const run = own.job().run();
     await pollUntil(() => own.held.length === 1);
@@ -374,58 +407,118 @@ describe('the answer to a payment that was sent twice', () => {
     expect(endSend.mock.calls).toEqual([['Base', expect.objectContaining({ id: '1' }), start, true, 'invalid']]);
     expect(own.versions).toMatchObject([{ status: 'broadcast', sends: 2 }]);
   });
+});
 
-  it('is no acceptance when it names another transaction', async () => {
+/** One attempt of the queued payment, which the node answers with this. */
+async function answered(own: ReturnType<typeof payment>, answer: Answer): Promise<void> {
+  own.options.isHeld = true;
+  own.queue.push('1');
+  const ran = own.job().run();
+  await pollUntil(() => own.held.length === 1);
+  own.held.shift()(answer);
+  await ran;
+}
+
+describe('the refusal of the only start of a payment', () => {
+  it('rejects it when it is definite and nothing says otherwise', async () => {
     const own = payment([unsent]);
-    own.options.isHeld = true;
-    own.queue.push('1');
-    const run = own.job().run();
-    await pollUntil(() => own.held.length === 1);
-    own.held[0]({ result: hashOf(RAW['2']) });
-    await run;
+    await answered(own, REFUSED);
+    expect(own.versions).toMatchObject([{ status: 'rejected', sent: false }]);
+  });
+
+  // Each class of answer that is not one definite outcome of exactly this request.
+  it.each<[string, Answer]>([
+    ['of another request', { ...REFUSED, id: 999 }],
+    ['of no request', { ...REFUSED, id: null }],
+    ['beside an acceptance', { ...REFUSED, result: hashOf(RAW['1']) }],
+    ['beside an empty result', { ...REFUSED, result: null }],
+    ['of another protocol', { ...REFUSED, jsonrpc: '1.0' }],
+    ['without a code', { error: { message: 'invalid sender' } }],
+    ['without a text', { error: { code: -32000 } }],
+    ['with a code that is not about the transaction', { error: { code: -32603, message: 'invalid sender' } }],
+    ['with a text nobody knows', { error: { code: -32000, message: 'something else' } }],
+    ['only mentioned in its text', { error: { code: -32000, message: 'retry after invalid sender' } }],
+    ['that is the acceptance of another transaction', { result: hashOf(RAW['2']) }],
+  ])('releases nothing when it is one %s', async (_name, answer) => {
+    const own = payment([unsent]);
+    await answered(own, answer);
     expect(own.versions).toMatchObject([{ status: 'queued', sends: 1 }]);
+    // It counts as on its way for as long as the request could take.
+    expect(own.versions[0].sendingMs).toBe(SENDING_MS);
+  });
+
+  it('releases nothing when a node shows the payment all the same', async () => {
+    const own = payment([unsent]);
+    own.options.known = { result: WAITING };
+    await answered(own, REFUSED);
+    expect(own.versions).toMatchObject([{ status: 'broadcast', sent: true }]);
+  });
+
+  it('releases nothing while no node can be asked for the payment, also when it is refused once more', async () => {
+    const own = payment([unsent]);
+    own.options.known = NO_ANSWER;
+    await answered(own, REFUSED);
+    expect(own.versions).toMatchObject([{ status: 'queued', sends: 1 }]);
+    await answered(own, REFUSED);
+    expect(own.versions).toMatchObject([{ status: 'broadcast', sends: 2 }]);
   });
 });
 
-describe('a queued payment no node answers', () => {
-  const NO_ANSWER: Answer = { error: { code: -32000, message: 'internal error' } };
+describe('a payment whose nonce is used', () => {
+  const winner = { hash: hashOf(RAW['2']), from: FROM, to: OTHER, nonce: 1, value: 0n };
 
-  /** One attempt without an answer, while every read works: the chain counts this nonce at the confirmed depth. */
-  async function attempt(own: ReturnType<typeof payment>, nonce: number) {
-    own.options.isHeld = true;
-    own.queue.push('1');
-    const { run, provider } = own.job();
-    jest.spyOn(provider, 'block').mockResolvedValue({ height: 90, hash: HEAD.hash, time: new Date(0) });
-    jest.spyOn(provider, 'nonce').mockResolvedValue(nonce);
-    const ran = run();
-    await pollUntil(() => own.held.length === 1);
-    own.held.shift()(NO_ANSWER);
-    await ran;
-  }
-
-  it('ends as replaced once another transaction has used its nonce at the confirmed depth', async () => {
-    const own = payment([unsent]);
-    // The nonce of the payment is 1: the first look says that it is unused, the second one that it is used.
-    await attempt(own, 1);
-    expect(own.versions).toMatchObject([{ status: 'queued', sends: 1 }]);
-    await attempt(own, 2);
-    expect(own.versions).toMatchObject([{ status: 'replaced', endedHeight: 90 }]);
-    // It was handed out by its attempts alone, and keeps their pause.
-    expect(own.sent).toEqual([RAW['1'], RAW['1']]);
-    expect(own.outcomes).toEqual([
-      { id: '1', start: 1, nextMs: 5_000 },
-      { id: '1', start: 2, nextMs: 5_000 },
-    ]);
+  it.each([
+    ['queued', unsent],
+    ['broadcast', original],
+  ] as const)('stays %s without a limit until the transaction that used it is proven', async (status, first) => {
+    const own = payment([first]);
+    const look = async () => {
+      own.due.push('1');
+      await own.job().follow();
+    };
+    own.options.usedAt = DEEP;
+    // No receipt, and the block names none of the address: nobody knows who used the nonce.
+    for (const transactions of [[], [{ ...winner, from: OTHER }], [{ ...winner, nonce: 2 }]]) {
+      own.options.transactions = transactions;
+      await look();
+      expect(own.versions).toEqual([first]);
+      expect(own.outcomes.splice(0)).toEqual([{ id: '1', nextMs: 60_000 }]);
+    }
+    expect(own.versions[0].status).toBe(status);
+    expect(own.sent).toEqual([]);
+    own.options.transactions = [winner];
+    await look();
+    expect(own.versions).toMatchObject([{ status: 'replaced', endedHeight: DEEP }]);
+    expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'replaced' })).toBe(1);
   });
 
-  it('gets the block of its own receipt, although its nonce is used', async () => {
+  it('is not replaced by a transaction that can still be reorganised', async () => {
+    const own = payment([original]);
+    // One block above the confirmed depth.
+    own.options.usedAt = HEAD.height - EVM_NETWORKS.Base.confirmations + 2;
+    own.options.transactions = [winner];
+    own.due.push('1');
+    await own.job().follow();
+    expect(own.versions).toEqual([original]);
+  });
+
+  it('gets its own block when that proves it and only its receipt is missing', async () => {
+    const own = payment([original]);
+    own.options.usedAt = DEEP;
+    own.options.transactions = [{ ...winner, hash: hashOf(RAW['1']), to: TO }];
+    own.due.push('1');
+    await own.job().follow();
+    expect(own.versions).toEqual([{ ...original, height: DEEP }]);
+    expect(own.saveHeight.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), provenAt(DEEP)]]);
+  });
+
+  it('gets the block of its own receipt', async () => {
     const own = payment([unsent]);
-    const saveHeight = jest.fn(async () => true);
-    Object.assign(own.store, { saveHeight });
+    own.options.usedAt = 90;
     own.options.receipts.push({
       transactionHash: hashOf(RAW['1']),
       blockNumber: '0x5a',
-      blockHash: HEAD.hash,
+      blockHash: blockHash(90),
       from: FROM,
       to: TO,
       gasUsed: '0x1',
@@ -433,25 +526,13 @@ describe('a queued payment no node answers', () => {
       status: '0x1',
       logs: [],
     });
-    await attempt(own, 2);
-    expect(saveHeight).toHaveBeenCalledTimes(1);
-    expect(saveHeight).toHaveBeenCalledWith('Base', HEAD, expect.objectContaining({ id: '1' }), {
-      height: 90,
-      hash: HEAD.hash,
-      provenBelow: HEAD.hash,
-    });
-    expect(own.versions).toMatchObject([{ status: 'queued' }]);
+    await answered(own, NO_ANSWER);
+    expect(own.saveHeight.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), provenAt(90)]]);
+    expect(own.versions).toMatchObject([{ status: 'broadcast', height: 90 }]);
   });
+});
 
-  /** What a node says of the payment while it waits for a block. */
-  const WAITING = {
-    hash: hashOf(RAW['1']),
-    from: FROM,
-    to: TO,
-    nonce: '0x1',
-    value: '0x0',
-    blockNumber: null as string | null,
-  };
+describe('a queued payment no node answers', () => {
   const possible = ({ versions }: ReturnType<typeof payment>) =>
     possibleOf(
       versions.map((version) => ({ ...version, kind: 'payment' as const })),
@@ -460,14 +541,14 @@ describe('a queued payment no node answers', () => {
 
   it('is sent as soon as a node shows it, however often the replies are lost, and can be replaced then', async () => {
     const own = payment([unsent]);
-    await attempt(own, 1);
-    await attempt(own, 1);
+    await answered(own, NO_ANSWER);
+    await answered(own, NO_ANSWER);
     // Two replies lost and no node shows it: nobody knows whether anything left.
     expect(own.versions).toMatchObject([{ status: 'queued', sends: 2 }]);
     expect(possible(own).cancel).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
-    own.options.known = WAITING;
+    own.options.known = { result: WAITING };
     own.outcomes.length = 0;
-    await attempt(own, 1);
+    await answered(own, NO_ANSWER);
     expect(own.versions).toMatchObject([{ status: 'broadcast', sent: true, sends: 3 }]);
     expect(possible(own)).toEqual({ speedUp: { possible: true }, cancel: { possible: true } });
     expect(own.outcomes).toEqual([
@@ -477,7 +558,7 @@ describe('a queued payment no node answers', () => {
     ]);
     expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'broadcast' })).toBe(1);
     // From here on it is followed: it is not handed out again while a node has it.
-    own.dropped.push('1');
+    own.due.push('1');
     await own.job().run();
     expect(own.sent).toHaveLength(3);
   });
@@ -490,19 +571,20 @@ describe('a queued payment no node answers', () => {
     ['another value', { value: '0x1' }],
   ])('stays queued when a node answers its look with %s', async (_name, wrong) => {
     const own = payment([unsent]);
-    own.options.known = { ...WAITING, ...wrong };
-    await attempt(own, 1);
+    own.options.known = { result: { ...WAITING, ...wrong } };
+    await answered(own, NO_ANSWER);
     expect(own.versions).toMatchObject([{ status: 'queued', sends: 1 }]);
-    // Only the pause of its attempt counts.
-    expect(own.outcomes).toEqual([{ id: '1', start: 1, nextMs: 5_000 }]);
+    expect(own.outcomes).toEqual([
+      { id: '1', start: 1, nextMs: 5_000 },
+      { id: '1', nextMs: 5_000 },
+    ]);
   });
 
   it('stays queued when its stored hash is not that of the signed bytes', async () => {
     const own = payment([unsent]);
-    const { row } = own;
-    own.store.takeQueued = async () => (own.queue.length === 0 ? null : { ...row(own.queue.shift()), raw: RAW['2'] });
-    own.options.known = WAITING;
-    await attempt(own, 1);
+    own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), raw: RAW['2'] }));
+    own.options.known = { result: WAITING };
+    await answered(own, NO_ANSWER);
     expect(own.versions).toMatchObject([{ status: 'queued' }]);
   });
 });
@@ -521,38 +603,38 @@ describe('the receipt that decides a payment', () => {
       data: encodeWord(5n),
       logIndex: '0x0',
       transactionHash: hashOf(RAW['1']),
-      blockHash: HEAD.hash,
+      blockHash: blockHash(10),
       blockNumber: '0xa',
       removed: false,
     };
-    const receipt = (log: object) => ({
+    const receipt = (entry: object) => ({
       transactionHash: hashOf(RAW['1']),
       blockNumber: '0xa',
-      blockHash: HEAD.hash,
+      blockHash: blockHash(10),
       from: FROM,
       to: TO,
       gasUsed: '0x1',
       effectiveGasPrice: '0x1',
       status: '0x1',
-      logs: [log],
+      logs: [entry],
     });
     own.options.receipts.push(receipt({ ...transfer, ...wrong }), receipt(transfer));
-    const due: unknown[] = [];
-    own.store.takeConfirmable = async () => due.shift() ?? null;
+    own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), ...token }));
     for (const ends of [0, 1]) {
-      due.push({ ...own.row('1'), ...token });
-      await own.job().run();
+      own.due.push('1');
+      await own.job().follow();
       // Neither confirmed nor reverted by an answer that contradicts itself.
       expect(own.end).toHaveBeenCalledTimes(ends);
     }
-    const block = { height: 10, hash: HEAD.hash, provenBelow: HEAD.hash };
-    expect(own.end.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), 'confirmed', block]]);
+    expect(own.end.mock.calls).toEqual([
+      ['Base', HEAD, expect.objectContaining({ id: '1' }), 'confirmed', provenAt(10)],
+    ]);
   });
 
   const receiptOf = (rest: Partial<EvmReceipt> = {}): EvmReceipt => ({
     hash: hashOf(RAW['1']),
     height: 10,
-    blockHash: HEAD.hash,
+    blockHash: blockHash(10),
     from: FROM,
     to: TO,
     success: true,
@@ -571,48 +653,163 @@ describe('the receipt that decides a payment', () => {
     ['is none without a target', { to: null }, 0],
   ])('%s', async (_name, rest, ends) => {
     const own = payment([{ ...original, height: 10 }]);
-    const due = [own.row('1')];
-    own.store.takeConfirmable = async () => due.shift() ?? null;
-    const { run, provider } = own.job();
+    own.due.push('1');
+    const { follow, provider } = own.job();
     jest.spyOn(provider, 'receipt').mockResolvedValue(receiptOf(rest));
-    await run();
+    await follow();
     expect(own.end).toHaveBeenCalledTimes(ends);
   });
 
   it('is none of a block the head is not on, though it has the confirmed depth and a node says so twice', async () => {
     const own = payment([{ ...original, height: 10 }]);
-    // The head B:100 was stored after A:99 while a node that is behind still had that: the receipt is of A:10.
-    const [a, b] = ['cc', 'dd'].map((byte) => `0x${byte.repeat(32)}` as Hex);
-    own.parents.note(HEAD.hash, b);
-    own.parents.note(b, b);
-    own.parents.note(a, a);
-    const due = [own.row('1'), own.row('1')];
-    own.store.takeConfirmable = async () => due.shift() ?? null;
-    const { run, provider } = own.job();
-    const receipt = jest.spyOn(provider, 'receipt').mockResolvedValue(receiptOf({ blockHash: a }));
-    await run();
-    expect(receipt).toHaveBeenCalledTimes(2);
+    const { follow, provider } = own.job();
+    const fork: Hex = `0x${'cc'.repeat(32)}`;
+    const receipt = jest.spyOn(provider, 'receipt').mockResolvedValue(receiptOf({ blockHash: fork }));
+    for (const times of [1, 2]) {
+      own.due.push('1');
+      await follow();
+      expect(receipt).toHaveBeenCalledTimes(times);
+    }
     expect(own.end).not.toHaveBeenCalled();
     // The receipt of the block that is there decides it.
-    due.push(own.row('1'));
-    receipt.mockResolvedValue(receiptOf({ blockHash: b }));
-    await run();
-    expect(own.end.mock.calls).toEqual([
-      ['Base', HEAD, expect.anything(), 'confirmed', { height: 10, hash: b, provenBelow: HEAD.hash }],
-    ]);
+    own.due.push('1');
+    receipt.mockResolvedValue(receiptOf());
+    await follow();
+    expect(own.end.mock.calls).toEqual([['Base', HEAD, expect.anything(), 'confirmed', provenAt(10)]]);
   });
 
-  it.each([{ from: OTHER }, { to: OTHER }])('gives a payment that is looked for no block with %j', async (rest) => {
-    const own = payment([original]);
-    own.dropped.push('1');
-    const saveHeight = jest.fn(async () => true);
-    Object.assign(own.store, { saveHeight });
-    const { run, provider } = own.job();
-    jest.spyOn(provider, 'receipt').mockResolvedValue(receiptOf(rest));
-    await run();
-    expect(saveHeight).not.toHaveBeenCalled();
-    // It is asked again soon, and nothing is sent: this answer does not say that there is no receipt either.
-    expect(own.outcomes).toEqual([{ id: '1', nextMs: 5_000 }]);
-    expect(own.sent).toEqual([]);
+  it.each([{ from: OTHER }, { to: OTHER }, { blockHash: `0x${'cc'.repeat(32)}` as Hex }])(
+    'gives a payment that is looked for no block with %j',
+    async (rest) => {
+      const own = payment([original]);
+      own.due.push('1');
+      const { run, provider } = own.job();
+      jest.spyOn(provider, 'receipt').mockResolvedValue(receiptOf(rest));
+      await run();
+      expect(own.saveHeight).not.toHaveBeenCalled();
+      // It is asked again soon, and nothing is sent: this answer does not say that there is no receipt either.
+      expect(own.outcomes).toEqual([{ id: '1', nextMs: 5_000 }]);
+      expect(own.sent).toEqual([]);
+    },
+  );
+});
+
+describe('a node that does not answer one payment', () => {
+  /** Payments of different addresses, each with a store that only says what was done with it. */
+  function many() {
+    const queue: string[] = [];
+    const due: string[] = [];
+    const told: string[] = [];
+    const gates = new Map<string, () => void>();
+    const bytes = (name: string): Hex => `0x${Buffer.from(name).toString('hex')}`;
+    const payments = new Map<Hex, string>();
+    const row = (name: string, height: number | null) => {
+      payments.set(hashOf(bytes(name)), name);
+      payments.set(bytes(name), name);
+      const version = height === null ? unsent : { ...original, height };
+      return { ...rowOf('1', version), id: name, raw: bytes(name), hash: hashOf(bytes(name)) };
+    };
+    /** Waits behind a gate for the payments whose name begins with `slow`, and for no other one. */
+    const pass = async (key: Hex) => {
+      const name = payments.get(key);
+      if (name.startsWith('slow')) {
+        await new Promise<void>((resolve) => gates.set(name, resolve));
+      }
+    };
+    const store = {
+      takeQueued: async () => (queue.length === 0 ? null : row(queue.shift(), null)),
+      nextStep: async () => 'send',
+      startSend: async () => ({ number: 1, isAlone: true }),
+      saveSent: async (_network: string, { id }: { id: string }) => void told.push(`${id} sent`),
+      pendingSends: async () => ({ queued: queue.length, oldestSeconds: 0, nextMs: queue.length > 0 ? 0 : null }),
+      followBlocks: async () => undefined as void,
+      takeDue: async (_network: string, _height: number, _pauseMs: number, limit: number) =>
+        due.splice(0, limit).map((name) => row(name, 10)),
+      end: async (_network: string, _head: unknown, { id }: { id: string }) => told.push(`${id} ended`) > 0,
+      pendingLooks: async () => ({ broadcast: 0, nextMs: due.length > 0 ? 0 : null }),
+    };
+    const provider: Partial<EvmProvider> = {
+      broadcast: async (raw, mayGo): Promise<EvmBroadcastAnswer> => {
+        await mayGo();
+        await pass(raw);
+        return 'accepted';
+      },
+      receipt: async (hash) => {
+        await pass(hash);
+        return {
+          ...{ hash, height: 10, blockHash: blockHash(10), from: FROM, to: TO, success: true },
+          ...{ fee: 1n, l1Fee: 0n, feeKnown: true, transfers: [] },
+        };
+      },
+    };
+    const parents = new EvmParents();
+    for (let height = 1; height <= HEAD.height; height += 1) {
+      parents.note(blockHash(height), blockHash(height - 1));
+    }
+    const jobs = paymentJobs(
+      {
+        network: EVM_NETWORKS.Base,
+        chainId: EVM_NETWORKS.Base.chainId,
+        store: store as never,
+        provider: provider as EvmProvider,
+        parents,
+        isConfirmed: () => true,
+        metrics: new SyncMetrics(),
+        log,
+      },
+      heads,
+    );
+    return { ...jobs, queue, due, told, gates };
+  }
+
+  it('holds neither a block of confirmed depth nor the payment a new notification tells of', async () => {
+    const own = many();
+    own.queue.push('slow');
+    // The run is over while its send hangs.
+    await own.sender.run();
+    await pollUntil(() => own.gates.has('slow'));
+    own.due.push('mined');
+    await own.follow();
+    expect(own.told).toEqual(['mined ended']);
+    own.queue.push('new');
+    await own.sender.run();
+    await pollUntil(() => own.told.length === 2);
+    expect(own.told).toEqual(['mined ended', 'new sent']);
+    expect(own.sender.flights.ids).toEqual(['slow']);
+    own.gates.get('slow')();
+    await own.sender.flights.landed();
+    expect(own.told.at(-1)).toBe('slow sent');
+  });
+
+  it('holds no other payment when it is the follow-up of one that hangs', async () => {
+    const own = many();
+    own.due.push('slow', 'mined');
+    await own.follower.run();
+    await pollUntil(() => own.told.length === 1);
+    own.queue.push('new');
+    await own.sender.run();
+    await own.sender.flights.landed();
+    expect(own.told).toEqual(['mined ended', 'new sent']);
+    own.gates.get('slow')();
+    await own.follower.flights.landed();
+    expect(own.told.at(-1)).toBe('slow ended');
+  });
+
+  it('takes no more than twenty at once, and the next one as soon as one of them is over', async () => {
+    const own = many();
+    const slow = Array.from({ length: 20 }, (_, at) => `slow ${at}`);
+    own.queue.push(...slow, 'last');
+    await own.sender.run();
+    await pollUntil(() => own.gates.size === 20);
+    await own.sender.run();
+    expect([own.queue, own.sender.flights.free]).toEqual([['last'], 0]);
+    own.gates.get('slow 7')();
+    await pollUntil(() => own.sender.flights.free === 1);
+    await own.sender.run();
+    await pollUntil(() => own.told.includes('last sent'));
+    expect(own.told).toEqual(['slow 7 sent', 'last sent']);
+    own.gates.forEach((open) => open());
+    await own.sender.flights.landed();
+    expect(own.told).toHaveLength(21);
   });
 });

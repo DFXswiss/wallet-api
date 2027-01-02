@@ -394,6 +394,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   // What became of a payment of an EVM network that cannot be sped up or cancelled anymore (docs/evm-foundation.md,
   // section 9, "States and transitions"), beside the codes it shares with Bitcoin.
+  PaymentBeingChecked: {
+    userMessage: 'Your payment is being checked. Please do not send it again.',
+    retryable: false,
+  },
   PaymentInBlock: {
     userMessage:
       'This payment is in a block but not final yet. It can no longer be changed. Please do not send it again.',

@@ -6,12 +6,14 @@ export type ComputeCost = { readonly units: number; readonly throughput: number 
 
 /**
  * What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment, and no
- * number of looks at the transfer index (`index`) a balance (`accounts`).
+ * number of looks at the transfer index (`index`) a balance (`accounts`). `payment` estimates and sends, `follow` is what
+ * becomes of a payment: it leaves room for 27 sends a minute, and {@link SendsCap} leaves room for it.
  */
-export type ComputeUse = 'payment' | 'head' | 'accounts' | 'index' | 'history';
+export type ComputeUse = 'payment' | 'follow' | 'head' | 'accounts' | 'index' | 'history';
 
 const SHARES: Readonly<Record<ComputeUse, number>> = {
   payment: 1,
+  follow: 0.97,
   head: 0.95,
   accounts: 0.85,
   index: 0.75,
@@ -71,6 +73,30 @@ export class SlidingWindow {
   take(weight: number, now: number): void {
     this.entries.push({ at: now, weight });
     this.used += weight;
+  }
+}
+
+/** The requests of the sender of one network in any minute: at most 12,000 of its 36,000 units. */
+export const SENDS_PER_MINUTE = 300;
+
+/**
+ * The cap of these requests (`charge` of `EvmRpcOptions`), so no number of payments to send keeps others from being
+ * followed.
+ */
+export class SendsCap {
+  private readonly minute = new SlidingWindow(SENDS_PER_MINUTE, MINUTE);
+
+  constructor(
+    private readonly network: EvmNetworkId,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  take(): void {
+    const now = this.now();
+    if (this.minute.waitFor(1, 1, now) > 0) {
+      throw new EvmBudgetUsedUp(`${this.network}: the requests to send payments of the minute are used up`);
+    }
+    this.minute.take(1, now);
   }
 }
 

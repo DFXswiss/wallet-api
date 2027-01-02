@@ -31,7 +31,9 @@ const Network = () => ApiParam({ name: 'network', enum: EVM_NETWORK_IDS });
 const PrepareId = () => ApiParam({ name: 'prepareId', format: 'uuid', description: 'Of a payment of this account.' });
 const error = (description: string) => ({ type: WalletErrorResponseDto, description });
 const ESTIMATING = 'The payment, `estimating`; the live event `chain` tells when that has ended.';
-const ENDED = '`PaymentNotBroadcast`, `PaymentInBlock`, `CancellationInBlock`, `PaymentReverted`, `PaymentCancelled`';
+const ENDED =
+  '`PaymentNotBroadcast`, `PaymentBeingChecked`, `PaymentInBlock`, `CancellationInBlock`, `PaymentReverted`, ' +
+  '`PaymentCancelled`';
 
 // Sending on the EVM networks (docs/evm-foundation.md, section 10), from the database only: the sync service estimates
 // and sends. Guard order as EvmController. The budgets of `prepare` and `submit` are those of the account, shared with

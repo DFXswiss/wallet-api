@@ -15,20 +15,20 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   follows it. `attempts` counts how often it was taken to be sent, for the pause after each. `sends` counts how often
  *   its bytes were about to be handed to a node, before they are, so after a crash, an answer that did not come or one
  *   that came late nobody takes the transaction for one no node has seen. `sending_until` is until when the latest of
- *   these can still be on its way: no other version of the payment goes out before. `next_attempt_at` is when the sync
- *   service has to do something with the row: send it, look whether it was lost, or decide its end once its block has
- *   the confirmed depth; null while only a reorg can bring news. `height` is the block it is in. `ended_height` is the
- *   block that decided its end, also for a version another transaction replaced, so a reorg finds everything it has to
- *   take back. `nonce_height` is the height at which the chain counted its nonce as used while no block had it: once
- *   that height has the confirmed depth the sync service decides whether another transaction replaced it. `ended_at` is
- *   when it got its last state.
+ *   these can still be on its way: no other version of the payment goes out before. Two jobs work on the rows, each by
+ *   its own time: `next_attempt_at` is when the row has to be handed to a node, the first time or again, and
+ *   `next_look_at` when it has to be looked for, or decided once its block has the confirmed depth. Each is null while
+ *   its job has nothing to do with the row. `height` is the block it is in. `ended_height` is the block that decided its
+ *   end, also for a version another transaction replaced, so a reorg finds everything it has to take back.
+ *   `nonce_height` is the height at which the chain counted its nonce as used while no block of ours was known: the
+ *   payment is being checked until the transaction that used it is proven. `ended_at` is when it got its last state.
  *
  * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
  * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
  *
- * The sync service can write only what it finds out. Each change of a state or of a block, and a payment that is ended
- * before its time, tells the account with the live event `chain`, in the transaction of the write; what is only noted
- * (attempts, times) tells nobody. A change of the outbox tells every account with its address, as the account data of
+ * The sync service can write only what it finds out. Each change of a state or of a block, the beginning and the end of a
+ * check (`nonce_height`), and a payment that is ended before its time, tells the account with the live event `chain`, in
+ * the transaction of the write; what is only noted (attempts, times) tells nobody. A change of the outbox tells every account with its address, as the account data of
  * `1799541600000-EvmAccounts` does: what an account is told of its own payment follows from the payments of that address
  * in other accounts too (the same transaction under another `prepareId`, a version that got into a block).
  */
@@ -50,8 +50,9 @@ export const EVM_PAYMENT_TRIGGERS: readonly { name: string; sql: string }[] = [
   { name: 'evm_payment_queued', sql: `AFTER INSERT ON "evm_outgoing_transaction" FOR EACH ROW ${CALL}` },
   {
     name: 'evm_payment_followed',
-    sql: `AFTER UPDATE OF "status", "height" ON "evm_outgoing_transaction" FOR EACH ROW
-      WHEN (${distinct('status')} OR ${distinct('height')}) ${CALL}`,
+    sql: `AFTER UPDATE OF "status", "height", "nonce_height" ON "evm_outgoing_transaction" FOR EACH ROW
+      WHEN (${distinct('status')} OR ${distinct('height')}
+        OR (OLD."nonce_height" IS NULL) <> (NEW."nonce_height" IS NULL)) ${CALL}`,
   },
 ];
 
@@ -138,6 +139,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       "sends" integer NOT NULL DEFAULT 0 CHECK ("sends" >= 0),
       "sending_until" timestamptz,
       "next_attempt_at" timestamptz DEFAULT clock_timestamp(),
+      "next_look_at" timestamptz,
       "last_error" text,
       "broadcast_at" timestamptz,
       "height" bigint CHECK ("height" >= 0),
@@ -161,6 +163,10 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_outgoing_transaction_due" ON "evm_outgoing_transaction" ("network_id", "next_attempt_at")
        WHERE "next_attempt_at" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_look" ON "evm_outgoing_transaction" ("network_id", "next_look_at")
+       WHERE "next_look_at" IS NOT NULL`,
     );
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_outgoing_transaction_height" ON "evm_outgoing_transaction" ("network_id", "height")
@@ -201,8 +207,8 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT ON "evm_prepared_payment", "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT UPDATE ("state", "refusal", "result", "call_to", "call_value", "call_data",
       "gas_limit", "l1_fee", "signing_hash") ON "evm_prepared_payment" TO "${SYNC_ROLE}"`);
-    await queryRunner.query(`GRANT UPDATE ("status", "attempts", "sends", "sending_until", "next_attempt_at", "last_error",
-      "broadcast_at", "height", "ended_height", "nonce_height", "ended_at", "updated_at")
+    await queryRunner.query(`GRANT UPDATE ("status", "attempts", "sends", "sending_until", "next_attempt_at",
+      "next_look_at", "last_error", "broadcast_at", "height", "ended_height", "nonce_height", "ended_at", "updated_at")
       ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
   }
 

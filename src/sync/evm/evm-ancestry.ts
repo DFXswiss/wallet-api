@@ -70,6 +70,9 @@ export class EvmUnproven extends EvmProviderUnavailable {
  * not on. Where a parent is missing there is no answer, and never an acceptance.
  */
 export class EvmAncestry {
+  /** The walks of many payments begin at one head: what one of them asks for from a block, the others wait for. */
+  private readonly reads = new Map<Hex, Promise<number>>();
+
   constructor(
     private readonly network: EvmNetwork,
     private readonly provider: Pick<EvmProvider, 'header'>,
@@ -107,7 +110,8 @@ export class EvmAncestry {
         continue;
       }
       if (this.parents.parentOf(at.hash) === undefined) {
-        if (left === 0) {
+        // What another walk asked for counts too, and can be more than was left.
+        if (left <= 0) {
           return null;
         }
         left -= await this.read(at, Math.max(height + 1, at.height - Math.min(HEADERS_AT_ONCE, left) + 1));
@@ -127,7 +131,17 @@ export class EvmAncestry {
    * Asks for the headers from this block down to `lowest` by their heights; answers how many. Every one is a fact of the
    * block it names, whichever chain that is on, so only one of the block itself leads on.
    */
-  private async read(from: EvmBlockRef, lowest: number): Promise<number> {
+  private read(from: EvmBlockRef, lowest: number): Promise<number> {
+    const open = this.reads.get(from.hash);
+    if (open !== undefined) {
+      return open;
+    }
+    const read = this.ask(from, lowest).finally(() => this.reads.delete(from.hash));
+    this.reads.set(from.hash, read);
+    return read;
+  }
+
+  private async ask(from: EvmBlockRef, lowest: number): Promise<number> {
     let failure: unknown = null;
     const heights = Array.from({ length: from.height - lowest + 1 }, (_value, at) => from.height - at);
     await Promise.all(

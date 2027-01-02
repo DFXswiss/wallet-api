@@ -2637,10 +2637,14 @@ writes the database only; no route passes a request on to a node. The routes are
   signature: the first one counts. When the answer was lost, `{ "prepareId" }` alone asks for the outcome: the state, or 409
   `PaymentNotSubmitted`, which also ends the payment, so it can never be sent later.
 - **Speed up and cancel.** `speedUp` and `cancel` of each payment say whether they are possible, with the code the route
-  would answer: in a block but not final, confirmed, failed or cancelled are four answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
+  would answer: being checked, in a block but not final, confirmed, failed or cancelled are five answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
   signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
   `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
   A cancellation is no guarantee: the payment can be faster.
+- **Being checked.** `speedUp.reason` and `cancel.reason` `PaymentBeingChecked`: the chain counts the nonce of the payment
+  as used, and the service does not know yet by which transaction. It can be this payment. Its status stays `queued` or
+  `broadcast` and its amount reserved until that transaction is proven, without a time limit. The app shows the sentence
+  of the code and offers no new payment; the live event `chain` tells when the check begins and ends.
 - **Limits.** 10 prepares, speed-ups and cancellations, 30 submits and 10 begins of a confirmation in a minute for an
   account, together with those of Bitcoin. A 429 has `retryAfter`.
 
@@ -2659,6 +2663,7 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 409 `NonceTaken`                                                                            | submit                                | another payment of the address took the nonce: prepare again                                                       |
 | 409 `PaymentNotSubmitted`                                                                   | submit without `transaction`          | it was never submitted, and is ended now                                                                           |
 | 409 `PrepareAlreadySubmitted`                                                               | release, confirm/begin                | it was submitted                                                                                                   |
+| 409 `PaymentBeingChecked`                                                                   | speed-up, cancel, and the end of one  | the nonce of the payment is used, maybe by the payment itself: it must not be sent again                           |
 | 409 `PaymentInBlock`, `CancellationInBlock`                                                 | speed-up, cancel, and the end of one  | the payment, or its cancellation, is in a block that is not final yet                                              |
 | 409 `PaymentReverted`, `PaymentCancelled`                                                   | speed-up, cancel, and the end of one  | the payment failed on the network, or was cancelled (`reason` `evmPaymentCancelled`)                               |
 | 409 `PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending` | speed-up, submit of one               | as `speedUp.reason`; `PaymentNotBroadcast` has the `reason` `evmPaymentNotBroadcast`                               |
@@ -2681,8 +2686,9 @@ A `reason` has a sentence of its own in `userMessage`, because the sentence of t
 A speed-up or a cancellation that was not sent says nothing of the payment it belongs to. So each error of such a version
 (`PrepareExpired`, `PrepareNotFound`, `PaymentNotSubmitted`, `NonceTaken`, `TransactionMismatch`, `SignatureInvalid`,
 `BroadcastRejected` and the errors of the confirmation) has the `reason` `evmPaymentInProgress` while the payment can
-still be mined, and `evmPaymentOvertaken` when another transaction took its nonce (a submit answers `NonceTaken` then). Once the payment or its cancellation
-is in a block, the answer is the code of that instead. The same holds for a payment that was refused or had expired when
+still be mined, and `evmPaymentOvertaken` when another transaction, which is proven, took its nonce (a submit answers
+`NonceTaken` then). While the payment is being checked, and once it or its cancellation is in a block, the answer is the
+code of that instead. The same holds for a payment that was refused or had expired when
 the very same transaction was sent under another `prepareId`: its answers tell of that one. An app must not offer to pay again after any of these. An id
 nobody knows has the `reason` `evmPrepareNotFound`.
 

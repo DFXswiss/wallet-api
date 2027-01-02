@@ -262,7 +262,7 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
             (await evmModule()(ctx)).jobs.map((job) => job.name),
           ),
         );
-      const evmJobs = ['head', 'changes', 'addresses', 'index', 'history', 'estimates', 'broadcast'].map(
+      const evmJobs = ['head', 'changes', 'addresses', 'index', 'history', 'estimates', 'broadcast', 'follow'].map(
         (job) => `evm.Ethereum.${job}`,
       );
       expect(await jobs([true, true], [false, true])).toEqual([]);

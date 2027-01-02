@@ -83,6 +83,14 @@ describe('the proof that a block is below the head', () => {
     await proof.prove(HEAD, far);
   });
 
+  it('asks once for what several payments need at the same time', async () => {
+    const { proof, asked } = ancestry();
+    const heights = [993, 993, 990, 996];
+    const hashes = await Promise.all(heights.map((height) => proof.hashAt(HEAD, height)));
+    expect(hashes).toEqual(heights.map((height) => hash('a', height)));
+    expect(new Set(asked).size).toBe(asked.length);
+  });
+
   it('remembers long ways, and only those it has walked itself', async () => {
     const { proof, parents } = ancestry();
     const jump = 1_000 - (1_000 % JUMP_BLOCKS);

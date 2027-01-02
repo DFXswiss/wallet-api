@@ -9,13 +9,13 @@ import { EvmPaymentStore } from '../../../../src/evm/evm-payment.store';
 import { EvmPayments } from '../../../../src/evm/evm-payments';
 import { EvmReadStore } from '../../../../src/evm/evm-read.store';
 import type { SyncDatabase } from '../../../../src/sync/database';
-import { EvmBroadcastJob } from '../../../../src/sync/evm/evm-broadcast.job';
 import { EvmEstimatesJob } from '../../../../src/sync/evm/evm-estimates.job';
 import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
 import { EvmPaymentSyncStore } from '../../../../src/sync/evm/evm-payment-store';
 import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
 import { TestKey, startSimulator, unlimitedBudget } from '../../../evm/support/evm.fixtures';
 import { accountJobs, databaseStores } from './accounts.fixtures';
+import { paymentJobs } from './payment-jobs.fixtures';
 
 /** What the device does: signs exactly the transaction a prepared payment names. */
 export function signPayment(key: TestKey, { network, signing }: EvmPayment): Hex {
@@ -75,8 +75,8 @@ export function paymentsOf(
 }
 
 /**
- * One network with everything that sends: the jobs of the account data and the two of the payments against the
- * simulator. `fake` replaces what the provider answers the two, and can be set at any time.
+ * One network with everything that sends: the jobs of the account data and the three of the payments against the
+ * simulator. `fake` replaces what the provider answers the three, and can be set at any time.
  */
 export function paymentNetwork(
   id: EvmNetworkId,
@@ -104,19 +104,20 @@ export function paymentNetwork(
   const { metrics, log, state } = jobs;
   const store = new EvmPaymentSyncStore(db);
   /** When each job wanted to be woken, in milliseconds. */
-  const wakes = { estimates: [] as number[], broadcast: [] as number[] };
-  const deps = (job: keyof typeof wakes) => ({
+  const wakes = { estimates: [] as number[], broadcast: [] as number[], follow: [] as number[] };
+  const deps = {
     network,
     chainId: network.simulatedChainId,
     store,
     provider,
     isConfirmed: () => state.confirmed,
-    wake: { in: (ms: number) => void wakes[job].push(ms) },
     metrics,
     log,
-  });
-  const estimates = new EvmEstimatesJob(deps('estimates'));
-  const broadcast = new EvmBroadcastJob({ ...deps('broadcast'), heads: databaseStores(db).store });
+  };
+  const estimates = new EvmEstimatesJob({ ...deps, wake: { in: (ms: number) => void wakes.estimates.push(ms) } });
+  /** What sends and follows the payments, as one service runs it; each call is another service on the same payments. */
+  const service = () => paymentJobs(deps, databaseStores(db).store, (job, ms) => void wakes[job].push(ms));
+  const broadcast = service();
   const chain = started.simulator.chain(id);
   return {
     id,
@@ -130,6 +131,7 @@ export function paymentNetwork(
     wakes,
     estimates,
     broadcast,
+    service,
     head: jobs.head,
     /** The contract of a token that does not answer to the read of an address from now on; null for none. */
     silence: (contract: Hex | null) => void (silent = contract),

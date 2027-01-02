@@ -251,14 +251,15 @@ describe('the statements of the account data', () => {
     const written = db.calls
       .filter(({ sql }) => sql.startsWith('UPDATE'))
       .map(({ params }) => JSON.parse(`${params[0]}`));
-    const open = { height: null as null, endedHeight: null as null, keepsNext: false, nextMs: 0 };
+    // What a node has is looked for at once, and what never was sent is sent at once: each is due for its own job.
+    const open = { height: null as null, endedHeight: null as null, isChanged: true };
     expect(written).toEqual([
       [
-        { id: '10', version: 0, status: 'broadcast', sent: true, ...open },
-        { id: '11', version: 1, status: 'broadcast', sent: true, ...open },
-        { id: '12', version: 2, status: 'queued', sent: false, ...open },
+        { id: '10', version: 0, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '11', version: 1, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '12', version: 2, status: 'queued', sent: false, ...open, sendMs: 0 },
       ],
-      [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40 }],
+      [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40, isChanged: false, lookMs: 0 }],
     ]);
   });
 

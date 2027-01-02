@@ -386,6 +386,7 @@ function fundsIn(error: HttpException): WalletErrorDetails {
 const IMPOSSIBLE: Record<EvmImpossible, () => HttpException> = {
   PaymentNotBroadcast: () => WalletErrors.evmPaymentNotBroadcast(),
   CancelPending: () => walletError(409, 'CancelPending'),
+  PaymentBeingChecked: () => walletError(409, 'PaymentBeingChecked'),
   PaymentInBlock: () => walletError(409, 'PaymentInBlock'),
   CancellationInBlock: () => walletError(409, 'CancellationInBlock'),
   PaymentAlreadyConfirmed: () => walletError(409, 'PaymentAlreadyConfirmed'),

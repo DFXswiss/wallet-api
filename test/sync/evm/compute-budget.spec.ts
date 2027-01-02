@@ -1,5 +1,12 @@
-import { ComputeBudget, UNITS_PER_MINUTE, UNITS_PER_SECOND } from '../../../src/sync/evm/compute-budget';
+import {
+  ComputeBudget,
+  SENDS_PER_MINUTE,
+  SendsCap,
+  UNITS_PER_MINUTE,
+  UNITS_PER_SECOND,
+} from '../../../src/sync/evm/compute-budget';
 import { EvmBudgetUsedUp } from '../../../src/sync/evm/evm-provider';
+import { EVM_METHOD_COSTS } from '../../../src/sync/evm/evm-rpc-client';
 
 const cost = (units: number, throughput = 0) => ({ units, throughput });
 
@@ -43,8 +50,24 @@ describe('the compute budget of the EVM provider', () => {
     await expect(budget.take('Polygon', cost(1), 'accounts')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'head');
     await expect(budget.take('Polygon', cost(1), 'head')).rejects.toThrow('used up');
-    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'payment');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.02), 'follow');
+    await expect(budget.take('Polygon', cost(1), 'follow')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.03), 'payment');
     await expect(budget.take('Polygon', cost(1), 'payment')).rejects.toThrow('used up');
+  });
+
+  it('leaves room to follow payments, however many wait to be sent', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new SendsCap('Base', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_sendRawTransaction;
+    const send = () => budget.take('Base', cost(units), 'payment', () => cap.take());
+    for (let count = 0; count < SENDS_PER_MINUTE; count += 1) {
+      await send();
+    }
+    await expect(send()).rejects.toThrow(EvmBudgetUsedUp);
+    await budget.take('Base', cost(UNITS_PER_MINUTE * 0.6), 'follow');
+    clock.now += 60_000;
+    await send();
   });
 
   it('never lets all networks together exceed the units of a second: the request waits', async () => {

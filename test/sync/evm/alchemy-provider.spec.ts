@@ -13,6 +13,7 @@ import {
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import { EvmBlock, EvmBlockUnknown, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
+import { DEFINITE_REFUSALS } from '../../../src/sync/evm/evm-send-refusals';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 
@@ -129,6 +130,8 @@ describe('the Alchemy client against the simulator', () => {
         { from: ALICE.address, to: tokensOf(id)[0], value: 0n },
       ]),
     );
+    const own = block.transactions.filter(({ from }) => from === ALICE.address);
+    expect(own.map(({ nonce }) => nonce).sort()).toEqual([0, 1]);
     expect(block.transactions.map(({ hash }) => hash)).toContain(incoming);
     expect(await rpc.blockTransactions(height(id) + 1)).toBeNull();
   });
@@ -352,7 +355,9 @@ describe('the Alchemy client against the simulator', () => {
     const receiptWith = (message: string, code = -32000) => {
       const fetchImpl: typeof fetch = async (url, init) =>
         String(init.body).includes('"eth_call"')
-          ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } }))
+          ? new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(String(init.body)).id, error: { code, message } }),
+            )
           : fetch(url, init);
       const access = { kind: 'simulator', origin } as const;
       return createEvmProvider(EVM_NETWORKS.Optimism, access, 'history', unlimitedBudget(), { fetchImpl }).receipt(
@@ -503,8 +508,35 @@ describe('the Alchemy client with answers of its own', () => {
     'nonce too high',
     'request timed out',
     'execution aborted',
+    // A text that only mentions a refusal is none.
+    'upstream failed: insufficient funds',
+    'could not check for nonce too low',
+    'retry, as after an invalid sender',
   ])('does not take "%s" as a refusal', async (message) => {
     await expect(failing(message).broadcast('0x02')).rejects.toThrow(EvmProviderUnavailable);
+  });
+
+  it('takes a refusal only from a node that read the transaction', async () => {
+    const message = 'insufficient funds for gas * price + value';
+    for (const code of [-32000, -32003, -32010]) {
+      const error = { code, message };
+      expect(await answering('Ethereum', [{ error }]).broadcast('0x02')).toEqual({ refused: 'insufficientFunds' });
+      // An error with HTTP status 400 need not be from a node.
+      await expect(answering('Ethereum', [{ error, isBadRequest: true }]).broadcast('0x02')).rejects.toThrow(
+        EvmProviderUnavailable,
+      );
+    }
+    for (const code of [-32600, -32602, -32603, -32005, 3, 0]) {
+      await expect(answering('Ethereum', [{ error: { code, message } }]).broadcast('0x02')).rejects.toThrow(
+        EvmProviderUnavailable,
+      );
+    }
+  });
+
+  it('gives a reason for every refusal it takes as definite', () => {
+    expect(DEFINITE_REFUSALS.every(({ reason }) => reason.length > 0)).toBe(true);
+    // Each begins at the start of the text, so none is found inside another sentence.
+    expect(DEFINITE_REFUSALS.every(({ pattern }) => pattern.source.startsWith('^(?:'))).toBe(true);
   });
 
   it.each([
@@ -651,7 +683,7 @@ describe('the Alchemy client with answers of its own', () => {
 
   it('reads a bounded number of the authorizations of a block, and leaves out what is none', async () => {
     const entry = ALICE.authorize('Ethereum', 0);
-    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, value: '0x0' };
+    const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
     const read = async (...lists: unknown[][]) => {
       const transactions = lists.map((authorizationList) => ({ ...transaction, authorizationList }));
       const block = { number: '0x1', hash: encodeWord(2n), parentHash: encodeWord(3n), timestamp: '0x5', transactions };
@@ -784,7 +816,8 @@ describe('the Alchemy client with answers of its own', () => {
       const provider = createEvmProvider(EVM_NETWORKS[id], { kind: 'alchemy', key: 'k' }, 'head', unlimitedBudget(), {
         fetchImpl: async (url, init) => {
           seen.push({ url, authorization: (init.headers as Record<string, string>).authorization });
-          return new Response(JSON.stringify({ result: '0x1' }));
+          const { id: request } = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: request, result: '0x1' }));
         },
         openSocket: (url, { authorization }) => {
           sockets.push({ url, authorization });

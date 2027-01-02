@@ -185,7 +185,9 @@ describe('the codes of the payment routes', () => {
 
   it('says of what became of an EVM payment only what is proven', () => {
     const sentences = [
-      ...['PaymentInBlock', 'CancellationInBlock', 'PaymentReverted'].map((code) => WALLET_ERROR_CATALOG[code]),
+      ...['PaymentBeingChecked', 'PaymentInBlock', 'CancellationInBlock', 'PaymentReverted'].map(
+        (code) => WALLET_ERROR_CATALOG[code],
+      ),
       WALLET_ERROR_REASONS.evmPaymentCancelled,
       WALLET_ERROR_REASONS.evmPaymentInProgress,
       WALLET_ERROR_REASONS.evmPaymentOvertaken,

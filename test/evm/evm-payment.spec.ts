@@ -404,6 +404,7 @@ describe('what can be done with a payment', () => {
       false,
       { speedUp: no('CancelPending'), cancel: yes },
     ],
+    ['being checked', [version(0, { nonceUsed: true }), version(1)], false, both('PaymentBeingChecked')],
     ['in a block', [version(0, { height: 5 }), version(1)], false, both('PaymentInBlock')],
     ['confirmed', [version(0, { status: 'confirmed' })], false, confirmed],
     ['reverted', [version(0, { status: 'reverted' })], false, both('PaymentReverted')],

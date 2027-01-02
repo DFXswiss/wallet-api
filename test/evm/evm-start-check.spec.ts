@@ -18,7 +18,7 @@ import { TestKey, startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
 const ORIGIN = 'SYNC_EVM_SIMULATOR_ORIGIN';
-const JOBS = ['head', 'changes', 'addresses', 'index', 'history', 'estimates', 'broadcast'];
+const JOBS = ['head', 'changes', 'addresses', 'index', 'history', 'estimates', 'broadcast', 'follow'];
 const jobsOf = (id: EvmNetworkId) => JOBS.map((job) => `evm.${id}.${job}`);
 /** The channels every network listens on. */
 const LISTENS = [EVM_ADDRESS_CHANNEL, EVM_PREPARE_CHANNEL, EVM_OUTGOING_CHANNEL].map((name) => `LISTEN "${name}"`);
@@ -90,7 +90,10 @@ async function start(
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
     if (sql.includes('AS "oldestSeconds"')) {
-      return [answer?.(sql, params)[0] ?? { queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
+      return [answer?.(sql, params)[0] ?? { queued: 0, oldestSeconds: 0, nextMs: null }];
+    }
+    if (sql.includes('min("next_look_at")')) {
+      return [answer?.(sql, params)[0] ?? { broadcast: 0, nextMs: null }];
     }
     if (sql.includes('AS "waiting"')) {
       return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
@@ -146,8 +149,11 @@ const refused = async (environment: WalletEnvironment, variables: Record<string,
 };
 
 /** A provider that answers every request with this chain id. */
-const chainIdIs = (id: bigint) => async () =>
-  new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: `0x${id.toString(16)}` }));
+const chainIdIs =
+  (id: bigint): FetchLike =>
+  async (_url, init) =>
+    new Response(JSON.stringify({ jsonrpc: '2.0', id: requestId(init), result: `0x${id.toString(16)}` }));
+const requestId = (init: RequestInit): number => JSON.parse(String(init.body)).id;
 
 /** How many subscriptions to new blocks have opened so far. Each one wakes the head job of its network as it opens. */
 const openings = (log: MemoryLogger) =>
@@ -371,9 +377,9 @@ describe('the start check with the wallet family evm on', () => {
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
       // And the head job, which asks the provider for its newest block, as the request is compared with that one; the head
-      // it stores wakes the other two once more, and the broadcaster. Which network comes first does not matter.
+      // it stores wakes the other two once more, and both jobs of the payments. Which network comes first does not matter.
       const names = () => woken.mock.calls.map(([name]) => name).sort();
-      const wakes = ['addresses', 'addresses', 'broadcast', 'changes', 'changes', 'head'];
+      const wakes = ['addresses', 'addresses', 'broadcast', 'changes', 'changes', 'follow', 'head'];
       await pollUntil(() => names().length >= 2 * wakes.length);
       await settled(started, 2);
       expect(names()).toEqual(['Base', 'Polygon'].flatMap((id) => wakes.map((job) => `evm.${id}.${job}`)));
@@ -393,6 +399,7 @@ describe('the start check with the wallet family evm on', () => {
     /** A full batch of payments nobody can pay, found once: the job goes on with the rest by itself. */
     let waiting: object[] = [];
     let due: object[] = [];
+    let looks: object[] = [];
     const answer = (sql: string): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
@@ -402,6 +409,9 @@ describe('the start check with the wallet family evm on', () => {
       }
       if (sql.includes('b."amount"::text')) {
         return [{ assets: [{ id: 'Base:ETH', contract: null, amount: '0' }], open: [] }];
+      }
+      if (sql.includes('min("next_look_at")')) {
+        return looks.splice(0);
       }
       return sql.includes('AS "oldestSeconds"') ? due.splice(0) : [];
     };
@@ -438,11 +448,17 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => names().length === 2 && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.estimates', 'evm.Base.estimates']);
       woken.mockClear();
-      due = [{ queued: 1, broadcast: 0, oldestSeconds: 1, nextMs: 1 }];
+      due = [{ queued: 1, oldestSeconds: 1, nextMs: 1 }];
       listeners[0].emit('notification', { channel: EVM_OUTGOING_CHANNEL, payload: 'Base' });
       expect(names()).toEqual(['evm.Base.broadcast']);
       await pollUntil(() => names().length === 2 && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.broadcast', 'evm.Base.broadcast']);
+      // What is followed has a wake-up of its own.
+      woken.mockClear();
+      looks = [{ broadcast: 1, nextMs: 1 }];
+      running.runner.trigger('evm.Base.follow');
+      await pollUntil(() => names().length === 2 && isIdle(running.runner));
+      expect(names()).toEqual(['evm.Base.follow', 'evm.Base.follow']);
     } finally {
       await running.stop();
       await simulator.close();
@@ -506,15 +522,15 @@ describe('the start check with the wallet family evm on', () => {
     }
   });
 
-  // The table "Who wakes the broadcaster" of docs/sync-service.md. The writer stands right after its commit, so neither its
-  // end nor a later step of it, nor a head or an interval, can be what wakes the broadcaster.
+  // The table "Who wakes the follower" of docs/sync-service.md. The writer stands right after its commit, so neither its end
+  // nor a later step of it, nor a head or an interval, can be what wakes the follower.
   it.each<[string, string, RegExp]>([
     ['a head', 'head', /INSERT INTO "evm_chain_head"/],
     ['the roll-back of a reorg', 'head', /DELETE FROM "evm_block" WHERE "network_id" = \$1 AND "height" > \$2/],
     ['the read of an address', 'addresses', /UPDATE "evm_address" SET "nonce" = /],
     ['a look at the index', 'addresses', /AS "mark"\s+FROM "evm_address"[^;]* FOR UPDATE/],
     ['a batch of a history', 'history', /INSERT INTO "evm_transaction"/],
-  ])('wakes the broadcaster right after the commit of %s', async (name, job, at) => {
+  ])('wakes the follower right after the commit of %s', async (name, job, at) => {
     const { simulator, origin } = await startSimulator();
     const chain = simulator.chain('Base');
     const key = new TestKey(5);
@@ -589,8 +605,12 @@ describe('the start check with the wallet family evm on', () => {
       isReady = true;
       running.runner.trigger(`evm.Base.${job}`);
       await pollUntil(() => isCommitted);
-      await pollUntil(() => woken.mock.calls.some(([woke]) => woke === 'evm.Base.broadcast'));
-      expect(running.runner.health().find((one) => one.job === 'evm.Base.broadcast').lastError).toBeNull();
+      await pollUntil(() => woken.mock.calls.some(([woke]) => woke === 'evm.Base.follow'));
+      expect(running.runner.health().find((one) => one.job === 'evm.Base.follow').lastError).toBeNull();
+      if (job === 'head') {
+        // It can have opened a payment that was never sent.
+        expect(woken.mock.calls.flat()).toContain('evm.Base.broadcast');
+      }
     } finally {
       gate.open();
       await running.stop();
@@ -633,7 +653,7 @@ describe('the start check with the wallet family evm on', () => {
         return Promise.reject(new Error('down'));
       }
       return lacksBlock && method === 'eth_getBlockByNumber' && params[0] !== 'latest'
-        ? Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: null })))
+        ? Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: requestId(init), result: null })))
         : fetch(url, init);
     };
     const started = await switchedOn(
@@ -646,8 +666,8 @@ describe('the start check with the wallet family evm on', () => {
       await settled(started);
       const woken = jest.spyOn(running.runner, 'trigger');
       // Without the head job: it also asks again by itself after a run that stored no head, which is not the subject here.
-      // Neither is the broadcaster, which each stored step wakes.
-      const others = ['evm.Base.head', 'evm.Base.broadcast'];
+      // Neither are the jobs of the payments, which a head and each stored step wake.
+      const others = ['evm.Base.head', 'evm.Base.broadcast', 'evm.Base.follow'];
       const names = () => woken.mock.calls.map(([name]) => name).filter((name) => !others.includes(name));
       const take = jest.spyOn(ComputeBudget.prototype, 'take');
       const known = { synced_height: at, explained_height: at, nonce: '0', nonce_height: at, mark: '-' };
@@ -858,10 +878,10 @@ describe('the start check with the wallet family evm on', () => {
   it('goes on without an answer, asks nothing else before the chain id, and stops at a wrong one', async () => {
     const networks = { ...allNetworks(false), Ethereum: true };
     const methods: string[] = [];
-    let answer: () => Promise<Response> = () => Promise.reject(new Error('down'));
-    const fetchImpl: FetchLike = (_url, init) => {
+    let answer: FetchLike = () => Promise.reject(new Error('down'));
+    const fetchImpl: FetchLike = (url, init) => {
       methods.push(JSON.parse(String(init.body)).method);
-      return answer();
+      return answer(url, init);
     };
     const openSocket = jest.fn();
     const { running, proc, log, health } = await switchedOn(

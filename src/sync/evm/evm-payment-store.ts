@@ -11,7 +11,6 @@ import {
 import { ESTIMATE_SECONDS, EVM_PAYMENT_LOCK_SQL, EvmEstimate, EvmFunds, paymentLockKey } from '../../evm/evm-payment';
 import { nativeAssetOf } from '../../evm/evm-payment-answer';
 import {
-  EvmFollowedVersion,
   EvmPaymentKind,
   EvmSendStart,
   LIVE_STATES_SQL,
@@ -22,8 +21,8 @@ import {
   waitMs,
 } from '../../evm/evm-payment-states';
 import type { Queryable, SyncDatabase } from '../database';
-import type { EvmProvenBlock } from './evm-ancestry';
 import { lockHead } from './evm-ledger-store';
+import type { EvmProvenTransaction, EvmSignedVersion } from './evm-payment-proof';
 import { EvmChange, EvmNonce, changeVersions, readVersions } from './evm-payment-versions';
 import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
 import { REQUEST_START_MS, REQUEST_TIMEOUT_MS } from './evm-rpc-client';
@@ -56,7 +55,7 @@ export type EvmOutgoing = {
   callTo: Hex;
   callValue: string;
   callData: Hex;
-  status: 'queued' | 'broadcast' | 'replaced';
+  status: 'queued' | 'broadcast';
   attempts: number;
   /** How often its bytes were about to be handed to a node. */
   sends: number;
@@ -66,6 +65,10 @@ export type EvmOutgoing = {
   syncedHeight: string | null;
   /** The nonce the chain counts for the address, as it was read last. */
   addressNonce: string | null;
+  /** The history of an address names its transaction. Where to look, and no proof that it is in a block. */
+  isNamed: boolean;
+  /** When it is looked for the next time, as the database writes it; null for one that only waits for a node. */
+  lookAt: string | null;
 };
 
 /** The answer of a node to a start. `nextMs`: when a payment a node can have is looked for. */
@@ -73,9 +76,6 @@ export type EvmSendOutcome = { answer: EvmBroadcastAnswer; nextMs: number };
 
 /** One version, with what all versions of its payment share. */
 export type EvmVersionOf = EvmNonce & { id: string };
-
-/** How long a payment that was replaced is still looked for: a receipt of ours always wins. */
-const REPLACED_HOURS = 24;
 
 /**
  * How long a start without an answer can still be on its way to a node: the longest it may take to begin, the longest
@@ -87,10 +87,11 @@ const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."n
     o."action", o."result", o."call_to" AS "callTo", o."call_value"::text AS "callValue", p."call_data" AS "callData",
     o."status", o."attempts", o."sends", o."height"::text AS "height",
     (extract(epoch FROM clock_timestamp() - o."created_at") * 1000)::float AS "ageMs",
-    e."synced_height"::text AS "syncedHeight", e."nonce"::text AS "addressNonce"
+    e."synced_height"::text AS "syncedHeight", e."nonce"::text AS "addressNonce",
+    EXISTS (SELECT 1 FROM "evm_transaction" t WHERE t."network_id" = o."network_id" AND t."hash" = o."hash")
+      AS "isNamed", o."next_look_at"::text AS "lookAt"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
   LEFT JOIN "evm_address" e ON e."network_id" = o."network_id" AND e."address" = o."from"`;
-const DUE = `o."next_attempt_at" <= clock_timestamp()`;
 const UPDATED = `"updated_at" = greatest("updated_at", clock_timestamp())`;
 const inMs = (param: string) => `clock_timestamp() + ${param}::float * interval '1 millisecond'`;
 
@@ -190,23 +191,41 @@ export class EvmPaymentSyncStore {
   /**
    * Takes the next payment that is due to be sent and notes the attempt before it is made; the attempts it answers are
    * those before. `backoffMs` is the pause after the first attempt; it doubles up to `maxBackoffMs`. One somebody writes
-   * at this moment is left for the next run: what is written can be its end.
+   * at this moment is left for the next run: what is written can be its end. One that was lost ({@link sendAgain}) is
+   * taken once, and is no attempt: whoever follows it asks again when it stays lost. Never one of `busy`.
    */
-  async takeQueued(network: EvmNetworkId, backoffMs: number, maxBackoffMs: number): Promise<EvmOutgoing | null> {
-    const [taken] = await this.db.query<{ id: string }>(
-      `UPDATE "evm_outgoing_transaction" SET "attempts" = "attempts" + 1, ${UPDATED},
-         "next_attempt_at" = ${inMs('least($2::float * 2 ^ least("attempts", 30), $3::float)')}
+  async takeQueued(
+    network: EvmNetworkId,
+    backoffMs: number,
+    maxBackoffMs: number,
+    busy: readonly string[] = [],
+  ): Promise<EvmOutgoing | null> {
+    const [taken] = await this.db.query<{ id: string; attempts: number }>(
+      `UPDATE "evm_outgoing_transaction" SET "attempts" = "attempts" + CASE WHEN "status" = 'queued' THEN 1 ELSE 0 END,
+         "next_attempt_at" = CASE WHEN "status" = 'queued'
+           THEN ${inMs('least($2::float * 2 ^ least("attempts", 30), $3::float)')} END, ${UPDATED}
        WHERE "id" = (
-         SELECT "id" FROM "evm_outgoing_transaction" o WHERE o."network_id" = $1 AND o."status" = 'queued' AND ${DUE}
+         SELECT "id" FROM "evm_outgoing_transaction" o
+         WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_attempt_at" <= clock_timestamp()
+           AND NOT (o."id" = ANY($4::bigint[]))
          ORDER BY o."next_attempt_at", o."id" LIMIT 1 FOR UPDATE SKIP LOCKED
-       ) RETURNING "id"::text AS "id"`,
-      [network, backoffMs, maxBackoffMs],
+       ) RETURNING "id"::text AS "id", "attempts" - CASE WHEN "status" = 'queued' THEN 1 ELSE 0 END AS "attempts"`,
+      [network, backoffMs, maxBackoffMs, busy],
     );
     if (!taken) {
       return null;
     }
     const [row] = await this.db.query<EvmOutgoing>(`${OUTGOING} WHERE o."id" = $1`, [taken.id]);
-    return { ...row, attempts: row.attempts - 1 };
+    return { ...row, attempts: taken.attempts };
+  }
+
+  /** No node knows a sent payment anymore: its bytes are due to be handed out again. Not one that got a block meanwhile. */
+  async sendAgain({ id }: Pick<EvmOutgoing, 'id'>): Promise<void> {
+    await this.db.query(
+      `UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = clock_timestamp(), ${UPDATED}
+       WHERE "id" = $1 AND "status" = 'broadcast' AND "height" IS NULL`,
+      [id],
+    );
   }
 
   /** What the broadcaster may do with a version by now, seen with every other version of its payment. */
@@ -261,8 +280,8 @@ export class EvmPaymentSyncStore {
       const own = versions.find(({ id }) => id === payment.id);
       return {
         versions,
-        nextMs: ({ status, version }) =>
-          own !== undefined && status === 'queued' && version > own.version ? 0 : undefined,
+        due: ({ status, version }) =>
+          own !== undefined && status === 'queued' && version > own.version ? { sendMs: 0 } : undefined,
       };
     });
     // Only by the latest start: what a later one noted stays. One that never went out says nothing of the payment.
@@ -287,7 +306,7 @@ export class EvmPaymentSyncStore {
         const pause = step === 'wait' ? waitMs(versions, payment.id) : step === 'follow' ? followMs : 0;
         return {
           versions,
-          nextMs: ({ id, status }) => (id === payment.id && status === 'queued' ? pause : undefined),
+          due: ({ id, status }) => (id === payment.id && status === 'queued' ? { sendMs: pause } : undefined),
         };
       });
       await tx.query(
@@ -298,13 +317,13 @@ export class EvmPaymentSyncStore {
     });
   }
 
-  /** Ends the versions of a payment another version of which has ended in a block. */
+  /**
+   * Ends the versions of a payment another version of which has ended in a block. The proof is that end, which
+   * {@link end} stored with its own; it is read with all versions locked, so no reorg takes it back meanwhile.
+   */
   async settle(network: EvmNetworkId, payment: EvmOutgoing): Promise<void> {
     await this.db.transaction((tx) =>
-      changeVersions(tx, network, [payment], (versions) => ({
-        versions: settled(versions),
-        nextMs: NEVER_WHEN_CHANGED,
-      })),
+      changeVersions(tx, network, [payment], (versions) => ({ versions: settled(versions), due: KEPT })),
     );
   }
 
@@ -325,7 +344,7 @@ export class EvmPaymentSyncStore {
         meaning = event.type;
         return {
           versions: afterEvent(versions, event),
-          nextMs: (_version, isChanged) => (isChanged ? (event.type === 'refused' ? null : nextMs) : undefined),
+          due: lookWhenChanged(nextMs),
         };
       });
       const error = typeof answer === 'string' ? null : answer.refused;
@@ -343,161 +362,171 @@ export class EvmPaymentSyncStore {
     const changed = await this.db.transaction((tx) =>
       changeVersions(tx, network, [payment], (versions) => ({
         versions: afterEvent(versions, { type: 'seen', id: payment.id }),
-        nextMs: (_version, isChanged) => (isChanged ? nextMs : undefined),
+        due: lookWhenChanged(nextMs),
       })),
     );
     return changed > 0;
   }
 
   /**
-   * No definite answer to a start, or no start at all (null), which is no attempt: the version stays queued. Nothing is
-   * written once a later start was made: its answer decides.
+   * No definite answer to a start, or no start at all (null), which is no attempt: the version stays as it is. Nothing is
+   * written once a later start was made: its answer decides. With `lookMs` it is looked for after that time: a node can
+   * have what it did not answer.
    */
   async saveUnsent(
     payment: Pick<EvmOutgoing, 'id' | 'sends'>,
     start: EvmSendStart | null,
-    outcome: { nextMs: number; error: string | null },
+    outcome: { nextMs: number; error: string | null; lookMs?: number },
   ): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_outgoing_transaction" SET "last_error" = $2, "attempts" = greatest("attempts" - $4::integer, 0),
-         "next_attempt_at" = ${inMs('$3')}, ${UPDATED}
-       WHERE "id" = $1 AND "status" = 'queued' AND "sends" = $5`,
-      [payment.id, outcome.error, outcome.nextMs, start === null ? 1 : 0, start?.number ?? payment.sends],
+      `UPDATE "evm_outgoing_transaction" SET "last_error" = $2,
+         "attempts" = greatest("attempts" - CASE WHEN "status" = 'queued' THEN $4::integer ELSE 0 END, 0),
+         "next_attempt_at" = CASE WHEN "status" = 'queued' THEN ${inMs('$3')} END,
+         "next_look_at" = CASE WHEN $6::float IS NULL THEN "next_look_at" ELSE least("next_look_at", ${inMs('$6')}) END,
+         ${UPDATED}
+       WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "sends" = $5`,
+      [
+        payment.id,
+        outcome.error,
+        outcome.nextMs,
+        start === null ? 1 : 0,
+        start?.number ?? payment.sends,
+        outcome.lookMs ?? null,
+      ],
     );
   }
 
   /**
-   * Takes over the block of each payment the address data names in one: whoever read the sender of a block found it. Also
-   * of one whose answer never came, and of one that was given up as replaced. Nothing is asked of the provider. Answers
-   * how many; none when a reorg took the head meanwhile. Also follows the nonces ({@link followNonces}).
-   *
-   * The address data can be ahead of this head. The lock on the head only keeps what is at its height or below, so nothing
-   * above it is taken over: a reorg could take that back before the payment is written. The next head covers it.
+   * Makes due at once what the address data has news of: a payment whose transaction it names, and one whose nonce the
+   * chain counts ({@link followNonces}). Both say where to look and decide nothing: the block of a payment is stored by
+   * {@link saveHeight} alone, with its proof. One that is looked for within `againMs` anyway is left, so a node that has
+   * no receipt yet is not asked without a pause. Nothing is asked of the provider. Nothing is written when a reorg took
+   * the head meanwhile, and nothing of what the address data has above it: the next head covers that.
    */
-  followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<number> {
-    return this.db.transaction(async (tx) => {
+  async followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number, againMs: number): Promise<void> {
+    await this.db.transaction(async (tx) => {
       if (!(await lockHead(tx, network, head))) {
-        return 0;
+        return;
       }
-      const found = await tx.query<EvmNonce & { id: string; height: string }>(
-        `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce", t."height"::text AS "height"
+      const named = await tx.query<EvmVersionOf>(
+        `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce"
          FROM "evm_outgoing_transaction" o
          JOIN "evm_transaction" t ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
-         WHERE o."network_id" = $1 AND o."next_attempt_at" IS NOT NULL AND o."height" IS NULL`,
-        [network, head.height],
+         WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
+           AND (o."next_look_at" IS NULL OR o."next_look_at" > ${inMs('$3')})`,
+        [network, head.height, againMs],
       );
       const used = await usedNonces(tx, network, head.height, confirmedHeight);
-      if (found.length + used.length > 0) {
+      if (named.length + used.length > 0) {
         // All of them at once and by their ids, the one order every writer of versions locks them in.
-        await readVersions(tx, network, [...found, ...used], true);
+        await readVersions(tx, network, [...named, ...used], true);
       }
       if (used.length > 0) {
         await followNonces(tx, network, head.height, confirmedHeight, used);
       }
-      if (found.length === 0) {
-        return 0;
+      if (named.length > 0) {
+        await tx.query(
+          `UPDATE "evm_outgoing_transaction" SET "next_look_at" = clock_timestamp(), ${UPDATED}
+           WHERE "id" = ANY($1::bigint[]) AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NULL`,
+          [named.map(({ id }) => id)],
+        );
       }
-      const heights = new Map(found.map(({ id, height }) => [id, Number(height)]));
-      return changeVersions(tx, network, found, (versions) => ({
-        versions: versions
-          .filter(({ id }) => heights.has(id))
-          .reduce<readonly EvmFollowedVersion[]>(
-            (now, { id }) => afterEvent(now, { type: 'mined', id, height: heights.get(id) }),
-            versions,
-          ),
-        nextMs: DUE_WHEN_CHANGED,
-      }));
     });
   }
 
-  /** Stores the block a receipt named. False when it is not, or not anymore, a block of the chain the head belongs to. */
-  saveHeight(network: EvmNetworkId, head: EvmBlock, payment: EvmVersionOf, block: EvmProvenBlock): Promise<boolean> {
+  /**
+   * Stores the block a version is in. Answers how many changed, none when that block is stored already. False when its
+   * proof does not hold, or not anymore ({@link lockProof}).
+   */
+  saveHeight(
+    network: EvmNetworkId,
+    head: EvmBlock,
+    payment: EvmVersionOf & { hash: Hex },
+    transaction: EvmProvenTransaction,
+  ): Promise<number | false> {
     return this.db.transaction(async (tx) => {
-      if (!(await lockBlock(tx, network, head, block))) {
+      if (!(await lockProof(tx, network, head, payment, transaction, 'ours'))) {
         return false;
       }
-      await changeVersions(tx, network, [payment], (versions) => ({
-        versions: afterEvent(versions, { type: 'mined', id: payment.id, height: block.height }),
-        nextMs: DUE_WHEN_CHANGED,
+      const { height } = transaction.block;
+      return changeVersions(tx, network, [payment], (versions) => ({
+        versions: afterEvent(versions, { type: 'mined', id: payment.id, height }),
+        due: lookWhenChanged(0),
       }));
-      return true;
     });
   }
 
   /**
-   * Takes the next payment in a block of this height or below, whose outcome is decided now, and notes the attempt
-   * before it is made: the one that was not tried for the longest time comes first, so none that fails keeps the others
-   * back. It is due again after `pauseMs`.
+   * Takes the payments that are due to be looked for or, in a block of this height or below, to be decided, and notes
+   * that before it is done: those that waited longest come first, so none that fails keeps the others back. Each is due
+   * again after `pauseMs`, whatever becomes of this look. Never one of `busy`.
    */
-  async takeConfirmable(network: EvmNetworkId, height: number, pauseMs: number): Promise<EvmOutgoing | null> {
-    const [taken] = await this.db.query<{ id: string }>(
-      `UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = ${inMs('$3')}, ${UPDATED}
-       WHERE "id" = (
-         SELECT "id" FROM "evm_outgoing_transaction" o
-         WHERE o."network_id" = $1 AND o."status" = 'broadcast' AND o."height" <= $2 AND ${DUE}
-         ORDER BY o."next_attempt_at", o."id" LIMIT 1 FOR UPDATE SKIP LOCKED
-       ) RETURNING "id"::text AS "id"`,
-      [network, height, pauseMs],
+  async takeDue(
+    network: EvmNetworkId,
+    confirmedHeight: number,
+    pauseMs: number,
+    limit: number,
+    busy: readonly string[] = [],
+  ): Promise<EvmOutgoing[]> {
+    const taken = await this.db.query<{ id: string }>(
+      `WITH due AS MATERIALIZED (
+         SELECT o."id" FROM "evm_outgoing_transaction" o
+         WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_look_at" <= clock_timestamp()
+           AND (o."height" IS NULL OR o."height" <= $2) AND NOT (o."id" = ANY($5::bigint[]))
+         ORDER BY o."next_look_at", o."id" LIMIT $4 FOR UPDATE SKIP LOCKED
+       )
+       UPDATE "evm_outgoing_transaction" o SET "next_look_at" = ${inMs('$3')},
+         "updated_at" = greatest(o."updated_at", clock_timestamp())
+       FROM due WHERE o."id" = due."id" RETURNING o."id"::text AS "id"`,
+      [network, confirmedHeight, pauseMs, limit, busy],
     );
-    if (!taken) {
-      return null;
-    }
-    const [row] = await this.db.query<EvmOutgoing>(`${OUTGOING} WHERE o."id" = $1`, [taken.id]);
-    return row;
-  }
-
-  /** The sent payments in no block that are due to be looked for, and the replaced ones. */
-  unseen(network: EvmNetworkId, limit: number): Promise<EvmOutgoing[]> {
-    return this.db.query<EvmOutgoing>(
-      `${OUTGOING} WHERE o."network_id" = $1 AND o."status" IN ('broadcast', 'replaced') AND o."height" IS NULL
-         AND ${DUE} ORDER BY o."next_attempt_at", o."id" LIMIT $2`,
-      [network, limit],
-    );
+    return taken.length === 0
+      ? []
+      : this.db.query<EvmOutgoing>(`${OUTGOING} WHERE o."id" = ANY($1::bigint[]) ORDER BY o."id"`, [
+          taken.map(({ id }) => id),
+        ]);
   }
 
   /**
-   * The payment is in no block: it is looked for again. Only while it has the state it was looked for in: one a reorg
-   * opened again meanwhile stays due at once.
+   * The payment is in no block: it is looked for again after this time. Only while its time is the one its look was taken
+   * with: news that came meanwhile, as of a used nonce or a reorg, made it due for a look of their own.
    */
-  async saveUnseen({ id, status }: Pick<EvmOutgoing, 'id' | 'status'>, nextMs: number): Promise<void> {
+  async saveUnseen({ id, lookAt }: Pick<EvmOutgoing, 'id' | 'lookAt'>, nextMs: number): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_outgoing_transaction" SET ${UPDATED},
-         "next_attempt_at" = CASE WHEN "ended_at" IS NULL OR "ended_at" > now() - interval '${REPLACED_HOURS} hours'
-           THEN ${inMs('$2')} END
-       WHERE "id" = $1 AND "status" = $3 AND "height" IS NULL`,
-      [id, nextMs, status],
+      `UPDATE "evm_outgoing_transaction" SET "next_look_at" = ${inMs('$2')}, ${UPDATED}
+       WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NULL
+         AND "next_look_at" = $3::timestamptz`,
+      [id, nextMs, lookAt],
     );
   }
 
   /**
    * Ends a payment at its block of confirmed depth, and with it every other version of its nonce. None is looked for
-   * anymore: the nonce is used for good. False when the block is not one of the chain the head belongs to.
+   * anymore: the nonce is used for good. False when its proof does not hold, or not anymore ({@link lockProof}).
    */
   end(
     network: EvmNetworkId,
     head: EvmBlock,
-    payment: EvmVersionOf,
+    payment: EvmVersionOf & { hash: Hex },
     status: 'confirmed' | 'reverted',
-    block: EvmProvenBlock,
+    transaction: EvmProvenTransaction,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      if (!(await lockBlock(tx, network, head, block))) {
+      if (!(await lockProof(tx, network, head, payment, transaction, 'ours'))) {
         return false;
       }
+      const { height } = transaction.block;
       await changeVersions(tx, network, [payment], (versions) => ({
-        versions: afterEvent(versions, { type: 'ended', id: payment.id, height: block.height, status }),
-        nextMs: NEVER_WHEN_CHANGED,
+        versions: afterEvent(versions, { type: 'ended', id: payment.id, height, status }),
+        due: KEPT,
       }));
       return true;
     });
   }
 
   /** All versions of a nonce that a node can have. */
-  versionsOf(
-    network: EvmNetworkId,
-    { from, nonce }: EvmOutgoing,
-  ): Promise<Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce' | 'callTo'>[]> {
-    return this.db.query(
+  versionsOf(network: EvmNetworkId, { from, nonce }: EvmNonce, db: Queryable = this.db): Promise<EvmSignedVersion[]> {
+    return db.query(
       `SELECT "id"::text AS "id", "hash", "from", "nonce"::text AS "nonce", "call_to" AS "callTo"
        FROM "evm_outgoing_transaction"
        WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3 AND "status" <> 'rejected' ORDER BY "version"`,
@@ -506,87 +535,117 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * Another transaction had used the nonce of these payments at this block of confirmed depth: they are replaced, and
-   * looked for another day. Answers how many were; none when one of them got a block meanwhile, and then those in no
-   * block are looked for again after `againMs`. False when the block is not one of the chain the head belongs to.
+   * This transaction, which is none of the versions, used their nonce in a block of confirmed depth: they are replaced.
+   * Answers how many were; none when one of them got a block meanwhile. False when its proof does not hold, or not
+   * anymore ({@link lockProof}).
    */
   replace(
     network: EvmNetworkId,
     head: EvmBlock,
     payment: EvmNonce,
-    { nextMs, againMs }: { nextMs: number; againMs: number },
-    block: EvmProvenBlock,
+    transaction: EvmProvenTransaction,
   ): Promise<number | false> {
     return this.db.transaction(async (tx) => {
-      if (!(await lockBlock(tx, network, head, block))) {
+      if (!(await lockProof(tx, network, head, payment, transaction, 'other'))) {
         return false;
       }
-      let replaced = 0;
-      await changeVersions(tx, network, [payment], (before) => {
-        const versions = afterEvent(before, { type: 'overtaken', height: block.height });
-        replaced = versions.filter((version, at) => version !== before[at]).length;
-        return {
-          versions,
-          nextMs: ({ status, height }, isChanged) =>
-            isChanged ? nextMs : status === 'broadcast' && height === null ? againMs : undefined,
-        };
-      });
-      return replaced;
+      const { height } = transaction.block;
+      return changeVersions(tx, network, [payment], (versions) => ({
+        versions: afterEvent(versions, { type: 'overtaken', height }),
+        due: KEPT,
+      }));
     });
   }
 
-  /**
-   * How many wait for a node and for a block, the age of the oldest queued one, and when the next one is due. One in a
-   * block waits for a head until that block has the confirmed depth, which `confirmedHeight` has (null without a head).
-   */
-  async pending(
+  /** What waits for a node: how many, the age of the oldest queued one, and when the next one not in `busy` is due. */
+  async pendingSends(
     network: EvmNetworkId,
-    confirmedHeight: number | null,
-  ): Promise<{ queued: number; broadcast: number; oldestSeconds: number; nextMs: number | null }> {
-    const [row] = await this.db.query<{
-      queued: number;
-      broadcast: number;
-      oldestSeconds: number;
-      nextMs: number | null;
-    }>(
+    busy: readonly string[] = [],
+  ): Promise<{ queued: number; oldestSeconds: number; nextMs: number | null }> {
+    const [row] = await this.db.query<{ queued: number; oldestSeconds: number; nextMs: number | null }>(
       `SELECT count(*) FILTER (WHERE "status" = 'queued')::integer AS "queued",
-         count(*) FILTER (WHERE "status" = 'broadcast')::integer AS "broadcast",
          coalesce(extract(epoch FROM now() - min("created_at") FILTER (WHERE "status" = 'queued')), 0)::float
            AS "oldestSeconds",
-         (extract(epoch FROM min("next_attempt_at") FILTER (WHERE "height" IS NULL OR "height" <= $2::bigint)
-           - clock_timestamp()) * 1000)::float AS "nextMs"
+         (extract(epoch FROM min("next_attempt_at") FILTER (WHERE NOT ("id" = ANY($2::bigint[]))) - clock_timestamp())
+           * 1000)::float AS "nextMs"
        FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "next_attempt_at" IS NOT NULL`,
-      [network, confirmedHeight],
+      [network, busy],
+    );
+    return row;
+  }
+
+  /**
+   * What is followed: how many were sent, and when the next one not in `busy` is due. One in a block waits for a head
+   * until that block has the confirmed depth, which `confirmedHeight` has.
+   */
+  async pendingLooks(
+    network: EvmNetworkId,
+    confirmedHeight: number,
+    busy: readonly string[] = [],
+  ): Promise<{ broadcast: number; nextMs: number | null }> {
+    const [row] = await this.db.query<{ broadcast: number; nextMs: number | null }>(
+      `SELECT count(*) FILTER (WHERE "status" = 'broadcast')::integer AS "broadcast",
+         (extract(epoch FROM min("next_look_at") FILTER (WHERE ("height" IS NULL OR "height" <= $2::bigint)
+           AND NOT ("id" = ANY($3::bigint[]))) - clock_timestamp()) * 1000)::float AS "nextMs"
+       FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "next_look_at" IS NOT NULL`,
+      [network, confirmedHeight, busy],
     );
     return row;
   }
 }
 
-/** A version that got a block is due as soon as that has the confirmed depth. */
-const DUE_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChanged ? 0 : undefined);
-/** Only a reorg can bring news of a version that ended with the nonce. */
-const NEVER_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChanged ? null : undefined);
+/** What changed is looked for after this time; one that got a block is due as soon as that has the confirmed depth. */
+const lookWhenChanged =
+  (lookMs: number): EvmChange['due'] =>
+  (_version, isChanged) =>
+    isChanged ? { lookMs } : undefined;
+/** No time of its own: what ended is due for nothing, and only a reorg can bring news of it. */
+const KEPT: EvmChange['due'] = () => undefined;
 
 /**
- * {@link lockHead}, for a block the parent hashes of this very head lead to (`EvmAncestry`). That never changes, so the
- * block holds as long as the head does. A block proven below another head decides nothing, and that some checkpoint has
- * its hash is no proof.
+ * The one guard of every write that stores a block of a payment, ends it, or releases what it reserves
+ * (docs/evm-foundation.md, section 9, "What ends a payment"). The evidence is a transaction in a block the parent hashes
+ * of this very head lead to (`EvmPaymentProof`), and the head has to be stored still; it is locked with that. The
+ * parents never change, so the block holds as long as the head does. `ours`: it is this very version. `other`: it is none
+ * of the versions of this nonce. A block proven below another head decides nothing, and neither do a height, a row of the
+ * history, a used nonce or a missing receipt, which are no transaction at all.
  */
-async function lockBlock(
+async function lockProof(
   tx: Queryable,
   network: EvmNetworkId,
   head: EvmBlock,
-  block: EvmProvenBlock,
+  payment: EvmNonce & { hash?: Hex },
+  { hash, block }: EvmProvenTransaction,
+  whose: 'ours' | 'other',
 ): Promise<boolean> {
-  return block.provenBelow === head.hash && lockHead(tx, network, head);
+  if (block.provenBelow !== head.hash || (whose === 'ours' && hash !== payment.hash)) {
+    return false;
+  }
+  if (!(await lockHead(tx, network, head))) {
+    return false;
+  }
+  if (whose === 'ours') {
+    return true;
+  }
+  const own = await tx.query(
+    `SELECT 1 FROM "evm_outgoing_transaction"
+     WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3 AND "hash" = $4 AND "status" <> 'rejected' LIMIT 1`,
+    [network, payment.from, payment.nonce, hash],
+  );
+  return own.length === 0;
 }
 
-/** Of a payment whose nonce the chain counts as used, or whose note of that is to go: {@link followNonces}. */
+/**
+ * Of a payment whose nonce the chain counts as used, or whose note of that is to go: {@link followNonces}. Not noted for
+ * one whose own transaction, or that of another version of it, the history names: it is looked for there.
+ */
 const NONCE_NEWS = `o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-  AND o."next_attempt_at" IS NOT NULL
   AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" <= $2::bigint
-  AND CASE WHEN e."nonce" > o."nonce" THEN o."nonce_height" IS NULL OR o."nonce_height" <= $3::bigint
-    ELSE o."nonce_height" IS NOT NULL END`;
+  AND CASE WHEN e."nonce" > o."nonce" THEN o."nonce_height" <= $3::bigint OR (o."nonce_height" IS NULL AND NOT EXISTS (
+      SELECT 1 FROM "evm_outgoing_transaction" s
+      JOIN "evm_transaction" t ON t."network_id" = s."network_id" AND t."hash" = s."hash" AND t."height" <= $2::bigint
+      WHERE s."network_id" = o."network_id" AND s."from" = o."from" AND s."nonce" = o."nonce"
+    )) ELSE o."nonce_height" IS NOT NULL END`;
 
 /** The payments {@link followNonces} has something to note of; nothing is locked yet. */
 const usedNonces = (
@@ -603,11 +662,12 @@ const usedNonces = (
 
 /**
  * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
- * (`evm_address.nonce_height` with the nonce read there), and makes it due the moment that height has the confirmed
- * depth, which is when another transaction can have replaced it for good. So the head that decides it also starts the
- * check, for a queued one after its next attempt. One whose check decides nothing is due again when the head of now has
- * that depth. A reorg that takes the nonce back takes the note with it once the address is read again. What was read
- * above the head waits for the next one, as in `followBlocks`, which has locked the versions.
+ * (`evm_address.nonce_height` with the nonce read there): from then on the customer is told that it is being checked. It
+ * is due the moment that height has the confirmed depth, which is when another transaction can have replaced it for
+ * good, so the head that can decide it also starts the search for that transaction. The note itself decides nothing. One
+ * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg that
+ * takes the nonce back takes the note with it once the address is read again. What was read above the head waits for the
+ * next one, as in `followBlocks`, which has locked the versions.
  */
 async function followNonces(
   tx: Queryable,
@@ -621,8 +681,8 @@ async function followNonces(
   await tx.query(
     `UPDATE "evm_outgoing_transaction" o SET
        "nonce_height" = CASE WHEN ${used} THEN CASE WHEN ${at} <= $3::bigint THEN $2::bigint ELSE ${at} END END,
-       "next_attempt_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
-         THEN least(o."next_attempt_at", clock_timestamp()) ELSE o."next_attempt_at" END,
+       "next_look_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
+         THEN least(o."next_look_at", clock_timestamp()) ELSE o."next_look_at" END,
        "updated_at" = greatest(o."updated_at", clock_timestamp())
      FROM "evm_address" e WHERE ${NONCE_NEWS} AND o."id" = ANY($4::bigint[])`,
     [network, headHeight, confirmedHeight, versions.map(({ id }) => id)],

@@ -20,11 +20,16 @@ type Row = EvmNonce & {
   sendingMs: number;
 };
 
-/** What becomes of the versions of one nonce. */
+/**
+ * In how many milliseconds a version is due: to be handed to a node (`sendMs`) and to be looked for (`lookMs`), each as
+ * it was when absent. One that has ended is due for neither, and one that was just sent is not handed out again.
+ */
+export type EvmDue = { sendMs?: number; lookMs?: number };
+
+/** What becomes of the versions of one nonce; `due` answers nothing for one whose times stay. */
 export type EvmChange = {
   versions: readonly EvmFollowedVersion[];
-  /** When a version is looked at again: in this many milliseconds, never (null), or as it was (undefined). */
-  nextMs: (version: EvmFollowedVersion, isChanged: boolean) => number | null | undefined;
+  due: (version: EvmFollowedVersion, isChanged: boolean) => EvmDue | undefined;
 };
 
 /** The versions of these nonces that were not rejected, per nonce. With `isLocked` nobody else changes them meanwhile. */
@@ -65,13 +70,11 @@ export async function changeVersions(
   decide: (versions: readonly EvmFollowedVersion[]) => EvmChange,
 ): Promise<number> {
   const changes = (await readVersions(tx, network, nonces, true)).flatMap((before) => {
-    const { versions, nextMs } = decide(before);
+    const { versions, due } = decide(before);
     return versions.flatMap((version, at) => {
       const isChanged = version !== before[at];
-      const next = nextMs(version, isChanged);
-      return isChanged || next !== undefined
-        ? [{ ...version, keepsNext: next === undefined, nextMs: next ?? null }]
-        : [];
+      const times = due(version, isChanged);
+      return isChanged || times !== undefined ? [{ ...version, ...times, isChanged }] : [];
     });
   });
   if (changes.length > 0) {
@@ -81,11 +84,15 @@ export async function changeVersions(
          "broadcast_at" = CASE WHEN v."sent" THEN coalesce(o."broadcast_at", clock_timestamp()) END,
          "ended_at" = CASE WHEN v."status" NOT IN (${LIVE_STATES_SQL})
            THEN coalesce(o."ended_at", clock_timestamp()) END,
-         "next_attempt_at" = CASE WHEN v."keepsNext" THEN o."next_attempt_at"
-           ELSE clock_timestamp() + v."nextMs" * interval '1 millisecond' END,
+         "next_attempt_at" = CASE WHEN v."status" NOT IN (${LIVE_STATES_SQL}) THEN NULL
+           WHEN v."sendMs" IS NOT NULL THEN clock_timestamp() + v."sendMs" * interval '1 millisecond'
+           WHEN v."isChanged" AND v."status" = 'broadcast' THEN NULL ELSE o."next_attempt_at" END,
+         "next_look_at" = CASE WHEN v."status" NOT IN (${LIVE_STATES_SQL}) THEN NULL
+           WHEN v."lookMs" IS NOT NULL THEN clock_timestamp() + v."lookMs" * interval '1 millisecond'
+           ELSE o."next_look_at" END,
          "updated_at" = greatest(o."updated_at", clock_timestamp())
        FROM jsonb_to_recordset($1::jsonb) AS v("id" bigint, "status" text, "height" bigint, "endedHeight" bigint,
-         "sent" boolean, "keepsNext" boolean, "nextMs" float)
+         "sent" boolean, "isChanged" boolean, "sendMs" float, "lookMs" float)
        WHERE o."id" = v."id"`,
       [JSON.stringify(changes)],
     );
@@ -98,7 +105,8 @@ export const ROLL_BACK_PAYMENTS = 2_000;
 
 /**
  * Takes the payments back to the last block that is still valid: every version a block above it had decided, also the
- * ones another version or another transaction had replaced. All that are open again are due at once.
+ * ones another version or another transaction had replaced. All that are open again are due at once. It only opens: no
+ * payment ends here and nothing reserved is released, so it needs no proof.
  */
 export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   let rows: EvmNonce[];
@@ -112,7 +120,7 @@ export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, for
     if (rows.length > 0) {
       await changeVersions(tx, network, rows, (versions) => ({
         versions: afterEvent(versions, { type: 'reorganised', forkHeight }),
-        nextMs: ({ status }) => (status === 'queued' || status === 'broadcast' ? 0 : undefined),
+        due: ({ status }) => (status === 'queued' ? { sendMs: 0 } : status === 'broadcast' ? { lookMs: 0 } : undefined),
       }));
     }
   } while (rows.length === ROLL_BACK_PAYMENTS);

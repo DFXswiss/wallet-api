@@ -15,8 +15,13 @@ const KEY = 'provider-key-that-must-not-leak';
 const ADDRESS = `0x${'a1'.repeat(20)}`;
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+/** The well-formed answer to the request with this id. */
+const reply =
+  (outcome: { result: unknown } | { error: unknown }, status = 200) =>
+  (id: number) =>
+    json({ jsonrpc: '2.0', id, ...outcome }, status);
 
-function client(answer: () => Response | Promise<Response>, options: Partial<EvmRpcOptions> = {}) {
+function client(answer: (id: number) => Response | Promise<Response>, options: Partial<EvmRpcOptions> = {}) {
   const requests: { url: string; init: RequestInit }[] = [];
   const budget = new ComputeBudget();
   const units: number[] = [];
@@ -29,7 +34,7 @@ function client(answer: () => Response | Promise<Response>, options: Partial<Evm
     onUnits: (count) => units.push(count),
     fetchImpl: async (url, init) => {
       requests.push({ url, init });
-      return answer();
+      return answer(JSON.parse(String(init.body)).id);
     },
     ...options,
   });
@@ -92,7 +97,7 @@ class FakeSocket implements EvmSocket {
 
 describe('the JSON-RPC client of the EVM provider', () => {
   it('sends the key in the header only, follows no redirect and counts the compute units', async () => {
-    const { rpc, requests, units } = client(() => json({ jsonrpc: '2.0', id: 1, result: '0x5' }));
+    const { rpc, requests, units } = client(reply({ result: '0x5' }));
     expect(await rpc.result('eth_getTransactionCount', [ADDRESS, '0x1'])).toBe('0x5');
     expect(await rpc.result('eth_chainId', [])).toBe('0x5');
     const [{ url, init }, second] = requests;
@@ -118,7 +123,7 @@ describe('the JSON-RPC client of the EVM provider', () => {
   });
 
   it('sends no authorization without a key', async () => {
-    const { rpc, requests } = client(() => json({ result: null }), { key: undefined, onUnits: undefined });
+    const { rpc, requests } = client(reply({ result: null }), { key: undefined, onUnits: undefined });
     expect(await rpc.result('eth_getBlockByNumber', ['latest', false])).toBeNull();
     expect(Object.keys(requests[0].init.headers)).not.toContain('authorization');
   });
@@ -132,18 +137,18 @@ describe('the JSON-RPC client of the EVM provider', () => {
     expect((await errorOf(rpc.result('eth_chainId', []))).message).toBe('Ethereum eth_chainId: no answer');
   });
 
-  it.each([
+  it.each<[string, (id: number) => Response | Promise<Response>, string]>([
     ['a broken connection', () => Promise.reject(new Error(`connect provider.example ${KEY}`)), 'no answer'],
     ['a server error', () => json({ error: { code: 1, message: 'x' } }, 503), 'status 503'],
     ['a refused key', () => json({ error: { code: -32600, message: `bad key ${KEY}` } }, 401), 'status 401'],
     ['an empty answer', () => new Response('', { status: 200 }), 'status 200'],
     ['no JSON', () => new Response('<html>', { status: 200 }), 'malformed answer'],
     ['null', () => json(null), 'malformed answer'],
-    ['neither result nor error', () => json({ jsonrpc: '2.0', id: 1 }), 'malformed answer'],
+    ['neither result nor error', (id) => json({ jsonrpc: '2.0', id }), 'malformed answer'],
     ['an answer that is too large', () => new Response('x'.repeat(4 * 1024 * 1024 + 1)), 'no answer'],
     [
       'an error of the node',
-      () => json({ error: { code: -32000, message: `${ADDRESS} header not found` } }),
+      reply({ error: { code: -32000, message: `${ADDRESS} header not found` } }),
       'error -32000',
     ],
   ])('treats %s as unavailable', async (_name, answer, reason) => {
@@ -152,12 +157,49 @@ describe('the JSON-RPC client of the EVM provider', () => {
     expect(error.message).toBe(`Ethereum eth_getTransactionCount: ${reason}`);
   });
 
-  it('hands the error of the node to a method that reads it, also with status 400', async () => {
+  it('hands the error of the node to a method that reads it, and says so when its status was 400', async () => {
     const error = { code: 3, message: 'execution reverted' };
-    for (const status of [200, 400]) {
-      const { rpc } = client(() => json({ jsonrpc: '2.0', id: 1, error }, status));
-      expect(await rpc.request('eth_estimateGas', [{}])).toEqual({ error });
+    for (const [status, rest] of [
+      [200, {}],
+      [400, { isBadRequest: true }],
+    ] as const) {
+      const { rpc } = client(reply({ error }, status));
+      expect(await rpc.request('eth_estimateGas', [{}])).toEqual({ error, ...rest });
     }
+  });
+
+  // An answer counts only as the one outcome of exactly the request that was made.
+  const error = { code: -32000, message: 'invalid sender' };
+  it.each<[string, (id: number) => unknown]>([
+    ['another id', (id) => ({ jsonrpc: '2.0', id: id + 1, error })],
+    ['its id as text', (id) => ({ jsonrpc: '2.0', id: String(id), error })],
+    ['an id of null', () => ({ jsonrpc: '2.0', id: null, error })],
+    ['no id', () => ({ jsonrpc: '2.0', error })],
+    ['another protocol', (id) => ({ jsonrpc: '1.0', id, error })],
+    ['no protocol', (id) => ({ id, error })],
+    ['both outcomes', (id) => ({ jsonrpc: '2.0', id, result: '0x1', error })],
+    ['an empty result beside its error', (id) => ({ jsonrpc: '2.0', id, result: null, error })],
+    ['an empty error beside its result', (id) => ({ jsonrpc: '2.0', id, result: '0x1', error: null })],
+    ['a list around it', (id) => [{ jsonrpc: '2.0', id, error }]],
+    ['an error without a code', (id) => ({ jsonrpc: '2.0', id, error: { message: error.message } })],
+    ['an error whose code is a text', (id) => ({ jsonrpc: '2.0', id, error: { ...error, code: '-32000' } })],
+    ['an error without a text', (id) => ({ jsonrpc: '2.0', id, error: { code: -32000 } })],
+    ['an error that is only a text', (id) => ({ jsonrpc: '2.0', id, error: error.message })],
+  ])('takes an answer with %s for none', async (_name, body) => {
+    const { rpc } = client((id) => json(body(id)));
+    const failure = await errorOf(rpc.request('eth_sendRawTransaction', ['0x02']));
+    expect(failure.message).toBe('Ethereum eth_sendRawTransaction: malformed answer');
+  });
+
+  it('keeps the answers of two requests at the same time apart', async () => {
+    const open: (() => void)[] = [];
+    const { rpc } = client(
+      (id) => new Promise((resolve) => open.push(() => resolve(json({ jsonrpc: '2.0', id, result: `0x${id}` })))),
+    );
+    const answers = [rpc.result('eth_chainId', []), rpc.result('eth_chainId', [])];
+    await pollUntil(() => open.length === 2);
+    open.reverse().forEach((answer) => answer());
+    expect(await Promise.all(answers)).toEqual(['0x1', '0x2']);
   });
 
   it.each([
@@ -180,7 +222,7 @@ describe('the JSON-RPC client of the EVM provider', () => {
       throw new EvmProviderUnavailable('used up');
     });
     const charge = () => undefined;
-    const { rpc, requests, units } = client(() => json({ result: 1 }), {
+    const { rpc, requests, units } = client(reply({ result: 1 }), {
       budget: { take } as unknown as ComputeBudget,
       use: 'history',
       charge,
@@ -193,7 +235,7 @@ describe('the JSON-RPC client of the EVM provider', () => {
 
   it('asks whether a request is still wanted after the wait for the budget, and sends nothing when it is not', async () => {
     for (const isWanted of [true, false]) {
-      const { rpc, requests, units, budget } = client(() => json({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+      const { rpc, requests, units, budget } = client(reply({ result: '0x1' }));
       const steps: string[] = [];
       let free: () => void;
       jest.spyOn(budget, 'take').mockReturnValue(new Promise<void>((resolve) => (free = resolve)));
@@ -214,7 +256,7 @@ describe('the JSON-RPC client of the EVM provider', () => {
     [REQUEST_START_MS, 1],
     [REQUEST_START_MS + 1, 0],
   ])('sends nothing anymore when the yes came %i ms after the question', async (passed, count) => {
-    const { rpc, requests } = client(() => json({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+    const { rpc, requests } = client(reply({ result: '0x1' }));
     let now = 1_000;
     const clock = jest.spyOn(performance, 'now').mockImplementation(() => now);
     const answer = await rpc.requestIf('eth_sendRawTransaction', ['0x02'], async () => {
@@ -250,7 +292,7 @@ describe('a subscription of the EVM provider', () => {
 
   /** Subscribes; the socket comes after the budget. An event is the number `n` of its content. */
   function subscribe(options: Partial<EvmRpcOptions> = {}) {
-    const started = client(() => json({ result: '0x1' }), {
+    const started = client(reply({ result: '0x1' }), {
       openSocket: (url, headers) => {
         sockets.push(new FakeSocket(url, headers));
         return sockets.at(-1);
@@ -305,7 +347,7 @@ describe('a subscription of the EVM provider', () => {
     const { socket } = await opened({ key: undefined, onUnits: undefined, url: 'http://10.0.0.1:8545/Base' });
     expect(socket.url).toBe('ws://10.0.0.1:8545/Base');
     expect(Object.keys(socket.headers)).toEqual(['user-agent']);
-    socket.answer({ result: '0xaa' });
+    socket.answer({ jsonrpc: '2.0', id: 1, result: '0xaa' });
     socket.event('0xaa', { n: 1 });
     expect(told).toEqual(['open', '1']);
   });
@@ -313,14 +355,27 @@ describe('a subscription of the EVM provider', () => {
   it.each<[string, (socket: FakeSocket) => void, string]>([
     ['a connection that breaks', (socket) => socket.emit('close'), 'connection closed'],
     ['a refused connection', (socket) => socket.emit('error', KEY), 'no connection'],
-    ['a refusal', (socket) => socket.answer({ error: { code: -32601, message: `no ${KEY}` } }), 'error -32601'],
-    ['an answer without an id', (socket) => socket.answer({ result: null }), 'malformed answer'],
+    [
+      'a refusal',
+      (socket) => socket.answer({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: `no ${KEY}` } }),
+      'error -32601',
+    ],
+    [
+      'an answer without a name of the subscription',
+      (socket) => socket.answer({ jsonrpc: '2.0', id: 1, result: null }),
+      'malformed answer',
+    ],
+    [
+      'an answer to another request',
+      (socket) => socket.answer({ jsonrpc: '2.0', id: 2, result: '0xaa' }),
+      'malformed answer',
+    ],
     ['no JSON', (socket) => socket.emit('message', `<html>${KEY}`), 'malformed event'],
     ['null', (socket) => socket.answer(null), 'malformed event'],
     [
       'an event it cannot read',
       (socket) => {
-        socket.answer({ result: '0xaa' });
+        socket.answer({ jsonrpc: '2.0', id: 1, result: '0xaa' });
         socket.event('0xaa', { [ADDRESS]: KEY });
       },
       'malformed event',
@@ -333,7 +388,7 @@ describe('a subscription of the EVM provider', () => {
     const before = [...told];
     socket.emit('error');
     socket.emit('close');
-    socket.answer({ result: '0xaa' });
+    socket.answer({ jsonrpc: '2.0', id: 1, result: '0xaa' });
     socket.event('0xaa', { n: 9 });
     expect(told).toEqual(before);
   });
@@ -371,7 +426,7 @@ describe('a subscription of the EVM provider', () => {
     const { socket, close, units } = await opened();
     close();
     expect(socket.closed).toBe(true);
-    socket.answer({ result: '0xaa' });
+    socket.answer({ jsonrpc: '2.0', id: 1, result: '0xaa' });
     socket.emit('close');
     expect(told).toEqual([]);
     const connecting = subscribe();

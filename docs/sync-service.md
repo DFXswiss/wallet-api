@@ -2198,41 +2198,64 @@ Four more jobs per network keep the account data ([evm-foundation.md](evm-founda
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
 
-Two jobs per network carry the payments ([evm-foundation.md](evm-foundation.md), sections 7 and 9). They take their
-requests from the whole budget, before everything else:
+Three jobs per network carry the payments ([evm-foundation.md](evm-foundation.md), sections 7 and 9). They take their
+requests before everything else, each from a share of its own:
 
 - `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
   payments, which the app waits for.
-- `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, after `addresses` or `index` stored something, after
-  each batch `history` stored (table below), and when a payment is due, at the latest every 60 s, sends the signed payments and follows them to their end. It is never at rest
+- `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, when `follow` finds a payment no node has anymore,
+  and when a payment is due, at the latest every 60 s, hands the signed payments to a node. It is never at rest
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
-  5 min, without an end, because a signed transaction does not expire. After each such attempt the chain is asked for it,
-  so it ends when another transaction used its nonce or a block has it, and is `broadcast` when a node shows that it
-  waits there. Payments at their confirmed depth are decided 20 in
-  a run, those that were not tried for the longest time first; the rest starts the next run at once. A receipt counts only
-  when it names the asked transaction, its sender, its target and a success or a failure, logs that are its own, and a block that is proven to be
-  on the stored chain: the parent hashes lead from the stored head down to it. A speed-up or a
-  cancellation waits while the version before it is on its way to a node: until the answer, at most 20 s. Whether another transaction replaced a payment is looked at as
-  soon as a head gives its used nonce the confirmed depth, not with the timer.
+  5 min, without an end, because a signed transaction does not expire. Only a definite refusal of its first start rejects
+  one (evm-foundation.md, "What a refusal needs"). A speed-up or a cancellation waits while the version before it is on
+  its way to a node: until the answer, at most 20 s.
+- `evm.<network>.follow`, after each head, after `addresses` or `index` stored something, after each batch `history`
+  stored, after each send (table below), and when a payment is due, at the latest every 60 s, finds out what became of
+  the payments. After an attempt without an answer the chain is asked for the payment, so it is `broadcast` when a node
+  shows that it waits there. A receipt counts only when it names the asked transaction, its sender, its target and a
+  success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the parent hashes
+  lead from the stored head down to it. A payment ends as replaced only by the transaction that used its nonce, proven in
+  the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
+  nonce the confirmed depth, not with the timer.
 
-**Who wakes the broadcaster.** Every write of the sync that can change what it follows, or what the answers of a payment
+**Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
+run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
+ends. So a node that does not answer one payment holds neither another one nor a new notification. What bounds it:
+
+| What                         | Bound                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| one request                  | 10 s, and at most 5 s before it for the budget of the second; then there is no answer                                     |
+| at once per network          | 20 sends and 50 looks, apart from each other                                                                              |
+| a payment that is worked on  | left out of every run until its work ends, and taken again when it is due                                                 |
+| a payment that finds no room | stays due in its row, and the next end of a send or of a look starts the run that takes it, the longest due first         |
+| the budget                   | sends at most 300 requests and so a third of the minute; the following leaves 3 % of it to the sends                      |
+| a notification, a head       | starts a run at once, which waits only for the statements of the run before, never for a request                          |
+| a stop of the service        | starts nothing new, waits for the open requests, at most their bounds above, and closes the database after the last write |
+
+So a block at the confirmed depth is decided by its own receipt, and a new payment goes out, while up to 19 other sends
+or 49 other looks get no answer at all. Only when all places are taken does the next one wait, for the first that ends.
+`test/sync/evm/evm-broadcast.spec.ts` holds one send open while a block gets its depth and while a new payment is queued.
+
+**Who wakes the follower.** Every write of the sync that can change what it follows, or what the answers of a payment
 read, wakes it right after its commit: for each batch, and also when the writer stands still or fails after that. The
 timer is only the safety net.
 
-| Write                                                                  | Who is woken                                                          | Why                                                                      |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `head` stores a head                                                   | `broadcast`; also `changes`, `addresses`, `index` and the dEURO jobs  | a block or a used nonce can have the confirmed depth now                 |
-| `head` takes blocks back, for a new head or in a later comparison      | the same                                                              | the payments it opened again are due at once                             |
-| `addresses` stores the snapshot of an address                          | `broadcast`                                                           | it has the nonce, and the transactions of the blocks with their receipts |
-| `index` stores what a look found                                       | `broadcast`                                                           | the same, for what the blocks did not show                               |
-| `history` stores a batch of a page                                     | `broadcast`                                                           | after a stop a payment can stand in any batch of the gap                 |
-| `history` ends a scan                                                  | `addresses`, whose snapshot wakes `broadcast`                         | the end itself stores no transaction and no nonce                        |
-| `changes` marks addresses due or notes their heights                   | `addresses`, whose snapshot wakes `broadcast`                         | neither changes a nonce or a transaction                                 |
-| registration, failure and history marks of an address, a taken request | nobody                                                                | nothing a payment reads                                                  |
-| `head` stores the fees                                                 | the open apps (`evmHead`)                                             | the routes read them at the request; a signed version keeps its own      |
-| `estimates` completes a prepared payment                               | the app (`chain`)                                                     | nothing is to be sent before the submit                                  |
-| wallet-api queues a submitted version                                  | `broadcast` (`NOTIFY evm_outgoing`)                                   | it has to be sent                                                        |
-| `broadcast` itself writes a payment                                    | `broadcast`, when the next one is due; the apps (`chain`) for a state | it knows the time of its next look                                       |
+| Write                                                                  | Who is woken                                                                      | Why                                                                       |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `head` stores a head                                                   | `follow` and `broadcast`; also `changes`, `addresses`, `index` and the dEURO jobs | a block or a used nonce can have the confirmed depth now                  |
+| `head` takes blocks back, for a new head or in a later comparison      | the same                                                                          | the payments it opened again are due at once, and one can have to be sent |
+| `addresses` stores the snapshot of an address                          | `follow`                                                                          | it has the nonce, and the transactions of the blocks with their receipts  |
+| `index` stores what a look found                                       | `follow`                                                                          | the same, for what the blocks did not show                                |
+| `history` stores a batch of a page                                     | `follow`                                                                          | after a stop a payment can stand in any batch of the gap                  |
+| `broadcast` stores the answer to a send, or that there was none        | `follow`                                                                          | a node can have the payment now                                           |
+| `follow` finds that no node has a sent payment                         | `broadcast`                                                                       | it has to be sent again                                                   |
+| `history` ends a scan                                                  | `addresses`, whose snapshot wakes `follow`                                        | the end itself stores no transaction and no nonce                         |
+| `changes` marks addresses due or notes their heights                   | `addresses`, whose snapshot wakes `follow`                                        | neither changes a nonce or a transaction                                  |
+| registration, failure and history marks of an address, a taken request | nobody                                                                            | nothing a payment reads                                                   |
+| `head` stores the fees                                                 | the open apps (`evmHead`)                                                         | the routes read them at the request; a signed version keeps its own       |
+| `estimates` completes a prepared payment                               | the app (`chain`)                                                                 | nothing is to be sent before the submit                                   |
+| wallet-api queues a submitted version                                  | `broadcast` (`NOTIFY evm_outgoing`)                                               | it has to be sent                                                         |
+| `broadcast` or `follow` writes a payment                               | itself, when the next one is due; the apps (`chain`) for a state                  | it knows the time of its next work                                        |
 
 `test/evm/evm-start-check.spec.ts` holds the writer right after the commit of each of the first five and sees the wake-up.
 
@@ -2243,8 +2266,9 @@ What to watch of them:
 - `wallet_sync_evm_estimates_total{result}` and `wallet_sync_evm_payments_total{result}`: what came out.
 - `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
   refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
-  `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that the provider is in
-  trouble.
+  `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
+  the provider is in trouble. The same payment over and over with `who used the nonce of a payment is not known`: the
+  provider does not show the transaction that used it. The payment stays reserved until it does.
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
