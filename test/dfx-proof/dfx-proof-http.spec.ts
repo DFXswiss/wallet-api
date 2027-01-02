@@ -253,6 +253,24 @@ describe('POST /v1/wallet/dfx-proof', () => {
     expect(await askProof(baseUrl, { ...(await signed()), challenge: UNUSED.challenge })).toMatchObject(INVALID);
   });
 
+  it.each<[string, string, string, SignText]>([
+    ['an EVM address in lower case', `0x${EVM.slice(2).toUpperCase()}`, EVM, evmKey(1)],
+    ['an EVM address in upper case', EVM, `0x${EVM.slice(2).toUpperCase()}`, evmKey(1)],
+    ['a bech32 address in upper case', ADDRESS, ADDRESS.toUpperCase(), bitcoinKey(1)],
+    ['a bech32 address in lower case', ADDRESS.toUpperCase(), ADDRESS, bitcoinKey(1)],
+  ])('refuses %s with the challenge of another spelling, which is used up', async (_name, first, sent, sign) => {
+    stored = [first];
+    const baseUrl = await start();
+    const { body } = await askChallenge(baseUrl, { address: first });
+    const text = body.message.replace(`address: ${first}\n`, `address: ${sent}\n`);
+    expect(text).not.toBe(body.message);
+    const answer = await askProof(baseUrl, { address: sent, challenge: body.challenge, signature: sign(text) });
+    expect(answer).toMatchObject(INVALID);
+    expect(live.size).toBe(0);
+    // The signature is right for that spelling: with a challenge of its own it makes the statement.
+    expect((await prove(baseUrl, sent, sign)).status).toBe(200);
+  });
+
   it('refuses a request without a live session before any other work', async () => {
     const baseUrl = await start();
     for (const ask of [askChallenge, askProof]) {

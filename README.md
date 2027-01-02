@@ -5877,25 +5877,33 @@ no-store`.
 ## DFX sign-in statement
 
 When the DFX Web Wallet signs in to the DFX API (the DFX login, the first exception of the architecture rule), it hands
-over a signature of this service. It states that the address is registered for a wallet account here and that a live
-session of this account answered a fresh challenge with a signature of the key of this address. It says nothing about
-other accounts, which may have registered the same address, and nothing about who has the key later. The statement is no
-login: it opens nothing at this service, and the DFX API checks the signature of the address as for every sign-in.
+over a signature of this service. Two checks belong to it, each at its own place:
+
+- The fresh challenge is checked here, when the statement is issued: a live session of the account answers it with a
+  signature of the key of the address. The statement carries neither the challenge nor a time, so the DFX API does not
+  see this check.
+- The statement itself is what the DFX API can verify, with the address of the key of this service: this service issued
+  it for this address, which belongs to a wallet account here.
+
+It says nothing about other accounts, which may have registered the same address, and nothing about who has the key
+later. The statement is no login: it opens nothing at this service, and the DFX API checks the signature of the address
+as for every sign-in.
 
 Two requests make a statement. Both need the same wallet session, answer with `Cache-Control: no-store`, belong to no
 switch and no wallet network, and use only the database of this service. A password account gets the statement exactly as
 a PRF account does.
 
 1. `POST /v1/wallet/dfx-proof/challenge` with `{ "address": "<address>" }` answers 200 `{ "challenge", "message",
-"expiresAt" }`. The challenge, 32 random bytes in lower-case hex, is a `passkey_challenge` row of purpose
-   `address-proof`, bound to the account and the session: 5 minutes, single use, with the limits of a revoke challenge
-   under its own purpose.
+"expiresAt" }`. The challenge, 32 bytes in lower-case hex, is a `passkey_challenge` row of purpose `address-proof`,
+   bound to the account, the session and the address exactly as it was sent: 5 minutes, single use, with the limits of a
+   revoke challenge under its own purpose. Its first 16 bytes are random, the other 16 are the start of a SHA-256 over
+   them and the address (`newAddressChallenge`, `src/dfx-proof/address-signature.ts`).
 2. The device signs `message` with the key of the address, and `POST /v1/wallet/dfx-proof` with `{ "address",
 "challenge", "signature" }` answers 200 `{ "signature": "0x…" }`.
 
 `message` is UTF-8 text with `\n` between its lines and none at the end (`addressProofMessage`,
-`src/dfx-proof/address-signature.ts`). The address is the one of the request in the same letters, so both requests send
-it alike:
+`src/dfx-proof/address-signature.ts`). The address is the one of the first request in the same letters, and the second
+request has to send it byte for byte alike:
 
 ```
 DFX wallet: prove address
@@ -5937,8 +5945,9 @@ hour and instance; 429 `DfxProofRateLimited` with `Retry-After`), the key and th
 `DfxProofNotConfigured`), the address (404 `DfxProofAddressUnknown`, the same answer for every address that is not one
 of the account's or of a kind without a check). Then the challenge route stores its challenge (429
 `ChallengeRateLimited`, 503 `ChallengeLockBusy` with `Retry-After`), and the statement route uses up the challenge and
-checks the signature: 403 `DfxProofInvalid` when the challenge is unknown, used, expired or of another session, or when
-the signature is not the one of the address key over the text. A refused signature also uses up its challenge.
+checks the signature: 403 `DfxProofInvalid` when the challenge is unknown, used, expired, of another session or made for
+another address or another spelling of it, or when the signature is not the one of the address key over the text. A
+refused address or signature also uses up the challenge.
 
 Each environment has a key of its own: it is `WALLET_DFX_PROOF_PRIVATE_KEY` of this service, and the DFX API of the same
 environment gets its EVM address. The first command makes the key; the second one prints its address, with the variable

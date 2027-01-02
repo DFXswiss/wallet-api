@@ -278,6 +278,21 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
     expect(await code(other)).toBe(INVALID);
   });
 
+  it.each<[string, string, string, SignText]>([
+    ['ethereum', EVM, `0x${EVM.slice(2).toUpperCase()}`, evmKey(1)],
+    ['bitcoin', address(1), address(1).toUpperCase(), bitcoinKey(1)],
+  ])('uses up a challenge that was made for another spelling of the %s address', async (chain, first, sent, sign) => {
+    await register(PRF, chain, first);
+    const { body } = await askChallenge(baseUrl, { address: first });
+    const text = body.message.replace(`address: ${first}\n`, `address: ${sent}\n`);
+    expect(text).not.toBe(body.message);
+    const { challenge } = body;
+    const changed = await askProof(baseUrl, { address: sent, challenge, signature: sign(text) });
+    expect([changed.status, changed.body.code]).toEqual([403, INVALID]);
+    expect(await owner.query(`SELECT 1 FROM "passkey_challenge" WHERE "used_at" IS NULL`)).toEqual([]);
+    expect((await askProof(baseUrl, { address: first, challenge, signature: sign(body.message) })).status).toBe(403);
+  });
+
   it('keeps a challenge for 5 minutes, and the five newest of a session', async () => {
     await register(PRF, 'bitcoin', address(1));
     const bodies = [];

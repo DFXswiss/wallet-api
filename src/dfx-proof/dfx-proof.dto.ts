@@ -8,7 +8,7 @@ export class DfxProofChallengeRequestDto {
 }
 
 export class DfxProofChallengeDto {
-  @ApiProperty({ description: '32 random bytes in hex, for one statement of this session.' })
+  @ApiProperty({ description: '32 bytes in hex, for one statement of this session about exactly this address.' })
   challenge: string;
 
   @ApiProperty({
@@ -21,7 +21,9 @@ export class DfxProofChallengeDto {
 }
 
 export class DfxProofRequestDto extends DfxProofChallengeRequestDto {
-  @ApiProperty({ description: '`challenge` of `POST /v1/wallet/dfx-proof/challenge` for the same address.' })
+  @ApiProperty({
+    description: '`challenge` of `POST /v1/wallet/dfx-proof/challenge` for the same address in the same letters.',
+  })
   @Matches(/^[0-9a-f]{64}$/)
   challenge: string;
 

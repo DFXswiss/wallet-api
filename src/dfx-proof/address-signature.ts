@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import * as btc from '@scure/btc-signer';
 import { decodeSparkAddress } from '../addresses/spark-address';
@@ -93,6 +93,33 @@ export function addressSigning(address: string): AddressSigning | undefined {
     return undefined;
   }
   return { title: ADDRESS_PROOF_TITLE, verify: verifyP2wpkh(network, decoded.address) };
+}
+
+const CHALLENGE_PART_BYTES = 16;
+
+/** The part of a challenge that names its address: the start of a SHA-256 over its random part and the address. */
+const addressPart = (nonce: Buffer, address: string): Buffer =>
+  createHash('sha256')
+    .update('dfx-proof challenge\n')
+    .update(nonce)
+    .update(address, 'utf8')
+    .digest()
+    .subarray(0, CHALLENGE_PART_BYTES);
+
+/**
+ * A fresh challenge for exactly this spelling of the address, 64 lower-case hex digits: 16 random bytes, then the part
+ * that names the address. The stored challenge so commits to the address, as the one of a transaction confirmation does
+ * to its payment (`src/passkey/transaction-confirmation.ts`).
+ */
+export function newAddressChallenge(address: string): string {
+  const nonce = randomBytes(CHALLENGE_PART_BYTES);
+  return Buffer.concat([nonce, addressPart(nonce, address)]).toString('hex');
+}
+
+/** Whether the challenge was made for this address, byte for byte. */
+export function challengeIsFor(challenge: string, address: string): boolean {
+  const bytes = Buffer.from(challenge, 'hex');
+  return addressPart(bytes.subarray(0, CHALLENGE_PART_BYTES), address).equals(bytes.subarray(CHALLENGE_PART_BYTES));
 }
 
 /**

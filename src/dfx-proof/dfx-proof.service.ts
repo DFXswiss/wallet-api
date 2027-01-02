@@ -1,11 +1,16 @@
-import { randomBytes } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { PasskeyService } from '../passkey/passkey.service';
-import { AddressSigning, addressProofMessage, addressSigning } from './address-signature';
+import {
+  AddressSigning,
+  addressProofMessage,
+  addressSigning,
+  challengeIsFor,
+  newAddressChallenge,
+} from './address-signature';
 import { DfxProofChallengeDto, DfxProofDto, DfxProofRequestDto } from './dfx-proof.dto';
 import { proofText, signPersonalMessage } from './dfx-proof.signature';
 import { DfxProofStore } from './dfx-proof.store';
@@ -43,7 +48,7 @@ export class DfxProofService {
     this.message = message?.trim() ? message : undefined;
   }
 
-  /** The text the key of the address has to sign, with a fresh challenge bound to the account and the session. */
+  /** The text the key of the address has to sign, with a fresh challenge bound to account, session and address. */
   async challenge(
     walletAccountId: string,
     sessionKey: string,
@@ -52,7 +57,7 @@ export class DfxProofService {
   ): Promise<DfxProofChallengeDto> {
     this.configured();
     const { title } = await this.signingOf(walletAccountId, address);
-    const challenge = randomBytes(32).toString('hex');
+    const challenge = newAddressChallenge(address);
     const expiresAt = await this.passkeys.storeAddressProof(walletAccountId, sessionKey, client, challenge);
     return {
       challenge,
@@ -62,8 +67,9 @@ export class DfxProofService {
   }
 
   /**
-   * 403 `DfxProofInvalid` unless the key of the address signed the text of a live challenge of this account and session.
-   * The challenge is taken before the signature is checked, so each one is answered once.
+   * 403 `DfxProofInvalid` unless the key of the address signed the text of a live challenge of this account and session
+   * that was made for the same address, byte for byte. The challenge is taken before the rest is checked, so each one is
+   * answered once.
    */
   async issue(
     walletAccountId: string,
@@ -74,7 +80,7 @@ export class DfxProofService {
     const { title, verify } = await this.signingOf(walletAccountId, address);
     const taken = await this.store.takeChallenge(walletAccountId, sessionKey, challenge);
     const text = addressProofMessage(title, { accountId: walletAccountId, address, challenge });
-    if (!taken || !verify(text, signature)) {
+    if (!taken || !challengeIsFor(challenge, address) || !verify(text, signature)) {
       throw walletError(403, 'DfxProofInvalid');
     }
     return { signature: signPersonalMessage(proofText(message, address), key) };
