@@ -1101,8 +1101,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     it and logs the gap `claim`: within about `SPARK_CHECK_INTERVAL_SECONDS` (3) and the time of the answers with up to
     40 open wallets, within about 15 seconds with 200, and later while a sync of the wallet runs or the checks fail or
     pause. That is slower than the rule allows. The rule for this case is that an event has to report it; asking the
-    coordinator again every 500 ms while a transfer waits is a timer and is not built. No such event was found. Looked
-    at on 2027-01-02, on the hosted regtest network with an observer that claims nothing and a second wallet with the
+    coordinator again every 500 ms while a transfer waits is a timer and is not built. No such event was found, so the
+    case stays open and the check finds it as before, until the operators send one or the owner decides otherwise
+    (point 7). Looked at on 2027-01-02, on the hosted regtest network with an observer that claims nothing and a second wallet with the
     same seed that claims:
     - **The stream of every operator, in both modes.** `subscribe_to_events` on the coordinator and on the two other
       signing operators, each once for the own identity only and once with `include_all_participants`: all six name the
@@ -1125,8 +1126,6 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
       outside this service: the same seed in another wallet program.
     - **An explorer.** The public feed of Sparkscan named other wallets' payments on regtest and neither the transfer
       nor the claim of the test wallet, whose address it lists no payment for.
-    So the case stays open, found by the check as before, until the operators send such an event or the owner decides
-    otherwise (point 7).
   - **Gaps.** Checks, comparisons and periodic syncs are only the safety net. What one of them finds although the stream
     was open since before the last sync or comparison, and no event has named by the end of the next sync, is logged as
     `spark event gap` with the account, `found` and `count`, without ids and amounts: a defect to look into. `found` is
