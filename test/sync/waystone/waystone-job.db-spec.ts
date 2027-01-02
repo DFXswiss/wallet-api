@@ -729,6 +729,34 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect(await proofs()).toEqual([{ n: 1 }]);
   });
 
+  it('records a missed scan of the live addresses with its reason, until one gets through', async () => {
+    const state = async () =>
+      (
+        await owner.query(
+          `SELECT "last_success_at" AS "success", "last_error" AS "error", "last_error_at" IS NOT NULL AS "missed"
+             FROM "sync_job_state" WHERE "job" = $1`,
+          [WAYSTONE_UTXO_STATE],
+        )
+      )[0];
+    await storeAddress();
+    await run();
+    const before = await state();
+    expect(before).toEqual({ success: expect.any(Date), error: null, missed: false });
+    const scan = node.handlers.scantxoutset;
+    node.handlers.scantxoutset = () => {
+      throw new MockRpcError('Scan already in progress');
+    };
+    await expect(run()).rejects.toThrow('the UTXOs of the live addresses were not read: Scan already in progress');
+    // Committed although the run failed; the time of the last scan that got through stays.
+    expect(await state()).toEqual({ success: before.success, error: 'Scan already in progress', missed: true });
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    node.handlers.scantxoutset = scan;
+    await run();
+    const after = await state();
+    expect(after).toEqual({ success: expect.any(Date), error: null, missed: false });
+    expect(after.success.getTime()).toBeGreaterThan(before.success.getTime());
+  });
+
   it('stores the outputs and the height they were scanned at together, or neither of them', async () => {
     await storeAddress();
     const output = (name: string, height: number) => ({

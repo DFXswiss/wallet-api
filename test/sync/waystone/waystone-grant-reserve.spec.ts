@@ -114,6 +114,16 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     expect(reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 100_000 }], RECIPIENT).hex).toBe(signed.hex);
   });
 
+  it('reads the change of a signed grant back from its bytes, and none of another reserve', () => {
+    const reserve = GrantReserve.fromHex(KEY);
+    const { txid, hex } = reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 99_999 }], RECIPIENT, 2);
+    expect(reserve.changeOf(txid, hex)).toEqual([
+      { txid, vout: 1, amountSats: 44_500 },
+      { txid, vout: 2, amountSats: 44_499 },
+    ]);
+    expect(GrantReserve.fromHex('06'.repeat(32)).changeOf(txid, hex)).toEqual([]);
+  });
+
   it.each([
     // 88,999 sats of change in four parts; the first takes the remainder.
     ['equal parts', 99_999, 4, [22_252, 22_249, 22_249, 22_249]],

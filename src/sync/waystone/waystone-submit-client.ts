@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { WaystoneStopped, loopbackCall } from './waystone-http';
+import { WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
 import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
@@ -111,6 +111,8 @@ function errorOf(body: string): { code: string; text: string } | null {
 /** The largest answer taken from the queue: one record or one refusal, far below a kilobyte. */
 export const SUBMIT_ANSWER_LIMIT_BYTES = 64 * 1024;
 
+const QUEUE_LATE = 'the submission queue did not answer in time';
+
 export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
   loopbackCall({
     port,
@@ -122,7 +124,7 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, s
     },
     body,
     timeoutMs,
-    late: 'the submission queue did not answer in time',
+    late: QUEUE_LATE,
     maxBytes: SUBMIT_ANSWER_LIMIT_BYTES,
     signal,
   });
@@ -198,15 +200,18 @@ export class WaystoneSubmitClient {
 
   private async request(method: 'GET' | 'POST', path: string, body: string | null) {
     try {
-      const token = (await this.readToken(this.tokenPath)).trim();
-      if (token === '') {
-        throw new Error('the token file is empty');
-      }
       const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
       if (timeoutMs <= 0) {
         throw new Error(RUN_TIME_USED_UP);
       }
-      return await this.call(this.port, method, path, token, body, timeoutMs, this.stop);
+      // As in the client of the node, for the token file as well.
+      return await boundedCall({ timeoutMs, late: QUEUE_LATE, signal: this.stop }, async (bounded) => {
+        const token = (await this.readToken(this.tokenPath)).trim();
+        if (token === '') {
+          throw new Error('the token file is empty');
+        }
+        return this.call(this.port, method, path, token, body, timeoutMs, bounded);
+      });
     } catch (error) {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();
