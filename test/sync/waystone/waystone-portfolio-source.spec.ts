@@ -93,6 +93,152 @@ describe('the event of a Waystone balance', () => {
   });
 });
 
+// CONTRIBUTING.md, hard rule on events, point 6: the interval only finds lost events, and each one it finds is logged.
+describe('the safety net of the event', () => {
+  const MISSED = 'change of Waystone found by the portfolio without its notification';
+  const OTHER = '00000000-0000-4000-8000-0000000000a2';
+  const ELSEWHERE = '00000000-0000-4000-8000-0000000000a3';
+
+  /** The module with its listener connected and its catch-up run done; `state` and `keys` are what a run reads. */
+  const connected = async () => {
+    const log = new MemoryLogger();
+    const listen = new FakeListenClient();
+    const read = { state: { current: true, usable: true }, keys: new Map([[ACCOUNT, 'a']]), fail: false };
+    const recording = new RecordingDb((sql) => {
+      if (sql.includes('n."usable" FROM')) {
+        return [read.state];
+      }
+      if (!sql.includes('"announced_key"') || sql.includes('"wallet_account_id" = $3')) {
+        return [];
+      }
+      if (read.fail) {
+        throw new Error('read failed');
+      }
+      const keys = [...read.keys].map(([id, key]) => ({ wallet_account_id: id, announced_key: key }));
+      // With an account that has a wallet of another network only.
+      return [...keys, { wallet_account_id: ELSEWHERE, announced_key: null }].map((row) => ({
+        ...row,
+        wallets_key: 'w',
+        inputs_key: 'i',
+      }));
+    });
+    const db = Object.assign(recording, { transaction: (work: (tx: RecordingDb) => unknown) => work(recording) });
+    const planned = new Map<object, () => void>();
+    let triggered = 0;
+    const module = await withSwitchesAsync('dev', { walletFeatures: on, walletNetworks: { Waystone: true } }, () =>
+      portfolioModuleOf(() => listen, {
+        timers: {
+          setTimeout: (callback, ms) => {
+            expect(ms).toBe(2_000);
+            const handle = {};
+            planned.set(handle, callback);
+            return handle;
+          },
+          clearTimeout: (handle) => void planned.delete(handle as object),
+        },
+      })({
+        env: {},
+        config: { environment: 'dev', databaseUrl: 'postgres://sync@db/wallet' },
+        db,
+        metrics: new SyncMetrics(),
+        log,
+        trigger: () => (triggered += 1),
+      } as unknown as SyncContext),
+    );
+    const run = () => module.jobs[0].run();
+    await module.start?.();
+    await pollUntil(() => triggered === 1);
+    await run();
+    return {
+      read,
+      run,
+      stop: () => module.stop?.(),
+      notify: () => listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHANNEL, payload: '' }),
+      reconnect: async () => {
+        const before = triggered;
+        listen.emit('end');
+        await pollUntil(() => triggered > before);
+      },
+      /** What the log says once the time for a late notification is over. */
+      missed: () => {
+        for (const [handle, callback] of [...planned]) {
+          planned.delete(handle);
+          callback();
+        }
+        return log.entries.filter(({ message }) => message === MISSED).map(({ level, fields }) => [level, fields]);
+      },
+    };
+  };
+  const lost = (changes: number) => ['warn', { changes }];
+
+  it('logs a change a run of the interval finds and no event announced, once and without its account', async () => {
+    const { read, run, stop, missed } = await connected();
+    read.keys.set(ACCOUNT, 'b').set(OTHER, 'new');
+    read.state = { current: false, usable: false };
+    await run();
+    expect(missed()).toEqual([lost(3)]);
+    await run();
+    expect(missed()).toEqual([lost(3)]);
+    await stop();
+  });
+
+  it('logs nothing when the event announced the change, before the run or within two seconds after it', async () => {
+    const { read, run, stop, notify, missed } = await connected();
+    read.keys.set(ACCOUNT, 'b');
+    notify();
+    await run();
+    expect(missed()).toEqual([]);
+    read.keys.set(ACCOUNT, 'c');
+    await run();
+    notify();
+    expect(missed()).toEqual([]);
+    // The event counts for the next read only.
+    await run();
+    read.keys.set(ACCOUNT, 'd');
+    await run();
+    expect(missed()).toEqual([lost(1)]);
+    await stop();
+  });
+
+  it('keeps an event for the next run when the run it started could not read', async () => {
+    const { read, run, stop, notify, missed } = await connected();
+    read.keys.set(ACCOUNT, 'b');
+    notify();
+    read.fail = true;
+    await expect(run()).rejects.toThrow('read failed');
+    read.fail = false;
+    await run();
+    expect(missed()).toEqual([]);
+    await stop();
+  });
+
+  it('takes a state that only grew old for no lost event, and one that is current again for one', async () => {
+    const { read, run, stop, missed } = await connected();
+    read.state = { current: false, usable: true };
+    await run();
+    // An account that is gone sends no event either.
+    read.keys.delete(ACCOUNT);
+    await run();
+    expect(missed()).toEqual([]);
+    read.state = { current: true, usable: true };
+    await run();
+    expect(missed()).toEqual([lost(1)]);
+    await stop();
+  });
+
+  it('does not judge the catch-up after a connect, and logs nothing after the stop', async () => {
+    const { read, run, stop, reconnect, missed } = await connected();
+    await reconnect();
+    read.keys.set(ACCOUNT, 'b');
+    await run();
+    expect(missed()).toEqual([]);
+    read.keys.set(ACCOUNT, 'c');
+    await run();
+    await stop();
+    expect(missed()).toEqual([]);
+  });
+});
+
 describe('the holding of the live address', () => {
   const holding = { assetId: 'Waystone:BTC', source: 'waystone', decimals: 8, testValue: true, priceAsset: 'btc' };
   const dbOf = (state: object[], changes: object[] = []) =>

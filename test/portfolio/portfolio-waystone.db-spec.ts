@@ -19,6 +19,7 @@ import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-sour
 import { PORTFOLIO_BATCH, portfolioJob, portfolioModule } from '../../src/sync/portfolio/portfolio.module';
 import { PortfolioStore } from '../../src/sync/portfolio/portfolio-store';
 import type { SyncContext, SyncModule } from '../../src/sync/sync-app';
+import { WAYSTONE_CHANGE_MISSED, waystonePortfolioNet } from '../../src/sync/waystone/waystone-portfolio-net';
 import { waystoneHoldings } from '../../src/sync/waystone/waystone-portfolio-source';
 import {
   WaystoneUtxo,
@@ -284,6 +285,39 @@ describe('the Waystone test network in the portfolio', () => {
     await scan([output('11', 21_000), output('22', 500, SCRIPT_2)], [SCRIPT_2]);
     await run();
     expect(await holdings(PRF)).toEqual(waystone('synced', '500', 0.25));
+  });
+
+  it('logs each written change a run finds without its event, and no state that only grew old', async () => {
+    const log = new MemoryLogger();
+    const late: (() => void)[] = [];
+    const net = waystonePortfolioNet(log, {
+      timers: { setTimeout: (callback) => late.push(callback), clearTimeout: () => undefined },
+    });
+    const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: [], waystone: true };
+    const job = portfolioJob(db, config, () => undefined, log, bitcoinHoldings, undefined, net);
+    /** The changes the next run logs. */
+    const missed = async () => {
+      log.entries.length = 0;
+      await job.run();
+      late.splice(0).forEach((callback) => callback());
+      return log.entries.map(({ message, fields }) => [message, fields]);
+    };
+    const lost = (changes: number) => [[WAYSTONE_CHANGE_MISSED, { changes }]];
+    await scan([]);
+    expect(await missed()).toEqual([]);
+    await register(PRF);
+    expect(await missed()).toEqual(lost(1));
+    await scan([output('11', 21_000)]);
+    expect(await missed()).toEqual(lost(1));
+    await scan([output('11', 21_000)]);
+    expect(await missed()).toEqual([]);
+    await owner.query(`UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds'`);
+    expect(await missed()).toEqual([]);
+    expect(await holdings(PRF)).toEqual(waystone('stale', '21000', 10.5));
+    await recordUtxoScan(db, null);
+    expect(await missed()).toEqual(lost(1));
+    await node('unavailable');
+    expect(await missed()).toEqual(lost(1));
   });
 
   it('gives the history each change of the balance, a payment with its change as one', async () => {

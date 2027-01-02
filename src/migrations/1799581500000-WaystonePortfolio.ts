@@ -56,7 +56,8 @@ const foundUsable = (row: string) => `(${row}."status" = 'ok' AND ${row}."rules_
  *   nothing says that the balance is 0.
  * - `waystone_portfolio_changes(account, rules)`: the changes of its script.
  * - `waystone_portfolio_current(rules)`: whether the node and the last scan of all live addresses are current, by the
- *   rule of `balanceStale` of `GET live/account`, and when that scan ended.
+ *   rule of `balanceStale` of `GET live/account`, when that scan ended, and whether both count apart from their age
+ *   (`usable`), which only a write changes, so the sync service can tell a lost event from the passing of time.
  * - The triggers send `NOTIFY waystone_portfolio` without a payload, in the transaction of the write, when a write changes
  *   one of these answers: an output, the address, the proof of its scan, whether the node is usable, and whether the last
  *   scan counts. A check or a scan that ends as the one before sends nothing. The sync service that computes the
@@ -130,12 +131,15 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
         WHERE c."amount_sats" <> 0
     $$`);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_current"("rules" smallint)
-      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz) LANGUAGE sql AS $$
+      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz, "usable" boolean) LANGUAGE sql AS $$
         SELECT EXISTS (SELECT 1 FROM "waystone_node_state" n WHERE n."id" = 1 AND n."rules_version" = "rules"
               AND ${foundUsable('n')} AND n."checked_at" > clock_timestamp() - ${FRESH})
             AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND s."last_error" IS NULL
               AND s."last_success_at" > clock_timestamp() - ${FRESH} AND s."last_success_at" <= clock_timestamp()),
-          (SELECT s."last_success_at" FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}')
+          (SELECT s."last_success_at" FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}'),
+          EXISTS (SELECT 1 FROM "waystone_node_state" n WHERE n."id" = 1 AND n."rules_version" = "rules"
+              AND ${foundUsable('n')})
+            AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND s."last_error" IS NULL)
     $$`);
     for (const [signature, roles] of WAYSTONE_PORTFOLIO_READS) {
       await queryRunner.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC`);

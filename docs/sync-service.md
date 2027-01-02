@@ -783,6 +783,12 @@ live/account`.
   (`DatabaseListener`) and requests the job `portfolio`. A check or a scan that ends as the one before sends nothing. The
   event comes from the database, so it also arrives when an isolated worker runs the Waystone job (section "Welcome grant",
   "Isolated worker"). That a check or a scan is missing for more than 60 s sends no event; the next interval finds it.
+- Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
+  compares what it reads of Waystone with the run before; a change whose notification does not arrive within 2 s after
+  it was found is logged as a defect of the event path, with the number of changes and no account, address or amount:
+  `change of Waystone found by the portfolio without its notification`. Not judged: the first run, the run after a
+  connect of the listener (the catch-up), and a state that only grew old. A notification names no change and its run
+  reads everything, so it also covers an earlier change whose own notification was lost since the run before.
 
 **A run.**
 

@@ -15,6 +15,11 @@ import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { SyncModuleFactory } from '../sync-app';
+import {
+  WaystonePortfolioNet,
+  WaystonePortfolioNetOptions,
+  waystonePortfolioNet,
+} from '../waystone/waystone-portfolio-net';
 import { waystoneHoldings } from '../waystone/waystone-portfolio-source';
 import { TipState, bitcoinHoldings, readTips } from './bitcoin-portfolio-source';
 import { HoldingInput, computePortfolio, seriesVersions } from './portfolio-series';
@@ -127,6 +132,8 @@ export function portfolioJob(
   log: SyncLogger,
   readHoldings: HoldingReader = bitcoinHoldings,
   now: () => number = Date.now,
+  /** The safety net of the event of Waystone; absent: a change without its notification is not logged. */
+  net?: WaystonePortfolioNet,
 ): SyncJob {
   const fiat = config.fiat === true;
   const spark = config.spark === true;
@@ -150,7 +157,8 @@ export function portfolioJob(
         `step:${Math.floor(started / 1000 / 900)}`,
         `blockchains:${[...blockchains].sort().join(',')}`,
       ]);
-      const live = await store.accountKeys(started);
+      const readKeys = () => store.accountKeys(started);
+      const live = await (net ? net.judged(db, readKeys) : readKeys());
       const stored = await store.storedAccounts();
       await store.remove(
         db,
@@ -233,23 +241,39 @@ export function portfolioJob(
  * stored BTC prices, so the fiat holdings are valued like any other asset; without fiat holdings its rows would only
  * make every account due, so it does not run then. While the Waystone test network is part of it (`waystone`), the job
  * also runs at once when the database announces a change of one of its balances (`WAYSTONE_PORTFOLIO_CHANNEL`): the event
- * comes from the database and not from the Waystone job, which may run in a process of its own.
+ * comes from the database and not from the Waystone job, which may run in a process of its own. The interval of the job is
+ * then only the safety net of these changes: one it finds without its notification is logged ({@link waystonePortfolioNet}).
  */
 export const portfolioModuleOf =
-  (listenClient: ListenClientFactory = pgListenClient): SyncModuleFactory =>
+  (listenClient: ListenClientFactory = pgListenClient, netOptions?: WaystonePortfolioNetOptions): SyncModuleFactory =>
   ({ env, config, db, metrics, log, trigger }) => {
     const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
     if (!portfolio.enabled) {
       return { jobs: [] };
     }
     const run = () => trigger(PORTFOLIO_JOB);
-    const jobs = portfolioJobs(db, portfolio, run, log);
     if (!portfolio.waystone) {
-      return { jobs };
+      return { jobs: portfolioJobs(db, portfolio, run, log) };
     }
+    const net = waystonePortfolioNet(log, netOptions);
     const listener = new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient);
-    listener.on(WAYSTONE_PORTFOLIO_CHANNEL, run);
-    return { jobs, start: async () => listener.start(), stop: () => listener.stop() };
+    // Without a payload the listener has just connected: the run it starts catches up with what was sent meanwhile.
+    listener.on(WAYSTONE_PORTFOLIO_CHANNEL, (payload) => {
+      if (payload === undefined) {
+        net.connected();
+      } else {
+        net.notified();
+      }
+      run();
+    });
+    return {
+      jobs: portfolioJobs(db, portfolio, run, log, net),
+      start: async () => listener.start(),
+      stop: async () => {
+        net.stop();
+        await listener.stop();
+      },
+    };
   };
 
 /** The module of the sync service; its listen client is taken at the start, like that of every other module. */
@@ -261,7 +285,8 @@ export function portfolioJobs(
   config: PortfolioJobConfig,
   trigger: () => void,
   log: SyncLogger,
+  net?: WaystonePortfolioNet,
 ): SyncJob[] {
-  const job = portfolioJob(db, config, trigger, log);
+  const job = portfolioJob(db, config, trigger, log, undefined, undefined, net);
   return config.fiat === true ? [job, fiatRateJob(db, FIAT_RATES_INTERVAL_MS)] : [job];
 }

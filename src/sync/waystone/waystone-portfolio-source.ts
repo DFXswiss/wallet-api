@@ -13,12 +13,31 @@ const WAYSTONE_DECIMALS = 8;
  * current, and every change of the balance. Not the time of a scan: a scan without news makes no account due.
  */
 export const waystoneKeyPartsSql = (filter: string): string => `
-    SELECT s."account", false, concat_ws(',', 'yb', s."balance_sats", s."scanned", s."known_at" IS NULL, n."current")
+    SELECT s."account", false, v."part"
     FROM "waystone_portfolio_state"(${filteredAccountSql(filter)}, ${PORTFOLIO_RULES_SQL}) s
     CROSS JOIN "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}) n
+    CROSS JOIN LATERAL (VALUES (concat_ws(',', 'yb', s."balance_sats", s."scanned", s."known_at" IS NULL)),
+      (concat_ws(',', 'nc', n."current"))) v("part")
     UNION ALL
     SELECT c."account", false, concat_ws(',', 'yc', extract(epoch FROM c."changed_at"), c."amount_sats")
     FROM "waystone_portfolio_changes"(${filteredAccountSql(filter)}, ${PORTFOLIO_RULES_SQL}) c`;
+
+/**
+ * SQL: the md5 of the parts of an account that change only with a write the database announces (`NOTIFY
+ * waystone_portfolio`): its live address (`y`), the state of its outputs (`yb`) and their changes (`yc`); null without a
+ * live address. Not whether the node and the scan are current (`nc`), which also ends by the passing of time.
+ */
+export const WAYSTONE_ANNOUNCED_KEY_SQL = `md5(string_agg("part", '|' ORDER BY "part") FILTER (WHERE "part" LIKE 'y%'))`;
+
+/** Whether the node and the last scan are current, and whether they count apart from their age (`usable`). */
+export type WaystoneCurrent = { current: boolean; usable: boolean };
+
+export async function waystoneCurrent(db: Queryable): Promise<WaystoneCurrent> {
+  const [state] = await db.query<WaystoneCurrent>(
+    `SELECT n."current", n."usable" FROM "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}) n`,
+  );
+  return state;
+}
 
 /**
  * The holding of the account's live address of Waystone for the pre-computed portfolio (source `waystone`, asset
