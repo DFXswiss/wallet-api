@@ -9,6 +9,7 @@ import {
   nextStep,
   possibleOf,
   sendEvent,
+  settled,
 } from '../../../src/evm/evm-payment-states';
 import { AlchemyProvider } from '../../../src/sync/evm/alchemy-provider';
 import type { ComputeBudget } from '../../../src/sync/evm/compute-budget';
@@ -85,7 +86,7 @@ const rowOf = (id: string, { status, sends, height }: EvmFollowedVersion) => ({
   sends,
   height: height === null ? null : String(height),
   ageMs: 0,
-  syncedHeight: null as string | null,
+  isTold: false,
   addressNonce: '1',
   isNamed: false,
   lookAt: 'now',
@@ -134,12 +135,13 @@ function payment(versions: EvmFollowedVersion[]) {
     const at = versions.findIndex((version) => version.id === id);
     versions[at] = { ...versions[at], ...change };
   };
-  /** Carries an event out; answers how many versions changed. */
-  const change = (event: Parameters<typeof afterEvent>[1]): number => {
-    const before = [...versions];
-    versions.splice(0, versions.length, ...afterEvent(before, event));
+  /** Stores the versions; answers how many changed. */
+  const put = (after: readonly EvmFollowedVersion[]): number => {
+    const before = versions.splice(0, versions.length, ...after);
     return versions.filter((version, at) => version !== before[at]).length;
   };
+  /** Carries an event out. */
+  const change = (event: Parameters<typeof afterEvent>[1]): number => put(afterEvent([...versions], event));
   const endSend = async (_network: string, { id }: { id: string }, start: EvmSendStart, isSent: boolean) => {
     if (find(id)?.sends === start.number) {
       write(id, { sends: start.number - (isSent ? 0 : 1), ...(start.isAlone ? { sendingMs: 0 } : {}) });
@@ -197,6 +199,7 @@ function payment(versions: EvmFollowedVersion[]) {
       change({ type: 'overtaken', height: block.height }),
     saveHeight,
     end,
+    settle: async () => put(settled([...versions])),
     pendingLooks: async () => ({ broadcast: 0, nextMs: null as null }),
   };
   function job() {
@@ -525,25 +528,6 @@ describe('a payment whose nonce is used', () => {
     expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'replaced' })).toBe(1);
   });
 
-  it.each([
-    ['is a gap of the events when only the timer finds it', 60, '1', 1],
-    ['is none when a read of the nonce told of it', 60, '2', undefined],
-    ['is none when it was there before the service', null, '1', undefined],
-  ] as const)('%s', async (_name, firstHeight, addressNonce, gaps) => {
-    const own = payment([original]);
-    own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), addressNonce }));
-    const { follow } = own.job();
-    if (firstHeight !== null) {
-      jest.spyOn(heads, 'head').mockResolvedValueOnce({ ...HEAD, height: firstHeight } as never);
-      await follow();
-    }
-    own.options.usedAt = DEEP;
-    own.due.push('1');
-    await follow();
-    expect(own.versions).toMatchObject([{ status: 'replaced', endedHeight: DEEP }]);
-    expect(own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' })).toBe(gaps);
-  });
-
   it('gets its own block when that lists it, also where nothing says that it used the nonce', async () => {
     const own = payment([original]);
     own.options.usedAt = DEEP;
@@ -647,6 +631,128 @@ describe('a payment whose nonce is used', () => {
     await answered(own, NO_ANSWER);
     expect(own.saveHeight.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), provenAt(90)]]);
     expect(own.versions).toMatchObject([{ status: 'broadcast', height: 90 }]);
+  });
+});
+
+describe('what a look finds', () => {
+  type Own = ReturnType<typeof payment>;
+  const receiptAt = (height: number) => ({
+    transactionHash: hashOf(RAW['1']),
+    blockNumber: `0x${height.toString(16)}`,
+    blockHash: blockHash(height),
+    ...{ from: FROM, to: TO, gasUsed: '0x1', effectiveGasPrice: '0x1', status: '0x1', logs: [] as unknown[] },
+  });
+  const listed = { hash: hashOf(RAW['1']), from: FROM, nonce: 1 };
+  const inBlock = { ...original, height: 10 };
+  const ended: EvmFollowedVersion = { ...cancellation, status: 'confirmed', sent: true, height: 10, endedHeight: 10 };
+  const gapsOf = ({ metrics }: Own) => metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' });
+  const nonceUsed = (own: Own, height: number, transactions: Own['options']['transactions'] = []) =>
+    Object.assign(own.options, { usedAt: height, transactions });
+
+  // Every branch of a look that changes what became of the payment: what the chain and the nodes say, and what comes of it.
+  const branches: [string, EvmFollowedVersion[], (own: Own) => unknown, (own: Own) => unknown, unknown][] = [
+    [
+      'the block of its receipt',
+      [original],
+      (own) => own.options.receipts.push(receiptAt(90)),
+      (own) => own.versions[0].height,
+      90,
+    ],
+    [
+      'the block a node names, which holds it',
+      [original],
+      (own) => {
+        own.options.known = { result: { ...WAITING, blockNumber: '0x5a' } };
+        nonceUsed(own, 90, [listed]);
+      },
+      (own) => own.versions[0].height,
+      90,
+    ],
+    [
+      'its block by the used nonce',
+      [original],
+      (own) => nonceUsed(own, DEEP, [listed]),
+      (own) => own.versions[0].height,
+      DEEP,
+    ],
+    [
+      'another transaction with its nonce',
+      [original],
+      (own) => nonceUsed(own, DEEP, [{ ...listed, hash: hashOf(RAW['2']) }]),
+      (own) => own.versions[0].status,
+      'replaced',
+    ],
+    [
+      'that its nonce passed without a transaction',
+      [original],
+      (own) => nonceUsed(own, DEEP),
+      (own) => own.versions[0].status,
+      'replaced',
+    ],
+    [
+      'the end at its block',
+      [inBlock],
+      (own) => own.options.receipts.push(receiptAt(10)),
+      (own) => own.end.mock.calls.length,
+      1,
+    ],
+    [
+      'another block than the stored one',
+      [inBlock],
+      (own) => own.options.receipts.push(receiptAt(90)),
+      (own) => own.versions[0].height,
+      90,
+    ],
+    ['the end of another version', [original, ended], () => undefined, (own) => own.versions[0].status, 'replaced'],
+  ];
+
+  describe.each(branches)('%s', (_name, versions, arrange, outcome, expected) => {
+    it.each([
+      ['is a gap of the events when only the timer brought the look', {}, 1],
+      ['is none when news made it due', { isTold: true }, undefined],
+      ['is none when the history names it', { isNamed: true }, undefined],
+      ['is none when a read of its nonce told of it', { addressNonce: '2' }, undefined],
+    ] as [string, object, number | undefined][])('%s', async (_case, news, gaps) => {
+      const own = payment([...versions]);
+      const { follow } = own.job();
+      jest.spyOn(heads, 'head').mockResolvedValueOnce({ ...HEAD, height: 5 } as never);
+      await follow();
+      own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), ...news }));
+      arrange(own);
+      own.due.push('1');
+      await follow();
+      expect(outcome(own)).toBe(expected);
+      expect(gapsOf(own)).toBe(gaps);
+    });
+  });
+
+  it('is no gap when it was there before the service saw its first head', async () => {
+    const own = payment([original]);
+    own.options.receipts.push(receiptAt(90));
+    own.due.push('1');
+    await own.job().follow();
+    expect(own.versions).toMatchObject([{ height: 90 }]);
+    expect(gapsOf(own)).toBeUndefined();
+  });
+
+  // What is found later without an event is a gap again, unless the look could not answer the news it came by.
+  it.each<[string, Answer, boolean]>([
+    ['answers its news when nothing came of them', { result: WAITING }, false],
+    [
+      'keeps its news while a node names a block that does not prove it',
+      { result: { ...WAITING, blockNumber: '0x5a' } },
+      true,
+    ],
+    ['keeps its news while a node names a block above the head', { result: { ...WAITING, blockNumber: '0x65' } }, true],
+    ['keeps its news when no node answers', NO_ANSWER, true],
+  ])('%s', async (_name, known, isKept) => {
+    const own = payment([original]);
+    const saveUnseen = jest.spyOn(own.store, 'saveUnseen');
+    own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), isTold: true }));
+    own.options.known = known;
+    own.due.push('1');
+    await own.job().follow();
+    expect(saveUnseen.mock.calls.map(([row]) => row)).toEqual([expect.objectContaining({ isTold: isKept })]);
   });
 });
 

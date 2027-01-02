@@ -2227,6 +2227,37 @@ describe('the payments of an EVM network', () => {
       expect(own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' })).toBe(2);
     });
 
+    it('logs a mined payment only the timer finds, and none the nonce at a head tells of', async () => {
+      const own = await wallet();
+      const gaps = () => own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' });
+      const later = () =>
+        source.query(`UPDATE "evm_outgoing_transaction" SET "next_look_at" = now() + interval '1 hour'`);
+      const first = await own.sent();
+      // The nonce is not answered at the head, and the address is not read.
+      own.fake.nonce = unavailable;
+      own.chain.mine(1);
+      await own.head.run();
+      await later();
+      await own.broadcast.follow();
+      expect(await own.row(first)).toMatchObject({ height: null });
+      await makeDue();
+      await own.broadcast.follow();
+      expect(await own.row(first)).toMatchObject({ height: String(own.chain.height()), is_told: true });
+      expect(gaps()).toBe(1);
+      expect(own.log.messages('warn')).toContain('evm payment event gap');
+      delete own.fake.nonce;
+      // Its end is brought by the head that gives its block the depth.
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.row(first)).toMatchObject({ status: 'confirmed' });
+      const second = await own.sent();
+      own.chain.mine(1);
+      await own.head.run();
+      await later();
+      await own.broadcast.follow();
+      expect(await own.row(second)).toMatchObject({ height: String(own.chain.height()) });
+      expect(gaps()).toBe(1);
+    });
+
     it('goes on with what a run had to leave', async () => {
       const own = await wallet();
       await own.ask();
@@ -2412,14 +2443,25 @@ describe('the payments of an EVM network', () => {
       expect(await unread(head.height)).toEqual([address]);
     });
 
-    it('opens a payment at a dropped tip again that a node behind still names after a gap of 1,300 blocks', async () => {
+    it.each([
+      ['the tip', 1],
+      // Then only the checkpoint of confirmed depth below the first head is on the chain, and the pruning is due for it.
+      ['every block after the oldest checkpoint', 2],
+    ])('opens a payment again after a gap of 1,300 blocks when a reorg took %s', async (_name, depth) => {
       const own = await wallet();
       const payment = await own.sent();
       own.chain.mine(1);
       await own.round();
+      // A node that is behind still names it.
       const tip = await own.real.block(own.chain.height());
       expect(await own.row(payment)).toMatchObject({ height: String(tip.height) });
-      own.chain.reorg(1, { drop: true });
+      if (depth > 1) {
+        const at = `(SELECT min("height") FROM "evm_block")`;
+        await source.query(`DELETE FROM "evm_block" WHERE "height" > ${at} AND "height" < $1`, [tip.height - 1]);
+        await source.query(`UPDATE "evm_block" SET "created_at" = date_trunc('minute', now() - interval '20 minutes')`);
+        expect(await source.query(`SELECT 1 FROM "evm_block"`)).toHaveLength(3);
+      }
+      own.chain.reorg(depth, { drop: true });
       own.chain.mine(1_300);
       const behind: EvmProvider = Object.assign(Object.create(own.real), {
         block: async (at: 'latest' | number) => (at === tip.height ? tip : own.real.block(at)),
@@ -2799,7 +2841,11 @@ describe('the payments of an EVM network', () => {
         [`UPDATE "evm_prepared_payment" SET "params" = '{}'`, denied, denied],
         [`UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "ended_height" = 1`, denied, 'ok'],
         [`UPDATE "evm_outgoing_transaction" SET "nonce_height" = 1, "next_look_at" = now()`, denied, 'ok'],
-        [`UPDATE "evm_outgoing_transaction" SET "named_height" = 1, "ahead_height" = 1`, denied, 'ok'],
+        [
+          `UPDATE "evm_outgoing_transaction" SET "named_height" = 1, "ahead_height" = 1, "is_told" = true`,
+          denied,
+          'ok',
+        ],
         [`UPDATE "evm_outgoing_transaction" SET "sends" = 1, "sending_until" = now()`, denied, 'ok'],
         [`UPDATE "evm_outgoing_transaction" SET "raw" = '0x'`, denied, denied],
         [`SELECT nextval('evm_outgoing_transaction_id_seq')`, 'ok', denied],

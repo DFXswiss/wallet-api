@@ -23,7 +23,8 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   `nonce_height` is the height at which the chain counted its nonce as used while no block of ours was known: the
  *   payment is being checked until the transaction that used it is proven. `named_height` is the block of the history
  *   the payment was last made due for, and `ahead_height` a block above the head a node named for it: by these two each
- *   news makes it due at once, and only once. `ended_at` is when it got its last state.
+ *   news makes it due at once, and only once. `is_told`: news made it due, and no look has answered them yet; what a look
+ *   finds without any is a gap of the events. `ended_at` is when it got its last state.
  * - `evm_address.chain_nonce` and `chain_nonce_height`: the next nonce the chain counted for the address at the newest
  *   block it was read at, whatever used the ones before. The `nonce` beside it stays below it while something of it is not
  *   explained, which the history of the address needs; the payments need what the chain counts.
@@ -155,6 +156,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       "nonce_height" bigint CHECK ("nonce_height" >= 0),
       "named_height" bigint CHECK ("named_height" >= 0),
       "ahead_height" bigint CHECK ("ahead_height" >= 0),
+      "is_told" boolean NOT NULL DEFAULT false,
       "ended_at" timestamptz,
       "updated_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
       CONSTRAINT "CHK_evm_outgoing_transaction_ended" CHECK (("ended_at" IS NULL) = (${LIVE}))
@@ -225,7 +227,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       "gas_limit", "l1_fee", "signing_hash") ON "evm_prepared_payment" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT UPDATE ("status", "attempts", "sends", "sending_until", "next_attempt_at",
       "next_look_at", "last_error", "broadcast_at", "height", "ended_height", "nonce_height", "named_height",
-      "ahead_height", "ended_at", "updated_at")
+      "ahead_height", "is_told", "ended_at", "updated_at")
       ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
   }
 

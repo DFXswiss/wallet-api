@@ -61,8 +61,8 @@ export type EvmOutgoing = {
   sends: number;
   height: string | null;
   ageMs: number;
-  /** The block its address is read up to; null before the first time. */
-  syncedHeight: string | null;
+  /** News made it due, and no look has answered them yet ({@link EvmPaymentSyncStore.saveUnseen}). */
+  isTold: boolean;
   /** The nonce the chain counts for the address, as it was read last, whatever used the ones before. */
   addressNonce: string | null;
   /** The history of an address names its transaction. Where to look, and no proof that it is in a block. */
@@ -94,7 +94,7 @@ const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."n
     o."action", o."result", o."call_to" AS "callTo", o."call_value"::text AS "callValue", p."call_data" AS "callData",
     o."status", o."attempts", o."sends", o."height"::text AS "height",
     (extract(epoch FROM clock_timestamp() - o."created_at") * 1000)::float AS "ageMs",
-    e."synced_height"::text AS "syncedHeight", ${CHAIN_NONCE}::text AS "addressNonce",
+    o."is_told" AS "isTold", ${CHAIN_NONCE}::text AS "addressNonce",
     EXISTS (SELECT 1 FROM "evm_transaction" t WHERE t."network_id" = o."network_id" AND t."hash" = o."hash")
       AS "isNamed", o."next_look_at"::text AS "lookAt"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
@@ -326,10 +326,11 @@ export class EvmPaymentSyncStore {
 
   /**
    * Ends the versions of a payment another version of which has ended in a block. The proof is that end, which
-   * {@link end} stored with its own; it is read with all versions locked, so no reorg takes it back meanwhile.
+   * {@link end} stored with its own; it is read with all versions locked, so no reorg takes it back meanwhile. Answers how
+   * many changed.
    */
-  async settle(network: EvmNetworkId, payment: EvmOutgoing): Promise<void> {
-    await this.db.transaction((tx) =>
+  settle(network: EvmNetworkId, payment: EvmOutgoing): Promise<number> {
+    return this.db.transaction((tx) =>
       changeVersions(tx, network, [payment], (versions) => ({ versions: settled(versions), due: KEPT })),
     );
   }
@@ -390,7 +391,7 @@ export class EvmPaymentSyncStore {
          "attempts" = greatest("attempts" - CASE WHEN "status" = 'queued' THEN $4::integer ELSE 0 END, 0),
          "next_attempt_at" = CASE WHEN "status" = 'queued' THEN ${inMs('$3')} END,
          "next_look_at" = CASE WHEN $6::float IS NULL THEN "next_look_at" ELSE ${newsAt('"next_look_at"', '$6::float')} END,
-         ${UPDATED}
+         "is_told" = "is_told" OR $6::float IS NOT NULL, ${UPDATED}
        WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "sends" = $5`,
       [
         payment.id,
@@ -439,7 +440,7 @@ export class EvmPaymentSyncStore {
                SELECT t."height" FROM "evm_transaction" t
                WHERE t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
              ), o."named_height"),
-             "ahead_height" = CASE WHEN o."ahead_height" > $2 THEN o."ahead_height" END,
+             "ahead_height" = CASE WHEN o."ahead_height" > $2 THEN o."ahead_height" END, "is_told" = true,
              "updated_at" = greatest(o."updated_at", clock_timestamp())
            WHERE o."id" = ANY($1::bigint[]) AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL`,
           [named.map(({ id }) => id), head.height],
@@ -539,18 +540,20 @@ export class EvmPaymentSyncStore {
   /**
    * A look found nothing to store: the payment is looked for again after this time, or as soon as the head has reached
    * `aheadHeight`, the block a node named for it. Only while its block and its time are those the look was taken with:
-   * news that came meanwhile, as of a used nonce or a reorg, made it due for a look of its own ({@link newsAt}).
+   * news that came meanwhile, as of a used nonce or a reorg, made it due for a look of its own ({@link newsAt}). `isTold`:
+   * the news it was looked for by are not answered, so what a later look finds is still brought by them.
    */
   async saveUnseen(
-    { id, lookAt, height }: Pick<EvmOutgoing, 'id' | 'lookAt' | 'height'>,
+    { id, lookAt, height, isTold }: Pick<EvmOutgoing, 'id' | 'lookAt' | 'height' | 'isTold'>,
     nextMs: number,
     aheadHeight: number | null = null,
   ): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_outgoing_transaction" SET "next_look_at" = ${inMs('$2')}, "ahead_height" = $4::bigint, ${UPDATED}
+      `UPDATE "evm_outgoing_transaction" SET "next_look_at" = ${inMs('$2')}, "ahead_height" = $4::bigint,
+         "is_told" = $6::boolean, ${UPDATED}
        WHERE "id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "height" IS NOT DISTINCT FROM $5::bigint
          AND "next_look_at" = $3::timestamptz`,
-      [id, nextMs, lookAt, aheadHeight, height],
+      [id, nextMs, lookAt, aheadHeight, height, isTold],
     );
   }
 
@@ -723,7 +726,8 @@ const usedNonces = (
 /**
  * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
  * (`evm_address.chain_nonce_height` with the nonce read there): from then on the customer is told that it is being checked. It
- * is due the moment that height has the confirmed depth, which is when another transaction can have replaced it for
+ * is due at once, as it can be in that block itself, also where no read of the address names it. It is due again the
+ * moment that height has the confirmed depth, which is when another transaction can have replaced it for
  * good, so the head that can decide it also starts the search for that transaction. The note itself decides nothing. One
  * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg that
  * takes the nonce back takes the note with it once the address is read again. What was read above the head waits for the
@@ -741,8 +745,8 @@ async function followNonces(
   await tx.query(
     `UPDATE "evm_outgoing_transaction" o SET
        "nonce_height" = CASE WHEN ${used} THEN CASE WHEN ${at} <= $3::bigint THEN $2::bigint ELSE ${at} END END,
-       "next_look_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
-         THEN ${newsAt('o."next_look_at"', '0')} ELSE o."next_look_at" END,
+       "next_look_at" = CASE WHEN ${used} THEN ${newsAt('o."next_look_at"', '0')} ELSE o."next_look_at" END,
+       "is_told" = o."is_told" OR coalesce(${used}, false),
        "updated_at" = greatest(o."updated_at", clock_timestamp())
      FROM "evm_address" e WHERE ${NONCE_NEWS} AND o."id" = ANY($4::bigint[])`,
     [network, headHeight, confirmedHeight, versions.map(({ id }) => id)],

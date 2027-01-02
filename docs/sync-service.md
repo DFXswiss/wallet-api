@@ -2269,15 +2269,15 @@ timer is only the safety net.
 
 The run that is woken takes the payment up, whatever look was planned for it. No write above asks when that is:
 
-| Write                                               | What makes the payment due                                                                        |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                    |
-| a snapshot with a used nonce, or the head after it  | the note of the block that used it, once that has the confirmed depth (`nonce_height`)            |
-| a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce              |
-| a nonce read at a head                              | the same, also when nothing else of the address moved                                             |
-| a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`) |
-| a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                    |
-| a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before |
+| Write                                               | What makes the payment due                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                     |
+| a snapshot with a used nonce, or the head after it  | the note of the block that used it, at once and when that has the confirmed depth (`nonce_height`) |
+| a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce               |
+| a nonce read at a head                              | the same, also when nothing else of the address moved                                              |
+| a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`)  |
+| a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                     |
+| a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before  |
 
 `test/sync/evm/evm-payments.db-spec.ts` has each of them with the next look a few seconds and nearly a minute away, and
 with a look that is on its way.
@@ -2300,8 +2300,10 @@ the block`: a node left some of a block out, and the payment waits for a whole o
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
-  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a payment without its notification, a mined one its
-  block did not tell of, or one whose nonce was used while no read at the heads told of it. All three are defects of the event path.
+  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a prepared or a signed payment without its
+  notification, or a look only the timer brought stored the block, the end or the replacement of a payment. All three are
+  defects of the event path. A single one of the last can be a look that came between a block and the read of its nonce;
+  many say that the nonces or the addresses are not read (`evm nonce of a payment not read`).
 
 No log line names the address or the hash of a payment, only its row (`payment`).
 

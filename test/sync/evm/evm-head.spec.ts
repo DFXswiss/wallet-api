@@ -33,8 +33,8 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
   isWaiting = false;
   private asks = 0;
   pruned = 0;
-  /** From which height up the last pruning had to keep everything. */
-  keptFrom: number | null = null;
+  /** Every checkpoint is as old as the pruning needs, so only what it keeps whatever its age stays. */
+  isAged = false;
   private unlinked: number | null = null;
 
   constructor(private readonly now: () => number) {}
@@ -83,10 +83,14 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
     this.head = { ...head, syncedAt: new Date(this.now()) };
   }
 
-  async pruneCheckpoints(_network: string, confirmations: number, unlinkedTo: number | null = null) {
+  async pruneCheckpoints(_network: string, confirmations: number) {
     expect(confirmations).toBe(30);
-    this.keptFrom = unlinkedTo;
     this.pruned += 1;
+    const heights = [...this.blocks.keys()];
+    const kept = Math.max(...heights.filter((height) => height <= Math.max(...heights) - confirmations));
+    for (const height of this.isAged ? heights.filter((each) => each < kept) : []) {
+      this.blocks.delete(height);
+    }
   }
 
   async saveFees(_network: string, fees: EvmFeeData, transferL1Fee: bigint) {
@@ -1122,15 +1126,46 @@ describe('the head job of an EVM network', () => {
       await tell();
       expect(store.blocks.has(top)).toBe(true);
       mixed = start();
+      const { pruned } = store;
       await tell();
-      // Nothing that is not compared yet is pruned.
-      expect(store.keptFrom).toBe(top);
+      // Nothing is pruned while one of them is not compared yet.
+      expect(store.pruned).toBe(pruned);
       for (let run = 0; run < 8 && store.blocks.has(top); run += 1) {
         await tell();
       }
       expect(store.changes.at(-1)).toEqual({ forkHeight: top - 1, anchor: null });
       await tell();
       isOnChain();
+    });
+
+    // The first head left a checkpoint of confirmed depth; the two after it are gone, and the pruning is due all the time.
+    it.each([
+      ['in the same service', false],
+      ['also when it starts again on the way', true],
+    ])('ends at the only checkpoint left on the chain, however old it is, %s', async (_name, isStarted) => {
+      const top = chain().height();
+      const anchor = Math.min(...store.blocks.keys());
+      [...store.blocks.keys()].filter((at) => at > anchor && at < top - 1).forEach((at) => store.blocks.delete(at));
+      expect([...store.blocks.keys()]).toEqual([anchor, top - 1, top]);
+      store.isAged = true;
+      await reorg(2, 1_300);
+      lags = 'blocks';
+      const { pruned } = store;
+      for (let run = 0; run < 12 && (run === 0 || (await store.unlinkedHeight()) !== null); run += 1) {
+        mixed = isStarted && run === 1 ? start() : mixed;
+        now += 15_000;
+        await tell();
+        expect(store.blocks.has(anchor) || store.pruned > pruned).toBe(true);
+        chain().mine(1);
+      }
+      expect(await store.unlinkedHeight()).toBeNull();
+      expect(store.changes.map(({ forkHeight }) => forkHeight)).toContain(anchor);
+      expect([top - 1, top].map((at) => store.blocks.has(at))).toEqual([false, false]);
+      isOnChain();
+      // Then the pruning goes on.
+      now += 15_000;
+      await tell();
+      expect(store.pruned).toBeGreaterThan(pruned);
     });
 
     it('takes every checkpoint of a reorg before a gap back, one part after the other', async () => {

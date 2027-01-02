@@ -132,14 +132,15 @@ export class EvmHeadJob implements SyncJob {
       if (read !== null && (stored === null || stored.hash === head.hash)) {
         await store.saveFees(network.id, read.fees, read.l1Fee);
       }
-      if (this.now() - this.prunedAt >= PRUNE_MS) {
-        // What is not compared yet stays, whatever its age: once it was gone, nothing would find what was read there.
-        await store.pruneCheckpoints(network.id, network.confirmations, this.unlinkedTo ?? null);
-        this.prunedAt = this.now();
-      }
-      // Last, and not in the run that found a reorg: neither the head nor the fees wait for it.
+      // Not in the run that found a reorg, and neither the head nor the fees wait for it.
       if (stored?.hash === head.hash && !this.hasForked) {
         await this.linkRest(head);
+      }
+      // Only once the hashes lead to every checkpoint: until then nobody knows which of them a reorg ends at, and the one
+      // that is pruned could be the only one left on the chain.
+      if (this.unlinkedTo === null && this.now() - this.prunedAt >= PRUNE_MS) {
+        await store.pruneCheckpoints(network.id, network.confirmations);
+        this.prunedAt = this.now();
       }
       return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
     } finally {

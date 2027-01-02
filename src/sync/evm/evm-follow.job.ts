@@ -27,6 +27,11 @@ export const LOOKS_AT_ONCE = 50;
 /** The pause after a reorg took the head of a look: the next one goes by the head that is there then. */
 const MOVED_MS = 250;
 
+type Store = EvmPaymentDependencies['store'];
+
+/** The chain counted the nonce of the payment as used when it was read last. */
+const isNonceUsed = ({ addressNonce, nonce }: EvmOutgoing): boolean => Number(addressNonce) > Number(nonce);
+
 /** A reorg took the head, or the block that was to be stored is not below it. */
 class EvmMoved extends EvmProviderUnavailable {
   constructor(network: string) {
@@ -127,8 +132,9 @@ export class EvmFollowJob implements SyncJob {
   }
 
   private async follow(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
+    const store = this.storeOf(payment);
     try {
-      await (payment.height === null ? this.look(head, payment) : this.confirm(head, payment));
+      await (payment.height === null ? this.look(store, head, payment) : this.confirm(store, head, payment));
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable)) {
         throw error;
@@ -141,9 +147,49 @@ export class EvmFollowJob implements SyncJob {
     }
   }
 
+  /**
+   * The store of one look, the only one its branches get: each write that changes what became of the payment notes by
+   * itself whether an event had brought the look or only the timer. No branch decides that, so none can leave it out.
+   */
+  private storeOf(payment: EvmOutgoing): Store {
+    const { store } = this.deps;
+    const noted = async <T extends number | boolean>(write: Promise<T>, height: number | null): Promise<T> => {
+      const changed = await write;
+      if (Number(changed) > 0) {
+        this.noteGap(payment, height);
+      }
+      return changed;
+    };
+    const writes: Pick<Store, 'saveHeight' | 'end' | 'replace' | 'settle'> = {
+      saveHeight: (network, head, version, transaction) =>
+        noted(store.saveHeight(network, head, version, transaction), transaction.block.height),
+      end: (network, head, version, status, transaction) =>
+        noted(store.end(network, head, version, status, transaction), transaction.block.height),
+      replace: (network, head, version, proof) =>
+        noted(store.replace(network, head, version, proof), proof.block.height),
+      settle: (network, version) => noted(store.settle(network, version), null),
+    };
+    return Object.assign(Object.create(store), writes);
+  }
+
+  /**
+   * The safety net found what no event had told of: a gap of the event path. Told of is a payment that news made due,
+   * and one the history names or whose nonce the chain counts as used, as long as its look does not find the block yet.
+   * What was there before this service saw its first head is no gap.
+   */
+  private noteGap(payment: EvmOutgoing, height: number | null): void {
+    const isTold = payment.isTold || payment.isNamed || isNonceUsed(payment);
+    if (isTold || (height !== null && height <= this.firstHeight)) {
+      return;
+    }
+    const help = 'Payments whose block, end or replacement the safety net found without an event of it.';
+    this.deps.metrics.inc('wallet_sync_evm_payment_event_gaps_total', help, { network: this.deps.network.id });
+    this.report.note('evm payment event gap', payment);
+  }
+
   /** Decides the end of a payment whose block has the confirmed depth, by its receipt of now. */
-  private async confirm(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
-    const { network, store } = this.deps;
+  private async confirm(store: Store, head: EvmBlock, payment: EvmOutgoing): Promise<void> {
+    const { network } = this.deps;
     const mined = await this.proof.minedOf(head, payment);
     if (mined === null || 'ahead' in mined) {
       // A node that is behind, or ahead of the head; it is asked again. A reorg is found by the head job.
@@ -181,8 +227,8 @@ export class EvmFollowJob implements SyncJob {
    * attempt had no answer: when a node shows it, it is sent, and followed as that from here on; else its next attempt
    * alone sends it again, after the pause it has already.
    */
-  private async look(head: EvmBlock, looked: EvmOutgoing): Promise<void> {
-    const { network, store, onLost } = this.deps;
+  private async look(store: Store, head: EvmBlock, looked: EvmOutgoing): Promise<void> {
+    const { network, onLost } = this.deps;
     let payment = looked;
     if ((await store.nextStep(network.id, payment)) === 'settle') {
       await store.settle(network.id, payment);
@@ -194,12 +240,11 @@ export class EvmFollowJob implements SyncJob {
         await store.saveUnseen(payment, MIN_BACKOFF_MS, mined.ahead);
         return;
       }
-      await this.saveMined(head, payment, mined);
-      this.noteGap(payment, mined.receipt.height);
+      await this.saveMined(store, head, payment, mined);
       return;
     }
     const known = await this.proof.knownOf(payment);
-    // In a block by the word of a node, or named by the history: soon again.
+    // In a block by the word of a node, or named by the history: soon again, and news of it are not answered yet.
     const isSoon = payment.isNamed || (known !== null && known.height !== null);
     const nextMs = isSoon ? MIN_BACKOFF_MS : LOOK_AGAIN_MS;
     if (known !== null && payment.status === 'queued') {
@@ -217,13 +262,12 @@ export class EvmFollowJob implements SyncJob {
       // Its receipt is missing, as at a node that is behind. The block itself shows whether it holds the payment.
       const transaction = await this.proof.includedIn(head, known.height, payment);
       if (transaction !== null) {
-        await this.saveMined(head, payment, { transaction });
-        this.noteGap(payment, known.height);
+        await this.saveMined(store, head, payment, { transaction });
         return;
       }
     }
-    const isUsed = Number(payment.addressNonce) > Number(payment.nonce);
-    if ((known === null || isUsed) && (await this.decideByNonce(head, payment))) {
+    const isUsed = isNonceUsed(payment);
+    if ((known === null || isUsed) && (await this.decideByNonce(store, head, payment))) {
       return;
     }
     const isLost = known === null && !isUsed && payment.status === 'broadcast';
@@ -232,7 +276,7 @@ export class EvmFollowJob implements SyncJob {
       await store.sendAgain(payment);
       onLost();
     }
-    await store.saveUnseen(payment, nextMs);
+    await store.saveUnseen({ ...payment, isTold: payment.isTold && isSoon }, nextMs);
   }
 
   /**
@@ -240,8 +284,8 @@ export class EvmFollowJob implements SyncJob {
    * another transaction, which is proven, replaces them all, or the proof that the nonce passed without any of them.
    * Nothing else ends the payment: while neither is proven, this throws, and the payment is looked for again.
    */
-  private async decideByNonce(head: EvmBlock, payment: EvmOutgoing): Promise<boolean> {
-    const { network, store } = this.deps;
+  private async decideByNonce(store: Store, head: EvmBlock, payment: EvmOutgoing): Promise<boolean> {
+    const { network } = this.deps;
     const user = await this.proof.userOfNonce(head, this.confirmedHeight(head), payment, () =>
       store.versionsOf(network.id, payment),
     );
@@ -252,8 +296,7 @@ export class EvmFollowJob implements SyncJob {
         await store.saveUnseen(payment, MIN_BACKOFF_MS, user.height);
         return true;
       case 'ours':
-        await this.saveMined(head, user.version, user);
-        this.noteNonceGap(payment, user.transaction.block.height);
+        await this.saveMined(store, head, user.version, user);
         // The end of that version ends this one too.
         await store.saveUnseen(payment, LOOK_AGAIN_MS);
         return true;
@@ -266,7 +309,6 @@ export class EvmFollowJob implements SyncJob {
         }
         if (replaced > 0) {
           this.report.count('replaced');
-          this.noteNonceGap(payment, proof.block.height);
         } else {
           await store.saveUnseen(payment, LOOK_AGAIN_MS);
         }
@@ -276,11 +318,12 @@ export class EvmFollowJob implements SyncJob {
   }
 
   private async saveMined(
+    store: Store,
     head: EvmBlock,
-    version: Parameters<EvmPaymentDependencies['store']['saveHeight']>[2],
-    { transaction }: { transaction: Parameters<EvmPaymentDependencies['store']['saveHeight']>[3] },
+    version: Parameters<Store['saveHeight']>[2],
+    { transaction }: { transaction: Parameters<Store['saveHeight']>[3] },
   ): Promise<void> {
-    const { network, store } = this.deps;
+    const { network } = this.deps;
     const saved = await store.saveHeight(network.id, head, version, transaction);
     if (saved === false) {
       throw new EvmMoved(network.id);
@@ -288,28 +331,5 @@ export class EvmFollowJob implements SyncJob {
     if (saved > 0) {
       this.report.count('mined');
     }
-  }
-
-  /** The address of the payment was read up to its block, and that did not tell of it. */
-  private noteGap(payment: EvmOutgoing, height: number): void {
-    if (!payment.isNamed && payment.syncedHeight !== null && Number(payment.syncedHeight) >= height) {
-      this.countGap(payment);
-    }
-  }
-
-  /**
-   * The nonce was used in this block of the confirmed depth, and no read of it at the heads since then told of that. What
-   * was there before this service saw its first head is no gap.
-   */
-  private noteNonceGap(payment: EvmOutgoing, height: number): void {
-    if (Number(payment.addressNonce) <= Number(payment.nonce) && height > this.firstHeight) {
-      this.countGap(payment);
-    }
-  }
-
-  private countGap(payment: EvmOutgoing): void {
-    const help = 'Payments the safety net found in a block, or with a used nonce, without the event of that.';
-    this.deps.metrics.inc('wallet_sync_evm_payment_event_gaps_total', help, { network: this.deps.network.id });
-    this.report.note('evm payment event gap', payment);
   }
 }

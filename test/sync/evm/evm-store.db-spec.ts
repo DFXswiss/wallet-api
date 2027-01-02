@@ -131,24 +131,13 @@ describe('the EVM chain tables', () => {
     await store.pruneCheckpoints('Polygon', 30);
   });
 
-  it('keeps what is not compared with the chain yet, and the newest checkpoint below it, whatever their age', async () => {
+  it('keeps from which checkpoint on they are not compared with the chain yet', async () => {
     const change = { forkHeight: null as null, anchor: null as null };
     await store.saveHead('Base', 8453n, block(1_000), { ...change, unlinkedTo: 30 });
     expect(await store.unlinkedHeight('Base')).toBe(30);
     expect(await store.unlinkedHeight('Polygon')).toBeNull();
-    await source.query(
-      `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
-       SELECT 'Base', n * 10, '0x' || lpad(to_hex(n), 64, '0'), now() - interval '48 hours' FROM generate_series(1, 5) n`,
-    );
-    await store.pruneCheckpoints('Base', 30, 30);
-    expect(await heights()).toEqual([1_000, 50, 40, 30, 20]);
-    // None is below the lowest one: nothing goes.
-    await store.pruneCheckpoints('Base', 30, 20);
-    expect(await heights()).toHaveLength(5);
     await store.saveHead('Base', 8453n, block(1_000), { ...change, unlinkedTo: null });
     expect(await store.unlinkedHeight('Base')).toBeNull();
-    await store.pruneCheckpoints('Base', 30, null);
-    expect(await heights()).toEqual([1_000, 50]);
   });
 
   it('keeps every checkpoint of ten minutes and one per 15 s of the older ones', async () => {

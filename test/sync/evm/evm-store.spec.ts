@@ -67,11 +67,9 @@ describe('the EVM store', () => {
     const { db, store } = storeOn();
     await store.saveFees('Base', { baseFee: 10n ** 30n, slow: 1n, normal: 2n, fast: 3n }, 4n);
     await store.pruneCheckpoints('Base', 30);
-    await store.pruneCheckpoints('Base', 30, 7);
     expect(db.calls.map((call) => call.params)).toEqual([
       ['Base', (10n ** 30n).toString(), '1', '2', '3', '4'],
-      ['Base', 24, 30, null],
-      ['Base', 24, 30, 7],
+      ['Base', 24, 30],
     ]);
   });
 });

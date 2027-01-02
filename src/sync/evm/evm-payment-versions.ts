@@ -22,8 +22,8 @@ type Row = EvmNonce & {
 
 /**
  * In how many milliseconds a version is due: to be handed to a node (`sendMs`) and, at the latest, to be looked for
- * (`lookMs`, {@link newsAt}), each as it was when absent. One that has ended is due for neither, and one that was just
- * sent is not handed out again.
+ * (`lookMs`, {@link newsAt}), each as it was when absent. One to be looked for at once (0) has news (`is_told`); any other
+ * time is that of the timer. One that has ended is due for neither, and one that was just sent is not handed out again.
  */
 export type EvmDue = { sendMs?: number; lookMs?: number };
 
@@ -99,6 +99,7 @@ export async function changeVersions(
          "next_look_at" = CASE WHEN v."status" NOT IN (${LIVE_STATES_SQL}) THEN NULL
            WHEN v."lookMs" IS NOT NULL THEN ${newsAt('o."next_look_at"', 'v."lookMs"')}
            ELSE o."next_look_at" END,
+         "is_told" = o."is_told" OR coalesce(v."lookMs" = 0, false),
          "updated_at" = greatest(o."updated_at", clock_timestamp())
        FROM jsonb_to_recordset($1::jsonb) AS v("id" bigint, "status" text, "height" bigint, "endedHeight" bigint,
          "sent" boolean, "isChanged" boolean, "sendMs" float, "lookMs" float)

@@ -139,14 +139,10 @@ export class EvmStore {
 
   /**
    * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
-   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. From the height
-   * `unlinkedTo` up none is compared with the chain yet: until they are, all of these stay and the newest one below them.
+   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. That one counts
+   * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before.
    */
-  async pruneCheckpoints(
-    network: EvmNetworkId,
-    confirmations: number,
-    unlinkedTo: number | null = null,
-  ): Promise<void> {
+  async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
       `WITH aged AS (
          SELECT "height", "created_at" < now() - make_interval(hours => $2) AS "expired",
@@ -161,11 +157,8 @@ export class EvmStore {
          AND b."height" < (
            SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
              AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
-         )
-         AND ($4::bigint IS NULL OR b."height" < (
-           SELECT max("height") FROM "evm_block" WHERE "network_id" = $1 AND "height" < $4::bigint
-         ))`,
-      [network, CHECKPOINT_HOURS, confirmations, unlinkedTo],
+         )`,
+      [network, CHECKPOINT_HOURS, confirmations],
     );
   }
 
