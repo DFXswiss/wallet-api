@@ -2328,6 +2328,33 @@ describe('the device account (Postgres, role wallet_api)', () => {
       );
     });
 
+    it('count a transaction once while only one of its addresses shows it in a block', async () => {
+      const id = await everything();
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+      const addresses = (await listed(id)).addresses.map((row) => row.address);
+      const both = `SELECT "txid" FROM "btc_address_transaction" GROUP BY "txid" HAVING count(*) = 2`;
+      const same = async () => {
+        const now = Date.now();
+        for (const historyLimit of [1, 2, 3, 4]) {
+          const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit }, undefined, now);
+          expect(view).toEqual(await chain().account(ACCOUNT, REGTEST, { addresses, historyLimit }, undefined, now));
+          expect(view.history).toHaveLength(historyLimit);
+          expect(view.historyComplete).toBe(historyLimit === 4);
+        }
+      };
+      // The sync of the other address wrote the block to the transaction; this one is not read again yet.
+      const behind = await owner.query(
+        `UPDATE "btc_address_transaction" SET "block_height" = NULL WHERE "address" = $1 AND "txid" IN (${both})
+         RETURNING "txid"`,
+        [deviceAddress(0, 1)],
+      );
+      expect(behind[0]).toHaveLength(1);
+      await same();
+      // The oldest transaction, which no address shows in its block yet, stays the oldest.
+      await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = NULL WHERE "block_height" = 99`);
+      await same();
+    });
+
     it('see nothing another account’s watch brought before the account sees the address', async () => {
       await new ChainStore(api).requestAddresses(REGTEST, OTHER, [deviceAddress(0, 0)], 1_000);
       await syncPass();

@@ -692,18 +692,37 @@ export class ChainStore {
         ];
       },
       history: async (limit) => {
-        // The rows of each of the newest transactions come from `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the
-        // look per transaction: as a plain join the planner may read every transaction of the key for each of them.
+        // The newest by the height of the transaction, each once, as `history` reads them. Each address is synced on its
+        // own, so while a transaction of several addresses confirms, the row of one still has no height and another has
+        // it. So the limit cannot apply to the rows: the candidates are every transaction with a row without a height
+        // and the newest by the height of their rows, and the limit applies to these. Both come from
+        // `IDX_btc_address_transaction_key`. The rows of each of the newest transactions come from
+        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the look per transaction: as a plain join the planner may
+        // read every transaction of the key for each of them.
         const own = await this.db.query(
-          `WITH "newest" AS (
+          `WITH "confirmed" AS (
              SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
              WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
-             GROUP BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height", a."txid"
-             ORDER BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height" DESC, a."txid"
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 1
+             GROUP BY a."block_height", a."txid"
+             ORDER BY a."block_height" DESC, a."txid"
+             LIMIT $5
+           ), "candidates" AS (
+             SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
+             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 0
+             UNION
+             SELECT "txid" FROM "confirmed"
+           ), "newest" AS (
+             SELECT c."txid" FROM "candidates" c
+             CROSS JOIN LATERAL (
+               SELECT b."block_height" FROM "btc_transaction" b
+               WHERE b."blockchain" = $1 AND b."txid" = c."txid" LIMIT 1) t
+             ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, c."txid"
              LIMIT $5
            )
            SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
-           FROM (SELECT DISTINCT "txid" FROM "newest") n
+           FROM "newest" n
            CROSS JOIN LATERAL (
              SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
              WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
