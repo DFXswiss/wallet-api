@@ -2,16 +2,20 @@ import { createHash } from 'node:crypto';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { effectiveWalletNetworks, readWalletNetworks } from '../../config/wallet-networks';
+import { WAYSTONE_PORTFOLIO_CHANNEL } from '../../migrations/1799581500000-WaystonePortfolio';
 import { sparkHoldings } from '../spark/spark-portfolio-source';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
 import { Env, integerVariable, switchesOf } from '../config';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
 import { fiatRateJob } from '../dfx/dfx-fiat-jobs';
 import { fiatHoldings } from '../dfx/fiat-portfolio-source';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { SyncModuleFactory } from '../sync-app';
+import { waystoneHoldings } from '../waystone/waystone-portfolio-source';
 import { TipState, bitcoinHoldings, readTips } from './bitcoin-portfolio-source';
 import { HoldingInput, computePortfolio, seriesVersions } from './portfolio-series';
 import { PortfolioStore } from './portfolio-store';
@@ -41,6 +45,8 @@ export type PortfolioJobConfig = {
   fiat?: boolean;
   /** Whether the account's Spark wallet (Lightning) is a holding of the portfolio (absent: no). */
   spark?: boolean;
+  /** Whether the account's live address of the Waystone test network is a holding of the portfolio (absent: no). */
+  waystone?: boolean;
 };
 
 export type PortfolioSyncConfig = { enabled: false } | ({ enabled: true } & PortfolioJobConfig);
@@ -51,13 +57,23 @@ const fiatOf = (environment: WalletEnvironment): boolean => {
   return features.fiatBalances && features.dfxHistory;
 };
 
+/** Whether the network `Waystone` is effective, by the one rule of wallet-api: its switch and its feature. */
+const waystoneOf = (environment: WalletEnvironment, switches: WalletEnvironment): boolean =>
+  effectiveWalletNetworks({
+    switches: readWalletNetworks(environment),
+    families: readWalletFamilies(switches),
+    features: readWalletFeatures(switches),
+    environment,
+  }).Waystone;
+
 /**
  * Reads the configuration of the portfolio job. It runs only while the feature `portfolioHistory` of the environment
  * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default and at most 30 s).
  * It values the blockchains the sync service syncs (`SYNC_BITCOIN_BLOCKCHAINS`), and the EUR and CHF balances of the
  * linked DFX account while the features `fiatBalances` and `dfxHistory` are on as well (`fiat`), the same switches the
  * fiat balance job runs with (src/sync/dfx/dfx-fiat-config.ts), and the account's Spark wallet while the spark family
- * is on (`spark`, `walletFamilies.spark`).
+ * is on (`spark`, `walletFamilies.spark`), and the account's live address of the Waystone test network while that network
+ * is effective (`waystone`).
  */
 export function readPortfolioSyncConfig(
   env: Env,
@@ -81,6 +97,7 @@ export function readPortfolioSyncConfig(
     blockchains,
     fiat: fiat(switches),
     spark: spark(switches),
+    waystone: waystoneOf(environment, switches),
   };
 }
 
@@ -113,7 +130,8 @@ export function portfolioJob(
 ): SyncJob {
   const fiat = config.fiat === true;
   const spark = config.spark === true;
-  const store = new PortfolioStore(db, fiat, spark);
+  const waystone = config.waystone === true;
+  const store = new PortfolioStore(db, { fiat, spark, waystone });
   const blockchains = new Set(config.blockchains);
   // The current prices the stored current values were last revalued with; unknown after a start.
   let revalued: string | undefined;
@@ -165,6 +183,9 @@ export function portfolioJob(
           if (spark) {
             inputs.push(...(await sparkHoldings(tx, account)));
           }
+          if (waystone) {
+            inputs.push(...(await waystoneHoldings(tx, account)));
+          }
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
           // stored portfolio stays until its wallets are synced again, and every synced holding of the account is marked
@@ -184,7 +205,8 @@ export function portfolioJob(
           }
           const time = Math.floor(at / 1000);
           // The time up to which the computed values are known current: the computation, or the last confirmation of a
-          // chain tip that is behind, or the last sync of fiat balances that are stale, whichever is earliest.
+          // chain tip that is behind, or the last sync of fiat balances or of a Waystone balance that is stale, whichever
+          // is earliest.
           const syncedAt = Math.min(at, ...inputs.map((input) => input.data?.currentAt ?? at));
           const portfolio = computePortfolio(inputs, prices, time);
           await store.save(tx, account, portfolio, { ...keys, inputsKey }, { time, now: at, syncedAt });
@@ -209,15 +231,29 @@ export function portfolioJob(
  * (the tables then stay as they are, and the routes answer 403). While the fiat balances are part of the portfolio
  * (`fiat`), it also runs the fiat rate job `dfx.fiat-rates`, which derives the value of one EUR and one CHF from the
  * stored BTC prices, so the fiat holdings are valued like any other asset; without fiat holdings its rows would only
- * make every account due, so it does not run then.
+ * make every account due, so it does not run then. While the Waystone test network is part of it (`waystone`), the job
+ * also runs at once when the database announces a change of one of its balances (`WAYSTONE_PORTFOLIO_CHANNEL`): the event
+ * comes from the database and not from the Waystone job, which may run in a process of its own.
  */
-export const portfolioModule: SyncModuleFactory = ({ env, config, db, log, trigger }) => {
-  const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
-  if (!portfolio.enabled) {
-    return { jobs: [] };
-  }
-  return { jobs: portfolioJobs(db, portfolio, () => trigger(PORTFOLIO_JOB), log) };
-};
+export const portfolioModuleOf =
+  (listenClient: ListenClientFactory = pgListenClient): SyncModuleFactory =>
+  ({ env, config, db, metrics, log, trigger }) => {
+    const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
+    if (!portfolio.enabled) {
+      return { jobs: [] };
+    }
+    const run = () => trigger(PORTFOLIO_JOB);
+    const jobs = portfolioJobs(db, portfolio, run, log);
+    if (!portfolio.waystone) {
+      return { jobs };
+    }
+    const listener = new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient);
+    listener.on(WAYSTONE_PORTFOLIO_CHANNEL, run);
+    return { jobs, start: async () => listener.start(), stop: () => listener.stop() };
+  };
+
+/** The module of the sync service; its listen client is taken at the start, like that of every other module. */
+export const portfolioModule: SyncModuleFactory = (context) => portfolioModuleOf()(context);
 
 /** The jobs of the module while the feature `portfolioHistory` is on: the portfolio job, and with `fiat` the rates. */
 export function portfolioJobs(

@@ -30,7 +30,8 @@ requested, and a reload of the balances. The sections below describe the interva
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
   request it at once; and except for a swap through DFX, whose payment, receipt and transaction of DFX wake it with a
   `NOTIFY` in the transaction of their write, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices,
-  the portfolio (except after such a Spark sync, which requests it at once), the Bitcoin fees, `spark.incoming`,
+  the portfolio (except after such a Spark sync, which requests it at once, and after a change of a Waystone balance, which
+  wakes it with a `NOTIFY` in the transaction of its write, section "Portfolio"), the Bitcoin fees, `spark.incoming`,
   `spark.sync` and `spark.address`;
 - the final refusal of a Waystone transaction by the block producer, whose queue announces nothing (section "Events of the
   Waystone jobs");
@@ -718,7 +719,7 @@ sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
 minutes without a look of the job, which allows four missed runs. A sync of a Spark wallet that changed its
 stored balance (the first one, until which the total of a new wallet is unknown, included) or a stored payment also
-requests a run ("Order of work" below).
+requests a run ("Order of work" below), and so does a change of a Waystone balance (source `waystone` below).
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -738,7 +739,7 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 
 `asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), or `fiat:EUR`
 and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key;
-`source` is a short name (`chain`, `fiat`). A further asset or source adds rows, no columns, and each holding is one
+`source` is a short name (`chain`, `fiat`, `spark`, `waystone`). A further asset or source adds rows, no columns, and each holding is one
 asset of one source, so nothing is counted twice. Each value is a column per currency (`value_chf`, `value_eur`,
 `value_usd`). A value that is not known is null, never 0. The rows stay per network: `GET /v1/wallet/portfolio` sums
 them by asset (`holdings`) with the asset the registry states for each `asset_id` (README.md, "The same asset on several
@@ -765,6 +766,23 @@ neither the time of each fiat sync nor the source time of each answer: a fiat sy
 account due, one that turns the balances stale or current again does. A fiat holding is `syncing` before the first
 fiat sync, `stale` (and the account's `synced_at` no later than the last fiat sync) once that sync is older than five
 minutes.
+
+`waystone` (`src/sync/waystone/waystone-portfolio-source.ts`), only while the network `Waystone` is effective in this service
+(`waystone` of the job's configuration): one holding `Waystone:BTC`, a test value, for the live address of the account. The
+job reads it through the functions `waystone_portfolio_*` of the migration `1799581500000-WaystonePortfolio`, because the
+sync role may not read which account an address belongs to.
+
+- Balance: the stored outputs of the address. `syncing` until a scan read the address, without holding back the other
+  holdings of the account; `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
+live/account`.
+- History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
+  trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. The migration starts
+  it with the balances stored then.
+- Event: triggers send `NOTIFY waystone_portfolio`, without a payload, in the transaction of a write that changes an output,
+  the live address, the proof of its scan, or whether the node or the last scan counts. The module listens
+  (`DatabaseListener`) and requests the job `portfolio`. A check or a scan that ends as the one before sends nothing. The
+  event comes from the database, so it also arrives when an isolated worker runs the Waystone job (section "Welcome grant",
+  "Isolated worker"). That a check or a scan is missing for more than 60 s sends no event; the next interval finds it.
 
 **A run.**
 
@@ -811,6 +829,7 @@ initial synchronization: a descriptor not scanned to its gap limit (`scanned_at`
 requested address not synced since the account first asked for it. Its balance and values are null, it has no points,
 and the account's total and total points are null: missing data is never stored as a confirmed 0. A holding is `stale`
 while its blockchain's tip is not current or a confirmed transaction has no block time yet; it is computed all the same.
+The states of the other sources are named above ("Sources").
 The routes add two cases from the database: an account whose wallets differ from `wallets_key` (a wallet the job has
 not computed yet, or one removed) is `syncing` with every holding answered `syncing` and its balance and values null,
 and one whose `checked_at` is older than 2 minutes is `stale`. The initial
@@ -2156,7 +2175,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   and the notifications of the open wallets need no right of the role (migration `1799561400000-WaystoneAddressScan`):
   the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which every role of the schema may
   execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
-  registration and no account of an address. A worker role set up before that migration needs no change.
+  registration and no account of an address. A worker role set up before that migration needs no change. Nor does one set up
+  before `1799581500000-WaystonePortfolio`: its triggers record the changes of the balances and wake the portfolio, and the
+  role may neither read `waystone_balance_change` nor call the functions `waystone_portfolio_*`.
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two

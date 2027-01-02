@@ -4091,9 +4091,18 @@ the payments do not explain opens at the oldest payment, or without payments at 
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
 
+The account's live address on the Waystone test network (section "Waystone regtest experiment") is part of the portfolio while the network `Waystone` is effective (section "Assets"; with `portfolioHistory`): the asset
+`Waystone:BTC` with the source `waystone`, a balance in sats, valued like BTC, always a test value, so it is a part of the
+holding `test:BTC`. Its balance is that of `GET /v1/wallet/waystone/regtest/live/account`: the outputs the last scan of the sync service found. It is
+`syncing` (never 0) until a scan read the address, and `stale` while `balanceStale` of that route is `true`: the last known
+balance stays. Its history counts each change of the balance at the time the sync service stored it (a payment with change
+is one change); a balance that was stored before the migration `1799581500000-WaystonePortfolio` starts with one change at
+the time of that migration. The address another one replaced is no wallet any more. While the network is off, no Waystone
+row is read and the portfolio is the same as without it.
+
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-only a sync of a Spark wallet that changed its stored balance or a payment requests the portfolio job at once; every other
-change of a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only
+only a sync of a Spark wallet that changed its stored balance or a payment, and a change of a Waystone balance or its
+state, request the portfolio job at once; every other change of a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only
 with a sync of the wallet: one runs right after the wallet opened, every later one is started by a job that runs at an interval.
 
 ### Balances by asset, never by blockchain
@@ -4122,9 +4131,8 @@ How the rule is applied (derived from it, not part of the owner's decision):
 removes both. The app's asset list on the home reads `holdings` and follows the rule.
 
 - The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
-  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
-  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
-  can show one row once the sync service stores the balance as a holding.
+  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has the balance of both in one holding,
+  `test:BTC`.
 - The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
   `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
   wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
@@ -4222,8 +4230,8 @@ removes both. The app's asset list on the home reads `holdings` and follows the 
   follow the same rule.
 - `pricesSyncedAt` is when the sync service wrote the current price of `currency`; `pricesStale` is `true` once it is
   older than 60 seconds (as `GET prices`). The values are still answered.
-- `testValue` of an asset marks a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its coins
-  are valued with the BTC mainnet price, as in `balance-history`. At the top it is `true` when the total is such a
+- `testValue` of an asset marks a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`): its
+  coins are valued with the BTC mainnet price, as in `balance-history`. At the top it is `true` when the total is such a
   value, that is when the account holds assets of test networks only.
 
 ### `GET portfolio/history`
@@ -4262,7 +4270,8 @@ removes both. The app's asset list on the home reads `holdings` and follows the 
 
 - `syncing`: the initial synchronization of a wallet is not finished: a descriptor not yet scanned to its gap limit,
   an address not synced, an address the account asked for that was not synced since its first request (also after an
-  expired request starts again), or a wallet the sync service has not computed yet. The asset's `balance` and `value`
+  expired request starts again), an address of Waystone no scan has read, or a wallet the sync service has not computed
+  yet. The asset's `balance` and `value`
   are `null`; `total` is `null`; `points` has every stored point with `value` `null`, and is empty while nothing of
   the account is computed yet; the other assets keep their values. While the account's wallets differ from those the
   stored data was computed from (a wallet added or removed), every asset is `syncing` with `balance` and `value`
@@ -4272,7 +4281,8 @@ removes both. The app's asset list on the home reads `holdings` and follows the 
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
   chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
   transaction has no block time yet, the last sync of the fiat balances (assets of the source `fiat`) is older than
-  five minutes, or a wallet computed before is being synced again (after a reorg, an address
+  five minutes, the node or the last scan of Waystone is not current (`balanceStale` of `GET live/account`; asset of the
+  source `waystone`), or a wallet computed before is being synced again (after a reorg, an address
   read again or paused after errors, a descriptor scanned again after its gap grew; then every computed asset of the
   account is `stale`, since none is computed again until that wallet is synced; an asset still in its initial
   synchronization stays `syncing`). The routes answer the last computed values and
@@ -4283,8 +4293,8 @@ The answer is `syncing` when any asset syncs, else `stale` when any asset is sta
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
 time it computed the stored values, or, when a chain tip was behind at that computation, the time the sync service
-last confirmed that tip, and when the fiat balances were stale then, the time of their last sync, whichever is
-earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
+last confirmed that tip, and when the fiat balances were stale then, the time of their last sync, and when the Waystone
+balance was stale then, the time it was last known current, whichever is earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
 computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
@@ -5160,8 +5170,8 @@ The shared mode
 `https://waystone.info/`), whose rules and chain parameters the [Waystone standard](https://waystone.info/standard/) defines. It is an
 explicit opt-in on every environment (`prd`, `stg`, `dev`, `loc`) and the only mode of `stg` and `prd`. All of them reach
 the one test network, each with a node login, a submission token and a reserve key of its own; its coins have no value.
-They are in tables of their own (`waystone_*`) that no balance, portfolio, history, price or limit of another network
-reads, and a `bcrt1z` address is a destination on no other network. Any other value of
+They are in tables of their own (`waystone_*`) that no balance, history, price or limit of another network reads; the
+portfolio takes their balance only as a test value, through a source of its own (section "Portfolio"). A `bcrt1z` address is a destination on no other network. Any other value of
 `WAYSTONE_REGTEST_MODE` turns the live path off (logged, 503 `WaystoneNodeUnavailable`, no sync job).
 
 - wallet-api needs only `WAYSTONE_REGTEST_MODE=shared` (and the feature `waystoneRegtest`): it never talks to the node
@@ -5363,9 +5373,11 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
-`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion`; they go with their account, except a grant,
-which keeps its row without the account (its reserve outputs stay held while its transaction may be mined), and the proof
-that a scan read an address, which the next scan of all live addresses removes once its registration is gone.
+`1799561400000-WaystoneAddressScan`, `1799561961000-WaystoneRulesVersion` and `1799581500000-WaystonePortfolio`; they go
+with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
+transaction may be mined), the proof that a scan read an address, which the next scan of all live addresses removes once
+its registration is gone, and the changes of the balances (`waystone_balance_change`): a script, an amount and a time,
+without the account. Once the account is gone nothing connects them with it, and no role reads the table itself.
 
 ## DFX history
 

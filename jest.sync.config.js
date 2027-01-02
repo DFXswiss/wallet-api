@@ -303,6 +303,8 @@ module.exports = {
     'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
     // The rules generation of every Waystone row: the standard of waystone.info on a chain of its own.
     'src/migrations/1799561961000-WaystoneRulesVersion.ts',
+    // The Waystone balance as a holding of the portfolio: what the portfolio reads, and the event of each change.
+    'src/migrations/1799581500000-WaystonePortfolio.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

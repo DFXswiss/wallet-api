@@ -83,6 +83,7 @@ import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/179956200
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
 import { DeuroFrankencoinBounds1799573500000 } from '../migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../migrations/1799577000000-DeuroFrankencoinReloadId';
+import { WaystonePortfolio1799581500000 } from '../migrations/1799581500000-WaystonePortfolio';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -181,4 +182,5 @@ export const WALLET_MIGRATIONS = [
   SparkSendWait1799573280000,
   DeuroFrankencoinBounds1799573500000,
   DeuroFrankencoinReloadId1799577000000,
+  WaystonePortfolio1799581500000,
 ];

@@ -12,6 +12,7 @@ import {
   WAYSTONE_EVENT_TRIGGERS,
   WaystoneRulesVersion1799561961000,
 } from '../../../src/migrations/1799561961000-WaystoneRulesVersion';
+import { WaystonePortfolio1799581500000 } from '../../../src/migrations/1799581500000-WaystonePortfolio';
 import type { Queryable } from '../../../src/sync/database';
 import { storeUtxos } from '../../../src/sync/waystone/waystone-store';
 import { WAYSTONE_WORK_CHANNEL, workPayload } from '../../../src/waystone/live/live-config';
@@ -733,12 +734,12 @@ describe('the key and the rules generations of the live path in the database', (
     (name) => name.split('(')[0],
   );
 
-  /** The triggers and functions of the live account events of migration 1799561961000 that exist now. */
+  /** The triggers and functions of the live account events of migration 1799561961000 that exist now (none of a later one). */
   const events = async () => ({
     triggers: (
       await owner.query(
         `SELECT c.relname AS "table", t.tgname AS "name" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-          WHERE t.tgname LIKE 'waystone%' AND t.tgname <> ALL($1::text[])`,
+          WHERE t.tgname LIKE 'waystone%' AND t.tgname NOT LIKE 'waystone\\_portfolio\\_%' AND t.tgname <> ALL($1::text[])`,
         [ADDRESS_SCAN_NAMES],
       )
     )
@@ -747,7 +748,8 @@ describe('the key and the rules generations of the live path in the database', (
     functions: (
       await owner.query(
         `SELECT p.proname AS "name", p.prosecdef AS "definer", has_function_privilege('${SYNC_ROLE}', p.oid, 'EXECUTE') AS "open"
-           FROM pg_proc p WHERE p.proname LIKE 'waystone%' AND p.proname <> ALL($1::text[]) ORDER BY p.proname`,
+           FROM pg_proc p WHERE p.proname LIKE 'waystone%' AND p.proname NOT LIKE 'waystone\\_portfolio\\_%'
+             AND p.proname <> ALL($1::text[]) ORDER BY p.proname`,
         [ADDRESS_SCAN_NAMES],
       )
     ).map((row: { name: string; definer: boolean; open: boolean }) => [row.name, row.definer, row.open]),
@@ -927,6 +929,8 @@ describe('the key and the rules generations of the live path in the database', (
   /** Runs a test on the schema before migration 1799561961000 and brings the schema back afterwards. */
   async function beforeRules(test: (up: () => Promise<void>) => Promise<void>): Promise<void> {
     const rules = new WaystoneRulesVersion1799561961000();
+    // A later migration on the same tables goes down first and comes back last.
+    const portfolio = new WaystonePortfolio1799581500000();
     const runner = owner.createQueryRunner();
     let down = false;
     const up = async () => {
@@ -935,12 +939,14 @@ describe('the key and the rules generations of the live path in the database', (
     };
     try {
       await owner.query(`DELETE FROM "waystone_node_state"`);
+      await portfolio.down(runner);
       await rules.down(runner);
       down = true;
       await test(up);
       if (down) {
         await up();
       }
+      await portfolio.up(runner);
     } finally {
       await runner.release();
     }

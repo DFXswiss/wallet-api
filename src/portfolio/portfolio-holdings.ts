@@ -6,9 +6,9 @@ export type PortfolioAsset = {
   /** The key of the asset registry, `<network id>:<symbol>`, or `fiat:EUR` and `fiat:CHF` of the source `fiat`. */
   assetId: string;
   /**
-   * Where the balance comes from: `chain` (the wallets synced from the chain), `spark` (the account's Spark wallet) or
-   * `fiat` (the EUR and CHF balances of the linked DFX account, assets `fiat:EUR` and `fiat:CHF`, while the fiat
-   * balances are part of the portfolio).
+   * Where the balance comes from: `chain` (the wallets synced from the chain), `spark` (the account's Spark wallet),
+   * `waystone` (the account's live address on the Waystone test network) or `fiat` (the EUR and CHF balances of the
+   * linked DFX account, assets `fiat:EUR` and `fiat:CHF`, while the fiat balances are part of the portfolio).
    */
   source: string;
   /** In the asset's smallest unit (satoshis for BTC, cents for fiat), a decimal string; null while not known. */

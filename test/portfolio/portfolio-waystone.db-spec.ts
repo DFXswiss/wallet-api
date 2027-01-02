@@ -1,0 +1,505 @@
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
+import {
+  WAYSTONE_PORTFOLIO_CHANNEL,
+  WAYSTONE_PORTFOLIO_READS,
+  WAYSTONE_PORTFOLIO_TRIGGERS,
+  WAYSTONE_PORTFOLIO_TRIGGER_FUNCTIONS,
+  WaystonePortfolio1799581500000,
+} from '../../src/migrations/1799581500000-WaystonePortfolio';
+import { PortfolioService } from '../../src/portfolio/portfolio.service';
+import { PortfolioStore as ApiPortfolioStore } from '../../src/portfolio/portfolio.store';
+import { SyncDatabase } from '../../src/sync/database';
+import { SyncMetrics } from '../../src/sync/metrics';
+import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-source';
+import { PORTFOLIO_BATCH, portfolioJob, portfolioModule } from '../../src/sync/portfolio/portfolio.module';
+import { PortfolioStore } from '../../src/sync/portfolio/portfolio-store';
+import type { SyncContext, SyncModule } from '../../src/sync/sync-app';
+import { waystoneHoldings } from '../../src/sync/waystone/waystone-portfolio-source';
+import {
+  WaystoneUtxo,
+  forgetScanOf,
+  recordScannedScripts,
+  recordUtxoScan,
+  storeNodeState,
+  storeUtxos,
+} from '../../src/sync/waystone/waystone-store';
+import { withSwitchesAsync } from '../environment-switches.fixtures';
+import { pollUntil } from '../support/poll';
+import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
+import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
+
+// The live address of the Waystone test network as a holding of the pre-computed portfolio (README.md, "Portfolio"): its
+// balance is a part of the test coins (`test:BTC`), known only once a scan read the address, `stale` while
+// `balanceStale` of `GET live/account` is true, with the changes of the balance as its history. Every change of it wakes
+// the portfolio job through the database. The job and the scans run with the rights of the sync role.
+
+const PRF = '00000000-0000-4000-8000-0000000000f1';
+const PASSWORD = '00000000-0000-4000-8000-0000000000f2';
+const DAY = 24 * 60 * 60;
+const MUTINYNET = 'BitcoinMutinynet';
+const scriptOf = (byte: string) => `5220${byte.repeat(32)}`;
+const SCRIPT = scriptOf('a1');
+const SCRIPT_2 = scriptOf('a2');
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+describe('the Waystone test network in the portfolio', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let db: SyncDatabase;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    db = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+  });
+
+  afterAll(async () => {
+    await api?.destroy();
+    await db?.close();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    await owner.query(
+      `TRUNCATE "wallet_account", "portfolio_account", "waystone_utxo", "waystone_balance_change", "waystone_address_scan",
+         "waystone_node_state", "sync_job_state", "price_quote", "price_point", "btc_chain_tip", "btc_watched_address",
+         "btc_wallet_descriptor" CASCADE`,
+    );
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
+      PRF,
+      PASSWORD,
+    ]);
+    for (const currency of ['chf', 'eur', 'usd']) {
+      await owner.query(`INSERT INTO "price_quote" VALUES ('btc', $1, 50000, now(), now())`, [currency]);
+      for (const period of ['1d', '1w', '1m', '1y', 'all']) {
+        await owner.query(
+          `INSERT INTO "price_point" VALUES ('btc', $1, $2, now() - interval '400 days', 50000, now())`,
+          [currency, period],
+        );
+      }
+    }
+    await node('ok');
+  });
+
+  const node = (status: 'ok' | 'unavailable') => storeNodeState(db, status, 300, null);
+
+  /** What `POST live/address` stores: another script replaces the address of the account. */
+  const register = (account: string, script = SCRIPT) =>
+    owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', 'bcrt1z', $2, 'bb', 'cc', 67, 3)
+       ON CONFLICT ("wallet_account_id") DO UPDATE SET "script_pubkey" = EXCLUDED."script_pubkey", "updated_at" = now()`,
+      [account, script],
+    );
+
+  const output = (txid: string, amountSats: number, scriptPubKey = SCRIPT): WaystoneUtxo => ({
+    txid: txid.repeat(32),
+    vout: 0,
+    scriptPubKey,
+    amountSats,
+    height: 300,
+    coinbase: false,
+  });
+
+  /** A scan that read `scripts` and found `utxos`, in the order and the one transaction of the job. */
+  const scan = (utxos: WaystoneUtxo[], scripts = [SCRIPT]) =>
+    db.transaction(async (tx) => {
+      await recordScannedScripts(tx, scripts);
+      await recordUtxoScan(tx, null);
+      await storeUtxos(tx, utxos);
+    });
+
+  const run = (waystone = true, blockchains: string[] = []) =>
+    portfolioJob(
+      db,
+      { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains, waystone },
+      () => undefined,
+      new MemoryLogger(),
+      bitcoinHoldings,
+    ).run();
+
+  const holdings = async (account: string) =>
+    (
+      await owner.query(
+        `SELECT "asset_id", "source", "state", "balance"::text AS "balance", "value_chf", "test_value"
+         FROM "portfolio_holding" WHERE "wallet_account_id" = $1 ORDER BY "asset_id"`,
+        [account],
+      )
+    ).map((row: Record<string, unknown>) => [
+      row.asset_id,
+      row.source,
+      row.state,
+      row.balance,
+      row.value_chf,
+      row.test_value,
+    ]);
+  const waystone = (state: string, balance: string | null, value: number | null) => [
+    ['Waystone:BTC', 'waystone', state, balance, value, true],
+  ];
+  const stored = async (account: string) =>
+    (await owner.query(`SELECT * FROM "portfolio_account" WHERE "wallet_account_id" = $1`, [account]))[0];
+
+  const families = new WalletFamilies({ bitcoin: true, spark: false, evm: false });
+  const service = (effective = true) =>
+    new PortfolioService(
+      new ApiPortfolioStore(api),
+      featuresWith({ portfolioHistory: true }) as WalletFeatures,
+      families,
+      networksWith({ Waystone: effective }, { families }),
+    );
+
+  describe.each([
+    ['prf', PRF],
+    ['password', PASSWORD],
+  ])('for an account with seed protection %s', (_protection, account) => {
+    it('has a balance only once a scan read the address, never 0 before, then the one of its outputs', async () => {
+      await register(account);
+      await run();
+      expect(await holdings(account)).toEqual(waystone('syncing', null, null));
+      await expect(service().portfolio(account, 'chf')).resolves.toMatchObject({ state: 'syncing', total: null });
+      await scan([]);
+      await run();
+      expect(await holdings(account)).toEqual(waystone('synced', '0', 0));
+      // 21'000 sats at 50'000 per bitcoin: 10.50.
+      await scan([output('11', 20_000), output('12', 1_000)]);
+      await run();
+      expect(await holdings(account)).toEqual(waystone('synced', '21000', 10.5));
+      await expect(service().portfolio(account, 'chf')).resolves.toMatchObject({
+        state: 'synced',
+        total: 10.5,
+        testValue: true,
+      });
+    });
+  });
+
+  it('is part of the one holding of the Bitcoin test coins, and is left out while the network is off', async () => {
+    await owner.query(
+      `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
+       VALUES ($1, 200, $2, 200, now())`,
+      [MUTINYNET, 'ab'.repeat(32)],
+    );
+    const [descriptor] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}, now()) RETURNING "id"`,
+      [MUTINYNET, PRF, 'wpkh(waystone)'],
+    );
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+         "status", "synced_at", "confirmed_balance") VALUES ($1, 'tb1qwaystone', $2, 0, 0, 'synced', now(), 150000)`,
+      [MUTINYNET, descriptor.id],
+    );
+    await register(PRF);
+    await scan([output('11', 21_000)]);
+    await run(true, [MUTINYNET]);
+    const answer = await service().portfolio(PRF, 'chf');
+    expect(answer.holdings).toEqual([
+      expect.objectContaining({ asset: 'test:BTC', balance: '171000', value: 85.5, state: 'synced', testValue: true }),
+    ]);
+    expect(answer.holdings[0].parts.map(({ assetId, balance }) => [assetId, balance])).toEqual([
+      ['BitcoinMutinynet:BTC', '150000'],
+      ['Waystone:BTC', '21000'],
+    ]);
+
+    // Off in both services: the address is no wallet, and nothing of it is read or answered.
+    await run(false, [MUTINYNET]);
+    const off = await service(false).portfolio(PRF, 'chf');
+    expect(off).toMatchObject({ state: 'synced', total: 75 });
+    expect(off.assets.map(({ assetId }) => assetId)).toEqual(['BitcoinMutinynet:BTC']);
+    // An account without a live address has no holding while it is on.
+    await run();
+    expect(await holdings(PASSWORD)).toEqual([]);
+  });
+
+  it('keeps the last balance as stale while the node or the last scan of the address is not current', async () => {
+    await register(PRF);
+    await scan([output('11', 21_000)]);
+    const state = async () => {
+      await run();
+      const [[, , answered, balance]] = await holdings(PRF);
+      return [answered, balance];
+    };
+    expect(await state()).toEqual(['synced', '21000']);
+
+    await node('unavailable');
+    expect(await state()).toEqual(['stale', '21000']);
+    await node('ok');
+    expect(await state()).toEqual(['synced', '21000']);
+
+    await recordUtxoScan(db, 'busy');
+    expect(await state()).toEqual(['stale', '21000']);
+    await scan([output('11', 21_000)]);
+    expect(await state()).toEqual(['synced', '21000']);
+
+    // No scan for more than a minute: current up to the last one.
+    await owner.query(
+      `UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds' WHERE "job" = 'waystone.utxos'`,
+    );
+    await owner.query(`UPDATE "waystone_address_scan" SET "scanned_at" = now() - interval '2 hours'`);
+    expect(await state()).toEqual(['stale', '21000']);
+    const [{ last }] = await owner.query(
+      `SELECT "last_success_at" AS "last" FROM "sync_job_state" WHERE "job" = 'waystone.utxos'`,
+    );
+    expect((await stored(PRF)).synced_at).toEqual(last);
+    await scan([output('11', 21_000)]);
+    expect(await state()).toEqual(['synced', '21000']);
+
+    // Its own outputs are too many for an answer: the scan left the address out, the others count.
+    await forgetScanOf(db, [SCRIPT]);
+    expect(await state()).toEqual(['stale', '21000']);
+    const [{ changed }] = await owner.query(`SELECT max("changed_at") AS "changed" FROM "waystone_balance_change"`);
+    expect((await stored(PRF)).synced_at).toEqual(changed);
+  });
+
+  it('makes no account due by a scan without news, and syncs again with another address', async () => {
+    await register(PRF);
+    await scan([output('11', 21_000)]);
+    await run();
+    const keys = async () =>
+      (await new PortfolioStore(db, { fiat: false, spark: false, waystone: true }).accountKeys(Date.now())).get(PRF);
+    const before = await keys();
+    expect(before?.walletsKey).toBe((await stored(PRF)).wallets_key);
+    await scan([output('11', 21_000)]);
+    await register(PRF);
+    expect(await keys()).toEqual(before);
+
+    await register(PRF, SCRIPT_2);
+    await expect(service().portfolio(PRF, 'chf')).resolves.toMatchObject({ state: 'syncing', total: null });
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('syncing', null, null));
+    await scan([output('11', 21_000), output('22', 500, SCRIPT_2)], [SCRIPT_2]);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('synced', '500', 0.25));
+  });
+
+  it('gives the history each change of the balance, a payment with its change as one', async () => {
+    await register(PRF);
+    await register(PASSWORD, SCRIPT_2);
+    await scan([output('11', 50_000), output('22', 700, SCRIPT_2)], [SCRIPT, SCRIPT_2]);
+    // 19'800 sats and a fee of 200: the output goes and its change comes back in one transaction.
+    await scan([output('33', 30_000), output('22', 700, SCRIPT_2)], [SCRIPT, SCRIPT_2]);
+    const ledger = async (account: string) =>
+      (await waystoneHoldings(db, account))[0].data?.ledger.map(({ amount }) => String(amount));
+    expect(await ledger(PRF)).toEqual(['50000', '-20000']);
+    expect(await ledger(PASSWORD)).toEqual(['700']);
+    // A block that left the chain and came back with the same payment at another height moved nothing.
+    await scan([{ ...output('33', 30_000), height: 301 }, output('22', 700, SCRIPT_2)], [SCRIPT, SCRIPT_2]);
+    expect(await ledger(PRF)).toEqual(['50000', '-20000']);
+
+    // The chart: nothing before the first change, then the balance at each time.
+    await owner.query(
+      `UPDATE "waystone_balance_change" SET "changed_at" = "changed_at" - CASE WHEN "amount_sats" = 50000
+         THEN interval '20 days' ELSE interval '10 days' END WHERE "script_pubkey" = $1`,
+      [SCRIPT],
+    );
+    await run();
+    const points = await owner.query(
+      `SELECT extract(epoch FROM now() - "time") / $2 AS "age", "balance"::int AS "balance" FROM "portfolio_point"
+        WHERE "wallet_account_id" = $1 AND "resolution" = '1m' ORDER BY "time"`,
+      [PRF, DAY],
+    );
+    const at = (from: number, to: number) => [
+      ...new Set(
+        points
+          .filter(({ age }: { age: number }) => Number(age) < from && Number(age) > to)
+          .map(({ balance }: { balance: number }) => balance),
+      ),
+    ];
+    expect([at(30, 20.5), at(19.5, 10.5), at(9.5, -1)]).toEqual([[0], [50_000], [30_000]]);
+  });
+
+  describe('the events', () => {
+    let listener: Client;
+    let heard: string[] = [];
+    let marks = 0;
+
+    beforeAll(async () => {
+      listener = new Client({ connectionString: testDatabaseUrl() });
+      await listener.connect();
+      listener.on('notification', ({ channel, payload }) =>
+        channel === 'portfolio_test_mark' ? marks++ : heard.push(`${channel} ${payload}`.trim()),
+      );
+      await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHANNEL}"`);
+      await listener.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      await listener.query(`LISTEN "portfolio_test_mark"`);
+    });
+
+    afterAll(() => listener?.end());
+
+    /** How often `write` told the portfolio: notifications come in the order of the commits. */
+    async function told(write: () => Promise<unknown>): Promise<number> {
+      const settle = async () => {
+        const mark = marks + 1;
+        await listener.query(`SELECT pg_notify('portfolio_test_mark', '')`);
+        await pollUntil(() => marks >= mark);
+      };
+      await settle();
+      heard = [];
+      await write();
+      await settle();
+      return heard.filter((event) => event === WAYSTONE_PORTFOLIO_CHANNEL).length;
+    }
+
+    it('tells every change of a balance or of its state once, and nothing else', async () => {
+      expect(await told(() => register(PRF))).toBe(1);
+      expect(await told(() => register(PRF))).toBe(0);
+      expect(await told(() => scan([]))).toBe(1);
+      expect(await told(() => scan([]))).toBe(0);
+      expect(await told(() => scan([output('11', 50_000)]))).toBe(1);
+      expect(await told(() => scan([output('11', 50_000)]))).toBe(0);
+      expect(await told(() => scan([output('33', 30_000)]))).toBe(1);
+      expect(await told(() => node('ok'))).toBe(0);
+      expect(await told(() => node('unavailable'))).toBe(1);
+      expect(await told(() => node('unavailable'))).toBe(0);
+      expect(await told(() => node('ok'))).toBe(1);
+      expect(await told(() => recordUtxoScan(db, 'busy'))).toBe(1);
+      expect(await told(() => recordUtxoScan(db, 'busy'))).toBe(0);
+      expect(await told(() => scan([output('33', 30_000)]))).toBe(1);
+      expect(await told(() => forgetScanOf(db, [SCRIPT]))).toBe(1);
+      expect(await told(() => scan([output('33', 30_000)]))).toBe(1);
+      expect(await told(() => register(PRF, SCRIPT_2))).toBe(1);
+      // A check and a scan after more than a minute without one.
+      await owner.query(
+        `UPDATE "waystone_node_state" SET "checked_at" = now() - interval '61 seconds',
+           "rules_checked_at" = now() - interval '61 seconds'`,
+      );
+      expect(await told(() => node('ok'))).toBe(1);
+      await owner.query(`UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds'`);
+      expect(await told(() => recordUtxoScan(db, null))).toBe(1);
+      // Another job of the sync service, and a transaction that rolls back.
+      expect(
+        await told(() => owner.query(`INSERT INTO "sync_job_state" ("job", "last_run_at") VALUES ('other', now())`)),
+      ).toBe(0);
+      const aborted = () =>
+        db
+          .transaction(async (tx) => {
+            await storeUtxos(tx, []);
+            throw new Error('abort');
+          })
+          .catch(() => undefined);
+      expect(await told(aborted)).toBe(0);
+    });
+
+    it('brings a new balance from the scan to the open wallet without the interval of the job', async () => {
+      await register(PASSWORD);
+      let running: Promise<unknown> = Promise.resolve();
+      const module: SyncModule = await withSwitchesAsync(
+        'dev',
+        {
+          walletFeatures: { portfolioHistory: true, waystoneRegtest: true, fiatBalances: false },
+          walletNetworks: { Waystone: true },
+          walletFamilies: { spark: false },
+        },
+        () =>
+          portfolioModule({
+            env: {},
+            config: { environment: 'dev', databaseUrl: roleUrl(SYNC_ROLE) },
+            db,
+            metrics: new SyncMetrics(),
+            log: new MemoryLogger(),
+            trigger: () => {
+              running = running.then(() => module.jobs[0].run());
+            },
+          } as unknown as SyncContext),
+      );
+      await module.start?.();
+      try {
+        // Nothing runs the job here but an event: first the connect of the listener, then the scan.
+        await pollUntil(async () => (await holdings(PASSWORD)).length === 1);
+        heard = [];
+        await scan([output('11', 21_000)]);
+        await pollUntil(() => heard.includes(`${LIVE_EVENTS_CHANNEL} ${PASSWORD}:portfolio`));
+        expect(await holdings(PASSWORD)).toEqual(waystone('synced', '21000', 10.5));
+      } finally {
+        await module.stop?.();
+        await running;
+      }
+    });
+  });
+
+  describe('the migration 1799581500000-WaystonePortfolio', () => {
+    const reads = WAYSTONE_PORTFOLIO_READS.map(([signature]) => signature);
+
+    it('lets each role call only what it reads, and none the triggers or the table', async () => {
+      const mayCall = async (role: string, signatures: readonly string[]) => {
+        const allowed: string[] = [];
+        for (const signature of signatures) {
+          const [{ may }] = await owner.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "may"`, [
+            role,
+            signature,
+          ]);
+          if (may) {
+            allowed.push(signature);
+          }
+        }
+        return allowed;
+      };
+      const all = [...reads, ...WAYSTONE_PORTFOLIO_TRIGGER_FUNCTIONS];
+      expect(await mayCall('public', all)).toEqual([]);
+      expect(await mayCall(API_ROLE, all)).toEqual(['waystone_portfolio_wallets(uuid, smallint)']);
+      expect(await mayCall(SYNC_ROLE, all)).toEqual(reads);
+      for (const connection of [api, db] as { query: (sql: string) => Promise<unknown> }[]) {
+        for (const sql of [
+          `SELECT 1 FROM "waystone_balance_change"`,
+          `INSERT INTO "waystone_balance_change" VALUES (3, 's', now(), 1)`,
+        ]) {
+          await expect(connection.query(sql)).rejects.toThrow('permission denied');
+        }
+      }
+      // No temporary object of a session stands in for one a function with the rights of the owner names.
+      const definers = await owner.query(
+        `SELECT "proname" AS "name", 'search_path=pg_catalog, public, pg_temp' = ANY("proconfig") AS "fixed"
+           FROM pg_proc WHERE "proname" LIKE 'waystone\\_portfolio\\_%' AND "prosecdef" ORDER BY 1`,
+      );
+      expect(definers).toEqual(
+        ['changes', 'outputs', 'state', 'wallets'].map((name) => ({ name: `waystone_portfolio_${name}`, fixed: true })),
+      );
+    });
+
+    it('goes down and up again, and starts the history with the stored balances', async () => {
+      await register(PRF);
+      await scan([output('11', 20_000), output('12', 1_000)]);
+      const objects = async () => {
+        const [row] = await owner.query(
+          `SELECT to_regclass('waystone_balance_change')::text AS "table",
+             (SELECT count(*)::int FROM pg_trigger WHERE "tgname" LIKE 'waystone\\_portfolio\\_%') AS "triggers",
+             (SELECT count(*)::int FROM pg_proc WHERE "proname" LIKE 'waystone\\_portfolio\\_%') AS "functions"`,
+        );
+        return row;
+      };
+      const there = {
+        table: 'waystone_balance_change',
+        triggers: WAYSTONE_PORTFOLIO_TRIGGERS.length,
+        functions: reads.length + WAYSTONE_PORTFOLIO_TRIGGER_FUNCTIONS.length,
+      };
+      expect(await objects()).toEqual(there);
+      const migration = new WaystonePortfolio1799581500000();
+      const runner = owner.createQueryRunner();
+      try {
+        await migration.down(runner);
+        expect(await objects()).toEqual({ table: null, triggers: 0, functions: 0 });
+        await migration.up(runner);
+      } finally {
+        await runner.release();
+      }
+      expect(await objects()).toEqual(there);
+      const [{ data }] = await waystoneHoldings(db, PRF);
+      expect(data).toMatchObject({ balance: 21_000n, complete: true });
+      expect(data?.ledger.map(({ amount }) => amount)).toEqual([21_000n]);
+    });
+  });
+});
