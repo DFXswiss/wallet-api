@@ -42,6 +42,7 @@ import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
+import { AssetStateStore } from '../../../src/prices/asset-states';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { NODE_STATE_MAX_AGE_SECONDS, WaystoneLiveService } from '../../../src/waystone/live/live.service';
@@ -1239,7 +1240,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       };
       const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
       await source.initialize();
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+      const states = new AssetStateStore(source);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening, 10);
@@ -1259,8 +1261,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         let delivered: (kinds: readonly string[]) => void = () => undefined;
         const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
         const other = jest.fn();
-        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() });
-        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, close: jest.fn() });
+        const assets = jest.fn();
+        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), assets, close: jest.fn() });
+        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, assets, close: jest.fn() });
         const scan = node.handlers.scantxoutset;
         node.handlers.scantxoutset = busy;
         expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([first]);
