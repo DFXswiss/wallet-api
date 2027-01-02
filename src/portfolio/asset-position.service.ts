@@ -133,7 +133,7 @@ export class AssetPositionService {
  * The answered value of `balance`, in its smallest unit. The stored value has 2 decimals, which are too few below 1: a
  * holding worth less than half a cent would be 0. There it is the balance at the answered price, with 12 significant
  * digits as the change of the price, so only a balance of 0 has the value 0. Null while the balance, the stored value or
- * the price is not known.
+ * the price is not known, whatever the reason: also while the contract of the asset has no price (`no_price`).
  */
 export function positionValue(
   stored: number | null,
@@ -144,7 +144,9 @@ export function positionValue(
   if (stored === null || balance === null || price === null) {
     return null;
   }
-  return stored >= 1 ? stored : Number(((Number(balance) / 10 ** decimals) * price).toPrecision(12));
+  const value = stored >= 1 ? stored : Number(((Number(balance) / 10 ** decimals) * price).toPrecision(12));
+  // A value that is no finite number is not known: JSON would turn it into null beside a known price.
+  return Number.isFinite(value) ? value : null;
 }
 
 /** The known balance of a holding in the unit of `decimals`, which is the most any of them has. */

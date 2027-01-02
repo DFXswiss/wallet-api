@@ -12,9 +12,10 @@ export type JobResult = { lagSeconds?: number; leftOut?: number; partial?: boole
 
 /**
  * What a trigger tells a job: which of its events it was, and which input it was about, by a number that the stored input
- * has too, for example its time.
+ * has too, for example its time. `mark` tells two inputs of the same number apart where that can happen: two states of
+ * one block time.
  */
-export type JobEvent = { name: string; at: number };
+export type JobEvent = { name: string; at: number; mark?: string };
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */

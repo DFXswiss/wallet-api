@@ -118,6 +118,7 @@ describe('wallet schema safety', () => {
       'price_source',
       'price_contract_quote',
       'price_request_day',
+      'price_source_request',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',

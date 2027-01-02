@@ -59,7 +59,12 @@ export class AssetPositionPriceDto {
   @ApiProperty({ enum: ASSET_PRICE_STATES })
   state: AssetPriceState;
 
-  @ApiProperty({ enum: ASSET_PRICE_REASONS, nullable: true, description: 'Set exactly while `state` is `unknown`.' })
+  @ApiProperty({
+    enum: ASSET_PRICE_REASONS,
+    nullable: true,
+    description:
+      'Set exactly while `state` is `unknown`. `no_price`: the contract of the asset was read and has no price now.',
+  })
   reason: AssetPriceReason | null;
 
   @ApiProperty({ enum: ASSET_PRICE_SOURCES, nullable: true, description: 'Null for an asset without a price source.' })

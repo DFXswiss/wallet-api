@@ -13,7 +13,8 @@ import {
 } from '../../src/sync/prices/price-simulator';
 import type { PriceSource } from '../../src/sync/prices/price-writer';
 import { HISTORY_DAYS, QUOTE_JOB, historyJobName, priceJobs } from '../../src/sync/prices/prices.module';
-import { MemoryLogger } from './support/fakes';
+import { UncachedRequests } from '../../src/sync/prices/source-requests';
+import { MemoryLogger, RecordingDb } from './support/fakes';
 
 // 25 s into a minute, 3 min 25 s into a step of 5 minutes.
 const NOW_S = 1_800_000_205;
@@ -140,7 +141,9 @@ describe('the price simulator', () => {
       dropOtherSource: jest.fn(async () => undefined),
     };
     const asked = jest.spyOn(simulator, 'getJson');
-    const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), now: () => NOW };
+    // The simulator has no cache: nothing is recorded, and the answer is read at the time of the database.
+    const requests = new UncachedRequests(new RecordingDb(() => [{ now: new Date(NOW) }]));
+    const tools = { budget: UNLIMITED, requests, log: new MemoryLogger(), retry: jest.fn(), now: () => NOW };
     const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, tools);
     const run = (name: string) => jobs.find((job) => job.name === name)?.run();
 

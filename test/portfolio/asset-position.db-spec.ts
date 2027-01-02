@@ -363,6 +363,31 @@ describe('the position of an account in an asset', () => {
       }
     });
 
+    // The contract was read and has no price: the row of its answer has the price NULL. A price derived from an
+    // earlier answer that is still stored is not answered beside it, and values nothing.
+    it('keeps the amounts and answers no value while the contract of the price has none: no_price', async () => {
+      await source.query(`UPDATE "wallet_asset_identity" SET "price_asset" = 'FPS' WHERE "id" = 'BTC'`);
+      try {
+        await source.query(`INSERT INTO "price_contract_quote" VALUES ('FPS', NULL, $1, $2)`, [
+          at(NOW - 20),
+          at(NOW - 10),
+        ]);
+        await source.query(`INSERT INTO "price_quote" VALUES ('FPS', 'chf', 1311.09, $1, $2)`, [
+          at(NOW - 20),
+          at(NOW - 10),
+        ]);
+        const { body } = await get();
+        expect(body).toMatchObject({
+          ...withoutValue,
+          price: { state: 'unknown', reason: 'no_price', source: 'contract', price: null, change: null },
+        });
+        expect(JSON.stringify(body)).not.toContain('1311.09');
+      } finally {
+        await source.query(`DELETE FROM "price_contract_quote" WHERE "price_asset" = 'FPS'`);
+        await source.query(`UPDATE "wallet_asset_identity" SET "price_asset" = 'BTC' WHERE "id" = 'BTC'`);
+      }
+    });
+
     it('answers no value of nothing either', async () => {
       await source.query(`DELETE FROM "price_quote"`);
       await portfolio([]);

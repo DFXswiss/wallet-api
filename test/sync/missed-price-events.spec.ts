@@ -7,6 +7,7 @@ import {
   CONTRACT_PRICE_JOB,
   CONTRACT_STATE_EVENT,
   MARKET_PRICES_EVENT,
+  contractStateMark,
 } from '../../src/sync/prices/contract-prices';
 import { HttpJsonClient } from '../../src/sync/prices/http-json';
 import {
@@ -21,6 +22,9 @@ import { MemoryLogger } from './support/fakes';
 
 const NOW = 1_800_000_000_000;
 const RAW = '1324061251906770474102';
+const FRANKENCOIN = { equity: 1n, totalSupply: 1n, price: BigInt(RAW) };
+/** The mark of the one state every block of these tests has. */
+const MARK = contractStateMark(FRANKENCOIN);
 const env = {
   WALLET_PRICE_URL: 'https://prices.example/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd',
   WALLET_PRICE_HISTORY_URL: 'https://prices.example/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
@@ -70,7 +74,11 @@ describe('a start that never reaches a job of the prices', () => {
       }
       const synced = rows.zchfSynced === null ? null : new Date(rows.zchfSynced);
       const rate = { currency: synced && 'chf', rate: 1, source_time: synced, synced_at: synced };
-      return [{ asset: 'FPS', price: RAW, decimals: 18, time: rows.block.time, ...rate }];
+      const state = { asset: 'FPS', price: RAW, decimals: 18, empty: false, mark: MARK, time: rows.block.time };
+      return [{ ...state, ...rate }];
+    } else if (sql.includes('"price_source_request"')) {
+      // The record of the requests notes each one and answers the time of the database.
+      return [{ asked_at: new Date(now).toISOString(), answered_at: new Date(now) }];
     } else if (sql.includes('FROM "price_source"')) {
       return [{ asset: 'ZCHF', market_id: 'frankencoin', simulated_usd: 1.25 }];
     }
@@ -111,10 +119,10 @@ describe('a start that never reaches a job of the prices', () => {
   const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
   /** Stores the contract state of a new block and tells of it, as `evm.Ethereum.deuro-frankencoin` does. */
   async function block(height: number) {
-    const frankencoin = { equity: 1n, totalSupply: 1n, price: BigInt(RAW) };
-    const { time } = await states.save({ block: { height, time: new Date() }, frankencoin, savings: [] });
-    if (!lost(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() })) {
-      runner.trigger(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() });
+    const { time } = await states.save({ block: { height, time: new Date() }, frankencoin: FRANKENCOIN, savings: [] });
+    const event = { name: CONTRACT_STATE_EVENT, at: time.getTime(), mark: MARK };
+    if (!lost(CONTRACT_PRICE_JOB, event)) {
+      runner.trigger(CONTRACT_PRICE_JOB, event);
     }
     return time.toISOString();
   }

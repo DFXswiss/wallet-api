@@ -153,6 +153,58 @@ describe('the current price of an asset', () => {
       const price = await service(assetStore(FPS, { contract: stored })).current('FPS', NOW);
       expect(price).toMatchObject({ reason: 'not_synced', contractPrice: null });
     });
+
+    it('answers no price for a contract that has none, whatever derived price is still stored', async () => {
+      const none = { ...contract, price: null };
+      const fresh = [quote('chf', 1312.4), quote('usd', 1600)];
+      for (const quotes of [[], fresh]) {
+        const price = await service(assetStore(FPS, { quotes, contract: none })).current('FPS', NOW);
+        expect(price).toMatchObject({ state: 'unknown', reason: 'no_price', ...NO_PRICE, contractPrice: null });
+      }
+      // An answer without a price that may not be shown says nothing: the stored prices are judged by themselves.
+      const old = { ...none, sourceTime: ago(25 * HOUR) };
+      const price = await service(assetStore(FPS, { quotes: fresh, contract: old })).current('FPS', NOW);
+      expect(price).toMatchObject({ state: 'known', reason: null, chf: 1312.4 });
+    });
+  });
+
+  it.each<[string, number]>([
+    ['infinite', Infinity],
+    ['not a number', NaN],
+    ['zero', 0],
+    ['below zero', -5],
+  ])(
+    'never answers a stored value that is %s: the price is unknown, not zero and not null beside known',
+    async (_c, bad) => {
+      const alone = await service(assetStore({}, { quotes: [quote('chf', bad)] })).current('ETH', NOW);
+      expect(alone).toMatchObject({ state: 'unknown', reason: 'not_synced', ...NO_PRICE });
+      // Beside a price in another currency only that one is known.
+      const beside = await service(assetStore({}, { quotes: [quote('chf', bad), quote('usd', 3)] })).current(
+        'ETH',
+        NOW,
+      );
+      expect(beside).toMatchObject({ state: 'known', chf: null, eur: null, usd: 3 });
+    },
+  );
+
+  it.each<[string, number, number]>([
+    ['their ratio is infinite', Number.MIN_VALUE, Number.MAX_VALUE],
+    ['the first is zero', 0, 1],
+    ['the last is infinite', 1, Infinity],
+    ['one is not a number', NaN, 1],
+    ['one is below zero', -1, 1],
+  ])('tells no change between two points when %s', (_case, first, last) => {
+    const points = [
+      { time: 1, price: first },
+      { time: 2, price: last },
+    ];
+    expect(changeOf(points, '1d', 3)).toBeNull();
+    // The largest change that is a number is told.
+    const large = [
+      { time: 1, price: 1 },
+      { time: 2, price: 1e300 },
+    ];
+    expect(changeOf(large, '1d', 3)).toMatchObject({ absolute: 1e300, percent: 1e302 });
   });
 
   it.each(['XYZ', 'btc '])('answers 404 for "%s", which is not listed', async (asset) => {

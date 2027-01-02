@@ -128,7 +128,7 @@ export class AssetStateStore {
       quote_asset: string | null;
       test_value: boolean;
       contract_price: string | null;
-      contract_time: Date;
+      contract_time: Date | null;
       contract_simulated: boolean;
     }[] = await db.query(
       `SELECT s."asset", s."price_asset", s."source", s."quote_asset", s."test_value",
@@ -197,14 +197,14 @@ export class AssetStateStore {
           syncedAt: new Date(quote.synced_at),
           simulated: quote.simulated,
         })),
-      contract:
-        row.contract_price === null
-          ? null
-          : {
-              price: row.contract_price,
-              sourceTime: new Date(row.contract_time),
-              simulated: row.contract_simulated,
-            },
+      // A row without a price is a contract that was read and has none; no row, one that was never read.
+      contract: !row.contract_time
+        ? null
+        : {
+            price: row.contract_price,
+            sourceTime: new Date(row.contract_time),
+            simulated: row.contract_simulated,
+          },
       series: series
         .filter((ends) => ends.asset === row.price_asset)
         .map((ends) => ({

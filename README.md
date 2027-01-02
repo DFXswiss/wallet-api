@@ -2100,8 +2100,8 @@ asset, and for the history 400 `CurrencyInvalid` and 400 `PeriodInvalid`.
 
 With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
 their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
-`changed` or `failed` with a `reason`; a reload within 60 seconds of the last comparison of the same thing is not compared
-and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
+`changed` or `failed` with a `reason`; a reload within 60 seconds of the last answer of the source for the same thing, whichever job
+or instance of the sync service asked for it, is not compared and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
 it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`. No request waits for another
 account; one whose own account is locked for more than 200 ms, or that comes while another request of the account is
 still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing

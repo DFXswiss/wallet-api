@@ -9,6 +9,8 @@ describe('the value of a position', () => {
     ['more than 0 for the smallest amount', 0, '1', 18, 0.5, 5e-19],
     ['0 for an amount of 0', 0, '0', 8, 40_000, 0],
     ['unknown without a price', 0, '1', 8, null, null],
+    ['unknown without a price, also beside a stored value', 108.77, '150000', 8, null, null],
+    ['unknown where the computed one is no finite number', 0, `1${'0'.repeat(308)}`, 0, 40_000, null],
     ['unknown without an amount', null, null, 8, 40_000, null],
     ['unknown while the holding is not valued', null, '1', 8, 40_000, null],
   ])('is %s', (_case, stored, balance, decimals, price, value) => {

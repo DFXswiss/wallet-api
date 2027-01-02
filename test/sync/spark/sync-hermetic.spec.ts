@@ -75,7 +75,7 @@ const BASE_ENV = {
 
 /** A database that answers every statement but its clock with no rows, and records them. */
 function fakeDb() {
-  const db = new RecordingDb((sql) => (sql === 'SELECT now() AS "now"' ? [{ now: new Date() }] : []));
+  const db = new RecordingDb((sql) => (sql.startsWith('SELECT now() AS "now"') ? [{ now: new Date() }] : []));
   const close = jest.fn(async () => undefined);
   const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
   return {
