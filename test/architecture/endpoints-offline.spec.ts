@@ -6,6 +6,7 @@ import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
@@ -27,6 +28,7 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { responseTimeLogger } from '../response-time-logger';
+import { CORE, deviceAddress, deviceKey, signMessage } from '../wallets/device.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
@@ -149,6 +151,7 @@ const KEEPER_CANCELLED_PREPARE = '00000000-0000-4000-8000-00000000f0a2';
 const KEEPER_LOOKUP = '00000000-0000-4000-8000-00000000f0b1';
 const KEEPER_SPARK_SEND = '00000000-0000-4000-8000-00000000f0c1';
 const KEEPER_ADDRESS_WALLET = '00000000-0000-4000-8000-00000000f0d1';
+const KEEPER_DEVICE_WALLET = '00000000-0000-4000-8000-00000000f0d2';
 const KEEPER_HISTORY_ID = `h-${'A'.repeat(22)}`;
 /** Two broadcast payments, one for the cancel and one for the speed-up, and an unconfirmed incoming transaction. */
 const KEEPER_SENT_CANCELLED = signedPayment('b', RBF_SEQUENCE);
@@ -340,6 +343,10 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
+  /** The body of a device proof: a fresh challenge of the device wallet, signed with its key. */
+  deviceProofBody: () => Promise<unknown>;
+  /** The body of a payment of the device wallet, bound, synced and funded for this case. */
+  devicePrepareBody: () => Promise<unknown>;
   /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
    * the contract state or in that of the balances. It gives no body: the reload takes none.
@@ -2362,6 +2369,32 @@ function successCases(context: Context): Case[] {
         ),
     },
     {
+      route: 'POST /v1/wallet/wallets/:id/device/challenge',
+      label: 'a challenge for the key of a device account',
+      status: 200,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/device/challenge`,
+      session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/device',
+      label: 'bind a device account with a proof of its key',
+      status: 200,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/device`,
+      session: 'keeper',
+      json: () => context.deviceProofBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment of a device account',
+      status: 201,
+      method: 'POST',
+      path: `${bitcoin}/prepare`,
+      session: 'keeper',
+      json: () => context.devicePrepareBody(),
+    },
+    {
       route: `POST ${wallets}/:id/name`,
       label: 'name a stored address wallet',
       status: 200,
@@ -2480,6 +2513,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
   const stepper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const keeper = new TestAuthenticator('localhost', 'http://localhost:3000');
+  /** What the broadcaster writes once the node took the OpenCryptoPay payments and recoveries earlier cases queued. */
+  const broadcastOpenCryptoPay = () =>
+    app.get(DataSource).query(
+      `UPDATE btc_outgoing_transaction SET status = 'broadcast'
+       WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
+    );
   const context = (): Context => ({
     submitBody: () => submitBody,
     newAddressBody: async () => {
@@ -2583,6 +2622,56 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return body;
     },
+    deviceProofBody: async () => {
+      const path = `/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device/challenge`;
+      const { challengeId, message } = await post(path, {}, keeperToken);
+      return { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
+    },
+    devicePrepareBody: async () => {
+      // The account has no other payment on its way: the node took the OpenCryptoPay payments the earlier cases queued,
+      // also the one handed to the provider, which holds the account for an hour after its hand-over.
+      await app
+        .get(DataSource)
+        .query(
+          `UPDATE btc_outgoing_transaction SET status = 'broadcast' WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued'`,
+        );
+      const proof = await context().deviceProofBody();
+      await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
+      const dataSource = app.get(DataSource);
+      const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+      // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.
+      const address = deviceAddress(1, 0);
+      const { txid } = spendableUtxo(100_000, '7', address);
+      const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
+      await dataSource.query(
+        `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+         VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now()) ON CONFLICT DO NOTHING`,
+        [txid, raw, raw.length / 2],
+      );
+      await dataSource.query(
+        `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+         VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now()) ON CONFLICT DO NOTHING`,
+        [txid, address, Buffer.from(decodeWalletAddress(network, address).script).toString('hex')],
+      );
+      await dataSource.query(
+        `UPDATE btc_utxo u SET key_id = w.key_id FROM btc_watched_address w
+         WHERE w.blockchain = u.blockchain AND w.address = u.address AND w.address = $1`,
+        [address],
+      );
+      await dataSource.query(
+        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200,
+           rows_synced_at = now(), rows_key_id = key_id, rows_tx_count = 0
+         WHERE address IN (SELECT address FROM account_wallet_address WHERE wallet_id = $1)`,
+        [KEEPER_DEVICE_WALLET],
+      );
+      return context().synced({
+        importId: KEEPER_DEVICE_WALLET,
+        bip32Derivation: true,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+      });
+    },
     reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(
         `UPDATE "${table}" SET "accepted_at" =
@@ -2640,11 +2729,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     },
     openCryptoPayBody: async (step) => {
       await context().synced();
-      // What the broadcaster writes once the node took the recovery an earlier case queued.
-      await app.get(DataSource).query(
-        `UPDATE btc_outgoing_transaction SET status = 'broadcast'
-         WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
-      );
+      await broadcastOpenCryptoPay();
       const recovers = step.startsWith('recover/');
       const body = {
         ...(recovers ? {} : { addresses: [KEEPER_PAY_ADDRESS] }),
@@ -3544,6 +3629,17 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     `INSERT INTO account_wallet_address (wallet_id, wallet_account_id, blockchain, address, script_type)
      VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh')`,
     [KEEPER_ADDRESS_WALLET, account, KEEPER_WATCHED_ADDRESS],
+  );
+  // The device account of a hardware wallet, not bound yet.
+  await dataSource.query(
+    `INSERT INTO account_wallet (id, wallet_account_id, kind, blockchain, descriptor, account_key)
+     VALUES ($1, $2, 'xpub', 'BitcoinRegtest', $3, $4)`,
+    [
+      KEEPER_DEVICE_WALLET,
+      account,
+      `${CORE.descriptor}#${CORE.checksum}`,
+      descriptorAccountKey(parseWalletDescriptor(CORE.descriptor, network, ['wpkh'])),
+    ],
   );
   await storeContacts(dataSource, account);
   await storeReloads(dataSource, account);

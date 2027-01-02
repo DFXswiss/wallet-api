@@ -47,8 +47,10 @@ import type { WalletFamily } from './wallet-families';
 //   the answer of `POST /v1/wallet/bitcoin/:blockchain/prepare`, the values of its amount and fee, both from the stored
 //   prices (README.md, "BTC value"); while off, the route answers 403 `WalletFeatureDisabled` and prepare reads no
 //   price and answers without `fiat`.
-// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
-//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+// - `hardwareWallets`: the request fields `bip32Derivation` and `importId` of `POST
+//   /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32 derivation and the payment of a bound device account, and, while
+//   `walletManagement` is on as well, `POST /v1/wallet/wallets/:id/device/challenge` and `.../device`, the proof that binds
+//   one (README.md, "Hardware wallets"); while off, these routes and a prepare with either field answer 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
 // - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
 //   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
