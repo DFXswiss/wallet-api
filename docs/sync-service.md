@@ -643,7 +643,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   run goes on. That read costs electrs no lookup it would go on with, and no address work goes over its connection, so
   its timeout does not say that the next address request fails as well; when the server is still busy, that request times
   out itself and ends the run. The timeout still counts as the first one of the run, so a later one is not booked on its
-  address: the server was slow before it.
+  address: the server was slow before it. It never counts as a request of an address, also when the handshake of
+  `relayFee` asks for the same block header as the read of an address (the checkpoint of Mutinynet).
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:

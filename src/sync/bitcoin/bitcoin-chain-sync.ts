@@ -74,6 +74,13 @@ function timeoutKey(method: string, params: readonly unknown[]): string {
 }
 
 /**
+ * Names every timeout on the connection of the relay minimum, its handshake included, in place of `timeoutKey`: that
+ * handshake can ask for the same block header as the read of an address (the checkpoint of Mutinynet), and its timeout
+ * must never pass for one of the address. No `timeoutKey` equals it: each of them has a space.
+ */
+const RELAY_FEE_TIMEOUT = 'relayFee';
+
+/**
  * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
  * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
  * history under the lock of the blockchain; a longer one is marked `HISTORY_TOO_LONG`, unsubscribed, and not read
@@ -250,8 +257,9 @@ export class BitcoinChainSync {
    */
   private runTimedOut = false;
   /**
-   * The request (`timeoutKey`) that was the first timeout of this run, also one of the relay minimum. Only that timeout
-   * can be its address's own; a later one may have waited behind the first lookup and books nothing.
+   * The request (`timeoutKey`) that was the first timeout of this run, or `RELAY_FEE_TIMEOUT`, which is no request of an
+   * address. Only that timeout can be its address's own; a later one may have waited behind the first lookup and books
+   * nothing.
    */
   private firstTimeout: string | undefined;
   private readonly descriptors = new Map<string, RegisteredDescriptor>();
@@ -350,10 +358,15 @@ export class BitcoinChainSync {
    * of it, also when nobody waits for its answer (an unsubscribe, a ping, the handshake of a connect). One on the
    * connection of the relay minimum (`relayFee`) ends no address run: no address work goes over it, and what it asks
    * costs the server no lookup, so nothing says that the next address request fails as well. It still counts as the first
-   * timeout of the run: the server was slow before a later one, which is then not booked on its address.
+   * timeout of the run, under a name no request of an address has (`RELAY_FEE_TIMEOUT`): the server was slow before a
+   * later one, which is then not booked on its address.
    */
   onTimeout(method: string, params: readonly unknown[], role?: ElectrumRole): void {
-    this.noteTimeout(timeoutKey(method, params), role !== 'relayFee');
+    if (role === 'relayFee') {
+      this.noteTimeout(RELAY_FEE_TIMEOUT, false);
+      return;
+    }
+    this.noteTimeout(timeoutKey(method, params));
   }
 
   /**
@@ -963,10 +976,10 @@ export class BitcoinChainSync {
     this.notified.clear();
     this.rolledBack = false;
     try {
-      // After any timeout of this run (`runTimedOut`), on either connection, the run sends no further request to the
-      // server: electrs may still be busy with that lookup (it finishes it), so a probe read, a control request or a
-      // read of a further gap round behind it would time out as well and put a good address into quarantine or fail the
-      // run. The rest waits for the next run; a used descriptor address triggers it at once, so it extends the gap.
+      // After a timeout of this run (`runTimedOut`), on any connection but `relayFee`, the run sends no further request
+      // to the server: electrs may still be busy with that lookup (it finishes it), so a probe read, a control request
+      // or a read of a further gap round behind it would time out as well and put a good address into quarantine or fail
+      // the run. The rest waits for the next run; a used descriptor address triggers it at once, so it extends the gap.
       const confirmedUsed = await this.syncConfirmedAddresses(statuses);
       if (this.runTimedOut || this.suspects.size > 0) {
         // Also while a timeout on the address connection is still undecided.
@@ -1211,8 +1224,9 @@ export class BitcoinChainSync {
    * Subscribes the next stage of the confirmed addresses that are not subscribed (`GROUPS_PER_STAGE` groups): the ones
    * of `first` (scripthashes) before those left from earlier stages. `connects` is the connection `unsubscribed` was
    * loaded for. Their status hashes go to `statuses`. A refused subscription is handled here; a lost connection throws,
-   * and the next run loads all of them again. After a timeout of this run, on any connection, no further group is sent.
-   * Answers the rows of the stage, read anew, so an address that is no confirmed one any more is left out.
+   * and the next run loads all of them again. After a timeout of this run, on any connection but `relayFee`, no further
+   * group is sent. Answers the rows of the stage, read anew, so an address that is no confirmed one any more is left
+   * out.
    */
   private async subscribeStage(
     first: readonly string[],

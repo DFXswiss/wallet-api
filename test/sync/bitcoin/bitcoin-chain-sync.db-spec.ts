@@ -4066,6 +4066,68 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(refusedAfterTimeouts()).toBeUndefined();
       });
 
+      it('is not quarantined when the relay fee handshake timed out first, on the same block header', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        // A payment in a block the store lacks, which is the checkpoint of the chain as well (block 2000000 of Mutinynet).
+        const CHECKPOINT = 50;
+        const funding = fundingTx([[address, 1_000n]]);
+        addTx(funding);
+        histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: CHECKPOINT }]);
+        unspent.set(hashOf(0, 0), [{ tx_hash: funding.txid, tx_pos: 0, height: CHECKPOINT, value: 1_000 }]);
+        const timeouts = jest.spyOn(split, 'onTimeout');
+        const relayFee = new ElectrumConnection(
+          'BitcoinRegtest',
+          { host: '127.0.0.1', port: mock.port },
+          { genesisHash: GENESIS, checkpoint: { height: CHECKPOINT, hash: chain[CHECKPOINT].hash } },
+          split,
+          log,
+          metrics,
+          // No second connect during the test.
+          { requestTimeoutMs: TIMEOUT, pingIntervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 },
+          connector,
+          'relayFee',
+        );
+        // First the handshake of the relay fee times out, during the lookup of the address.
+        const history = mock.handlers['blockchain.scripthash.get_history'];
+        mock.handlers['blockchain.scripthash.get_history'] = async (params, socket) => {
+          relayFee.start();
+          await until(() => timeouts.mock.calls.length > 0);
+          return history(params, socket);
+        };
+        // Then a ping of the chain connection, while the probe waits for the same header, which times out last.
+        const header = mock.handlers['blockchain.block.header'];
+        mock.handlers['blockchain.block.header'] = (params, socket) => {
+          if (params[0] !== CHECKPOINT) {
+            return header(params, socket);
+          }
+          if (timeouts.mock.calls.length > 0) {
+            split.onTimeout('server.ping', [], 'chain');
+          }
+          return hold(socket, () => header(params, socket));
+        };
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          await relayFee.stop();
+        }
+        expect(timeouts.mock.calls).toEqual([
+          ['blockchain.block.header', [CHECKPOINT], 'relayFee'],
+          ['server.ping', [], 'chain'],
+          ['blockchain.block.header', [CHECKPOINT], 'probe'],
+        ]);
+        expect(await watched(address)).toMatchObject({
+          status: 'pending',
+          failed_attempts: 0,
+          next_retry_at: null,
+          last_error: null,
+        });
+        expect(log.messages('warn')).toContain(
+          'address timed out behind an earlier timeout of this run, nothing booked',
+        );
+      });
+
       it('refuses a synced requested address when the decision on it times out, and deletes its rows', async () => {
         await connectAll();
         const address = account.address(0, 0);
