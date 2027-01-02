@@ -8,7 +8,7 @@ import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve'
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import type { PostJson } from '../../../src/sync/waystone/waystone-node-client';
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
-import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
+import { SHARED_POOL_IDLE_MS, waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { pollUntil } from '../../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
@@ -159,8 +159,15 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       const { ctx, log } = context(SHARED, 'dev');
       const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false })(ctx);
       expect(connect.mock.calls).toEqual([
-        [ctx.config.databaseUrl, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 }],
+        [
+          ctx.config.databaseUrl,
+          log,
+          undefined,
+          { applicationName: 'wallet-sync-waystone', max: 1, idleTimeoutMs: SHARED_POOL_IDLE_MS },
+        ],
       ]);
+      // The connection stays open over the pause between two runs.
+      expect(SHARED_POOL_IDLE_MS).toBeGreaterThan(WAYSTONE_INTERVAL_MS);
       await module.stop?.();
     } finally {
       connect.mockRestore();

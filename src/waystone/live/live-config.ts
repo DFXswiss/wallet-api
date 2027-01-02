@@ -60,6 +60,13 @@ export function workOf(payload: string): { kind: WaystoneWorkKind; id: string } 
   return kind && WORK_ID[kind].test(id) ? { kind, id } : undefined;
 }
 
+/**
+ * The row of `sync_job_state` in which the sync service records how its last scan of all live addresses ended: the time
+ * of the last one that got through, and the reason while the last one was missed. wallet-api answers from it whether the
+ * balance of an account is current. It is no job of its own.
+ */
+export const WAYSTONE_UTXO_STATE = 'waystone.utxos';
+
 /** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */
 const ISOLATED_EXPLORER_URL = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/$/;
 

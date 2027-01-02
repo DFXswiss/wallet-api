@@ -4270,17 +4270,22 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
-removes both. The app's asset list on the home reads `holdings` and follows the rule.
+**Known deviations** (app `develop` ff854bbe). The asset list of the app's home takes every amount from `holdings`, on
+Mainnet and on Testnet; a test network without an answer shows a notice without an amount. While the asset list is off,
+the home shows "Assets not available" in its place and no amount from another source: on Testnet where the list stands, on
+Mainnet in the details of the card ("Show wallet"), in both once `GET /v1/wallet/config` has answered. Apart from the list,
+with it on or off, Mainnet shows the cash balances in EUR and CHF from `GET /v1/wallet/fiat` while `fiatBalances` is on.
+What is left:
 
-- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
-  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
-  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
-  can show one row once the sync service stores the balance as a holding.
-- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
-  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
-  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
-  leaves the asset list out.
+- While the feature `portfolioHistory` is off, this service answers no total over the assets. The app's home then shows
+  the value of the Bitcoin account as the total, with its chart, but only where that account is the whole asset: while
+  Lightning is off and no other network of the same asset is offered (`partOfAsset` in
+  `src/components/home/wallet/passkey-desk.tsx`). Otherwise it shows neither.
+- `holdings` has no balance of Waystone yet: it is answered only by `GET /v1/wallet/waystone/regtest/live/account`. Its
+  asset is stated in the registry (`test:BTC`). The app adds nothing itself. While the wallet holds coins there, its
+  Testnet home says below the list that some test coins are not in it yet; where the list has no row, for example because
+  the wallet's only test coins are on Waystone, it says "Assets not available" instead once the test networks have
+  answered (`src/components/home/wallet/passkey-testnet-assets.tsx`).
 
 ### `GET portfolio`
 
@@ -5183,6 +5188,7 @@ made with the reference implementations (`test/waystone/vectors/README.md`).
 - `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a whole public key of one of the key types of the standard
   in lower-case hex, else 400 `WaystonePublicKeyInvalid`. Every part must be usable: a point of its curve, and a SHRINCS
   key whose stateless root is not zero. Answers 200 with a two-leaf P2MR output of the key and a synthetic spend of it:
+
   - the `leaves`, in this order: leaf 0 `<public key> OP_CHECKSIG`, leaf 1 `029000b275`
     (`144 OP_CHECKSEQUENCEVERIFY OP_DROP`) and leaf 0. The key is one shortest push. Each leaf comes with its leaf
     version, its leaf hash and its control block;
@@ -5276,7 +5282,7 @@ and every change of what `account` answers reaches the open app as an event of t
   blocks after that tip before it mines (docs/sync-service.md, "Waystone regtest node"). One block pays one request,
   and the request is `paid` only while that block is on the best chain with its coinbase mature; when the block leaves
   the chain before, the request stays `queued` and gets another payout.
-- `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
+- `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, balanceStale, balanceSyncedAt, utxos: [{ txid, vout,
 amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
 status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
 node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
@@ -5285,6 +5291,28 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   event, so `POST live/faucet` decides. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
   none) and `welcomeGrant` null (shared mode below). Every payment and faucet request carries the `rulesVersion` of its
   row; one of an earlier generation is history, with 0 confirmations.
+  `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
+  payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
+  the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet or
+  the last one had to leave it out (its own outputs are more than one answer of the node takes), or
+  `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
+  after the next scan that gets through, and without an address. `balanceSyncedAt` is when the last scan got through
+  (ISO 8601), or null without one, without an address, or while no scan has read this address. A missed scan alone
+  closes no route: `node.status` stays `ok`, and `address`, `prepare` and `submit` go on.
+  - A scan reads the addresses that were registered when it chose them. An address registered after that is in no
+    answer of that scan, so it has no outputs stored and no scan behind that, although the scan of all live addresses
+    got through: its balance is stale until a scan has read it, which the sync service records per registration
+    (`waystone_address_scan`, migration `1799561400000-WaystoneAddressScan`). Another address of the account, and the
+    same address registered again after another one, is a new registration without that proof.
+  - A time in the future of the database clock is no scan and no check of the node: after the clock was set back, a
+    sync service that has stopped never counts as current for longer than the 60 seconds.
+  - The answer is read from one snapshot of the database, so it holds everything a run of the sync service wrote (the
+    outputs, the proof and how its scan ended) or nothing of that run.
+  - Every change of `balanceStale` that the sync service causes is pushed as `chain` over `GET /v1/wallet/events`
+    (section "Live events") in the transaction that causes it: a scan that is missed after one that got through, one
+    that gets through again, the first scan that reads an address, and the node that becomes unavailable or available.
+    Only the age of the last scan passes without an event, because a sync service that has stopped sends nothing: a
+    client that keeps the answer open takes it for stale once `balanceSyncedAt` is 60 seconds old.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a P2MR address of
   the network (`bcrt1z...`, else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
@@ -5530,9 +5558,10 @@ The error codes of the live path, each with a sentence and a retry hint in the e
   `WaystoneNodeUnavailable`.
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
-`1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey` and
-`1799561961000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
-transaction may be mined).
+`1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
+`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion`; they go with their account, except a grant,
+which keeps its row without the account (its reserve outputs stay held while its transaction may be mined), and the proof
+that a scan read an address, which the next scan of all live addresses removes once its registration is gone.
 
 ## DFX history
 
@@ -6323,7 +6352,14 @@ migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the histor
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),
 and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Those of
 `1799561300000-ContactLiveEvents` sit on `wallet_contact` and `wallet_contact_address` and send `contacts` to the
-account of the contact for every row that is written or deleted. Each process of wallet-api holds one
+account of the contact for every row that is written or deleted. Those of
+`1799561400000-WaystoneAddressScan` send `chain` to the accounts with a live address of the Waystone test network
+whenever `balanceStale` of `GET /v1/wallet/waystone/regtest/live/account` changes by a run of the sync service: its
+trigger sits on the row `waystone.utxos` of `sync_job_state` (how the last scan of the live addresses ended) and names
+every account with a live address, and its functions `waystone_scan_covered` and `waystone_scan_uncovered` name the
+account of an address a scan read for the first time or had to leave out. The state of the node is told by the trigger
+of `1799561961000-WaystoneRulesVersion` on `waystone_node_state`. A scan or a check that ends as the one before sends nothing.
+Each process of wallet-api holds one
 `LISTEN` connection for this channel, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all. The
 waiting `GET /v1/wallet/spark/send/:id` have a channel and a connection of their own (section "Spark sends", "Waiting
