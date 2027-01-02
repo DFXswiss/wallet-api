@@ -1,7 +1,7 @@
 import { Client, Pool, PoolConfig, QueryResultRow } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
-import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../../src/live-events/live-events.listener';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
@@ -1248,8 +1248,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         const first = `${accountOf(1)}:chain`;
         await addresses(1);
         const job = jobWith({ scanPauseMs: 0 });
-        // The first scan reads the address and gets through (one transaction), then the node is recorded as `ok`.
-        expect(await during(() => job.run())).toEqual([first, first]);
+        const all = `${EVERY_ACCOUNT}:chain`;
+        // The first scan reads the address and gets through, and the node is recorded as usable, in one transaction.
+        expect(await during(() => job.run())).toEqual([first, all]);
         expect(await stale(1)).toBe(false);
         // A scan that ends as the one before changes nothing and sends nothing.
         expect(await during(() => job.run())).toEqual([]);
@@ -1272,16 +1273,17 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         expect(await during(() => job.run())).toEqual([first]);
         expect(await stale(1)).toBe(false);
 
-        // The node goes away and comes back: the balance needs it as well.
-        const count = node.handlers.getblockcount;
-        node.handlers.getblockcount = () => {
+        // The node goes away and comes back: the balance needs it as well, and every open wallet is told
+        // (`waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`).
+        const info = node.handlers.getblockchaininfo;
+        node.handlers.getblockchaininfo = () => {
           throw new Error('crash');
         };
-        expect(await during(() => job.run())).toEqual([first]);
+        expect(await during(() => job.run())).toEqual([all]);
         expect(await stale(1)).toBe(true);
         expect(await during(() => job.run())).toEqual([]);
-        node.handlers.getblockcount = count;
-        expect(await during(() => job.run())).toEqual([first]);
+        node.handlers.getblockchaininfo = info;
+        expect(await during(() => job.run())).toEqual([all]);
         expect(await stale(1)).toBe(false);
 
         // An address a scan reads for the first time: only its account is told.
@@ -1297,7 +1299,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     });
 
     /** The HTTP call of the client with a limit for the answers to a scan: about two outputs. */
-    const NARROW_BYTES = 600;
+    const NARROW_BYTES = 1000;
     const narrow: PostJson = (port, auth, body, timeoutMs, signal, maxBytes) =>
       postJson(port, auth, body, timeoutMs, signal, body.includes('scantxoutset') ? NARROW_BYTES : maxBytes);
 
@@ -1379,8 +1381,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       const error = expect.stringContaining('the UTXOs of the live addresses were not read');
       for (let n = 1; n <= 6; n++) {
         await after(10_000);
-        await after(500);
-        // The run of the grants succeeded and hides nothing of the full one before it.
+        // Before the next full run is due: the short run of an event.
+        await after(1);
+        // It succeeded and hides nothing of the full one before it.
         expect([runs('error'), runs('partial')]).toEqual([n, n]);
         expect((await health())[2]).toEqual(error);
       }

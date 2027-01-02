@@ -12,11 +12,7 @@ export const SCAN_FRESH_SECONDS = 60;
 export const ADDRESS_SCAN_FUNCTIONS = ['waystone_scan_covered(text[])', 'waystone_scan_forget()'];
 
 /** The functions of the triggers: no role calls them. */
-export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = [
-  'waystone_registration_set()',
-  'waystone_scan_state_changed()',
-  'waystone_node_state_changed()',
-];
+export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = ['waystone_registration_set()', 'waystone_scan_state_changed()'];
 
 /**
  * The proof that a scan read a live address, and the push of every change of `balanceStale` (README.md, "Live regtest
@@ -43,10 +39,12 @@ export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = [
  *   after a missed or an old one), every account with a live address is told in the same transaction, so the
  *   notification arrives exactly at the commit and never for a run that rolls back. A scan that ends as the one before
  *   sends nothing.
- * - `waystone_node_state_changed`: the same for the one row of `waystone_node_state`, whose `ok` the balance needs as
- *   well: a write that changes whether the node counts as available tells every account with a live address.
  *
- * The two functions of the scan and the triggers of the two states run with the rights of the owner of the schema
+ * The balance needs the node as well. A write of `waystone_node_state` that changes whether the node is usable is told
+ * to every open wallet by the trigger `waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`,
+ * so this migration adds none for it.
+ *
+ * The two functions of the scan and the trigger of the scan state run with the rights of the owner of the schema
  * (`SECURITY DEFINER`, fixed `search_path`): the role of the sync service and the narrower role of an isolated Waystone
  * worker read only the scripts of the live addresses and no account, and stay so; no role gets a new right on a table,
  * and a worker role the infrastructure set up before this migration keeps working without a change. `EXECUTE` of the
@@ -149,37 +147,12 @@ export class WaystoneAddressScan1799561400000 implements MigrationInterface {
       `CREATE TRIGGER "waystone_scan_state_changed" AFTER INSERT OR UPDATE ON "sync_job_state"
        FOR EACH ROW WHEN (NEW."job" = '${SCAN_STATE_ROW}') EXECUTE FUNCTION "waystone_scan_state_changed"()`,
     );
-    // The node counts as available while its last check said `ok` and is as young as a scan has to be.
-    const available = (row: string) =>
-      `(${row}."status" = 'ok'
-        AND ${row}."checked_at" > clock_timestamp() - make_interval(secs => ${SCAN_FRESH_SECONDS})
-        AND ${row}."checked_at" <= clock_timestamp())`;
-    await queryRunner.query(`CREATE FUNCTION "waystone_node_state_changed"() RETURNS trigger
-      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-      DECLARE
-        "was" boolean := false;
-      BEGIN
-        IF TG_OP = 'UPDATE' THEN
-          "was" := ${available('OLD')};
-        END IF;
-        IF "was" IS DISTINCT FROM ${available('NEW')} THEN
-          PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', a."wallet_account_id"::text || ':chain')
-            FROM "waystone_live_address" a;
-        END IF;
-        RETURN NULL;
-      END
-    $$`);
-    await queryRunner.query(
-      `CREATE TRIGGER "waystone_node_state_changed" AFTER INSERT OR UPDATE ON "waystone_node_state"
-       FOR EACH ROW EXECUTE FUNCTION "waystone_node_state_changed"()`,
-    );
     for (const fn of ADDRESS_SCAN_TRIGGER_FUNCTIONS) {
       await queryRunner.query(`REVOKE ALL ON FUNCTION ${fn} FROM PUBLIC`);
     }
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query(`DROP TRIGGER IF EXISTS "waystone_node_state_changed" ON "waystone_node_state"`);
     await queryRunner.query(`DROP TRIGGER IF EXISTS "waystone_scan_state_changed" ON "sync_job_state"`);
     await queryRunner.query(`DROP TRIGGER IF EXISTS "waystone_registration_set" ON "waystone_live_address"`);
     for (const fn of [...ADDRESS_SCAN_FUNCTIONS, ...ADDRESS_SCAN_TRIGGER_FUNCTIONS]) {

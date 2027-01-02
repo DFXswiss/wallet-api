@@ -2009,7 +2009,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      read it. The proofs of registrations that are gone are removed with a scan of all live addresses. A write of the
      row that changes whether the last scan is current, and the first proof of an address, tell the open wallets in
      the transaction of the run (`NOTIFY wallet_account_changed, '<account>:chain'`), so they arrive at its commit; so
-     does a write of `waystone_node_state` that changes whether the node is available.
+     does a write of `waystone_node_state` that changes whether the node is usable, which the trigger
+     `waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion` tells every open wallet.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run. The next run starts after a short pause, not only with the interval. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a

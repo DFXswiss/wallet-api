@@ -820,9 +820,11 @@ export function waystoneSharedJob(
     await inScanTime(() => facts.tip(found));
     const moved = tipMoved(run, block, found);
     await inScanTime(() => facts.coins(found.unspents, found, moved ? undefined : chain));
-    await store.replaceUtxos(utxosOf(found));
-    // The proof wallet-api needs for a current balance: these addresses were read, and their outputs are stored.
+    // What wallet-api needs for a current balance: these addresses were read, and the scan of all of them got through.
+    // Both are written with the outputs or not at all; the outputs and their height stay the last writes of the run.
     await store.scanned(scripts, true);
+    await store.utxosScanned(null);
+    await store.replaceUtxos(utxosOf(found));
     await store.nodeUsable(found.height);
     return found.hash;
   };
@@ -846,8 +848,8 @@ export function waystoneSharedJob(
         return;
       }
       await inScanTime(() => facts.coins(found.unspents, found, chain));
-      await store.replaceUtxos(utxosOf(found), scripts);
       await store.scanned(scripts, false);
+      await store.replaceUtxos(utxosOf(found), scripts);
     }
     run.took('address', announced);
   };
@@ -986,8 +988,10 @@ export function waystoneSharedJob(
         answers.utxosLeftOut = await unlessLeftOut('utxos', async () => {
           answers.utxosAt = await scanUtxos(run, store, scanned, chain, scripts);
         });
-        // Committed with the payments this run confirmed: a balance that still counts what they spent is marked old.
-        await store.utxosScanned(answers.utxosLeftOut);
+        if (answers.utxosLeftOut !== null) {
+          // Committed with the payments this run confirmed: a balance that still counts what they spent is marked old.
+          await store.utxosScanned(answers.utxosLeftOut);
+        }
       } else if (registered?.length) {
         const waits = await unlessLeftOut('addresses', () => scanNewAddresses(run, store, scanned, chain, registered));
         if (waits !== null) {

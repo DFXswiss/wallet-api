@@ -378,10 +378,11 @@ export class WaystoneSyncStore {
    * addresses it read, with the rest of the run.
    */
   async replaceUtxos(utxos: readonly WaystoneUtxo[], scripts: readonly string[]): Promise<void> {
-    await storeUtxos(this.db, utxos);
     await forgetScannedScripts(this.db);
     await recordScannedScripts(this.db, scripts);
     await recordUtxoScan(this.db, null);
+    // The outputs stay the last write before their height.
+    await storeUtxos(this.db, utxos);
   }
 }
 
