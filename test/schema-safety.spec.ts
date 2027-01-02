@@ -57,6 +57,7 @@ const migrations = [
   'src/migrations/1799573280000-SparkSendWait.ts',
   'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
   'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
+  'src/migrations/1799578800000-DeuroFrankencoinReorgEvents.ts',
 ];
 const files = [
   ...migrations,

@@ -218,15 +218,25 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       expect(changes(await otherStream.until((text) => changes(text).length >= 1))).toEqual([change]);
       expect(changes(stream.text())).toHaveLength(1);
 
-      // A reorg takes the state back, and the next read has the same values: the app hears of both and reads again.
+      // A reorg takes the state back, and the next read has the same values: the app hears of both and reads again. The
+      // second time with the plain writes of a wallet-sync of before, which sends nothing itself.
       const block = async () => (await call('GET', `${BASE}/account`, session)).body.state.block;
       expect(await block()).toBe(1);
-      await rollBackAccounts(db, 'Ethereum', 0);
-      expect(changes(await stream.until((text) => changes(text).length >= 2))).toEqual([change, change]);
-      expect(await block()).toBeNull();
-      await saveAt(1, address, 5n);
-      expect(changes(await stream.until((text) => changes(text).length >= 3))).toEqual([change, change, change]);
-      expect(await block()).toBe(1);
+      const heightOf = (height: number) =>
+        owner.query(`UPDATE "deuro_frankencoin_account" SET "height" = $2 WHERE "address" = $1`, [address, height]);
+      let heard = 1;
+      for (const [write, answered] of [
+        [() => rollBackAccounts(db, 'Ethereum', 0), null],
+        [() => saveAt(1, address, 5n), 1],
+        [() => heightOf(0), null],
+        [() => heightOf(1), 1],
+      ] as const) {
+        await write();
+        heard += 1;
+        const text = await stream.until((text) => changes(text).length >= heard);
+        expect(changes(text)).toEqual(Array.from({ length: heard }, () => change));
+        expect(await block()).toBe(answered);
+      }
     } finally {
       stream.close();
       otherStream.close();

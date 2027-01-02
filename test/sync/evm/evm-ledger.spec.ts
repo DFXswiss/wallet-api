@@ -233,8 +233,7 @@ describe('the statements of the account data', () => {
         : [],
     );
     await rollBackAccounts(db, 'Ethereum', 50);
-    const tells = db.calls.filter(({ sql }) => sql.includes('pg_notify'));
-    const calls = db.calls.filter((call) => call.sql.includes('"deuro_frankencoin_account"') && !tells.includes(call));
+    const calls = db.calls.filter(({ sql }) => sql.includes('"deuro_frankencoin_account"'));
     const [reads, writes] = ['SELECT', 'UPDATE'].map((verb) => calls.filter(({ sql }) => sql.startsWith(verb)));
     const last = states[STATES_ABOVE_PAGE - 1];
     expect(reads.map(({ params }) => params)).toEqual([
@@ -244,8 +243,6 @@ describe('the statements of the account data', () => {
     const written = writes.map(({ params }) => params[0] as string[]);
     expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
     expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
-    // The open apps are told of each part.
-    expect(tells.map(({ params }) => params)).toEqual(written.map((part) => [LIVE_EVENTS_CHANNEL, part]));
   });
 
   it.each([

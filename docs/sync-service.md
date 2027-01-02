@@ -2330,12 +2330,14 @@ them.
   only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
-A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
+A changed allowance or position, another start of the holding time, a state that is fresh again after 60 s, a state a
+reorg took back, and the one that replaces it, also with the same values (migration
+`1799578800000-DeuroFrankencoinReorgEvents`), reach the
 open apps of every account with the address as the live kind `deuroFrankencoin`, sent by the triggers of the tables.
 wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`, and says of the
-redemption only what the contract answered at the block of the balances or later. So three writes send the kind
-themselves, also when no value changed: the reorg that takes a state back, each read of the balances on Ethereum of an
-address that has a state, and the first state after either of them.
+redemption only what the contract answered at the block of the balances or later. So two writes send the kind
+themselves, also when no value changed: each read of the balances on Ethereum of an address that has a state, and the
+first state after it.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -2471,8 +2473,8 @@ the whole suites.
   `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
-  `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
-  `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds`,
+  `1799577000000-DeuroFrankencoinReloadId` and `1799578800000-DeuroFrankencoinReorgEvents`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a

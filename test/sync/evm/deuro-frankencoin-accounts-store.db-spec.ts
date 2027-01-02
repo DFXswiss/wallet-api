@@ -18,6 +18,7 @@ import {
   DeuroFrankencoinBounds1799573500000,
 } from '../../../src/migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
+import { DeuroFrankencoinReorgEvents1799578800000 } from '../../../src/migrations/1799578800000-DeuroFrankencoinReorgEvents';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import {
   AccountState,
@@ -631,6 +632,31 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await during(() => save(A, blockAt(107), { canRedeem: true }))).toEqual(eventsOf(...ids));
     });
 
+    it('of both also for a wallet-sync of before, and not without the migration of these events', async () => {
+      const id = await account(A, 'password');
+      const block = blockAt(1);
+      await checkpoint(block);
+      const back = () => source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0`);
+      const read = () => source.query(WRITE_WITHOUT_LOCK, written(A, block));
+      await read();
+      const migration = new DeuroFrankencoinReorgEvents1799578800000();
+      const runner = source.createQueryRunner();
+      try {
+        for (const write of [back, read]) {
+          expect(await during(write)).toEqual(eventsOf(id));
+        }
+        expect(await during(read)).toEqual([]);
+        await migration.down(runner);
+        for (const write of [back, read]) {
+          expect(await during(write)).toEqual([]);
+        }
+      } finally {
+        await migration.up(runner);
+        await runner.release();
+      }
+      expect(await during(back)).toEqual(eventsOf(id));
+    });
+
     it('once of a read of the same balances, and once of the state that follows it with the same values', async () => {
       const ids = [await account(A, 'prf'), await account(A, 'password')];
       await account(B);
@@ -937,10 +963,12 @@ describe('the state per address of dEUROFrankencoin', () => {
 
   it('goes with its migration and comes back', async () => {
     const migration = new DeuroFrankencoinAccount1799561200000();
-    // The runner takes the later one back first.
+    // The runner takes the later ones back first.
     const bounds = new DeuroFrankencoinBounds1799573500000();
+    const reorgEvents = new DeuroFrankencoinReorgEvents1799578800000();
     const runner = source.createQueryRunner();
     try {
+      await reorgEvents.down(runner);
       await bounds.down(runner);
       await migration.down(runner);
       for (const table of DEURO_FRANKENCOIN_ACCOUNT_TABLES) {
@@ -949,6 +977,7 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await runner.query('SELECT to_regproc($1) AS "fn"', [ACCOUNT_STATE_FUNCTION])).toEqual([{ fn: null }]);
       await migration.up(runner);
       await bounds.up(runner);
+      await reorgEvents.up(runner);
       await save(A, blockAt(1), { savings: [V2, V3] });
       expect(await savings()).toHaveLength(2);
     } finally {

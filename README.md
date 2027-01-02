@@ -6192,9 +6192,10 @@ Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 only `deuroFrankencoin`, `swapAssets`, `evmHead` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
 `balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
-on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. A reorg that
-takes such a state back, a new read of the balances of its address, and the first state after either change no value these
-triggers look at, so the writes of the sync service send them themselves. Those of the
+on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. The one
+of `1799578800000-DeuroFrankencoinReorgEvents` does so when a reorg takes such a state back and when the next read replaces
+it, also with the same values. A new read of the balances of the address and the first state after it change no value
+these triggers look at, so the writes of the sync service send those two themselves. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

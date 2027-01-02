@@ -171,9 +171,9 @@ export class DeuroFrankencoinAccountsStore {
   /**
    * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
    * whose stored state is of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
-   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed. They say nothing of the same
-   * values at a new block, so this write tells of those that replace a state a reorg took back or one older than the
-   * balances: until then wallet-api answers that the redemption is not known.
+   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed, also
+   * that a state replaces one a reorg took back. They say nothing of the same values at a new block, so this write tells of
+   * those that replace a state older than the balances: until then wallet-api answers that the redemption is not known.
    */
   async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
     return this.db.transaction(async (tx) => {
@@ -196,10 +196,8 @@ export class DeuroFrankencoinAccountsStore {
          WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"
          RETURNING "address", EXISTS (
            SELECT 1 FROM "deuro_frankencoin_account" o
-           WHERE o."address" = "deuro_frankencoin_account"."address" AND (o."height" = 0 OR EXISTS (
-             SELECT 1 FROM "evm_balance" b
-             WHERE b."network_id" = 'Ethereum' AND b."address" = o."address" AND b."height" > o."height"
-           ))
+           JOIN "evm_balance" b ON b."network_id" = 'Ethereum' AND b."address" = o."address" AND b."height" > o."height"
+           WHERE o."address" = "deuro_frankencoin_account"."address"
          ) AS "was_behind"`,
         [
           JSON.stringify(

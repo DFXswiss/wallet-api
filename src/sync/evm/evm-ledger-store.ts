@@ -182,8 +182,9 @@ export const STATES_ABOVE_PAGE = 10_000;
  * Sets the height of the states above this block to 0. First it reads which ones they are, page by page from the index
  * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
  * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
- * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.) The open apps
- * are told: from then on wallet-api names no block of the state and no redemption.
+ * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.) A trigger tells
+ * the open apps (`1799578800000-DeuroFrankencoinReorgEvents`): from then on wallet-api names no block of the state and no
+ * redemption.
  */
 async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
   const above: string[] = [];
@@ -208,7 +209,6 @@ async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> 
        )`,
       [part],
     );
-    await tellAccountStates(tx, part);
   }
 }
 
