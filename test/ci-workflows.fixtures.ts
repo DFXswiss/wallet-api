@@ -1,34 +1,42 @@
 // The CI workflow table (docs/ci-workflows.md) against the workflow files (.github/workflows/*.yml and *.yaml).
 //
-// The file is one table and nothing else, of five columns: the workflow (a short name linked to its YAML; one row may
-// link several files that share the other cells, as the cancellers do), what starts it automatically for each of the
-// branches main, staging and develop, and its mean active runtime. A branch cell names only automatic starts that run
-// a job, as labels joined by ` + ` in the order of LABELS, or is `—`:
+// The shape of the table and its limits are defined in the A38 method (docs/a38.md of DFXswiss/agent). The file is one
+// table and nothing else: the workflow (a short name linked to its YAML; one row may link several files that share the
+// other cells, as the cancellers do), then one column for a pull request into develop and one for each branch. A cell is
+// - the mean time of a run there from its start to its end, waiting for a runner included, such as `3.9 min`;
+// - the same in round brackets for the jobs that carry out a deployment (DEPLOY_JOBS): `(1.8 min)`. A workflow with both
+//   shows both, `0.4 min (6.0 min)`. A time in brackets counts neither for a limit nor for the total;
+// - `not measured` where a run starts by itself and no time of it is recorded;
+// - `–` where nothing runs by itself.
+// The release pull request into staging or main is in the column of that branch, and schedule, issue_comment and
+// workflow_run, which GitHub takes from the default branch's file only, are in the column develop. The last row, `Total`,
+// is the sum of the measured times of a column without those in brackets.
+//
+// WORKFLOWS holds what starts every file by itself on a branch, as labels joined by ` + ` in the order of LABELS, or `—`:
 // - `push`: a push to that branch;
 // - `PR`: a pull request into that branch (the target branch); `release PR`: only the release pull request into it
 //   (develop -> staging, staging -> main, opened by github-actions[bot]), as its job conditions require;
 // - `PR after Review 1`: a pull request into develop once the Review 1 record of its head exists (the Hub of
 //   agent.dfx.swiss dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
-// - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run, which GitHub takes from the default
-//   branch's file only, so they belong to the develop cell.
+// - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run.
 // Job conditions decide: expectedLabels() evaluates the `if` of every job with the expression reader of
 // test/workflow-ci-rule.fixtures.ts for a push to the branch, an ordinary and a release pull request into it, a
 // schedule, sample comments and sample workflow completions; a trigger whose every job is skipped gives no label.
 // Every cell of a workflow that starts only by hand (workflow_dispatch), of a workflow disabled on GitHub (DISABLED)
-// and of a canceller (every job skipped on every trigger) is `—`; a canceller's runtime is `—` as well.
-// WORKFLOWS holds the canonical cells of every file and the digest of its full triggers and job conditions; the samples
-// are in MEASUREMENTS. checkTable() fails when
+// and of a canceller (every job skipped on every trigger) is a dash.
+// WORKFLOWS also holds the digest of the full triggers and job conditions; the recorded times are in READINGS.
+// checkTable() fails when
 // - a workflow file is linked by no row or by two, a link names no workflow file, or a row without a link is no
 //   GitHub-managed workflow of DYNAMIC (a one-to-one match); also a file without a WORKFLOWS entry and an entry
 //   without a file; also a workflow cell with any text beside its link (only `[Name](link)`, or the combined row
 //   `Cancel: [a](link), [b](link)`, the group word from GROUPS);
-// - a branch cell differs from the canonical cell of a file of its row (a swapped or missing branch included);
+// - a cell differs from the recorded time of a file of its row, or from the dash where nothing starts by itself;
+// - the last row is not the total of each column;
+// - a time is recorded where nothing runs by itself, or in brackets for a workflow without a deployment job;
 // - the digest of a file's `on` and the `if` of each of its jobs (digestOf) differs from WORKFLOWS: any change of an
-//   event, activity type, branch, path, cron, input or job condition fails until its cells are reviewed and its digest
+//   event, activity type, branch, path, cron, input or job condition fails until its starts are reviewed and its digest
 //   updated;
-// - the canonical cells contradict the YAML (checkEntry);
-// - the runtime cell is not `—` for a canceller, or not the mm:ss of the mean of the file's samples in MEASUREMENTS
-//   (rounded to the nearest second, half up; `—` for an entry without a sample), or a file has no MEASUREMENTS entry;
+// - WORKFLOWS contradicts the YAML (checkEntry);
 // - anything but the table is in the file.
 //
 // The live settings below are no part of the repository and were read from the GitHub REST API on 2026-12-17:
@@ -51,184 +59,40 @@ export const BRANCHES = ['main', 'staging', 'develop'] as const;
 export type Branch = (typeof BRANCHES)[number];
 export const DISABLED: ReadonlySet<string> = new Set<string>();
 
-// Measurements: samples of [run id, event, active seconds]. Method: GitHub REST API, cutoff 2026-12-17T22:14:17Z.
-// Per workflow GET /repos/DFXswiss/wallet-api/actions/workflows/<file>/runs?status=success&per_page=100&created=
-// 2026-11-18..<cutoff>; of these only first attempts (run_attempt 1, re-runs excluded), the most recent up to 20 whose
-// successful jobs have a positive active time. Per run GET /actions/runs/<id>/jobs?per_page=100; the active time of a
-// run is the length of the union of the start-to-end intervals of its successful jobs, so queue time and gaps between
-// jobs are not counted and parallel jobs are not counted twice. Cancelled and failed runs and runs whose jobs were all
-// skipped (no runner time) do not count. The mean is the arithmetic mean of the samples; the sample size is the length
-// of each list. An empty list: no run counted (the cancellers, whose only job is always skipped).
-// Reproduce: repeat the queries with the same filters and cutoff; later runs change the sample, so a new measurement
-// replaces a whole list here and the table cell together. Limits: few samples for workflows that run rarely (n below
-// 20), runner speed varies, and a run's work depends on its change, so the mean is no limit and no estimate of one run.
-export type Sample = readonly [runId: number, event: string, seconds: number];
-export const MEASUREMENTS: Record<string, readonly Sample[]> = {
-  'auto-release-pr.yaml': [
-    [50166417684, 'push', 15],
-    [49772230249, 'push', 17],
-    [49687724912, 'push', 8],
-    [49665203146, 'push', 12],
-    [49663359517, 'push', 14],
-    [49662557568, 'push', 10],
-    [49661570158, 'push', 10],
-    [49650885141, 'push', 20],
-    [49628457564, 'push', 9],
-    [49628027255, 'push', 8],
-    [49618754460, 'push', 8],
-    [49586957486, 'push', 19],
-    [49560584286, 'push', 17],
-    [49560121930, 'push', 10],
-    [49557877986, 'push', 17],
-    [49541046411, 'push', 10],
-    [49539979242, 'push', 17],
-    [49539658526, 'push', 7],
-    [49537843628, 'push', 8],
-    [49537327631, 'push', 7],
-  ],
-  'breez-lnurl-image.yml': [],
-  'cancel-light-wallet-api-ci.yml': [],
-  'ensure-branches.yml': [
-    [49560706434, 'push', 4],
-    [49456133733, 'push', 6],
-    [49326125378, 'push', 3],
-    [49313029309, 'push', 4],
-    [48528852083, 'push', 4],
-    [48309132916, 'push', 6],
-  ],
-  // its recorded runs were those of its schedule and of finished runs, which it no longer has (2026-12-26)
-  'release-gate-main.yml': [],
-  'release-pr-author.yml': [
-    [49772240886, 'pull_request', 3],
-    [49772186996, 'pull_request', 5],
-    [49687735173, 'pull_request', 3],
-    [49665213062, 'pull_request', 3],
-    [49662570373, 'pull_request', 2],
-    [49662513787, 'pull_request', 2],
-    [49661584074, 'pull_request', 3],
-    [49628382319, 'pull_request', 3],
-    [49628044589, 'pull_request', 4],
-    [49560655955, 'pull_request', 4],
-    [49560352970, 'pull_request', 5],
-    [49550816812, 'pull_request', 4],
-    [49541065141, 'pull_request', 4],
-    [49539989081, 'pull_request', 3],
-    [49539667695, 'pull_request', 4],
-    [49537852779, 'pull_request', 3],
-    [49537341545, 'pull_request', 4],
-    [49532883180, 'pull_request', 4],
-    [49526946460, 'pull_request', 3],
-    [49523420251, 'pull_request', 3],
-  ],
-  'release-pr-status.yml': [
-    [50161319606, 'schedule', 10],
-    [50114041933, 'schedule', 10],
-    [50047072212, 'schedule', 8],
-    [49985547225, 'schedule', 9],
-    [49938123363, 'schedule', 11],
-    [49868966784, 'schedule', 15],
-    [49772361319, 'workflow_run', 10],
-    [49772302031, 'workflow_run', 22],
-    [49772223714, 'workflow_run', 8],
-    [49772216091, 'workflow_run', 16],
-    [49744193850, 'schedule', 9],
-    [49687761760, 'workflow_run', 14],
-    [49665758629, 'workflow_run', 14],
-    [49665486580, 'workflow_run', 11],
-    [49665300784, 'workflow_run', 12],
-    [49662693673, 'workflow_run', 8],
-    [49662633249, 'workflow_run', 12],
-    [49662537727, 'workflow_run', 9],
-    [49662535795, 'workflow_run', 9],
-    [49661663727, 'workflow_run', 10],
-  ],
-  'release-source-branch.yml': [
-    [49772240463, 'pull_request', 2],
-    [49772186935, 'pull_request', 2],
-    [49687735145, 'pull_request', 5],
-    [49665212974, 'pull_request', 3],
-    [49662570458, 'pull_request', 2],
-    [49662513395, 'pull_request', 3],
-    [49661584199, 'pull_request', 5],
-    [49628382368, 'pull_request', 4],
-    [49628044894, 'pull_request', 3],
-    [49618768607, 'pull_request', 3],
-    [49560655838, 'pull_request', 3],
-    [49560602342, 'pull_request', 3],
-    [49560352980, 'pull_request', 2],
-    [49550816998, 'pull_request', 2],
-    [49541065254, 'pull_request', 4],
-    [49539989570, 'pull_request', 2],
-    [49537852823, 'pull_request', 2],
-    [49537341542, 'pull_request', 2],
-    [49532883372, 'pull_request', 3],
-    [49526946463, 'pull_request', 2],
-  ],
-  'wallet-api-ci.yml': [
-    [50168841016, 'workflow_dispatch', 161],
-    [50166417749, 'push', 159],
-    [50164829220, 'workflow_dispatch', 199],
-    [50159113161, 'workflow_dispatch', 180],
-    [50109138665, 'workflow_dispatch', 233],
-    [50025774252, 'workflow_dispatch', 206],
-    [50010211856, 'workflow_dispatch', 206],
-    [49995783074, 'workflow_dispatch', 143],
-    [49985687929, 'workflow_dispatch', 169],
-    [49977778174, 'workflow_dispatch', 166],
-    [49970979231, 'workflow_dispatch', 147],
-    [49953992546, 'workflow_dispatch', 166],
-    [49941994182, 'workflow_dispatch', 176],
-    [49891507325, 'workflow_dispatch', 203],
-    [49827597154, 'workflow_dispatch', 178],
-    [49772240521, 'pull_request', 223],
-    [49772230161, 'push', 169],
-    [49687735066, 'pull_request', 134],
-    [49687724916, 'push', 156],
-    [49665212908, 'pull_request', 216],
-  ],
-  'wallet-api-dev.yml': [
-    [50166418025, 'push', 158],
-    [49687724922, 'push', 59],
-    [49665203157, 'push', 68],
-    [49663359607, 'push', 64],
-    [49661570277, 'push', 74],
-    [49650884991, 'push', 66],
-    [49628027400, 'push', 55],
-    [49618754776, 'push', 63],
-    [49586957172, 'push', 84],
-    [49560122013, 'push', 82],
-    [49557878136, 'push', 59],
-    [49541046421, 'push', 55],
-    [49539979266, 'push', 66],
-    [49539658252, 'push', 76],
-    [49532874920, 'push', 61],
-    [49526934739, 'push', 55],
-    [49523408760, 'push', 63],
-    [49523317970, 'push', 70],
-    [49523231177, 'push', 60],
-    [49523060350, 'push', 84],
-  ],
-  'wallet-api-prd.yml': [
-    [49560706461, 'push', 44],
-    [49456133738, 'push', 37],
-    [49326125298, 'push', 44],
-    [49313029342, 'push', 35],
-  ],
-  'wallet-api-stg.yml': [
-    [49772230239, 'push', 149],
-    [49662557534, 'push', 38],
-    [49628457533, 'push', 35],
-    [49560583920, 'push', 39],
-    [49550863810, 'push', 36],
-    [49456039550, 'push', 30],
-    [49341809829, 'push', 36],
-    [49325240238, 'push', 33],
-    [49312486875, 'push', 33],
-    [48526649185, 'push', 34],
-  ],
+// The columns of the table, and the jobs that carry out a deployment: the build and publication of an image that is
+// deployed, and the tag that rolls it out. The other jobs of such a workflow are checks.
+export const COLUMNS = ['PR', 'develop', 'staging', 'main'] as const;
+export type Column = (typeof COLUMNS)[number];
+export const DEPLOY_JOBS: Record<string, readonly string[]> = {
+  'breez-lnurl-image.yml': ['build', 'publish'],
+  'wallet-api-dev.yml': ['build-and-push', 'promote'],
+  'wallet-api-stg.yml': ['build-and-push', 'promote'],
+  'wallet-api-prd.yml': ['build-and-push', 'promote'],
 };
 
+// The recorded times: the mean in minutes of the recent successful runs from their start to their end, `runs` how many
+// (null: not recorded), read from the list of runs on GitHub on 2027-01-02. `checks` is the time of the jobs that carry
+// out no deployment, `deployment` that of the others. A column where the file runs and that is missing here is not
+// measured.
+export interface Reading {
+  checks?: number;
+  deployment?: number;
+  runs: number | null;
+}
+export type Readings = Record<string, Partial<Record<Column, Reading>>>;
+export const READINGS: Readings = {
+  'wallet-api-ci.yml': { PR: { checks: 3.9, runs: 120 }, develop: { checks: 3.7, runs: 22 } },
+  'wallet-api-dev.yml': { develop: { deployment: 1.8, runs: null } },
+};
+
+// The limits of the A38 method in minutes: one run, and the total of a column.
+export const MAX_RUN = 3;
+export const MAX_TOTAL = 10;
+
+// No start in WORKFLOWS, and no run in a cell of the table.
 export const NONE = '—';
+export const DASH = '–';
+export const NOT_MEASURED = 'not measured';
 export type Cells = Record<Branch, string>;
 export type WorkflowEntry = Cells & { digest: string };
 export type DynamicEntry = Cells & { name: string };
@@ -256,7 +120,8 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };
 
-export const HEADER = ['Workflow', ...BRANCHES, 'Ø mm:ss'];
+export const HEADER = ['Workflow', ...COLUMNS];
+export const TOTAL = 'Total';
 export const LABELS = ['push', 'PR', 'release PR', 'PR after Review 1', 'schedule', 'comment', 'CI run'];
 
 // The head branch of the release pull request into a branch (none into develop).
@@ -280,14 +145,40 @@ const COMPLETIONS = [
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Doc = { on?: any; jobs?: Record<string, { if?: unknown; [key: string]: unknown }>; [key: string]: unknown };
 
-export function formatMean(seconds: number): string {
-  const s = Math.round(seconds);
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+/** Whether a workflow starts by itself in a column, by its branch cells of WORKFLOWS. */
+export function startsIn(entry: Cells, column: Column): boolean {
+  if (column === 'staging' || column === 'main') return entry[column] !== NONE;
+  const pr = ['PR', 'PR after Review 1'];
+  return (parseCell(entry.develop).labels ?? []).some((label) => pr.includes(label) === (column === 'PR'));
 }
 
-export function meanOf(samples: readonly Sample[]): number | null {
-  if (samples.length === 0) return null;
-  return samples.reduce((sum, [, , seconds]) => sum + seconds, 0) / samples.length;
+/** The cell of a recorded time. */
+export function timeCell(reading: Reading | undefined): string {
+  if (!reading) return NOT_MEASURED;
+  const parts: string[] = [];
+  if (reading.checks !== undefined) parts.push(`${reading.checks.toFixed(1)} min`);
+  if (reading.deployment !== undefined) parts.push(`(${reading.deployment.toFixed(1)} min)`);
+  return parts.join(' ');
+}
+
+/** The measured time of a column without the deployments, in tenths of a minute; null when no cell counts. */
+export function totalOf(column: Column, readings: Readings): number | null {
+  const counted = Object.values(readings).flatMap((byColumn) => byColumn[column]?.checks ?? []);
+  return counted.length === 0 ? null : counted.reduce((sum, minutes) => sum + Math.round(minutes * 10), 0) / 10;
+}
+
+/** What is over a limit of the A38 method: every run and every total, by file and column. */
+export function overLimits(readings: Readings = READINGS): string[] {
+  const over: string[] = [];
+  for (const column of COLUMNS) {
+    for (const [file, byColumn] of Object.entries(readings)) {
+      const checks = byColumn[column]?.checks ?? 0;
+      if (checks > MAX_RUN) over.push(`${file} ${column}: ${checks.toFixed(1)} min, at most ${MAX_RUN}`);
+    }
+    const total = totalOf(column, readings) ?? 0;
+    if (total > MAX_TOTAL) over.push(`${TOTAL} ${column}: ${total.toFixed(1)} min, at most ${MAX_TOTAL}`);
+  }
+  return over;
 }
 
 function canonical(value: unknown): unknown {
@@ -477,7 +368,8 @@ function filesOf(
 }
 
 export interface CheckOptions {
-  measurements?: Record<string, readonly Sample[]>;
+  readings?: Readings;
+  deployJobs?: Record<string, readonly string[]>;
   dynamic?: Record<string, DynamicEntry>;
   workflows?: Record<string, WorkflowEntry>;
   disabled?: ReadonlySet<string>;
@@ -485,12 +377,15 @@ export interface CheckOptions {
 
 /** files: { '<file name>': <parsed YAML> } of every *.yml and *.yaml under .github/workflows. */
 export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOptions = {}): string[] {
-  const measurements = opts.measurements ?? MEASUREMENTS;
+  const readings = opts.readings ?? READINGS;
+  const deployJobs = opts.deployJobs ?? DEPLOY_JOBS;
   const dynamic = opts.dynamic ?? DYNAMIC;
   const workflows = opts.workflows ?? WORKFLOWS;
   const disabled = opts.disabled ?? DISABLED;
   const { rows, errors } = parseTable(md);
   const seen = new Set<string>();
+  const last = rows[rows.length - 1];
+  if (last?.cells[0] !== TOTAL) errors.push(`the last row must be ${TOTAL}`);
   for (const { line, cells: row } of rows) {
     const at = `line ${line}`;
     if (row.length !== HEADER.length) {
@@ -498,7 +393,14 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
       continue;
     }
     const [wfCell, ...rest] = row;
-    const meanCell = rest[BRANCHES.length];
+    if (line === last.line && wfCell === TOTAL) {
+      COLUMNS.forEach((column, i) => {
+        const total = totalOf(column, readings);
+        const want = total === null ? NOT_MEASURED : `${total.toFixed(1)} min`;
+        if (rest[i] !== want) errors.push(`${at}: ${TOTAL} of ${column} must be: ${want}`);
+      });
+      continue;
+    }
     const linked = filesOf(wfCell, dynamic);
     if (linked.error || !linked.files) {
       errors.push(`${at}: ${linked.error}`);
@@ -519,24 +421,14 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
         errors.push(`${at}: ${file} is in the ${linked.group} row but is no ${GROUPS[linked.group].what}`);
       }
       const entry = isDynamic ? dynamic[file] : workflows[file];
-      if (!entry) errors.push(`${at}: WORKFLOWS has no entry for ${file}`);
-      else {
-        BRANCHES.forEach((branch, i) => {
-          if (rest[i] !== entry[branch]) errors.push(`${at}: ${branch} of ${file} must be: ${entry[branch]}`);
-        });
-      }
-      if (!isDynamic && isCanceller(files[file])) {
-        if (meanCell !== NONE) errors.push(`${at}: ${file} has only skipped jobs: ${NONE}`);
+      if (!entry) {
+        errors.push(`${at}: WORKFLOWS has no entry for ${file}`);
         continue;
       }
-      const samples = measurements[file];
-      if (!samples) {
-        errors.push(`${at}: no measurement for ${file}`);
-        continue;
-      }
-      const mean = meanOf(samples);
-      const want = mean === null ? NONE : formatMean(mean);
-      if (meanCell !== want) errors.push(`${at}: ${file} must show ${want} as measured, not ${meanCell}`);
+      COLUMNS.forEach((column, i) => {
+        const want = startsIn(entry, column) ? timeCell(readings[file]?.[column]) : DASH;
+        if (rest[i] !== want) errors.push(`${at}: ${column} of ${file} must be: ${want}`);
+      });
     }
   }
   for (const file of Object.keys(files)) {
@@ -546,27 +438,41 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
   for (const file of Object.keys(dynamic)) if (!seen.has(file)) errors.push(`missing row for ${file}`);
   for (const file of Object.keys(workflows)) if (!(file in files)) errors.push(`WORKFLOWS entry ${file} has no file`);
   for (const file of disabled) if (!(file in files)) errors.push(`DISABLED entry ${file} has no file`);
-  for (const [file, samples] of Object.entries(measurements)) {
-    if (!(file in files) && !(file in dynamic)) errors.push(`measurement for ${file}, which is no workflow`);
-    else if (file in files && isCanceller(files[file]) && samples.length > 0) {
-      errors.push(`measurement for ${file}, whose jobs only skip`);
+  for (const [file, jobs] of Object.entries(deployJobs)) {
+    const missing = jobs.filter((job) => !(job in (files[file]?.jobs ?? {})));
+    if (missing.length > 0) errors.push(`DEPLOY_JOBS of ${file}: no job ${missing.join(', ')}`);
+  }
+  for (const [file, byColumn] of Object.entries(readings)) {
+    const entry = dynamic[file] ?? workflows[file];
+    if (!entry) {
+      errors.push(`a time of ${file}, which is no workflow`);
+      continue;
     }
-    errors.push(...checkSamples(file, samples));
+    const jobs = Object.keys(files[file]?.jobs ?? {});
+    const deploying = jobs.filter((job) => (deployJobs[file] ?? []).includes(job));
+    for (const column of COLUMNS) {
+      const reading = byColumn[column];
+      if (!reading) continue;
+      if (!startsIn(entry, column)) errors.push(`a time of ${file} in ${column}, where nothing runs by itself`);
+      errors.push(...checkReading(`${file} ${column}`, reading, deploying.length > 0, deploying.length < jobs.length));
+    }
   }
   return errors;
 }
 
-/** Up to 20 samples, each a unique positive run id, an event name and a positive whole number of seconds. */
-export function checkSamples(file: string, samples: readonly Sample[]): string[] {
+/** A reading names the time of its deployment jobs exactly when it has some, and that of its checks likewise. */
+function checkReading(at: string, reading: Reading, deploys: boolean, checks: boolean): string[] {
   const errors: string[] = [];
-  if (samples.length > 20) errors.push(`${file}: ${samples.length} samples, at most 20`);
-  const ids = new Set<number>();
-  for (const [id, event, seconds] of samples) {
-    if (!Number.isSafeInteger(id) || id <= 0) errors.push(`${file}: invalid run id ${id}`);
-    if (ids.has(id)) errors.push(`${file}: run ${id} counted twice`);
-    ids.add(id);
-    if (typeof event !== 'string' || !/^[a-z_]+$/.test(event)) errors.push(`${file}: invalid event of run ${id}`);
-    if (!Number.isInteger(seconds) || seconds <= 0) errors.push(`${file}: invalid active seconds of run ${id}`);
+  const { deployment, runs } = reading;
+  if ((deployment !== undefined) !== deploys) {
+    errors.push(`${at}: ${deploys ? 'the time of its deployment is missing' : 'brackets without a deployment job'}`);
   }
+  if (checks && reading.checks === undefined) errors.push(`${at}: the time of its checks is missing`);
+  if (!checks && deploys && reading.checks !== undefined) errors.push(`${at}: every job carries out the deployment`);
+  for (const minutes of [reading.checks, deployment]) {
+    if (minutes !== undefined && !(minutes > 0 && Number.isFinite(minutes)))
+      errors.push(`${at}: invalid time ${minutes}`);
+  }
+  if (runs !== null && !(Number.isSafeInteger(runs) && runs > 0)) errors.push(`${at}: invalid number of runs ${runs}`);
   return errors;
 }
