@@ -1765,9 +1765,11 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   that scan.
 - **One run, one transaction.** Everything a run writes (outputs, the height of their scan, attempts, claims, results) is
   committed together at its end, or nothing of it, under the same advisory lock `7249000002` as in the shared mode. So no
-  reader sees outputs of another height than the stored one, and an immature output never looks spendable. Only the state
-  of the node is written after a run that was rolled back, in a transaction of its own, and it touches no
-  outputs and no height. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
+  reader sees outputs of another height than the stored one, and an immature output never looks spendable. After a run
+  that was rolled back a transaction of its own writes one of two things: the node as `unavailable`, when it could not be
+  reached or answered with an error; else the missed scan to the row `waystone.utxos` of `sync_job_state`, which makes the
+  balances stale, and after a run over its time also the node as `ok`. Neither touches outputs or a height, and a stop
+  of the service writes nothing. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
   that time it begins no further request or payment. One that uses up all of it fails, which the state of the job shows;
   the node passed the check of that run, so it is recorded as `ok`, as in the shared mode. A run that was rolled back is followed by one that works off a single
   request or payment, each in its turn, so one that ends every run never takes the results of the others with it. When the

@@ -2248,6 +2248,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         log,
         Date.now,
         RESERVE,
+        true,
+        { tipCheckMs: LOOK_MS },
       );
       await job.run();
       const signed = await grant();

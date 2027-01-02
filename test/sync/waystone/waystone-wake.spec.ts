@@ -690,9 +690,9 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
  * the jobs.
  */
 describe('the Waystone jobs on the event path', () => {
-  /** Every run of the shared job is a full one, whatever started it. */
   /** The time of the looks at the tip in these tests: no slow machine fails one. */
   const WIDE_LOOKS = { tipCheckMs: NODE_TIMEOUT_MS };
+  /** Every run of the shared job is a full one, whatever started it. */
   const AT_ONCE = { fullPauseMs: 0, ...WIDE_LOOKS };
   type Payment = QueuedPayment & { submitted_at: Date | null; checked: number };
   let node: WaystoneNodeMock;
