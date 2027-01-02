@@ -1249,7 +1249,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         const stale = async (n: number) => (await service.account(accountOf(n), null, 'shared')).balanceStale;
         const first = `${accountOf(1)}:chain`;
         await addresses(1);
-        const job = jobWith({ scanPauseMs: 0 });
+        const job = jobWith({ scanPauseMs: 0 }, db, narrow);
         const all = `${EVERY_ACCOUNT}:chain`;
         // The first scan reads the address and gets through, and the node is recorded as usable, in one transaction.
         expect(await during(() => job.run())).toEqual([first, all]);
@@ -1292,7 +1292,19 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         // An address a scan reads for the first time: only its account is told.
         await address(2);
         expect(await stale(2)).toBe(true);
-        expect(await during(() => job.run())).toEqual([`${accountOf(2)}:chain`]);
+        const second = `${accountOf(2)}:chain`;
+        expect(await during(() => job.run())).toEqual([second]);
+        expect(await stale(2)).toBe(false);
+
+        // It gets more outputs than one answer takes: its account alone is told that its balance is old, and only once.
+        const fitting = node.unspents;
+        node.unspents = [...fitting, ...Array.from({ length: 5 }, (_, n) => ({ ...unspent(2), vout: n + 1 }))];
+        expect(await during(() => job.run())).toEqual([second]);
+        expect([await stale(1), await stale(2)]).toEqual([false, true]);
+        expect(await during(() => job.run())).toEqual([]);
+        // They fit again: current from the commit on.
+        node.unspents = fitting;
+        expect(await during(() => job.run())).toEqual([second]);
         expect(await stale(2)).toBe(false);
       } finally {
         hub.onModuleDestroy();
@@ -1365,6 +1377,46 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         expect((await stale()).slice(0, 3)).toEqual([false, false, false]);
       } finally {
         await api.destroy();
+      }
+    });
+
+    it('proves in a short run the new addresses it read, and none it left out', async () => {
+      const proven = async () =>
+        (
+          await owner.query(
+            `SELECT a."script_pubkey" FROM "waystone_address_scan" s
+               JOIN "waystone_live_address" a ON a."registration" = s."registration" ORDER BY 1`,
+          )
+        ).map((row: { script_pubkey: string }) => Number(row.script_pubkey.slice(4)));
+      const many = (n: number) => Array.from({ length: 5 }, (_, vout) => ({ ...unspent(n), vout: vout + 1 }));
+      const wake = new WaystoneWake(() => undefined, log);
+      // The time stands still, so every run after the first one is short.
+      const job = jobWith({ clock: () => 0, scanPauseMs: 0 }, db, narrow, wake);
+      try {
+        await addresses(2);
+        expect(await job.run()).toEqual({ partial: false });
+        expect(await proven()).toEqual([1, 2]);
+
+        // Two registrations: the outputs of the fourth address are more than one answer takes.
+        await address(3);
+        await address(4);
+        node.unspents.push(...many(4));
+        [3, 4].forEach((n) => wake.work(`address:${scriptOf(n)}`));
+        node.calls.splice(0);
+        expect(await job.run()).toEqual({ partial: true });
+        expect(scans()).toEqual([[scriptOf(3), scriptOf(4)], [scriptOf(3)], [scriptOf(4)]]);
+        expect(await proven()).toEqual([1, 2, 3]);
+        expect(await storedNumbers()).toEqual([1, 2, 3]);
+
+        // The third one outgrows the answer as well and is announced again: its proof goes, its stored output stays.
+        node.unspents.push(...many(3));
+        wake.work(`address:${scriptOf(3)}`);
+        expect(await job.run()).toEqual({ partial: true });
+        expect(await proven()).toEqual([1, 2]);
+        expect(await storedNumbers()).toEqual([1, 2, 3]);
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+      } finally {
+        wake.stop();
       }
     });
 
