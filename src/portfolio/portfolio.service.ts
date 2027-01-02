@@ -13,6 +13,7 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  PortfolioWallets,
   countedHoldings,
   totalIsTestValue,
 } from './portfolio-model';
@@ -101,19 +102,15 @@ export class PortfolioService {
   }
 
   /**
-   * Whether the account's Spark wallet (Lightning) is part of the portfolio: while the spark family is on, as the sync
-   * service reads it (src/sync/portfolio/portfolio.module.ts).
+   * The wallets that are part of the portfolio besides those of the Bitcoin chain, by the switches the sync service reads
+   * as well (src/sync/portfolio/portfolio.module.ts).
    */
-  private spark(): boolean {
-    return this.families.isEnabled('spark');
-  }
-
-  /**
-   * Whether the fiat balances of the linked DFX account are part of the portfolio: while the features `fiatBalances`
-   * and `dfxHistory` are on, as the sync service reads them (src/sync/portfolio/portfolio.module.ts).
-   */
-  private fiat(): boolean {
-    return this.features.isEnabled('fiatBalances') && this.features.isEnabled('dfxHistory');
+  private wallets(): PortfolioWallets {
+    return {
+      fiat: this.features.isEnabled('fiatBalances') && this.features.isEnabled('dfxHistory'),
+      spark: this.families.isEnabled('spark'),
+      waystone: this.networks.isEffective('Waystone'),
+    };
   }
 
   /** 400 `CurrencyInvalid`; 503 `PricesNotSynced` while the current price of the currency is not stored. */
@@ -206,7 +203,7 @@ export class PortfolioService {
     currency: PortfolioCurrency,
     now: number,
   ): Promise<Stored> {
-    const walletsKey = await store.walletsKey(walletAccountId, this.fiat(), this.spark());
+    const walletsKey = await store.walletsKey(walletAccountId, this.wallets());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;

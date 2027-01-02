@@ -1,8 +1,9 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
-import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
+import { FIAT_CURRENCIES, FIAT_STALE_AFTER_MS, fiatPriceAsset } from '../../fiat/fiat-model';
 import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import { sparkKeyPartsSql } from '../spark/spark-portfolio-source';
+import { waystoneKeyPartsSql } from '../waystone/waystone-portfolio-source';
 import {
   COUNTED_HOLDING_SQL,
   PORTFOLIO_CURRENCIES,
@@ -10,9 +11,11 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  PortfolioWallets,
   walletPartsSql,
 } from '../../portfolio/portfolio-model';
 import type { PricePoint } from '../../prices/price-history';
+import { PRICE_ASSET } from '../../prices/price-periods';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { ComputedPortfolio, CurrencyValues, PortfolioPrices } from './portfolio-series';
@@ -42,17 +45,23 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * known, `FIAT_KNOWN_SINCE_SQL`), each movement, and whether the fiat balances were synced within
  * `FIAT_STALE_AFTER_MS` before `now` (`nowParam`, Unix milliseconds). Neither the time of each fiat sync nor the source
  * time of each answer, so a sync that changes nothing makes no account due, but one that turns the balances stale (or
- * current again) does.
+ * current again) does. With `spark` and `waystone` it holds what their sources read (`sparkKeyPartsSql`,
+ * `waystoneKeyPartsSql`, whose time is `waystoneAt`).
  */
-const accountKeysSql = (filter: string, fiat: boolean, nowParam: string, spark: boolean) => `
+const accountKeysSql = (filter: string, wallets: PortfolioWallets, nowParam: string, waystoneAt: string) => `
   WITH "parts" AS (
-    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, fiat, spark)}) p${
-      spark
+    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, wallets)}) p${
+      wallets.spark
         ? `
     UNION ALL${sparkKeyPartsSql(filter)}`
         : ''
     }${
-      fiat
+      wallets.waystone
+        ? `
+    UNION ALL${waystoneKeyPartsSql(filter, waystoneAt)}`
+        : ''
+    }${
+      wallets.fiat
         ? `
     UNION ALL
     SELECT b."wallet_account_id", false, concat_ws(',', 'fb', b."currency", b."available", b."reserved",
@@ -95,6 +104,9 @@ const accountKeysSql = (filter: string, fiat: boolean, nowParam: string, spark: 
     md5(string_agg("part", '|' ORDER BY "part")) AS "inputs_key"
   FROM "parts" GROUP BY "account"`;
 
+/** The keys of the price tables that the holdings use as `priceAsset`: Bitcoin, also on Spark, and the fiat balances. */
+export const HOLDING_PRICE_ASSETS: readonly string[] = [PRICE_ASSET, ...FIAT_CURRENCIES.map(fiatPriceAsset)];
+
 const WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
 
 const toKeys = (row: KeysRow): AccountKeys => ({
@@ -132,28 +144,28 @@ const valuesOf = (row: Record<string, unknown>): CurrencyValues => ({
  * reads them.
  */
 export class PortfolioStore {
-  /**
-   * `fiat`: the fiat balances of the linked DFX account are part of the portfolio; `spark`: the account's Spark wallet
-   * is (`accountKeysSql`).
-   */
+  /** `wallets`: which wallets are part of the portfolio besides those of the Bitcoin chain (`accountKeysSql`). */
   constructor(
     private readonly db: TransactionalDb,
-    private readonly fiat: boolean,
-    private readonly spark: boolean,
+    private readonly wallets: PortfolioWallets,
   ) {}
 
   /**
-   * The current prices and the price series of every asset, currency, and period. When a price was written does not
-   * matter: the job keys on the prices themselves, so a write of the price jobs that changes no price the stored
-   * points depend on makes no account due.
+   * The current prices and the price series of the assets a holding is valued with (`HOLDING_PRICE_ASSETS`), per
+   * currency and period; the prices of other assets change no portfolio, so they make no account due. When a price was
+   * written does not matter: the job keys on the prices themselves, so a write of the price jobs that changes no price
+   * the stored points depend on makes no account due.
    */
   async prices(): Promise<StoredPrices> {
     const quotes = await this.db.query<QuoteRow>(
-      `SELECT "asset", "currency", "price" FROM "price_quote" ORDER BY "asset", "currency"`,
+      `SELECT "asset", "currency", "price" FROM "price_quote" WHERE "asset" = ANY($1::text[])
+       ORDER BY "asset", "currency"`,
+      [HOLDING_PRICE_ASSETS],
     );
     const points = await this.db.query<PricePointRow>(
       `SELECT "asset", "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price"
-       FROM "price_point" ORDER BY "asset", "currency", "resolution", "time"`,
+       FROM "price_point" WHERE "asset" = ANY($1::text[]) ORDER BY "asset", "currency", "resolution", "time"`,
+      [HOLDING_PRICE_ASSETS],
     );
     const series = new Map<string, PricePoint[]>();
     for (const row of points) {
@@ -261,11 +273,13 @@ export class PortfolioStore {
     );
   }
 
-  /** The keys of every account that has a wallet, at `now` (Unix milliseconds). */
-  async accountKeys(now: number): Promise<Map<string, AccountKeys>> {
-    const params = this.fiat ? [...WINDOWS, now] : WINDOWS;
-    const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(
-      accountKeysSql('IS NOT NULL', this.fiat, '$3', this.spark),
+  /** The keys of every account that has a wallet, read by `db`; `now` and `waystoneAt` as in `accountKeysOf`. */
+  async accountKeys(db: Queryable, now: number, waystoneAt?: string): Promise<Map<string, AccountKeys>> {
+    const params: unknown[] = [...WINDOWS];
+    const nowParam = `$${this.wallets.fiat ? params.push(now) : 0}`;
+    const atParam = `$${this.wallets.waystone ? params.push(waystoneAt) : 0}::timestamptz`;
+    const rows = await db.query<KeysRow & { wallet_account_id: string }>(
+      accountKeysSql('IS NOT NULL', this.wallets, nowParam, atParam),
       params,
     );
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));
@@ -273,11 +287,19 @@ export class PortfolioStore {
 
   /**
    * The keys of one account at `now` (Unix milliseconds), inside the transaction `db`; undefined when it has no wallet
-   * any more.
+   * any more. `waystoneAt` is the time its Waystone holding is read for as well (`waystoneTime`), undefined while Waystone
+   * is no part of the portfolio.
    */
-  async accountKeysOf(db: Queryable, walletAccountId: string, now: number): Promise<AccountKeys | undefined> {
-    const params = this.fiat ? [...WINDOWS, walletAccountId, now] : [...WINDOWS, walletAccountId];
-    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.fiat, '$4', this.spark), params);
+  async accountKeysOf(
+    db: Queryable,
+    walletAccountId: string,
+    now: number,
+    waystoneAt?: string,
+  ): Promise<AccountKeys | undefined> {
+    const params: unknown[] = [...WINDOWS, walletAccountId];
+    const nowParam = `$${this.wallets.fiat ? params.push(now) : 0}`;
+    const atParam = `$${this.wallets.waystone ? params.push(waystoneAt) : 0}::timestamptz`;
+    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.wallets, nowParam, atParam), params);
     return row ? toKeys(row) : undefined;
   }
 

@@ -13,7 +13,8 @@ import { BURN_ADDRESS, p2mrScriptOfAddress } from '../../src/waystone/live/live-
 
 // The coins of the Waystone test network never count towards a balance, a total, a value or a limit with real value,
 // and never mix with a payment or an address of another network (README.md, "Shared mode"): their rows are in tables of
-// their own that no other code reads, and their addresses are of no other network.
+// their own that no other code reads, and their addresses are of no other network. The portfolio takes their balance in
+// only through the source in the Waystone folders, always as a test value (`testValue`).
 
 const ROOT = resolve(__dirname, '../..');
 const SOURCE = join(ROOT, 'src');
@@ -32,7 +33,7 @@ const tablesOf = (text: string) =>
   [...text.matchAll(/(?<!extract\(\w+\s+)\b(?:FROM|JOIN|INTO|UPDATE)\s+"(\w+)"/gi)].map((match) => match[1]);
 
 describe('the Waystone test network apart from everything with real value', () => {
-  it('has tables no code outside of it names: no balance, portfolio, history, price or limit can count them', () => {
+  it('has tables no code outside of it names: no balance, portfolio, history, price or limit reads them itself', () => {
     const others = files.filter(({ path }) => !isOwn(path) && !path.startsWith('src/migrations/'));
     expect(others.length).toBeGreaterThan(100);
     expect(others.filter(({ text }) => /\bwaystone_[a-z]/.test(text)).map(({ path }) => path)).toEqual([]);
