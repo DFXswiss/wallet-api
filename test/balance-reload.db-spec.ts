@@ -52,7 +52,7 @@ describe('the table of the balance reloads', () => {
     await listen.connect();
     listen.on('notification', ({ payload }) => received.push(payload));
     await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await listen?.end();

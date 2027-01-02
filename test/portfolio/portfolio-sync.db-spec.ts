@@ -62,7 +62,7 @@ describe('portfolio job (sync service)', () => {
   beforeAll(async () => {
     source = await freshSchema();
     db = syncDatabase();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await db.close();

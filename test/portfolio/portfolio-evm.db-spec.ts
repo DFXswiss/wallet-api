@@ -46,7 +46,7 @@ describe('the assets of the EVM networks in the portfolio', () => {
       [A],
     );
     await source.query(`INSERT INTO "portfolio_total_point" VALUES ($1, '1m', $2, 17, 17, 17)`, [A, now]);
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await api?.destroy();

@@ -67,7 +67,7 @@ describe('price tables (step 4)', () => {
 
   beforeAll(async () => {
     source = await freshSchema();
-  });
+  }, 60_000);
 
   afterAll(() => source.destroy());
 

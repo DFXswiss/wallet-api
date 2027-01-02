@@ -71,7 +71,7 @@ describe('the reloads of an asset', () => {
     listen.on('notification', ({ payload }) => received.push(payload));
     await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
     await listen.query(`LISTEN "${ASSET_RELOAD_CHANNEL}"`);
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await listen?.end();

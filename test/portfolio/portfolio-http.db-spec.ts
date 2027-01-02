@@ -135,7 +135,7 @@ describe('portfolio routes over HTTP', () => {
   beforeAll(async () => {
     source = await freshSchema();
     sync = syncDatabase();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.close();

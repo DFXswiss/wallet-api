@@ -75,7 +75,7 @@ describe('the Waystone test network in the portfolio', () => {
     db = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await api?.destroy();

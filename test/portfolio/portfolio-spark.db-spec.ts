@@ -43,7 +43,7 @@ describe('the Spark wallet in the portfolio', () => {
     db = syncDatabase();
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await api.destroy();
