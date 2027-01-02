@@ -21,11 +21,13 @@ import {
   matches,
   overLimits,
   parseCell,
+  partsOf,
   parseTable,
   Reading,
   Readings,
   startsIn,
   timeCell,
+  totalCell,
   totalOf,
   WorkflowEntry,
   WORKFLOWS,
@@ -134,15 +136,12 @@ const ROW: Record<string, string> = {
   build: '| [Build](../.github/workflows/build.yml) | 2.5 min | 1.0 min | – | 1.0 min |',
   gate: '| [Gate](../.github/workflows/gate.yml) | not measured | 0.3 min | – | – |',
   ship: '| [Ship](../.github/workflows/ship.yml) | – | 0.4 min (6.0 min) | – | – |',
-  hand: '| [Hand](../.github/workflows/hand.yaml) | – | – | – | – |',
-  cancel: '| Cancel: [a](../.github/workflows/cancel-a.yml), [b](../.github/workflows/cancel-b.yml) | – | – | – | – |',
-  prd: '| [PRD](../.github/workflows/prd.yml) | – | – | – | – |',
-  idle: '| [Idle](../.github/workflows/idle.yml) | – | – | – | – |',
   dyn: '| Q (GitHub-managed) | 0.1 min | – | – | – |',
 };
-const TOTAL_ROW = '| Total | 2.6 min | 1.7 min | not measured | 1.0 min |';
-const md = (rows = Object.values(ROW), total = TOTAL_ROW) =>
-  [`| ${HEADER.join(' | ')} |`, '| --- | --- | --- | --- | --- |', ...rows, total, ''].join('\n');
+const TOTAL_ROW = '| Total | ≥ 2.6 min | 1.7 min | – | 1.0 min |';
+const IDLE = 'Starts nothing by itself: `hand.yaml`, `cancel-a.yml`, `cancel-b.yml`, `prd.yml`, `idle.yml`.';
+const md = (rows = Object.values(ROW), total = TOTAL_ROW, idle = IDLE) =>
+  [`| ${HEADER.join(' | ')} |`, '| --- | --- | --- | --- | --- |', ...rows, total, '', idle, ''].join('\n');
 const others = (name: string) =>
   Object.entries(ROW)
     .filter(([k]) => k !== name)
@@ -158,10 +157,32 @@ describe('checkTable', () => {
     expect(check(replaced('dyn', '0.1 min | – | – | – |', '0.1 min | – | – | –'))).toEqual([]);
   });
 
-  it('fails a workflow file in no row, also one of a combined row', () => {
-    has(check(md(others('build'))), 'missing row for build.yml');
-    has(check(replaced('cancel', ', [b](../.github/workflows/cancel-b.yml)', '')), 'missing row for cancel-b.yml');
-    has(check(md(others('dyn'))), 'missing row for dynamic/q');
+  it('fails a workflow file that nothing names', () => {
+    has(check(md(others('build'))), 'nothing names build.yml');
+    has(check(md(undefined, undefined, IDLE.replace(', `cancel-b.yml`', ''))), 'nothing names cancel-b.yml');
+    has(check(md(undefined, undefined, '')), 'nothing names idle.yml');
+    has(check(md(others('dyn'))), 'nothing names dynamic/q');
+  });
+
+  it('keeps a workflow that starts nothing by itself in the line below the table, and every other one in a row', () => {
+    const line = (from: string, to: string) => check(md(undefined, undefined, IDLE.replace(from, to)));
+    const hand = '| [Hand](../.github/workflows/hand.yaml) | – | – | – | – |';
+    const inRow = check(md([...Object.values(ROW), hand], undefined, IDLE.replace('`hand.yaml`, ', '')));
+    has(inRow, 'hand.yaml starts nothing by itself and belongs to the line below the table');
+    expect(inRow).toHaveLength(1);
+    const inLine = check(md(others('build'), undefined, IDLE.replace('`hand.yaml`', '`hand.yaml`, `build.yml`')));
+    has(inLine, 'build.yml starts by itself and needs a row');
+    has(line('`hand.yaml`', '`hand.yaml`, `build.yml`'), 'build.yml is named twice');
+    has(line('`hand.yaml`', '`hand.yaml`, `gone.yml`'), 'gone.yml is no file');
+    has(line('`hand.yaml`', '`hand.yaml`, `hand.yaml`'), 'hand.yaml is named twice');
+    for (const [from, to] of [
+      ['Starts nothing by itself', 'By hand'],
+      ['`hand.yaml`', 'hand.yaml'],
+      ['.yml`.', '.yml` and more.'],
+    ]) {
+      has(line(from, to), 'the file holds only the table and the line');
+    }
+    has(check(`${IDLE}\n${md(undefined, undefined, '')}`), 'the file holds only the table and the line');
   });
 
   it('fails an extra row: a link to no workflow file, or a row that links nothing and is no GitHub-managed workflow', () => {
@@ -178,40 +199,14 @@ describe('checkTable', () => {
     has(check(replaced('build', '[Build]', 'Runs by hand too [Build]')), only);
     has(check(replaced('build', '[Build]', '[Build, by hand]')), only);
     has(check(replaced('build', '[Build]', '[Build](x) [Build]')), only);
-    has(check(replaced('cancel', 'Cancel: ', '')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'Manual: ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'By hand Cancel: ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'Cancel ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'Cancel:')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'cancel: ')), only);
-    has(check(replaced('cancel', 'Cancel: ', 'CANCEL: ')), only);
-    has(check(replaced('cancel', ', [b]', ' [b]')), only);
-    has(check(replaced('cancel', ', [b]', ',[b]')), only);
-    const dynamic = { ...DYN, 'dq.yml': { name: 'DQ (GitHub-managed)', ...NO } };
-    const withDynamic = replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [DQ](../.github/workflows/dq.yml)');
-    has(check(withDynamic, FILES, { ...OPTS, dynamic }), 'dq.yml is in the Cancel row but is no canceller');
-    const noCancellers =
-      '| Cancel: [Hand](../.github/workflows/hand.yaml), [Idle](../.github/workflows/idle.yml) | – | – | – | – |';
-    const notCanceller = 'is in the Cancel row but is no canceller';
-    const errors = check(md([noCancellers, ...others('hand').filter((r) => r !== ROW.idle)]));
-    has(errors, `hand.yaml ${notCanceller}`);
-    has(errors, `idle.yml ${notCanceller}`);
-    const mixed = check(replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [Hand](../.github/workflows/hand.yaml)'));
-    has(mixed, `hand.yaml ${notCanceller}`);
-    expect(mixed.some((e) => e.includes(`cancel-a.yml ${notCanceller}`))).toBe(false);
-    has(check(replaced('cancel', ', [b]', ' and [b]')), only);
-    has(check(replaced('cancel', '-b.yml)', '-b.yml) too')), only);
-    const single = '| Cancel: [a](../.github/workflows/cancel-a.yml) | – | – | – | – |';
-    has(check(md([single, '| [b](../.github/workflows/cancel-b.yml) | – | – | – | – |', ...others('cancel')])), only);
+    const two = '(../.github/workflows/build.yml), [Gate](../.github/workflows/gate.yml)';
+    has(check(replaced('build', '(../.github/workflows/build.yml)', two)), only);
     expect(check(replaced('build', '[Build]', '[Build 2]'))).toEqual([]);
   });
 
   it('fails a file in two rows', () => {
-    has(check(md([...Object.values(ROW), ROW.build])), 'build.yml is in two rows');
-    has(check(md([...Object.values(ROW), ROW.dyn])), 'dynamic/q is in two rows');
-    has(check(md([...Object.values(ROW), ROW.cancel.replace('cancel-a', 'cancel-b')])), 'cancel-b.yml is in two rows');
+    has(check(md([...Object.values(ROW), ROW.build])), 'build.yml is named twice');
+    has(check(md([...Object.values(ROW), ROW.dyn])), 'dynamic/q is named twice');
   });
 
   it('fails a swapped, missing or changed time', () => {
@@ -223,8 +218,6 @@ describe('checkTable', () => {
     has(check(replaced('build', '2.5 min', '2.5')), 'PR of build.yml must be: 2.5 min');
     has(check(replaced('gate', 'not measured', '–')), 'PR of gate.yml must be: not measured');
     has(check(replaced('gate', 'not measured', '0.2 min')), 'PR of gate.yml must be: not measured');
-    has(check(replaced('idle', '– | – |', '– | 0.1 min |')), 'develop of idle.yml must be: –');
-    has(check(replaced('cancel', '| – | –', '| 0.1 min | –')), 'PR of cancel-a.yml must be: –');
     has(check(replaced('dyn', '0.1 min', '–')), 'PR of dynamic/q must be: 0.1 min');
   });
 
@@ -232,6 +225,13 @@ describe('checkTable', () => {
     has(check(replaced('ship', ' (6.0 min)', '')), 'develop of ship.yml must be: 0.4 min (6.0 min)');
     has(check(replaced('ship', '(6.0 min)', '6.0 min')), 'develop of ship.yml must be: 0.4 min (6.0 min)');
     has(check(replaced('build', '2.5 min', '(2.5 min)')), 'PR of build.yml must be: 2.5 min');
+    // not measured: each part says so, and a deployment alone has no other part
+    const both = { ...OPTS, readings: { ...TIMES, 'ship.yml': {} } };
+    has(check(md(), FILES, both), 'develop of ship.yml must be: not measured (not measured)');
+    has(check(md(), FILES, both), 'Total of develop must be: ≥ 1.3 min');
+    const alone = { ...both, deployJobs: { 'ship.yml': ['check', 'publish'] } };
+    has(check(md(), FILES, alone), 'develop of ship.yml must be: (not measured)');
+    has(check(md(), FILES, alone), 'Total of develop must be: 1.3 min');
     const withTime = (file: string, develop: Reading, deployJobs = OPTS.deployJobs) =>
       check(md(), FILES, { ...OPTS, deployJobs, readings: { ...TIMES, [file]: { develop } } });
     has(withTime('gate.yml', { deployment: 1, runs: 1 }), 'gate.yml develop: brackets without a deployment job');
@@ -244,9 +244,10 @@ describe('checkTable', () => {
   });
 
   it('fails a wrong, missing or misplaced total', () => {
-    has(check(md(undefined, TOTAL_ROW.replace('2.6', '2.5'))), 'Total of PR must be: 2.6 min');
+    has(check(md(undefined, TOTAL_ROW.replace('2.6', '2.5'))), 'Total of PR must be: ≥ 2.6 min');
+    has(check(md(undefined, TOTAL_ROW.replace('≥ ', ''))), 'Total of PR must be: ≥ 2.6 min');
     has(check(md(undefined, TOTAL_ROW.replace('1.7', '7.7'))), 'Total of develop must be: 1.7 min');
-    has(check(md(undefined, TOTAL_ROW.replace('not measured', '0.0 min'))), 'Total of staging must be: not measured');
+    has(check(md(undefined, TOTAL_ROW.replace('–', '0.0 min'))), 'Total of staging must be: –');
     has(check(md(undefined, '')), 'the last row must be Total');
     has(check(md([TOTAL_ROW, ...Object.values(ROW)], '')), 'the last row must be Total');
   });
@@ -429,8 +430,13 @@ describe('helpers', () => {
   });
 
   it('timeCell, totalOf and overLimits leave a deployment out of the limits', () => {
-    expect(timeCell(undefined)).toBe('not measured');
-    expect(timeCell({ deployment: 5.8, runs: 1 })).toBe('(5.8 min)');
+    expect(partsOf('wallet-api-dev.yml', repoFiles())).toEqual({ deploys: true, checks: false });
+    expect(partsOf('breez-lnurl-image.yml', repoFiles())).toEqual({ deploys: true, checks: true });
+    expect(partsOf('wallet-api-ci.yml', repoFiles())).toEqual({ deploys: false, checks: true });
+    expect(timeCell(undefined, { deploys: false, checks: true })).toBe('not measured');
+    expect(timeCell({ deployment: 5.8, runs: 1 }, { deploys: true, checks: false })).toBe('(5.8 min)');
+    expect([totalCell(null, false), totalCell(null, true)]).toEqual(['–', 'not measured']);
+    expect([totalCell(2, false), totalCell(2, true)]).toEqual(['2.0 min', '≥ 2.0 min']);
     expect(totalOf('develop', TIMES)).toBe(1.7);
     expect(totalOf('staging', TIMES)).toBeNull();
     expect(overLimits(TIMES)).toEqual([]);
@@ -464,9 +470,10 @@ describe('helpers', () => {
   });
 
   it('parseTable returns the rows of the table', () => {
-    const { rows, errors } = parseTable(md());
+    const { rows, idle, errors } = parseTable(md());
     expect(errors).toEqual([]);
-    expect(rows.length).toBe(9);
+    expect(idle).toEqual(['hand.yaml', 'cancel-a.yml', 'cancel-b.yml', 'prd.yml', 'idle.yml']);
+    expect(rows.length).toBe(5);
     expect(rows[0].cells[4]).toBe('1.0 min');
   });
 });
