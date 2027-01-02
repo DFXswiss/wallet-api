@@ -1,6 +1,7 @@
 import type { Hex } from '../../evm/evm-hex';
 import { EvmAccountDependencies, EvmHeadMoved, answerOrNull, isFailure } from './evm-account-run';
 import type { EvmDueAddress } from './evm-account-store';
+import { EvmAncestry } from './evm-ancestry';
 import { MAX_READ_BLOCKS } from './evm-blocks';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
@@ -66,8 +67,9 @@ const hasHappened = (
  * What the jobs of the account data ask of the chain at one head. Everything it answers is of one chain: when an answer
  * names another block for a height than the one below the head, or two answers do, a reorg came in between or the nodes
  * do not agree yet, and the run ends with `EvmHeadMoved`. The newest `MAX_READ_BLOCKS` blocks are known by their parent
- * hashes from the head down, and by nothing else: where one is missing in that row, what lies below it is refused. What is
- * older is compared by two answers alone.
+ * hashes from the head down, and by nothing else: where one is missing in that row, what lies below it is refused. So is
+ * every other one below the confirmed depth ({@link EvmAncestry}), on the networks where that is more than these. What is
+ * older is final, and compared by two answers alone.
  */
 export class EvmAccountReader {
   /** By the hash of the block. */
@@ -80,11 +82,14 @@ export class EvmAccountReader {
   private readonly receipts = new Map<Hex, EvmReceipt>();
   /** What `authorized` answered. */
   private readonly authorizations = new Map<string, number>();
+  private readonly ancestry: EvmAncestry;
 
   constructor(
     private readonly deps: Pick<EvmAccountDependencies, 'network' | 'store' | 'provider' | 'blocks'>,
     private readonly head: EvmBlock,
-  ) {}
+  ) {
+    this.ancestry = new EvmAncestry(deps.network, deps.provider, deps.blocks.parents);
+  }
 
   /** The `Transfer` events of the registry tokens from or to the addresses, up to the head. */
   async events(contracts: readonly Hex[], addresses: readonly Hex[], fromHeight: number): Promise<EvmTokenTransfer[]> {
@@ -129,7 +134,22 @@ export class EvmAccountReader {
     if (known === undefined && this.isRecent(height)) {
       throw this.unavailable('a block is not known to be on the chain of the head');
     }
+    await this.requireBelow(height, block.hash);
     return block;
+  }
+
+  /** Ends the run when a block that is not final yet, and older than the ones above, is not below the head. */
+  private async requireBelow(height: number, hash: Hex): Promise<void> {
+    if (this.isRecent(height) || this.head.height - height >= this.deps.network.confirmations) {
+      return;
+    }
+    const below = await this.ancestry.hashAt(this.head, height);
+    if (below === null) {
+      throw this.unavailable('a block is not known to be on the chain of the head');
+    }
+    if (below !== hash) {
+      throw new EvmHeadMoved();
+    }
   }
 
   /** The blocks from the head down to this height, as far as they are there; none when that is too deep. */
@@ -184,6 +204,7 @@ export class EvmAccountReader {
     if (receipt?.height !== height) {
       throw this.unavailable('the receipt of a transaction is missing');
     }
+    await this.requireBelow(height, receipt.blockHash);
     return receipt;
   }
 

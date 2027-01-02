@@ -2,6 +2,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable } from '../database';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
+import { rollBackPayments } from './evm-payment-versions';
 
 // The statements several jobs write the account data with, each inside a transaction of its caller
 // (docs/evm-foundation.md, section 8).
@@ -111,8 +112,10 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. What the contracts of `dEUROFrankencoin` held of an address above the block
- * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
+ * next run of `changes` reads the new blocks. What those blocks said of the payments of this wallet, and the nonces the
+ * chain counted there, is taken back by {@link rollBackPayments}. What the contracts of `dEUROFrankencoin` held of an
+ * address above the block has the height 0 from then on, so it is read again, also when the new chain is shorter; the
+ * values stay until then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
@@ -154,6 +157,7 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
       ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
+  await rollBackPayments(tx, network, forkHeight);
   if (network === 'Ethereum') {
     await rollBackStates(tx, forkHeight);
   }

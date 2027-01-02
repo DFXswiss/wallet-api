@@ -33,6 +33,15 @@ export class EvmStore {
     return rows[0]?.synced_at ?? null;
   }
 
+  /** The lowest checkpoint the head job has not compared with the chain yet, as the last head stored it; null for none. */
+  async unlinkedHeight(network: EvmNetworkId): Promise<number | null> {
+    const [row] = await this.db.query<{ unlinked_height: string | null }>(
+      `SELECT "unlinked_height" FROM "evm_chain_head" WHERE "network_id" = $1`,
+      [network],
+    );
+    return row === undefined || row.unlinked_height === null ? null : Number(row.unlinked_height);
+  }
+
   /**
    * The time of the database, with its microseconds, and whether a request of a user waits that no head answers yet:
    * only one the provider is asked for after the request does (`takeRequests`).
@@ -58,7 +67,7 @@ export class EvmStore {
     return rows.length === 0 ? null : checkpointOf(rows[0]);
   }
 
-  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg. */
+  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg and after a start or a gap. */
   async checkpoints(network: EvmNetworkId): Promise<EvmCheckpoint[]> {
     const rows = await this.db.query<CheckpointRow>(
       `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC`,
@@ -71,16 +80,29 @@ export class EvmStore {
    * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
    * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
-   * null for a block it only told.
+   * null for a block it only told. `unlinkedTo` is the lowest checkpoint that is not compared with the chain of this head
+   * yet (`unlinkedHeight`); null when none is left.
    */
   async saveHead(
     network: EvmNetworkId,
     chainId: bigint,
     head: EvmBlock,
-    change: { forkHeight: number | null; anchor: EvmBlock | null; checkedAt?: string | null },
+    change: {
+      forkHeight: number | null;
+      anchor: EvmBlock | null;
+      checkedAt?: string | null;
+      unlinkedTo?: number | null;
+    },
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
+        // Waits first for everyone who holds the head (`lockHead`), and deletes in a statement of its own: one that waited
+        // does not see what was added meanwhile. Nobody else holds more than the one checkpoint of its head, and this goes
+        // from the newest down, so a decision that holds it never waits for this one in turn.
+        await tx.query(
+          `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2 ORDER BY "height" DESC FOR UPDATE`,
+          [network, change.forkHeight],
+        );
         await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2`, [
           network,
           change.forkHeight,
@@ -96,21 +118,30 @@ export class EvmStore {
       }
       await tx.query(
         `INSERT INTO "evm_chain_head" AS h ("network_id", "chain_id", "height", "hash", "block_time", "synced_at",
-           "checked_at")
-         VALUES ($1, $2, $3, $4, $5, now(), $6::timestamptz)
+           "unlinked_height", "checked_at")
+         VALUES ($1, $2, $3, $4, $5, now(), $6, $7::timestamptz)
          ON CONFLICT ("network_id") DO UPDATE SET "chain_id" = EXCLUDED."chain_id", "height" = EXCLUDED."height",
            "hash" = EXCLUDED."hash", "block_time" = EXCLUDED."block_time", "synced_at" = EXCLUDED."synced_at",
+           "unlinked_height" = EXCLUDED."unlinked_height",
            "checked_at" = greatest(EXCLUDED."checked_at", h."checked_at")`,
-        [network, chainId.toString(), head.height, head.hash, head.time, change.checkedAt ?? null],
+        [
+          network,
+          chainId.toString(),
+          head.height,
+          head.hash,
+          head.time,
+          change.unlinkedTo ?? null,
+          change.checkedAt ?? null,
+        ],
       );
     });
   }
 
   /**
    * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
-   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. After a stop it
-   * is the last head of before, which a reorg can have replaced while a node that is behind still names it. So the newest
-   * one of confirmed depth below it stays as well, or the lowest there is.
+   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. That one counts
+   * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before. After a stop it
+   * is the last head of before, so the newest one of confirmed depth below it stays as well, or the lowest there is.
    */
   async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
