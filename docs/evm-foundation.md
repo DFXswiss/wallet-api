@@ -422,8 +422,10 @@ One set per effective network; a network that is switched off has none. Costs ar
   (section 8, "After a stop") comes before every old history. 480 CU per page of 1,000 in every direction, and the
   receipts of its own transactions.
 - **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, at the latest every 15 s: completes the prepared payments
-  (section 9), 10 at a time. At most 75 CU each. One the provider did not answer, whose asset was not read, or whose funds
-  changed while the provider was asked, is estimated again after 1 s, while its 30 s last.
+  (section 9), at most 10 at once, each on its own, so a slow answer holds only its own place. 20 CU for the gas, and 26
+  for the L1 data fee on Optimism and Base; `max` of the native coin needs up to four and five of these, at most 210 CU. One the provider did not answer, whose asset was not read, or whose funds
+  changed while the provider was asked, is estimated again after 1 s, while its 30 s last. Whoever was never tried comes
+  first, by age, then the one whose last attempt is the longest ago.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, after each head, when `follow` finds that no node has a sent
   payment anymore, and at the moment the next row is due (`next_attempt_at`); at the latest every 60 s: hands the signed
   bytes to a node, 40 CU each, and nothing else. At most 20 payments are on their way at once, each on its own, and its
@@ -870,7 +872,9 @@ States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the 
 2. **Estimate.** The sync service estimates gas and L1 data fee and completes the row with the pure functions of
    `src/evm/`, which wallet-api uses as well. A revert, or a fee the native coin does not cover, ends it as `refused`
    with the reason; a call the chain refuses for its funds counts as one that would revert. What is signed is always a
-   call the chain was asked about. `max` of the native coin needs the fee before its amount is known, so the chain is
+   call the chain was asked about. `max` of the native coin needs the fee before its amount is known. The first question
+   is about what the fee of a plain transfer leaves, never about the whole balance, which nobody can send and a receiver
+   may refuse. Where the answer is more gas, the chain is
    asked again about the final amount, with the larger gas limit and L1 fee of all answers. When amount and fee do not
    settle within four questions, or the final call is refused, the payment is `refused` with `WouldRevert`. An estimate that does not
    come within 30 s is not made anymore: the payment answers 503 `ChainSyncStale` until it expires.
@@ -1376,7 +1380,8 @@ that has no receipt yet is asked every 5 s and not without a pause.
 - **A token payment** is `confirmed` only when its receipt holds the matching `Transfer` event (section 8). A successful
   receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
 - **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
-  data, or zero to the own address. Both fees are at least 12.5 % above those of the version before and not below the
+  data, or zero to the own address. Only a payment of `max` of the native coin has nothing else to pay the higher fee
+  from: its speed-up sends the balance less the new fee ceiling, and never more than the payment itself. Both fees are at least 12.5 % above those of the version before and not below the
   current `fast`. Whichever version is mined decides; the others become `replaced`. A payment has at most 25 versions,
   as for Bitcoin. A stuck cancellation is raised by a second cancel; after a cancel there is no speed-up. A `rejected`
   version counts nowhere here.
@@ -1417,6 +1422,8 @@ export interface EvmActionHandler<Params, Result> {
   parse(params: unknown): Params;
   /** The call and the completed action, from the parameters and values of the database only; pure. */
   build(params: Params, context: EvmActionContext): { call: EvmActionCall; result: Result };
+  /** Whether these parameters take what the fee leaves of the native coin, so that a speed-up makes the amount smaller. */
+  leavesFee(params: Params, nativeAssetId: string): boolean;
   /** What the completed action takes, for the balance check of this payment and of the later ones. */
   spends(result: Result): EvmSpend[];
   /** The `Transfer` without which a mined payment did not do what was confirmed; null when its success is enough. */
@@ -1464,7 +1471,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   above 0, in the order of the registry, which bounds their number; `receive` of the entry plays no part. The read is a
   request of the user and starts a comparison unless `refresh` is `false`; `refreshing` says whether one runs or waits
   (section 7). Another value of `refresh` is 400 `BadRequest`. `address` is that of the network and always answered: `receive` says for which assets a client offers it. `outgoing`
-  are the signed payments of the account (section 12, "Where each state of a payment appears"). Error: 409 `AddressNotRegistered`, an account without an
+  are the signed payments of the account (section 12, "Where each state of a payment appears"). Balances and payments are
+  of one moment: a block stored meanwhile is in both or in none. Error: 409 `AddressNotRegistered`, an account without an
   address of the chain `ethereum`.
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
   `EvmTransactionPage`, newest first and within one block time by `id`. The cursor is opaque: time and `id` of the last
@@ -1621,7 +1629,7 @@ export type EvmAction = {
   type: 'transfer';
   assetId: string;
   recipient: Hex;
-  /** Null while a `max` payment is `estimating`. */
+  /** Null while a `max` payment has no amount yet, and so for a speed-up of one in the native coin. */
   amount: Amount | null;
 };
 
@@ -1683,7 +1691,10 @@ export type EvmPayment = {
    * payment itself to the newest. Else empty.
    */
   versionTransactions: Hex[];
-  /** For a `speedUp` and a `cancel`, the action of the payment they replace. */
+  /**
+   * For a `speedUp` and a `cancel`, the action of the payment they replace; a `speedUp` of `max` of the native coin has
+   * an amount of its own, which is never higher.
+   */
   action: EvmAction;
   /** `signing` is there exactly while the state is `prepared`. */
   signing: { transaction: EvmUnsignedTransaction; signingHash: Hex } | null;
@@ -1774,6 +1785,8 @@ It signs no message and no typed data (EIP-191, EIP-712). Before it signs, the d
    - the nonce to sign is that nonce;
    - the first entry is the call of `action`, the payment the customer chose. For a `speedUp` every entry is; for a
      `cancel` a later one may be a cancellation, zero to the own address;
+   - of a native `transfer` of `max`, `value` alone may differ between the payment and its speed-ups, and never be higher
+     than that of the first entry. The screen shows the amount of this `action` before the customer confirms it;
    - both fees to sign, or the gas price, are higher than those of the last entry.
 
 A device that is asked to speed up or cancel signs nothing whose `kind` is another one. With check 6 at most one of the

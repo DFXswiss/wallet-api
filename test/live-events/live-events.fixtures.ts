@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
+import type { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import type { LiveConnection, LiveConnectionSource } from '../../src/live-events/live-events.listener';
+import type { AssetRows, AssetStateStore } from '../../src/prices/asset-states';
 import { pollUntil } from '../support/poll';
 
 /** A `pg` client stand-in: `LISTEN` resolves (or fails), notifications and losses are emitted by the test. */
@@ -59,6 +61,25 @@ export class FakeConnectionSource implements LiveConnectionSource {
   get last(): FakeListenClient {
     return this.clients[this.clients.length - 1];
   }
+}
+
+/** The accounts of changed addresses where a test names no address: none. */
+export const NO_ACCOUNTS = { having: async () => [] } as unknown as LiveEventAccounts;
+
+/** The store of the asset prices with these rows; without any, time changes nothing. */
+export const stateStore = (rows: AssetRows[] = []) =>
+  ({ read: jest.fn(async () => rows) }) as unknown as AssetStateStore & { read: jest.Mock };
+
+/** An asset with one price that was synced at `synced` and has just that source time. */
+export function priced(asset: string, synced: number, { simulated = false, testValue = false } = {}): AssetRows {
+  const time = new Date(synced);
+  return {
+    asset,
+    listed: { priceAsset: asset, source: 'market', quoteAsset: null, testValue },
+    quotes: [{ currency: 'chf', price: 1, sourceTime: time, syncedAt: time, simulated }],
+    contract: null,
+    series: [],
+  };
 }
 
 /** Lets pending promise callbacks run. */

@@ -18,23 +18,35 @@ const CALL_ENDED = 'the call was ended';
 /** Reads the login or token file of a client. */
 export type ReadLogin = (path: string) => Promise<string>;
 
+/** The reads of one file that are open at once at most: one that hangs leaves room for another one. */
+export const MAX_OPEN_READS_PER_FILE = 2;
 /**
- * From this number of open reads on a file that has one gets no further one. With the two files of the clients at most
- * three are open at once: one fewer than the threads Node.js has for the file and DNS work of the whole process.
+ * From this number of open reads of all files on a file that has one gets no further one: one fewer than the threads
+ * Node.js has for the file and DNS work of the whole process.
  */
-export const MAX_OPEN_READS = 2;
+export const MAX_OPEN_READS = 3;
+/** The calls that wait for one read at most, the one that started it not counted: far more than the clients make at once. */
+export const MAX_WAITING_CALLS = 16;
 
 /**
- * `read` with a bound on the reads that are open at once. A call that ends (`boundedCall`) leaves its read behind, because
- * a read the system holds cannot be ended. The next call may start one more, so a single read that hangs stops nobody;
- * after that the calls of a file wait for its newest read instead of adding to them.
+ * `read` with a bound on the reads that are open at once, and on the calls that wait for them. A call that ends
+ * (`boundedCall`) leaves its read behind, because a read the system holds cannot be ended. The next call may start one
+ * more, so one read that hangs on a file does not stop its calls. When there is no room for a further read, the calls
+ * of a file wait for its newest one: with a read hanging on each of the two files, the one place left is shared, and a
+ * call that comes while the other file is read there waits for the read that hangs and ends at its own time. A call that ended still hangs on the read it waited for, with its request, until
+ * that read ends; so once `MAX_WAITING_CALLS` do, every further call fails at once.
  */
 export function boundedReads(read: ReadLogin): ReadLogin {
-  const open: { path: string; text: Promise<string> }[] = [];
-  return (path) => {
-    const own = open.filter((reading) => reading.path === path).at(-1);
-    if (own && open.length >= MAX_OPEN_READS) {
-      return own.text;
+  const open: { path: string; text: Promise<string>; waiting: number }[] = [];
+  return async (path) => {
+    const own = open.filter((reading) => reading.path === path);
+    const newest = own.at(-1);
+    if (newest && (own.length >= MAX_OPEN_READS_PER_FILE || open.length >= MAX_OPEN_READS)) {
+      if (newest.waiting >= MAX_WAITING_CALLS) {
+        throw new Error('the earlier reads of the login file have not ended');
+      }
+      newest.waiting++;
+      return newest.text;
     }
     const text = read(path).finally(() =>
       open.splice(
@@ -42,7 +54,7 @@ export function boundedReads(read: ReadLogin): ReadLogin {
         1,
       ),
     );
-    open.push({ path, text });
+    open.push({ path, text, waiting: 0 });
     return text;
   };
 }

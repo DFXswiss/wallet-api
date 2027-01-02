@@ -6,6 +6,7 @@ import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000
 import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
+import { CONTRACT_PRICE_JOB, contractStateEvent } from '../prices/contract-prices';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
@@ -237,6 +238,9 @@ export function evmModule(
             provider,
             store: new DeuroFrankencoinStore(context.db),
             confirmChain,
+            // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
+            // The event names the state by its block time and its mark: two blocks can have one timestamp.
+            onStored: (time, state) => trigger(CONTRACT_PRICE_JOB, contractStateEvent(time, state)),
             log,
             onCompared: (keys, block) => {
               reloadStates.compared(keys, block);
@@ -331,7 +335,7 @@ export function evmModule(
       );
       const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, follow, ...frankencoin];
       const wakes = [estimatesWake, broadcastWake, followWake];
-      const flights = [broadcast.flights, follow.flights, follow.nonces.flights];
+      const flights = [estimates.flights, broadcast.flights, follow.flights, follow.nonces.flights];
       return { guard, confirm, heads, contractState, wakes, flights, jobs };
     });
     return {

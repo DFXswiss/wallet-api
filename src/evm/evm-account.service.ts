@@ -1,7 +1,9 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { DataSource } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletEnvironment, parseEnvironment } from '../config/environment';
+import { readSnapshot } from '../database/read-snapshot';
 import { checksumAddress } from './evm-address';
 import { EvmAddressRequests } from './evm-address-requests';
 import type { EvmAccount, EvmTransactionPage } from './evm-api.types';
@@ -48,6 +50,7 @@ export class EvmAccountService {
     private readonly store: EvmReadStore,
     private readonly requests: EvmAddressRequests,
     private readonly payments: EvmPayments,
+    @Inject(DataSource) private readonly dataSource: DataSource,
     config: ConfigService,
   ) {
     this.environment = parseEnvironment(config.get('ENVIRONMENT'));
@@ -63,23 +66,25 @@ export class EvmAccountService {
     if (refresh) {
       await this.requests.reloaded(walletAccountId);
     }
-    const stored = await this.store.account(walletAccountId, network);
-    if (stored === null) {
-      throw walletError(409, 'AddressNotRegistered');
-    }
-    const outgoing = await this.payments.outgoing(walletAccountId, network);
-    return {
-      network,
-      address: checksumAddress(stored.address),
-      chainId: Number(evmChainId(EVM_NETWORKS[network], this.environment)),
-      syncedAt: stored.syncedAt?.toISOString() ?? null,
-      complete: stored.complete,
-      refreshing: stored.refreshing,
-      balances: stored.balances,
-      outgoing,
-      // Over all payments: `outgoing` has the newest only.
-      unresolved: await this.payments.unresolved(walletAccountId, network),
-    };
+    // One snapshot: a block or a reorg stored between two reads would show a payment beside the balance without it.
+    return readSnapshot(this.dataSource, async (db) => {
+      const stored = await this.store.account(walletAccountId, network, db);
+      if (stored === null) {
+        throw walletError(409, 'AddressNotRegistered');
+      }
+      return {
+        network,
+        address: checksumAddress(stored.address),
+        chainId: Number(evmChainId(EVM_NETWORKS[network], this.environment)),
+        syncedAt: stored.syncedAt?.toISOString() ?? null,
+        complete: stored.complete,
+        refreshing: stored.refreshing,
+        balances: stored.balances,
+        outgoing: await this.payments.outgoing(walletAccountId, network, db),
+        // Over all payments: `outgoing` has the newest only.
+        unresolved: await this.payments.unresolved(walletAccountId, network, db),
+      };
+    });
   }
 
   /** One page of the history, newest first. */

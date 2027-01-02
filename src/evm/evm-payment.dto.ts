@@ -198,7 +198,12 @@ export class EvmPaymentDto {
   })
   versionTransactions: string[];
 
-  @ApiProperty({ type: EvmActionDto, description: 'For a `speedUp` and a `cancel`, that of the payment they replace.' })
+  @ApiProperty({
+    type: EvmActionDto,
+    description:
+      'For a `speedUp` and a `cancel`, that of the payment they replace. A `speedUp` of `max` of the native coin has an ' +
+      'amount of its own, which pays the higher fee and is never higher than before.',
+  })
   action: EvmActionDto;
 
   @ApiProperty({ type: EvmSigningDto, nullable: true, description: 'There exactly while the state is `prepared`.' })

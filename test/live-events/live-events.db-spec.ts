@@ -5,6 +5,7 @@ import { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveSink } from '../../src/live-events/live-events.stream';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import {
   LIVE_FUNCTIONS,
   LIVE_HISTORY_TRIGGERS,
@@ -495,6 +496,7 @@ describe('live account events on Postgres', () => {
       networksWith(),
       poolConnectionSource(source),
       new LiveEventAccounts(source),
+      new AssetStateStore(source),
     );
     try {
       hub.onModuleInit();
@@ -502,8 +504,13 @@ describe('live account events on Postgres', () => {
       await pollUntil(() => hub.listening, 10);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
-      const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };
-      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
+      const sink: LiveSink = {
+        ready: jest.fn(),
+        changed: (kinds) => delivered(kinds),
+        assets: jest.fn(),
+        close: jest.fn(),
+      };
+      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
       hub.add(A, sink);
       hub.add(B, other);
       await store().saveAddressSync(mempool('e2e', 7n));

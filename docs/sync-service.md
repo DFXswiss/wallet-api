@@ -24,9 +24,9 @@ its node (section "Events of the Waystone jobs"), and the `NOTIFY` of wallet-api
 wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL lookup, an OpenCryptoPay payment, a Spark session, a
 Spark receive request, a Spark send (new or renewed, and its signature, confirmation or refusal), the device's answer to
 a Spark sign request, an EVM address that is new or requested, a prepared EVM payment (`evm_prepare`), a submitted one
-(`evm_outgoing`), and a reload of the balances; and the `NOTIFY`s of the database that wake the address job (a newly
-requested address), `.keys`, `.gaps` and `.releases`. The sections below describe the intervals as they are today. These
-paths are defects against the rule, to be repaired and never copied:
+(`evm_outgoing`), the reload of an asset's price, and a reload of the balances; and the `NOTIFY`s of the database
+that wake the address job (a newly requested address), `.keys`, `.gaps` and `.releases`. The sections below describe
+the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -90,14 +90,17 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn` and `evm_block`; the exceptions below. |
+| Role          | Reads                                                                                           | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `price_request_day`, `price_source_request` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps)         | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn` and `evm_block`; the exceptions below. |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
 contracts of the EVM networks, without `wallet_asset_identity` (migration `1799531400000-EvmChain`).
+The list of the priced assets (`price_source`, [asset-prices.md](asset-prices.md)) is written by migrations only as
+well, and both roles may read it. `price_request_day` and `price_source_request`, the count and the record of its
+requests to the price source, are the sync service's alone; from the record it never deletes.
 
 The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
 read by wallet-api; so are its checkpoints (`evm_block`), which say whether the contract state of `dEUROFrankencoin` is of a
@@ -122,6 +125,9 @@ for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and 
 (`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`). A reload of the
 balances is a request row of the same form, without that ID, in a table of its own (`balance_reload`, migration
 `1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
+The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
+`test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
+`reason`, and the trigger the rest, also the `request_id` that names a request to the job.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -194,7 +200,10 @@ key; the job `.keys` marks them.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
+history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
+`price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
+An accepted reload of an asset and its end do so for the account that asked (migration `1799561500000-AssetReload`).
+The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
 `evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`), the latter for every account
 with the address. The contract
@@ -247,8 +256,8 @@ that points at a server. Error messages name the variable, never its value.
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
 | `SYNC_STALE_AFTER_SECONDS`  | no       | a job without success this long (at least 3 intervals) is unhealthy, 120  |
-| `WALLET_PRICE_URL`          | no       | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
-| `WALLET_PRICE_HISTORY_URL`  | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
+| `WALLET_PRICE_URL`          | no       | current prices, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd)    |
+| `WALLET_PRICE_HISTORY_URL`  | with URL | series, CoinGecko `market_chart` template with `{currency}`, `{days}`     |
 | `WALLET_PRICE_HOSTS`        | with URL | comma-separated HTTPS hosts both price URLs may name; optional with proxy |
 | `WALLET_PRICE_PROXY_ORIGIN` | no       | `http://host:port` of the price proxy (DFXswiss/pricing-proxy)            |
 
@@ -335,25 +344,67 @@ WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin
 ```
 
 Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
-it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+it then has no price job but `price-reload`, which ends each reload as failed, and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
 stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
-| Job                 | Interval | Writes                                                                                          |
-| ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
-| `price-quotes`      | 30 s     | `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point` |
-| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes       |
+The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
+`price-quotes` asks for all of them in one request. Apart from that, Bitcoin and the other assets have jobs of their own,
+and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and 360 a UTC
+day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
+series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
+Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
+Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
+defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
+hard rule").
 
-Every current price is also kept for good in `price_tick`, one row per currency and source time: CoinGecko's
-`last_updated_at`, or the time of the fetch without one; a source time ahead of the database's clock is taken as its
-now, so no price is stored for a time it was not yet known at. With `last_updated_at`
-(`include_last_updated_at=true`) and the proxy's 60 s cache that is about one row a minute per currency; without it
-every 30 s fetch adds a row. A source time already stored stays as it is, and the sync service may only add rows there,
+| Job                     | Interval             | Writes                                                                                                                            |
+| ----------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `price-quotes`          | 30 s                 | Bitcoin: `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point`                          |
+| `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes                                |
+| `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                                    |
+| `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                                   |
+| `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF, or that it has none (asset-prices.md, "Contract") |
+| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s                        |
+| `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md)                    |
+
+Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
+asset the first price of each hour): CoinGecko's
+`last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
+a price without it is malformed, and so is one with a time before 2009 or more than an hour ahead. Any other source time
+ahead of the time its answer was read at is taken as that time, whenever the price is written, so no price is stored for
+a time it was not yet known at (asset-prices.md, "Sync jobs"). An answer out of the cache of the proxy that this service
+did not read itself has no read time, and none is made up for it: it is stored for the source time alone, once that time
+has come, so one answer of the source leaves one row however often and by whomever it is read; only its `synced_at`
+follows the reads, as a time the cache was certainly filled after (asset-prices.md, "Cache status of an answer"). With
+the proxy's 60 s cache that is about one row a minute
+per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 
 `price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
-only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`.
+only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`,
+which is the time the answer was read at and never moves back. That time is read once, from the clock of the database,
+when the source answers, and goes with every price of the answer; no write compares it with a clock again, so the clock
+of the sync service plays no part in it.
+
+Every request to the price source is noted in `price_source_request`, per URL, before it is sent and when it ends, by
+every job and every instance. A reload reads there whether an answer of a URL would come from the 60 s cache of the
+pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload"). Every answer carries what the
+proxy says of its cache (`X-Cache-Status`): a stale copy is the failure of the request and stores nothing, an answer out
+of the cache counts as read when the answer it copies was read, or, where this service did not read that one, has no
+read time and counts as synced 60 s before its request was begun (or at the newest time the source names, where that is
+later), and ends no reload as compared, and only an answer of the source itself is read at the time it came
+(asset-prices.md, "Cache status of an answer").
+
+A price is a positive finite number: the writer refuses a write or a fill with anything else before its first statement,
+and the tables refuse zero, negative numbers, `Infinity` and `NaN`. Every transaction that adds points to a series holds
+a transaction-scoped advisory lock of the series of its asset, so two writers never leave two points in one step
+(asset-prices.md, "Sync jobs").
+
+The service can start before the migrations of the asset prices have run. The jobs of Bitcoin then write as before
+them, and every other job of this table waits without a read or a write and ends its runs as `partial`, until the
+catalog shows the migrations (asset-prices.md, "Sync jobs", "Before the migrations").
 A series point at a source time it already holds keeps its price, so a current price fetched again for a source time
 already stored changes none of them.
 
@@ -369,21 +420,26 @@ The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked on
 (`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
 points are more than two steps apart (so every time stays within a step of a point, as receipts need), or its newest
 point is more than three steps old. Only steps without a point are filled, never the current step; a stored point
-stays. An empty series and a stale end are asked for on every run; another hole the source cannot fill either is asked
+stays. An empty series and a stale end are asked for every 10 minutes; another hole the source cannot fill either is asked
 for again only after a restart of the sync service or once the holes change. Each history job also drops the points
 before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
-The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the
-write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
-every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
+The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
+assets by their own job in one of their own. A series counts as fresh by the
+write of its newest point (a point filled from the source counts at its own time). Behind the pricing proxy only the
+read after the end of its 60 s cache gets an answer of the source and renews the sync time, so the limit of the current
+price is derived from that: the 60 s of the cache, the 30 s between two reads and 30 s for the run and its write, 120 s
+(`QUOTE_FRESH_MS` in `src/prices/price-periods.ts`). The price and every series (5 min, 15 min, and 1 h) stay within
+their limits while the source answers. A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
 (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
 
 ### Price simulator
 
 On `dev` and `stg` without both price URLs the same jobs ask `PriceSimulator` (`src/sync/prices/price-simulator.ts`)
-instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko from a formula of
+instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko, for every asset
+with a price source, from its base price (`price_source.simulated_usd`) and a formula of
 the time alone: the current price of the minute in chf, eur, and usd, and a series at the steps of each period (five
 years for `max`), so the chart and the current price agree. It opens no connection, keeps no state, and needs no variable
 or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
@@ -400,12 +456,15 @@ changes only with it, and every path from a fiat amount to real sats treats such
 - `GET /v1/wallet/prices`, the rates themselves: 503 `PricesNotSynced`; the DFX Web Wallet then offers no fiat amount
   for Spark.
 - `fiat` of a prepared payment on `Bitcoin` is left out.
+- `GET /v1/wallet/assets/:asset/price` of a real asset: every price is `null`, with the reason `simulated`.
 
 An amount in sats needs no price and is not affected.
 
 Both price URLs set on `dev` or `stg` turn the simulator off. A simulated current price keeps its mark until a newer price
-of the source replaces it. Points and prices it has already stored stay: `price_tick`
+of the source replaces it. Points and prices of Bitcoin it has already stored stay: `price_tick`
 takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
+`price_point.simulated` marks these points. The simulated series of the other assets are dropped and filled from the
+source ([asset-prices.md](asset-prices.md), "Simulator").
 
 `prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 
@@ -944,7 +1003,7 @@ minutes.
 
 **A run.**
 
-1. Reads the prices (`price_quote`, `price_point`) and the chain tips once. A tip is current while it was confirmed
+1. Reads the prices its holdings use (`price_quote`, `price_point` of `btc`, `eur` and `chf`) and the chain tips once. A tip is current while it was confirmed
    within the last minute and the index is at most 2 blocks behind its node (`syncState` of the routes).
 2. Reads, in one query, the key of every account with a wallet: the md5 of its wallets (descriptors, and requests with
    the time of their first request) and the md5 of every row its portfolio depends on (how far each descriptor is
@@ -1936,14 +1995,17 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   that scan.
 - **One run, one transaction.** Everything a run writes (outputs, the height of their scan, attempts, claims, results) is
   committed together at its end, or nothing of it, under the same advisory lock `7249000002` as in the shared mode. So no
-  reader sees outputs of another height than the stored one, and an immature output never looks spendable. Only the state
-  of the node is written after a run that was rolled back, in a transaction of its own, and it touches no
-  outputs and no height. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
+  reader sees outputs of another height than the stored one, and an immature output never looks spendable. After a run
+  that was rolled back a transaction of its own writes one of two things: the node as `unavailable`, when it could not be
+  reached or answered with an error; else the missed scan to the row `waystone.utxos` of `sync_job_state`, which makes the
+  balances stale, and after a run over its time also the node as `ok`. Neither touches outputs or a height, and a stop
+  of the service writes nothing. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
   that time it begins no further request or payment. One that uses up all of it fails, which the state of the job shows;
   the node passed the check of that run, so it is recorded as `ok`, as in the shared mode. A run that was rolled back is followed by one that works off a single
   request or payment, each in its turn, so one that ends every run never takes the results of the others with it. When the
-  node is busy with the scan of another caller, or the scan and its proof take longer than nine tenths of the 45 s, only
-  the scan is left out (`waystone regtest scan left out: the node is busy or slow`): the results are committed, the
+  node is busy with the scan of another caller, the scan and its proof take longer than nine tenths of the 45 s, or its
+  answer is larger than one call takes, only the scan is left out
+  (`waystone regtest scan left out: the node is busy or slow, or its answer is too large`): the results are committed, the
   outputs and the height stay, the run fails after its commit, and the next one follows after a short pause. How the
   blocks hang together is read for the log of the event path only, after the commit ("The links of the blocks" below).
 - **Retries.** A faucet request and a payment record the tip of the node before their first attempt, its height and its
@@ -2178,10 +2240,14 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      An answer above 16 MiB is asked again for each half of its scripts, down to one script. A single script whose
      outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
      below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
-     others counts. How the scan ended is written in the same transaction to the row
+     others counts. A run keeps at most 400000 outputs over all calls of one scan (`SCAN_OUTPUTS`), because it holds
+     them until it stores them (about 210 MiB at that number, measured without the answer being parsed): after each
+     answer that takes it above that, the addresses with the most outputs so far are left out in the same way, until the
+     rest fits. So besides them it holds one answer at most. How the scan ended is written in the same transaction to the row
      `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
-     left out addresses whose own outputs do not fit an answer (they are told by their missing proof, not by this row),
-     and `last_error` when it was missed. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     left out addresses for either reason, their own outputs or the 400000 of all (they are told by their missing proof, not by this row),
+     and `last_error` when it was missed. A full run that is rolled back although the node answered has read nothing: it
+     writes its error there as well, in a transaction of its own after the rollback. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
      writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
      (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
@@ -2194,7 +2260,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      `waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion` tells every open wallet.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
-  fails the run. The next run starts after a short pause, not only with the interval. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a
+  fails the run, and the scan of a full run is recorded as missed (step 4); a short run records none, because it had no
+  scan of all addresses to do. The next run starts after a short pause, not only with the interval. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a
   run that is over its time (below).
 - **Scans.** The node runs one `scantxoutset` at a time, for all environments together, and answers
   `Scan already in progress` meanwhile. The run then asks again after 1 s, at most 5 times. When the node stays busy, or
@@ -2206,9 +2273,12 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   hide full runs that fail. A run that did nothing because another process holds the advisory lock counts the same
   way: it read no block and no address, so it is no success and clears no earlier failure.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
-  from the read of its login or token file to the last byte of the answer (at most three such reads are open at once, also
-  when they hang: `boundedReads`), and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
-  however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
+  from the read of its login or token file to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  however slowly the node or the queue answers. Of the reads of these two files at most two per file and three in all
+  are open at once, also when they hang (`boundedReads`), so one that hangs on a file does not stop its calls. With one
+  that hangs on each file, both share the one place left: a call that comes while the other file is read there waits for
+  the read that hangs and ends at its own time, and a later call reads again. Once 16 calls
+  wait for a read that does not end, further calls fail at once, as for a node or queue that cannot be reached. After half of the 45 s the run reads no further block: the blocks it
   read are kept, and the next run starts at once and goes on after them. After three quarters it makes no further call
   to the queue: the payments and grants stay `queued`, and the next run starts after a short pause. After nine tenths a
   scan and its proof end. After all of it the call under way ends and no other
@@ -2219,17 +2289,21 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   one of the queue up to 64 KiB; a larger one ends the call as an unreachable node or queue. An answer to a scan is read
   up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
   about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
-  many keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
+  many, or that the limit of all outputs leaves out (step 4), keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
   scan of the other scripts counts. For the reserve of the grants see section "Welcome grant", "A reserve with too many
   outputs". An answer takes about five times
   its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
-  (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
+  (calculated, not measured). A scan whose call ends at its time goes on in the node, which answers the next ones of all
+  environments as busy meanwhile. Bitcoin Core 29.0 on one core took 0.11 s, 0.19 s and 0.63 s for 10000 scripts on a
+  chain with 10000, 100000 and 500000 unspent outputs, and 0.09 s for one script on the largest (measured on loopback,
+  without the link of Staging and Production), far below the 30 s of a call. `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
   (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
   (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
-  state of the job shows. A run that got through writes the state of the node in its own transaction (step 4); an
-  unavailable node is written after the run in a transaction of its own, bounded by 4 s.
-  With the interval of 10 s that is below the 60 s after which wallet-api takes the state of the node for old, so a slow
+  state of the job shows. A run that got through writes the state of the node in its own transaction (step 4). After one
+  that did not, a transaction of its own writes an unavailable node, or the missed scan and, after a run over its time,
+  the node as `ok`; its statements take at most 4 s together (`afterRun`).
+  With the 45 s of the run and the interval of 10 s that is 59 s, without the commit of that transaction, and below the 60 s after which wallet-api takes the state of the node for old, so a slow
   node that still answers stays available. The run after a new block is the longer the more payments the queue has.
   The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
@@ -2275,7 +2349,11 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   leaves a grant pending because of the 10 plans the next one for that moment. So the 10
   bound the newer grants, not all that wait: older ones are still handed out and may be mined beside them. The grant
   becomes `queued` with its txid, its bytes, its inputs and the highest scanned block (`attempt_height`,
-  `attempt_hash`). Too little:
+  `attempt_hash`). Right before every grant it signs, the run asks the node for its tip again, because a block may have
+  come while the outputs were looked up in their blocks or the grant before was written. When the tip is another one, or
+  the node does not say it in time, the grants signed by then stay and the rest waits for the next run. The run holds
+  what it confirmed meanwhile, so all these looks of a run together take at most 0.25 s (`TIP_CHECK_MS`): once that is
+  used up it signs nothing more, and the next run, which follows at once, goes on with the rest. Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
 - **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
   does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
@@ -2308,17 +2386,17 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     `the blocks that prove the change of the grants were not read: grants stay pending` and the reason. They fail in the
     same way, with `each next run came before the node gave a block`, once three readings in a row (`STALLED_TRIES`) were
     ended by the next run before one block came. The failure stays until a reading gets through or no grant waits for
-    blocks any more; a run that could not look at the grants (the node away, another process with the lock, the limits of
+    blocks any more, which also sets the pause back to 0.5 s; a run that could not look at the grants (the node away, another process with the lock, the limits of
     "Signing" used up) does not clear it. An answer that contradicts another one drops the blocks the job keeps; a refusal,
     for example of a busy node, does not, so the next reading goes on below them.
   - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
     proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
-    The hash alone decides, so no block is read for it. The run holds what it confirmed meanwhile, so this call takes at
-    most 0.25 s (`TIP_CHECK_MS`). Without an answer by then, or with a refusal, the run signs nothing either, logs
+    The hash alone decides, so no block is read for it. This is the look of "Signing", in the same 0.25 s of the run.
+    When the first look has no answer by then, or any look a refusal, the run signs nothing more either, logs
     `waystone grant tip not checked: grants stay pending` with the reason, commits the rest, and the next run comes after
     the pause of a retry. After three such looks in a row full runs fail after their commit with
     `the tip of the node was not checked before the grants were signed: grants stay pending` and the reason, until a look
-    is answered. An answer that contradicts the run (the same block at another height) ends it like any other
+    is answered or no grant waits any more. An answer that contradicts the run (the same block at another height) ends it like any other
     contradiction: it is rolled back and the node is unavailable.
   - What shows that grants wait for the node: these two failures are the `last_error` of `waystone.shared`, and `/health`
     becomes `degraded`. They undo nothing: the node stays available, and payments, blocks and balances go on.
@@ -2497,7 +2575,8 @@ Three jobs per network carry the payments ([evm-foundation.md](evm-foundation.md
 requests before everything else, each from a share of its own:
 
 - `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
-  payments, which the app waits for.
+  payments, which the app waits for: at most 10 at once, each on its own. One that got no answer is tried again after
+  1 s, behind those that were not tried yet.
 - `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, when `follow` finds a payment no node has anymore,
   and when a payment is due, at the latest every 60 s, hands the signed payments to a node. It is never at rest
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
@@ -2705,7 +2784,11 @@ The pruning of the checkpoints keeps the one of the
 stored state, so a state that is not read again for long is still answered with its age. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
-kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
+kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). After each stored state the job
+`price-contracts` derives the price of FPS and WFPS from it ([asset-prices.md](asset-prices.md), "Contract"), and logs a state it
+finds without having been started for exactly that one as `contract price event missed`. The start names the state by
+the time of its block and by its price, equity and supply, so a block that took the place of another with the same
+timestamp counts as another state. While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 
@@ -2890,7 +2973,9 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
 
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
-    while a check is `unhealthy` (section "EVM networks");
+    while a check is `unhealthy` (section "EVM networks"). `jobs` has every job but those with `inHealth: false`
+    (`src/sync/job-runner.ts`): the price jobs of the assets other than Bitcoin and `price-simulated-marks` (section
+    "Prices");
   - `degraded` (200) while a job with `independent: true` in the answer, on which no other part of the service depends
     (section "Waystone regtest node"), has not succeeded within its limit, and while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
@@ -2918,7 +3003,8 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 
 - `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `partial` for a run that
   did only a part of its job's work and is no success of it), `wallet_sync_job_duration_seconds`,
-  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`; for Bitcoin
+  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for `price-history-assets`
+  `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection

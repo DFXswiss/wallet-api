@@ -8,11 +8,28 @@ import type { Hex } from '../evm/evm-hex';
  * change that belongs to no account names `*` instead of one and goes to every open stream. One of an EVM address names
  * the address (`1799579400000-DeuroFrankencoinShares`): wallet-api looks up its accounts after the commit, so none that
  * registers it at the same time is missed. A stream gets the kinds alone.
+ *
+ * The triggers of the migration `1799535000000-AssetPrice` send `asset:<change>:<asset key>` on the same channel when a
+ * price or a price history is stored. It is the same for every account, so one notification serves every open stream.
+ * They send `asset:synced:<asset key>[,<asset key>]` with every write that moves the time of a sync, also of a price that
+ * was only confirmed.
  */
 export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 
 /** In place of the account id: the change concerns every account. */
 export const EVERY_ACCOUNT = '*';
+
+/**
+ * Before the keys of the assets whose stored prices were synced, which may end that one is `stale`. It is for wallet-api
+ * alone (`AssetStateWatch`); a process that does not know it ignores it.
+ */
+export const ASSETS_SYNCED = 'asset:synced:';
+
+/**
+ * One notification of `ASSETS_SYNCED` has at most this many keys, a write of more sends several. A key has at most 21
+ * characters, so the payload stays far below the 8000 bytes from which Postgres refuses it, and with it the write.
+ */
+export const SYNCED_ASSETS_MAX = 100;
 
 /**
  * What changed, as the client reloads it:
@@ -39,6 +56,8 @@ export const EVERY_ACCOUNT = '*';
  *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
  *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
+ * - `assetReload`: a reload of an asset by the account was accepted or has ended, which the route of the reload tells
+ *   (the migration `1799561500000-AssetReload`). Its notifications name no other kind either;
  * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
  *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). Its notifications name no other
  *   kind either. A changed balance itself is the kind `chain` or `portfolio`.
@@ -52,6 +71,7 @@ export const LIVE_EVENT_KINDS = [
   'swapAssets',
   'evmHead',
   'contacts',
+  'assetReload',
   'balanceReload',
 ] as const;
 
@@ -85,6 +105,33 @@ function kindsOf(subject: string): readonly LiveEventKind[] | undefined {
     return ADDRESS_KINDS;
   }
   return UUID.test(subject) ? LIVE_EVENT_KINDS : undefined;
+}
+
+/**
+ * What changed of an asset: `price`, the answer of `GET /v1/wallet/assets/:asset/price`, or `history`, that of
+ * `GET /v1/wallet/assets/:asset/price/history`.
+ */
+export type LiveAssetChange = 'price' | 'history';
+
+/** The keys of the changed assets, as the stream sends them: sorted, each once per list. */
+export type LiveAssetChanges = Record<LiveAssetChange, readonly string[]>;
+
+const ASSET_KEY = '(?:test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}';
+const ASSET_CHANGE = new RegExp(`^asset:(price|history):(${ASSET_KEY})$`);
+const ASSET_KEYS = new RegExp(`^${ASSET_KEY}(?:,${ASSET_KEY})*$`);
+
+/** Reads one payload of the channel about an asset; anything but `asset:<change>:<asset key>` is ignored. */
+export function parseAssetNotification(
+  payload: string | undefined,
+): { change: LiveAssetChange; asset: string } | undefined {
+  const match = ASSET_CHANGE.exec(payload ?? '');
+  return match ? { change: match[1] as LiveAssetChange, asset: match[2] } : undefined;
+}
+
+/** Reads the keys of `asset:synced:<asset key>[,<asset key>]`; anything else is ignored. */
+export function parseSyncedAssets(payload: string | undefined): string[] | undefined {
+  const keys = payload?.startsWith(ASSETS_SYNCED) ? payload.slice(ASSETS_SYNCED.length) : '';
+  return ASSET_KEYS.test(keys) ? keys.split(',') : undefined;
 }
 
 /**

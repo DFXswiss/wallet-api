@@ -10,6 +10,7 @@ import { EVM_METHOD_COSTS } from '../../src/sync/evm/evm-rpc-client';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
 import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT } from '../../src/sync/prices/contract-prices';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -38,6 +39,9 @@ const switchedOn = <T>(
     { walletFamilies: { evm: true }, walletFeatures: { dEUROFrankencoin }, walletNetworks: networks },
     work,
   );
+
+/** The block times the database answered as stored, of every start. */
+const storedTimes: number[] = [];
 
 /**
  * Pauses everything right after the commit of the first transaction with a statement like `at`: from then on neither the
@@ -99,9 +103,12 @@ async function start(
     if (sql.includes('AS "waiting"')) {
       return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
     }
-    return /^SELECT .* FROM "frankencoin_state"/.test(sql)
-      ? [{ height: String(++height), block_time: new Date() }]
-      : (answer?.(sql, params) ?? []);
+    if (!/^SELECT .* FROM "frankencoin_state"/.test(sql)) {
+      return answer?.(sql, params) ?? [];
+    }
+    const time = new Date();
+    storedTimes.push(time.getTime());
+    return [{ height: String(++height), block_time: time }];
   };
   const db = new RecordingDb((sql, params) => {
     gate.written(sql);
@@ -411,7 +418,7 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const { height, hash, time } = simulator.chain('Base').block(0);
-    /** A full batch of payments nobody can pay, found once: the job goes on with the rest by itself. */
+    /** A payment nobody can pay, found once: the end of its estimate starts the job again, for what had no place. */
     let waiting: object[] = [];
     let due: object[] = [];
     let looks: object[] = [];
@@ -445,19 +452,21 @@ describe('the start check with the wallet family evm on', () => {
       }
       expect(names()).toEqual([]);
       const { address } = new TestKey(1);
-      waiting = Array.from({ length: 10 }, () => ({
-        id: 'a',
-        from: address,
-        nonce: '0',
-        kind: 'payment',
-        action: 'transfer',
-        params: { assetId: 'Base:ETH', recipient: address, amount: '5' },
-        maxFee: '1',
-        priorityFee: '1',
-        replacedCall: null,
-        replacedResult: null,
-        ageMs: 0,
-      }));
+      waiting = [
+        {
+          id: 'a',
+          from: address,
+          nonce: '0',
+          kind: 'payment',
+          action: 'transfer',
+          params: { assetId: 'Base:ETH', recipient: address, amount: '5' },
+          maxFee: '1',
+          priorityFee: '1',
+          replacedCall: null,
+          replacedResult: null,
+          ageMs: 0,
+        },
+      ];
       listeners[0].emit('notification', { channel: EVM_PREPARE_CHANNEL, payload: 'Base' });
       expect(names()).toEqual(['evm.Base.estimates']);
       await pollUntil(() => names().length === 2 && isIdle(running.runner));
@@ -736,8 +745,16 @@ describe('the start check with the wallet family evm on', () => {
         await settled(on);
         const before = saves().length;
         expect(before).toBeGreaterThan(0);
+        const trigger = jest.spyOn(on.running.runner, 'trigger');
         on.running.runner.trigger('evm.Ethereum.head');
         await pollUntil(() => saves().length > before);
+        // The price of FPS follows from each stored state; without price jobs that starts nothing.
+        await pollUntil(() =>
+          trigger.mock.calls.some(([job, event]) => job === CONTRACT_PRICE_JOB && event?.name === CONTRACT_STATE_EVENT),
+        );
+        // Told by the time of the stored block.
+        const [, event] = trigger.mock.calls.find(([job]) => job === CONTRACT_PRICE_JOB)!;
+        expect(storedTimes).toContain(event!.at);
         expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();

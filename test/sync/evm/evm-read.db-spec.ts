@@ -2,6 +2,7 @@ import type { ConfigService } from '@nestjs/config';
 import { DataSource, QueryRunner } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { API_ROLE } from '../../../src/database/database-roles';
+import type { Queryable } from '../../../src/database/read-snapshot';
 import { EvmAccountService } from '../../../src/evm/evm-account.service';
 import { EvmAddressRequests } from '../../../src/evm/evm-address-requests';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../../src/evm/evm-channels';
@@ -181,12 +182,33 @@ describe('what the EVM routes read', () => {
     });
   });
 
+  it('answers balances and payments of one moment, whatever is stored between the two reads', async () => {
+    await synced('Base');
+    await balance('Base:ETH', '9');
+    const amounts: string[] = [];
+    const payments = {
+      outgoing: async (_account: string, _network: string, db: Queryable) => {
+        // A block that is stored now, between the two reads.
+        await source.query(`UPDATE "evm_balance" SET "amount" = 1`);
+        amounts.push((await db.query(`SELECT "amount"::text AS "amount" FROM "evm_balance"`))[0].amount);
+        return [];
+      },
+      unresolved: async () => false,
+    } as unknown as EvmPayments;
+    const config = { get: () => 'dev' } as unknown as ConfigService;
+    const service = new EvmAccountService(store, null, payments, source, config);
+    const { balances } = await service.account(accountId, 'Base', false);
+    expect([balances, amounts]).toEqual([[{ assetId: 'Base:ETH', amount: '9' }], ['9']]);
+    expect((await service.account(accountId, 'Base', false)).balances).toEqual([{ assetId: 'Base:ETH', amount: '1' }]);
+  });
+
   it('makes a read of the account a request of its address, told to the sync service each time', async () => {
     const db = { query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as DataSource;
     const service = new EvmAccountService(
       store,
       new EvmAddressRequests(db, new WalletFamilies({ bitcoin: true, spark: false, evm: true })),
       { outgoing: async () => [], unresolved: async () => false } as unknown as EvmPayments,
+      source,
       { get: () => 'dev' } as unknown as ConfigService,
     );
     const listener = source.createQueryRunner();
