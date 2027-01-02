@@ -79,6 +79,41 @@ export function feeForVsize(vsize: number, rate: number): number {
   return Math.ceil((vsize * steps) / STEPS_PER_SAT_PER_VB);
 }
 
+/**
+ * Whether `fee` is below what a node with the relay minimum `relayFeeRate` (sat/vB, stored in steps of 0.001) asks for
+ * `vsize`. The bound is rounded down to whole sats, in integer arithmetic: a fee at the edge is never called too low.
+ */
+export function belowRelayFee(fee: number, relayFeeRate: number, vsize: number): boolean {
+  return fee < Math.floor((Math.round(relayFeeRate * 1000) * vsize) / 1000);
+}
+
+/**
+ * The node's words (a regular expression, whatever the case) for a fee below its relay or mempool minimum. The same as
+ * `BELOW_MINIMUM_FEE` of src/sync/bitcoin/bitcoin-broadcaster.ts; the sync service does not import endpoint code.
+ */
+export const BELOW_NODE_MINIMUM = 'min relay fee not met|mempool min fee not met';
+
+/**
+ * Why the node refused a first broadcast, from its own words (`last_error` of the outbox), or undefined for every other
+ * refusal. `feeTooLow`: below its relay or mempool minimum. `insufficient fee` says that the transaction conflicts with
+ * one in the mempool and pays too little to replace it: for a `replacement` (a cancellation or speed-up) that is its fee
+ * against the version it replaces, for any other payment another transaction spends its coins (`inputsSpent`), and a
+ * higher fee is no advice. So does `txn-mempool-conflict`, whatever the payment is.
+ */
+export function rejectionReason(
+  lastError: string | null,
+  replacement: boolean,
+): 'feeTooLow' | 'inputsSpent' | undefined {
+  const reason = lastError ?? '';
+  if (new RegExp(BELOW_NODE_MINIMUM, 'i').test(reason)) {
+    return 'feeTooLow';
+  }
+  if (/insufficient fee/i.test(reason)) {
+    return replacement ? 'feeTooLow' : 'inputsSpent';
+  }
+  return /txn-mempool-conflict/i.test(reason) ? 'inputsSpent' : undefined;
+}
+
 /** The rate `fee` pays for `vsize`, rounded up to the next {@link FEE_RATE_STEP_SAT_PER_VB}. */
 export function feeRateOf(fee: number, vsize: number): number {
   return rateOfSteps(Math.ceil((fee * STEPS_PER_SAT_PER_VB) / vsize));

@@ -3,7 +3,7 @@ import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -17,6 +17,7 @@ import {
   signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
+import { storeRelayFee } from '../support/relay-fee';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -227,6 +228,80 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     },
   );
 
+  // A prepared payment has no time limit (docs/payment-lifecycle.md): only a real cause ends it, and the route `check`
+  // names the cause before the device signs.
+  it.each(['prf', 'password'] as const)(
+    'sends a payment and a speed-up of a %s account however long their review was open, until a real cause ends them',
+    async (kind) => {
+      const token = await wallet(kind);
+      const prepare = async () => {
+        const answer = await call(
+          'POST',
+          `${BITCOIN}/prepare`,
+          {
+            addresses: [RECEIVE, CHANGE],
+            changeAddress: CHANGE,
+            destination: DESTINATION,
+            amount: '40000',
+            feeRateSatPerVb: 2,
+          },
+          token,
+        );
+        expect(answer).toMatchObject({ status: 201, body: { expiresAt: '9999-12-31T23:59:59.999Z' } });
+        return answer.body;
+      };
+      const check = (prepareId: string) => call('POST', `${BITCOIN}/prepare/${prepareId}/check`, undefined, token);
+      const leftOpen = async () => {
+        await owner.query(`UPDATE bitcoin_prepared_payment SET created_at = created_at - interval '90 days'`);
+        await app.get(BitcoinSendStore).sweepEnded();
+      };
+      const refused = (reason: string) => ({ status: 410, body: { code: 'PrepareExpired', reason, retryable: false } });
+
+      const spent = await prepare();
+      await leftOpen();
+      expect(await check(spent.prepareId)).toEqual({ status: 204, body: undefined });
+      // Its coin is spent elsewhere (another wallet of the same seed), or the node's lowest fee rate rises above its own:
+      // the answer names the cause, nothing is queued, and the payment stays ended once the cause is gone.
+      await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
+      expect(await submit(token, spent)).toMatchObject(refused('inputsSpent'));
+      await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
+      const tooLow = await prepare();
+      // A rate that was read more than a minute ago refuses nothing.
+      await storeRelayFee(owner, 5, `clock_timestamp() - interval '61 seconds'`);
+      expect(await check(tooLow.prepareId)).toMatchObject({ status: 204 });
+      await storeRelayFee(owner, 5);
+      expect(await check(tooLow.prepareId)).toMatchObject(refused('feeTooLow'));
+      await storeRelayFee(owner, 1);
+      for (const [ended, reason] of [
+        [spent, 'inputsSpent'],
+        [tooLow, 'feeTooLow'],
+      ] as const) {
+        expect(await check(ended.prepareId)).toMatchObject(refused(reason));
+        expect(await submit(token, ended)).toMatchObject(refused(reason));
+      }
+      const payment = await prepare();
+      expect(await check(payment.prepareId)).toMatchObject({ status: 204 });
+
+      // Another device prepares: the open review ends as superseded, and only the newer payment is queued.
+      const newer = await prepare();
+      expect(await check(payment.prepareId)).toMatchObject(refused('superseded'));
+      expect(await submit(token, payment)).toMatchObject(refused('superseded'));
+      await leftOpen();
+      expect(await submit(token, newer)).toMatchObject({ status: 202, body: { alreadySubmitted: false } });
+      // The answer was lost: the repeat answers its row, also much later.
+      await leftOpen();
+      expect(await submit(token, newer)).toMatchObject({ status: 202, body: { alreadySubmitted: true } });
+      expect(await check(newer.prepareId)).toMatchObject({ status: 409, body: { code: 'PrepareAlreadySubmitted' } });
+
+      await broadcast(newer.txid);
+      const speedUp = await call('POST', `${BITCOIN}/outgoing/${newer.txid}/speed-up`, { feeRateSatPerVb: 10 }, token);
+      expect(speedUp.status).toBe(201);
+      await leftOpen();
+      expect(await check(speedUp.body.prepareId)).toMatchObject({ status: 204 });
+      expect(await submit(token, speedUp.body)).toMatchObject({ status: 202, body: { alreadySubmitted: false } });
+    },
+  );
+
   /** A broadcast payment of an account of `kind` and its submitted, broadcast speed-up. */
   async function spedUpPayment(kind: 'prf' | 'password') {
     const token = await wallet(kind);
@@ -324,7 +399,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
   // The flows that run whatever bitcoinSpeedUp says (the cancellation of the feature bitcoinCancel and the account
   // answer; the switches are in src/config/environments/<env>.ts): the cancellation's prepare and submit never read
   // the stored mempool spends of a payment, and the account answer reads
-  // them, the reservations and the parents of the history only while the switch is on.
+  // them and the parents of the history only while the switch is on.
   describe('the statements of the cancel flow and of the account answer', () => {
     /** The SQL statements the service runs while `work` runs (every query of a connection of the app). */
     async function statementsOf(work: () => Promise<unknown>): Promise<string[]> {
@@ -339,7 +414,6 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     // The read of the stored spends of a payment's live version (spentOnwardSql of bitcoin-send.store.ts); the chain's
     // own read of unspent outputs (`spent_by_txid IS NULL`) is not it.
     const SPENDS = '"btc_utxo" su';
-    const RESERVATIONS = 'p."parent_txid" IS NOT DISTINCT FROM u."txid"';
     const ANCESTORS = '"unconfirmed_parents" AS "unconfirmedParents"';
     const reads = (statements: string[], fragment: string) => statements.filter((sql) => sql.includes(fragment));
 
@@ -400,17 +474,14 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       await incomingInHistory();
       const answer = await account(token);
       expect(reads(answer, SPENDS)).toHaveLength(1);
-      expect([RESERVATIONS, ANCESTORS].map((fragment) => [fragment, reads(answer, fragment).length > 0])).toEqual([
-        [RESERVATIONS, true],
-        [ANCESTORS, true],
-      ]);
+      expect(reads(answer, ANCESTORS).length).toBeGreaterThan(0);
       const { prepare, submit: submitted } = await cancel(token, txid);
       expect(prepare.length).toBeGreaterThan(0);
       expect(submitted.length).toBeGreaterThan(0);
       expect([...reads(prepare, SPENDS), ...reads(submitted, SPENDS)]).toEqual([]);
     });
 
-    it('reads no stored spend, reservation or parent of the history while bitcoinSpeedUp is off', async () => {
+    it('reads no stored spend or parent of the history while bitcoinSpeedUp is off', async () => {
       const { token, txid } = await broadcastPayment();
       await incomingInHistory();
       const features = app.get(WalletFeatures);
@@ -420,7 +491,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       try {
         const answer = await account(token);
         expect(answer.length).toBeGreaterThan(0);
-        expect([...reads(answer, SPENDS), ...reads(answer, RESERVATIONS), ...reads(answer, ANCESTORS)]).toEqual([]);
+        expect([...reads(answer, SPENDS), ...reads(answer, ANCESTORS)]).toEqual([]);
         const { prepare, submit: submitted } = await cancel(token, txid);
         expect([...reads(prepare, SPENDS), ...reads(submitted, SPENDS)]).toEqual([]);
       } finally {

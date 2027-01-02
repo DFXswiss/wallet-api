@@ -1779,8 +1779,8 @@ A device that is asked to speed up or cancel signs nothing whose `kind` is anoth
 versions can ever be in a block, whatever the service answers.
 
 **Limits** are those of Bitcoin and shared with it: 10 prepares (speed-ups and cancellations included), 30 submits and 10
-begins of a confirmation a minute for an account. A prepared payment lives 10 minutes. `prepare`
-refuses the zero address and every registry contract as recipient.
+begins of a confirmation a minute for an account. A prepared payment lives 10 minutes; one of Bitcoin has no time limit
+(docs/payment-lifecycle.md). `prepare` refuses the zero address and every registry contract as recipient.
 
 **`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
 

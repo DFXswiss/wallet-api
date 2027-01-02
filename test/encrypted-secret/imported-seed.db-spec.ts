@@ -441,7 +441,6 @@ describe('imported seeds in the database (M-03 part B)', () => {
             amount: 1,
             fee: 1,
             feeRate: 1,
-            ttlMs: 600_000,
           }),
         );
       const submit = (byte: string, prepareId: string, address: string) =>
@@ -477,7 +476,7 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
       expect(await txids(uuid('a', 2))).toEqual(['d'.repeat(64)]);
-      // Final payments and an expired prepare no longer keep it. Deleted, its payments stay its own, never the passkey
+      // Final payments and an ended prepare no longer keep it. Deleted, its payments stay its own, never the passkey
       // wallet's.
       await status('confirmed', 'b'.repeat(64));
       await status('failed', 'd'.repeat(64));
@@ -521,7 +520,6 @@ describe('imported seeds in the database (M-03 part B)', () => {
           amount: 1,
           fee: 1,
           feeRate: 1,
-          ttlMs: 600_000,
         }),
       );
       expect(
@@ -544,7 +542,6 @@ describe('imported seeds in the database (M-03 part B)', () => {
           amount: 1,
           fee: 1,
           feeRate: 1,
-          ttlMs: 600_000,
         }),
       );
       // A prepared payment of the passkey wallet of the same account stays live.
@@ -559,13 +556,13 @@ describe('imported seeds in the database (M-03 part B)', () => {
           amount: 1,
           fee: 1,
           feeRate: 1,
-          ttlMs: 600_000,
         }),
       );
       await service.remove(ACCOUNT, uuid('a', 1));
       expect(await owner.query(`SELECT 1 FROM "encrypted_secret" WHERE "id" = $1`, [uuid('a', 1)])).toEqual([]);
       const live = async (id: string) => (await store.findPrepared(id, ACCOUNT, 'BitcoinRegtest'))?.live;
       expect(await live(prepared.id)).toBe(false);
+      expect((await store.findPrepared(prepared.id, ACCOUNT, 'BitcoinRegtest'))?.endReason).toBe('released');
       expect(await live(passkeyPayment.id)).toBe(true);
     });
 

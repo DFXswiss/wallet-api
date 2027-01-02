@@ -131,6 +131,9 @@ export type AddressSync = {
   utxos: UtxoRow[];
 };
 
+/** SQLSTATE `undefined_table`. */
+const UNDEFINED_TABLE = '42P01';
+
 /** Addresses whose rows one transaction of a rollback locks: a request that asks for one of them waits for no more. */
 export const ROLLBACK_BATCH = 20;
 
@@ -188,7 +191,9 @@ export class BitcoinStore {
     );
   }
 
-  /** The estimates and the top of the mempool fee histogram (null: the server gave none) of one fee run. */
+  /**
+   * The estimates and the top of the mempool fee histogram in sat/vB (null: the server gave none) of one fee run.
+   */
   async saveFees(estimates: Record<string, number>, histogram: FeeHistogram | null): Promise<void> {
     await this.db.query(
       `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "synced_at")
@@ -196,6 +201,56 @@ export class BitcoinStore {
        ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "synced_at" = now()`,
       [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram)],
     );
+  }
+
+  /**
+   * Stores the lowest fee rate the node relays, in sat/vB (null: it gives no rate), with the time its answer arrived
+   * (`answeredAt`, of `performance.now()`) by the database clock. wallet-api judges by it only while it is recent
+   * (`SpendTransaction.relayFeeRate`), so no wait of this write may make it look newer. What has passed since the answer
+   * is measured once the transaction has begun, and taken from the time it began (`now()`): that covers the wait for a
+   * connection of the pool, a later wait for a lock changes neither, and no two clocks are compared. The stored time lies
+   * before the true one by the answer to `BEGIN` at most, and never after it.
+   */
+  async saveRelayFee(rate: number | null, answeredAt: number): Promise<void> {
+    await this.unlessTableMissing(() =>
+      this.db.transaction((tx) =>
+        tx.query(
+          `INSERT INTO "btc_relay_fee" ("blockchain", "rate", "read_at")
+           VALUES ($1, $2, now() - make_interval(secs => $3::double precision / 1000))
+           ON CONFLICT ("blockchain") DO UPDATE SET "rate" = EXCLUDED."rate", "read_at" = EXCLUDED."read_at"`,
+          [this.blockchain, rate, performance.now() - answeredAt],
+        ),
+      ),
+    );
+  }
+
+  /**
+   * Takes the marks of the notifications wallet-api sent for requested addresses so far (`NOTIFY_ADDRESS_REQUEST`), each as
+   * the payload its notification carries.
+   */
+  async takeAddressWakes(): Promise<string[]> {
+    const rows = await this.unlessTableMissing(() =>
+      this.db.query<{ id: string }>(`DELETE FROM "btc_address_wake" WHERE "blockchain" = $1 RETURNING "id"`, [
+        this.blockchain,
+      ]),
+    );
+    return rows.map((row) => `${this.blockchain}:${row.id}`);
+  }
+
+  /**
+   * Runs the statement; no rows while its table is missing: wallet-api runs the migrations, in a container of its own, so
+   * this service can meet a database before its migration (a deploy) or after `down()` (a rollback). Every other failure is
+   * passed on.
+   */
+  private async unlessTableMissing<T>(statement: () => Promise<T[]>): Promise<T[]> {
+    try {
+      return await statement();
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== UNDEFINED_TABLE) {
+        throw error;
+      }
+      return [];
+    }
   }
 
   /** The newest stored blocks, newest first. */

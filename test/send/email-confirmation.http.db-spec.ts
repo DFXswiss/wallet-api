@@ -271,6 +271,28 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
     ).resolves.toEqual([{ purpose: 'confirm' }, { purpose: 'step-up' }]);
   });
 
+  it('checks at the begin of the confirmation, and on its own route, whether the payment can still be sent', async () => {
+    const { token } = await emailAccount();
+    const prepared = await prepare(token);
+    const check = () => call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/check`, undefined, token);
+    // The review was open for three months: that is no reason.
+    await owner.query(`UPDATE bitcoin_prepared_payment SET created_at = now() - interval '90 days'`);
+    expect(await check()).toEqual({ status: 204, body: undefined });
+    // The coin was spent by another wallet meanwhile: no confirmation begins, and that answer ends the payment.
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
+    const spent = { status: 410, body: { code: 'PrepareExpired', reason: 'inputsSpent', retryable: false } };
+    expect(await begin(token, prepared.body.prepareId)).toMatchObject(spent);
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
+    expect(await check()).toMatchObject(spent);
+    expect(await begin(token, prepared.body.prepareId)).toMatchObject(spent);
+    const next = await prepare(token);
+    const own = await begun(token, next);
+    expect(
+      await submit(token, next, { challengeId: own.challengeId, signature: signChallenge(own.challenge) }),
+    ).toMatchObject({ status: 202, body: { alreadySubmitted: false } });
+    expect(await queued()).toBe(1);
+  });
+
   it('answers 409 ConfirmationKeyMissing at begin for an e-mail account without a stored key', async () => {
     const { token } = await emailAccount();
     await owner.query(`UPDATE email_login SET confirm_public_key = NULL, confirm_key_version = NULL`);

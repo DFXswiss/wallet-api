@@ -16,6 +16,7 @@ import { BitcoinSendStore } from './bitcoin-send.store';
 import { BitcoinSpeedUpController } from './bitcoin-speed-up.controller';
 import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
+import { PrepareCheckLimiter } from './prepare-check-limiter';
 import { PrepareLimiter } from './prepare-limiter';
 import { SubmitLimiter } from './submit-limiter';
 import { UltraController } from './ultra/ultra.controller';
@@ -65,6 +66,7 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,
+    PrepareCheckLimiter,
     ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,

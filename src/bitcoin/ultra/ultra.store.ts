@@ -1,13 +1,18 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable } from '../../database/read-snapshot';
-import type { BitcoinPreparedInput, BitcoinPreparedOutput } from '../../entities/bitcoin-prepared-payment.entity';
+import type {
+  BitcoinPreparedInput,
+  BitcoinPreparedOutput,
+  PrepareEndReason,
+} from '../../entities/bitcoin-prepared-payment.entity';
 import type { OutgoingRow } from '../bitcoin-send.store';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
   CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK,
   MULTISIG_DESCRIPTOR_PREFIX,
 } from '../chain/chain.store';
+import { forgottenPrepare, forgottenPrepareSql } from '../prepare-kin';
 
 /** A registered DFX Ultra account: a `wsh(sortedmulti(2,...))` row of `btc_wallet_descriptor`. */
 export type UltraDescriptorRow = {
@@ -38,6 +43,8 @@ export type UltraPreparedRow = {
   outputs: BitcoinPreparedOutput[];
   submittedAt: Date | null;
   live: boolean;
+  /** Why it ended; null while it is live or when no cause was recorded. */
+  endReason: PrepareEndReason | null;
 };
 
 const DESCRIPTOR_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "descriptor", "scanned_at" AS "scannedAt"`;
@@ -164,15 +171,23 @@ export class UltraStore {
     );
   }
 
-  /** The account's prepared payment of an Ultra account, with its stored PSBT. */
+  /**
+   * The account's prepared payment of an Ultra account, with its stored PSBT. One whose row was deleted while another of
+   * the same transaction is left is answered as ended (`../prepare-kin.ts`).
+   */
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<UltraPreparedRow | undefined> {
-    const [row] = await this.dataSource.query(
-      `SELECT "id", "wallet_account_id" AS "walletAccountId", "multisig_descriptor_id" AS "multisigDescriptorId",
-         "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live"
-       FROM "bitcoin_prepared_payment"
-       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "multisig_descriptor_id" IS NOT NULL`,
-      [id, walletAccountId, blockchain],
-    );
-    return row;
+    const find = async (condition: string): Promise<UltraPreparedRow | undefined> =>
+      (
+        await this.dataSource.query(
+          `SELECT "id", "wallet_account_id" AS "walletAccountId", "multisig_descriptor_id" AS "multisigDescriptorId",
+             "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt",
+             "expires_at" > clock_timestamp() AS "live", "end_reason" AS "endReason"
+           FROM "bitcoin_prepared_payment"
+           WHERE ${condition} AND "wallet_account_id" = $2 AND "blockchain" = $3
+             AND "multisig_descriptor_id" IS NOT NULL LIMIT 1`,
+          [id, walletAccountId, blockchain],
+        )
+      )[0];
+    return (await find('"id" = $1')) ?? forgottenPrepare(id, await find(forgottenPrepareSql));
   }
 }

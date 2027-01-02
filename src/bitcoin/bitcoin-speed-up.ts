@@ -1,7 +1,7 @@
 import { HttpException } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import type { HistoryView, UtxoView } from './account-view';
-import { CancelOutgoingStatus, INCREMENTAL_RELAY_SAT_PER_VB } from './bitcoin-cancel';
+import { CancelOutgoingStatus, CancelStandsFacts, INCREMENTAL_RELAY_SAT_PER_VB, cancelStands } from './bitcoin-cancel';
 import { MAX_PAYMENT_VERSIONS } from './bitcoin-limits';
 import { DUST_THRESHOLD } from './bitcoin-network';
 import type { ParentTransaction } from './bitcoin-send.store';
@@ -55,22 +55,23 @@ export type SpeedUpFacts = {
    */
   currentStatus: CancelOutgoingStatus;
   /**
-   * Another queued or broadcast payment spends an output of the payment or of its live version, a live prepared payment
-   * of the account, not submitted yet, spends an output of a version of it, or a mempool transaction the sync service
-   * stored spends an output of its live version (`spentOnward`, as far as the caller read it).
+   * Another queued or broadcast payment spends an output of the payment or of its live version, or a mempool transaction
+   * the sync service stored spends an output of its live version (`spentOnward`, as far as the caller read it). A payment
+   * that is only prepared is none: its own submit is refused once a newer version made its input out of date.
    */
   hasDescendant: boolean;
   /** The signed payment signals BIP 125 ({@link signalsReplaceability}). */
   signals: boolean;
   /** The provider of an OpenCryptoPay payment broadcasts it: another version of it would not pay the merchant. */
   handover?: boolean;
-};
+} & CancelStandsFacts;
 
 /**
  * Why the payment cannot be sped up now, as the error the route answers, or null when it can: only a payment (not a
  * replacement) the node accepted, no version of which is in a block or queued, without a cancellation that is pending
- * or in a block, without a descendant ({@link SpeedUpFacts.hasDescendant}), and that signals BIP 125. `submit` checks the same again under
- * the locks. A speed-up that the node refused leaves the payment as it was: it may be sped up again.
+ * (but for a stuck one, {@link CancelStandsFacts}) or in a block, without a descendant
+ * ({@link SpeedUpFacts.hasDescendant}), and that signals BIP 125. `submit` checks the same again under the locks. A
+ * speed-up that the node refused leaves the payment as it was: it may be sped up again.
  */
 export function speedUpRefusal(facts: SpeedUpFacts): HttpException | null {
   if (facts.replacesTxid !== null || facts.handover === true) {
@@ -90,7 +91,7 @@ export function speedUpRefusal(facts: SpeedUpFacts): HttpException | null {
   if (facts.status !== 'broadcast') {
     return walletError(409, 'SpeedUpNotPossible');
   }
-  if (facts.cancelStatus === 'queued' || facts.cancelStatus === 'broadcast') {
+  if (cancelStands(facts)) {
     return walletError(409, 'CancelPending');
   }
   if (facts.hasDescendant) {
@@ -465,6 +466,26 @@ export function ownRateAbove(fee: number, vsize: number, currentFee: number, cur
   return Math.floor((fee * 1000) / vsize) > Math.floor((currentFee * 1000) / currentVsize);
 }
 
+/**
+ * Whether a replacement of `vsize` vB that pays `fee` passes the own-rate rule: a higher own rate than the live version
+ * ({@link ownRateAbove}) and, while a stuck cancellation is to be outbid, also a higher one than that, and at least its
+ * fee plus the incremental relay fee for the new size. For a given size it only turns from false to true as the fee
+ * rises, which the searches for a rate to name rely on.
+ */
+function passesOwnRate(
+  input: Pick<SpeedUpPlanInput<SpeedUpCandidate>, 'currentFee' | 'currentVsize' | 'outbid'>,
+  fee: number,
+  vsize: number,
+): boolean {
+  const { outbid } = input;
+  return (
+    ownRateAbove(fee, vsize, input.currentFee, input.currentVsize) &&
+    (outbid === undefined ||
+      (fee >= outbid.fee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB) &&
+        ownRateAbove(fee, vsize, outbid.fee, outbid.vsize)))
+  );
+}
+
 /** A further coin a speed-up may add: its value and the bytes of its previous transaction the PSBT carries. */
 export type SpeedUpCandidate = { value: number; previousBytes: number };
 
@@ -478,6 +499,12 @@ export type SpeedUpPlanInput<T extends SpeedUpCandidate> = {
   /** The fee and the vsize of the signed live version. */
   currentFee: number;
   currentVsize: number;
+  /**
+   * A stuck cancellation of the live version, which the replacement conflicts with as well and must outbid. Its fee is no
+   * part of the plan's fee (the device checks that one against the live version): a rate that does not outbid it is
+   * refused like one that does not outbid the live version.
+   */
+  outbid?: Rate;
   /** The chosen rate, sat/vB. */
   feeRate: number;
   /** Whether the live version has a change output. */
@@ -526,12 +553,12 @@ export type SpeedUpPlan<T> = {
  * first, so at every rate) or with the size of a plan; 422 `AncestryUnknown` while an ancestor is not fully known; 422
  * `FeeRateTooLow` with `min` ({@link lowestAcceptedRate}) when the rate is below the live version's package rate
  * ({@link AncestorPackage.rateOf}) plus {@link INCREMENTAL_RELAY_SAT_PER_VB} (the floor) or the replacement's own rate
- * would not be above the live version's ({@link ownRateAbove}), and a step from the requested rate up to `maxFeeRate`
- * passes these two guards; the accepted rates need not be one range, so when none does but a step from the floor up to
- * below the requested rate does, 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest such step
- * ({@link highestAcceptedBelow}); 409 `SpeedUpNotPossible` only when no step from the floor up to `maxFeeRate` passes
- * them; and what {@link planCoins} throws for the funds: 422 `SpeedUpSendsEverything`, `InsufficientFunds` or
- * `PsbtTooLarge`.
+ * would not be above the live version's ({@link passesOwnRate}, also against a stuck cancellation), and a step from the
+ * requested rate up to `maxFeeRate` passes these two guards; the accepted rates need not be one range, so when none does
+ * but a step from the floor up to below the requested rate does, 422 `FeeRateOutOfRange` with `min` and `max` the lowest
+ * and the highest such step ({@link highestAcceptedBelow}); 409 `SpeedUpNotPossible` only when no step from the floor up
+ * to `maxFeeRate` passes them; and what {@link planCoins} throws for the funds: 422 `SpeedUpSendsEverything`,
+ * `InsufficientFunds` or `PsbtTooLarge`.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   // The limits first, with the smallest replacement: every plan is at least as large.
@@ -564,14 +591,14 @@ export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<
   throw walletError(422, 'FeeRateOutOfRange', { min: lowestAcceptedRate(input, ancestors, floor) as number, max });
 }
 
-/** The plan at `rate`, or null when its own rate is not above the live version's; throws what {@link planCoins} throws. */
+/** The plan at `rate`, or null when it does not pass {@link passesOwnRate}; throws what {@link planCoins} throws. */
 function acceptedPlan<T extends SpeedUpCandidate>(
   input: SpeedUpPlanInput<T>,
   ancestors: AncestorPackage,
   rate: number,
 ): SpeedUpPlan<T> | null {
   const plan = planCoins({ ...input, feeRate: rate }, ancestors);
-  return ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize) ? plan : null;
+  return passesOwnRate(input, plan.fee, plan.vsize) ? plan : null;
 }
 
 /**
@@ -607,7 +634,7 @@ function lowestAcceptedRate<T extends SpeedUpCandidate>(
       // Refused for another reason than the rate: a prepare at this step answers that refusal.
       return rateOfSteps(steps);
     }
-    if (ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
+    if (passesOwnRate(input, plan.fee, plan.vsize)) {
       return rateOfSteps(steps);
     }
     steps = nextChange(input, ancestors, values, plan, steps, last + 1);
@@ -642,7 +669,7 @@ function highestAcceptedBelow<T extends SpeedUpCandidate>(
       // Refused for another reason than the rate: a prepare at this step answers that refusal.
       return rateOfSteps(steps);
     }
-    if (ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
+    if (passesOwnRate(input, plan.fee, plan.vsize)) {
       return rateOfSteps(steps);
     }
     steps = segmentStart(input, ancestors, values, plan, steps, lowest) - 1;
@@ -757,7 +784,7 @@ function nextChange<T extends SpeedUpCandidate>(
   let next = first((at) => remainder(at) < 0, regimeEnd);
   if (plan.change > 0) {
     next = first((at) => remainder(at) < DUST_THRESHOLD.wpkh, next);
-    next = first((at) => ownRateAbove(feeAt(at), plan.vsize, input.currentFee, input.currentVsize), next);
+    next = first((at) => passesOwnRate(input, feeAt(at), plan.vsize), next);
   }
   return next;
 }
@@ -944,9 +971,9 @@ export type SpeedUpParents = {
  * answers 404 `PaymentNotFound`: the answer cannot tell an outgoing row older than the recent ones from a payment not
  * sent through this service); another unconfirmed outgoing one was not sent through this service (404
  * `PaymentNotFound` on the route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
- * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
- * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
- * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
+ * child while the wallet has an unspent output of it that no payment spends: `utxos` leave out what a mempool
+ * transaction or a queued or broadcast payment spends. A payment that is only prepared takes none: the route ends the
+ * account's own before it reads the outputs (`releaseReplacedPrepares`). In the order of the route, such a row
  * answers `ParentReplaced` (`parents.stale`), then `OutputAlreadySpent`, then `TooManyUnconfirmedAncestors`
  * (`parents.tooManyAncestors`), then `AncestryUnknown` (`parents.ancestryUnknown`). What needs the fee rate, and the
  * limits for a child of more than one input, are decided by the route.
@@ -955,13 +982,10 @@ export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
   utxos: readonly UtxoView[],
-  reserved: ReadonlySet<string> = new Set(),
   parents: SpeedUpParents = { stale: new Set(), tooManyAncestors: new Set(), ancestryUnknown: new Set() },
 ): HistorySpeedUpView[] {
   const byTxid = new Map(outgoing.map((row) => [row.txid, row]));
-  const unspent = new Set(
-    utxos.filter((utxo) => !utxo.confirmed && !reserved.has(`${utxo.txid}:${utxo.vout}`)).map((utxo) => utxo.txid),
-  );
+  const unspent = new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid));
   return history.map((entry) => {
     const row = byTxid.get(entry.txid);
     const replacementKind = row?.replacementKind ?? null;

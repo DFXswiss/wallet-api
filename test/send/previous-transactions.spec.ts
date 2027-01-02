@@ -435,8 +435,8 @@ describe('previous transactions total bound', () => {
     jest.spyOn(store, 'underSpendLock').mockImplementation((blockchain, account, work) =>
       original(blockchain, account, async (spend) => {
         const read = spend.spendableOutputs.bind(spend);
-        spend.spendableOutputs = async (addresses, includeUnconfirmed, limit) => {
-          const outputs = await read(addresses, includeUnconfirmed, limit);
+        spend.spendableOutputs = async (walletAccountId, addresses, includeUnconfirmed, limit) => {
+          const outputs = await read(walletAccountId, addresses, includeUnconfirmed, limit);
           reads.push([includeUnconfirmed, limit, outputs.length]);
           return outputs;
         };

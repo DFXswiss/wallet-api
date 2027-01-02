@@ -32,7 +32,7 @@ import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS
 import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
 import { ElectrumDisconnectedError, ElectrumError, ElectrumTimeoutError } from './electrum-client';
-import { GROUPS_PER_STAGE, SUBSCRIPTIONS_AT_ONCE } from './electrum-connection';
+import { ElectrumRole, GROUPS_PER_STAGE, SUBSCRIPTIONS_AT_ONCE } from './electrum-connection';
 import { SubscriptionProgress } from './subscription-progress';
 
 /** The JSON-RPC error code of a method the server does not know: an Electrum server without the fee histogram. */
@@ -72,6 +72,13 @@ const GET_HISTORY = 'blockchain.scripthash.get_history';
 function timeoutKey(method: string, params: readonly unknown[]): string {
   return `${method} ${JSON.stringify(params)}`;
 }
+
+/**
+ * Names every timeout on the connection of the relay minimum, its handshake included, in place of `timeoutKey`: that
+ * handshake can ask for the same block header as the read of an address (the checkpoint of Mutinynet), and its timeout
+ * must never pass for one of the address. No `timeoutKey` equals it: each of them has a space.
+ */
+const RELAY_FEE_TIMEOUT = 'relayFee';
 
 /**
  * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
@@ -127,6 +134,7 @@ export const ELECTRUM_METHODS = [
   'blockchain.block.header',
   'blockchain.block.headers',
   'blockchain.estimatefee',
+  'blockchain.relayfee',
   'mempool.get_fee_histogram',
   'blockchain.scripthash.subscribe',
   'blockchain.scripthash.unsubscribe',
@@ -239,18 +247,19 @@ export class BitcoinChainSync {
    */
   private readonly suspects = new Map<string, Error>();
   /**
-   * Whether any request to the server timed out during the current run, on any connection (`onTimeout`: a read, a
-   * subscription, also of a reconnect that resubscribes while the run goes on, an unsubscribe, a ping, the handshake of
-   * a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
-   * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
+   * Whether any request to the server timed out during the current run, on any connection but the one of the relay
+   * minimum (`onTimeout`: a read, a subscription, also of a reconnect that resubscribes while the run goes on, an
+   * unsubscribe, a ping, the handshake of a connect, the control request, the tip, the fees, a broadcast), or a
+   * subscription timed out before it (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
    * probe, no gap round. The subscriptions of a stage go out group by group and the unsubscribes of the expiry one at a
    * time, and both stop before the next one (`stop` of the connection); what is already sent cannot be withdrawn.
    */
   private runTimedOut = false;
   /**
-   * The request (`timeoutKey`) that was the first timeout of this run. Only that timeout can be its address's own; a
-   * later one may have waited behind the first lookup and books nothing.
+   * The request (`timeoutKey`) that was the first timeout of this run, or `RELAY_FEE_TIMEOUT`, which is no request of an
+   * address. Only that timeout can be its address's own; a later one may have waited behind the first lookup and books
+   * nothing.
    */
   private firstTimeout: string | undefined;
   private readonly descriptors = new Map<string, RegisteredDescriptor>();
@@ -295,6 +304,8 @@ export class BitcoinChainSync {
     /** The connection of the addresses on probation; the same as `addressElectrumOf` when there is no own one. */
     private readonly probeElectrumOf: () => ElectrumApi = addressElectrumOf,
     balanceReloads?: BalanceReloadSource,
+    /** The connection of the relay minimum; the same as `electrumOf` when there is no own one. */
+    private readonly relayFeeElectrumOf: () => ElectrumApi = electrumOf,
   ) {
     this.reloads = new AddressReloads(store, balanceReloads);
   }
@@ -348,9 +359,17 @@ export class BitcoinChainSync {
 
   /**
    * A request that timed out on any connection of this blockchain, reported by the connection before its caller learns
-   * of it, also when nobody waits for its answer (an unsubscribe, a ping, the handshake of a connect).
+   * of it, also when nobody waits for its answer (an unsubscribe, a ping, the handshake of a connect). One on the
+   * connection of the relay minimum (`relayFee`) ends no address run: no address work goes over it, and what it asks
+   * costs the server no lookup, so nothing says that the next address request fails as well. It still counts as the first
+   * timeout of the run, under a name no request of an address has (`RELAY_FEE_TIMEOUT`): the server was slow before a
+   * later one, which is then not booked on its address.
    */
-  onTimeout(method: string, params: readonly unknown[]): void {
+  onTimeout(method: string, params: readonly unknown[], role?: ElectrumRole): void {
+    if (role === 'relayFee') {
+      this.noteTimeout(RELAY_FEE_TIMEOUT, false);
+      return;
+    }
     this.noteTimeout(timeoutKey(method, params));
   }
 
@@ -393,12 +412,15 @@ export class BitcoinChainSync {
     };
   }
 
-  /** Records a timeout: the first one of a run is the only one that can be its address's own. */
-  private noteTimeout(key: string): void {
+  /**
+   * Records a timeout: the first one of a run is the only one that can be its address's own. With `endsRun` the run
+   * sends nothing more.
+   */
+  private noteTimeout(key: string, endsRun = true): void {
     if (!this.runTimedOut) {
-      this.firstTimeout = key;
+      this.firstTimeout ??= key;
     }
-    this.runTimedOut = true;
+    this.runTimedOut ||= endsRun;
   }
 
   /**
@@ -495,7 +517,9 @@ export class BitcoinChainSync {
    * The tip of the Electrum index (`blockchain.headers.subscribe`), reorg detection and new headers, and the height of
    * the node behind the index, measured through the index: the coinbase of the index tip
    * (`blockchain.transaction.id_from_pos`) has `confirmations` in electrs' verbose `blockchain.transaction.get`, which
-   * is the node's `getrawtransaction`; the node is `confirmations - 1` blocks ahead of the index.
+   * is the node's `getrawtransaction`; the node is `confirmations - 1` blocks ahead of the index. Last, once the tip is
+   * stored, it starts the refresh of the lowest fee rate the node relays and does not wait for it
+   * ({@link refreshRelayFee}): this job runs at the start, after every (re)connect and with every new block header.
    */
   async syncTip(): Promise<JobResult> {
     const tip = this.electrum.connected ? this.electrum.tip : undefined;
@@ -532,6 +556,7 @@ export class BitcoinChainSync {
         lagBlocks as number,
       );
     }
+    this.refreshRelayFee();
   }
 
   /** The index state for `/health`: degraded while the index is more than `maxIndexLag` blocks behind, or unknown. */
@@ -694,6 +719,59 @@ export class BitcoinChainSync {
     await this.store.saveFees(estimates, await this.feeHistogram());
   }
 
+  /** Whether the last refresh of the relay minimum failed: a failure is logged when it starts, not with every run. */
+  private relayFeeFailed = false;
+  /** The refresh of the relay minimum under way; it never rejects. */
+  private relayFeeRefresh: Promise<void> | undefined;
+
+  /**
+   * Starts a refresh of the relay minimum and waits for nothing: neither its answer nor its write may hold back the tip
+   * job, whose next run a new block header waits for. At most one is under way; a run that finds one starts none. While
+   * its connection is down there is nothing to read: the connection logs that itself, and its connect triggers the tip
+   * job again (`onHeader`).
+   */
+  private refreshRelayFee(): void {
+    if (this.relayFeeRefresh || !this.relayFeeElectrumOf().connected) {
+      return;
+    }
+    this.relayFeeRefresh = this.syncRelayFee().finally(() => {
+      this.relayFeeRefresh = undefined;
+    });
+  }
+
+  /** Resolves once no refresh of the relay minimum is under way; a stopped connection ends the read of one at once. */
+  async relayFeeSettled(): Promise<void> {
+    await this.relayFeeRefresh;
+  }
+
+  /**
+   * Stores the lowest rate the node relays, by which wallet-api judges the fee of a prepared payment
+   * (`blockchain.relayfee`, which electrs reads with its node's `getnetworkinfo`), in sat/vB; null when the server answers
+   * without a positive number. When it refuses the method or does not answer, or when the write fails, nothing is stored:
+   * the rate of before stands with its own read time, and wallet-api stops judging by it once that is too old. It is the
+   * fixed minimum (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4. Electrum
+   * sends no event when it changes, so the tip job refreshes it (docs/sync-service.md, "Process"). Never throws.
+   */
+  private async syncRelayFee(): Promise<void> {
+    const method = 'blockchain.relayfee';
+    let failure = 'relay fee not read';
+    try {
+      const answer = await this.relayFeeElectrumOf().request<unknown>(method, []);
+      const answeredAt = performance.now();
+      failure = 'relay fee not stored';
+      // BTC/kvB to sat/vB, as the estimates.
+      const rate = typeof answer === 'number' && Number.isFinite(answer) ? Math.round(answer * 1e8) / 1000 : 0;
+      await this.store.saveRelayFee(rate > 0 ? rate : null, answeredAt);
+      this.relayFeeFailed = false;
+    } catch (error) {
+      if (!this.relayFeeFailed) {
+        this.relayFeeFailed = true;
+        // The Electrum client and the database reject with errors only.
+        this.log.warn(failure, { blockchain: this.blockchain, method, error: (error as Error).name });
+      }
+    }
+  }
+
   /**
    * The top of the mempool fee histogram, or null (see `syncFees`). A server that does not know the method (JSON-RPC
    * "method not found") is expected and logs nothing; every other failure (another error answer, a timeout, a lost
@@ -731,9 +809,9 @@ export class BitcoinChainSync {
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
    * connections one request after the other, so the timeout may belong to another address's slow lookup; the next run
    * first decides on the suspects (`judgeSuspects`). After any timeout of a run (`runTimedOut`: every request that a
-   * connection reports to `onTimeout`, on any connection: a read, a subscription of the batch, confirming or in a
-   * decision, of a reconnect, an unsubscribe of the expiry or of an address over the history bound, a ping, a handshake,
-   * a control request, the tip or the fees; and a subscription that timed out at a reconnect before the run), the run
+   * connection reports to `onTimeout`, on any but the one of the relay minimum: a read, a subscription of the batch,
+   * confirming or in a decision, of a reconnect, an unsubscribe of the expiry or of an address over the history bound, a
+   * ping, a handshake, a control request, the tip or the fees; and a subscription that timed out at a reconnect before the run), the run
    * sends no further request to the server, which may still be busy with that lookup: no expiry,
    * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
    * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,
@@ -926,10 +1004,10 @@ export class BitcoinChainSync {
     this.notified.clear();
     this.rolledBack = false;
     try {
-      // After any timeout of this run (`runTimedOut`), on either connection, the run sends no further request to the
-      // server: electrs may still be busy with that lookup (it finishes it), so a probe read, a control request or a
-      // read of a further gap round behind it would time out as well and put a good address into quarantine or fail the
-      // run. The rest waits for the next run; a used descriptor address triggers it at once, so it extends the gap.
+      // After a timeout of this run (`runTimedOut`), on any connection but `relayFee`, the run sends no further request
+      // to the server: electrs may still be busy with that lookup (it finishes it), so a probe read, a control request
+      // or a read of a further gap round behind it would time out as well and put a good address into quarantine or fail
+      // the run. The rest waits for the next run; a used descriptor address triggers it at once, so it extends the gap.
       const confirmedUsed = await this.syncConfirmedAddresses(statuses);
       if (this.runTimedOut || this.suspects.size > 0) {
         // Also while a timeout on the address connection is still undecided.
@@ -1174,8 +1252,9 @@ export class BitcoinChainSync {
    * Subscribes the next stage of the confirmed addresses that are not subscribed (`GROUPS_PER_STAGE` groups): the ones
    * of `first` (scripthashes) before those left from earlier stages. `connects` is the connection `unsubscribed` was
    * loaded for. Their status hashes go to `statuses`. A refused subscription is handled here; a lost connection throws,
-   * and the next run loads all of them again. After a timeout of this run, on any connection, no further group is sent.
-   * Answers the rows of the stage, read anew, so an address that is no confirmed one any more is left out.
+   * and the next run loads all of them again. After a timeout of this run, on any connection but `relayFee`, no further
+   * group is sent. Answers the rows of the stage, read anew, so an address that is no confirmed one any more is left
+   * out.
    */
   private async subscribeStage(
     first: readonly string[],

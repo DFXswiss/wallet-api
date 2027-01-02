@@ -18,7 +18,8 @@ import {
   REQUEST_CURSOR_MARGIN_MS,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
-import { buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
+import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
+import { MAX_TIP_AGE_MS, buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
 import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import { AddressReloads, RELOADS_PER_PASS, RELOAD_ADDRESSES_PER_PASS } from '../../../src/sync/bitcoin/address-reloads';
 import {
@@ -37,6 +38,8 @@ import {
 import { ElectrumConnection, SUBSCRIPTIONS_AT_ONCE } from '../../../src/sync/bitcoin/electrum-connection';
 import type { PendingReload } from '../../../src/sync/balances/balance-reloads';
 import { SyncDatabase } from '../../../src/sync/database';
+import { JobRunner } from '../../../src/sync/job-runner';
+import type { JobStateStore } from '../../../src/sync/job-state.store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
   Block,
@@ -531,6 +534,344 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(row.estimates).toEqual({ '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 });
       expect(row.mempool_histogram).toBeNull();
       delete mock.handlers['mempool.get_fee_histogram'];
+    });
+
+    describe('the lowest fee rate the node relays', () => {
+      type Stored = { rate: number | null; readAt: Date };
+      const stored = () => one<Stored | undefined>(`SELECT "rate", "read_at" AS "readAt" FROM "btc_relay_fee"`);
+      /** The stored row after a run of the tip job and the refresh it started. */
+      const run = async (): Promise<Stored | undefined> => {
+        await sync.syncTip();
+        await sync.relayFeeSettled();
+        return stored();
+      };
+      const warnings = () => log.entries.filter((entry) => entry.message === 'relay fee not read');
+      const gives = (answer: unknown) => {
+        mock.handlers['blockchain.relayfee'] = () => {
+          if (answer instanceof Error) {
+            throw answer;
+          }
+          return answer;
+        };
+      };
+
+      beforeEach(() => source.query('DELETE FROM "btc_relay_fee"'));
+
+      it('is read with every run of the tip job: at the start, with a new block header, and after a reconnect', async () => {
+        // BTC/kvB to sat/vB.
+        gives(0.00001);
+        await connect();
+        expect(triggers.splice(0)).toContain('tip');
+        const first = await run();
+        expect(first?.rate).toBe(1);
+        expect(first?.readAt.getTime()).toBeGreaterThanOrEqual(testStart.getTime());
+
+        gives(0.000001);
+        await setChain(makeChain(101, 0, 0, chain));
+        expect(triggers.splice(0)).toContain('tip');
+        expect((await run())?.rate).toBe(0.1);
+
+        gives(0.00005);
+        mock.dropAll();
+        await until(() => mock.connections === 2 && connection.connected);
+        expect(triggers).toContain('tip');
+        expect((await run())?.rate).toBe(5);
+        // The fee job does not read it.
+        const reads = () => mock.calls.filter((call) => call.method === 'blockchain.relayfee').length;
+        expect(reads()).toBe(3);
+        await sync.syncFees();
+        expect(reads()).toBe(3);
+      });
+
+      it('stays as it was read when a read fails, which is logged once and does not fail the tip', async () => {
+        await connect();
+        // The server refuses the method (electrs whose node user may not call `getnetworkinfo`), from the start on.
+        gives(new Error('daemon error'));
+        expect([await run(), await run()]).toEqual([undefined, undefined]);
+        expect(warnings().map((entry) => entry.fields)).toEqual([
+          { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumError' },
+        ]);
+        expect(await one(`SELECT "height" FROM "btc_chain_tip"`)).toEqual({ height: 100 });
+        expect(sync.indexHealth()).toMatchObject({ status: 'ok' });
+
+        gives(0.00001);
+        const good = await run();
+        expect(good?.rate).toBe(1);
+        // A failure after a good read is logged again; the rate keeps the time it was read.
+        gives(new Error('daemon error'));
+        expect(await run()).toEqual(good);
+        expect(warnings()).toHaveLength(2);
+      });
+
+      it('is stored as null with its time when the node answers without a positive number', async () => {
+        await connect();
+        for (const odd of ['0.00001', null, 0, -1]) {
+          gives(0.00001);
+          const good = (await run()) as Stored;
+          gives(odd);
+          const none = (await run()) as Stored;
+          expect(none.rate).toBeNull();
+          expect(none.readAt.getTime()).toBeGreaterThanOrEqual(good.readAt.getTime());
+        }
+        expect(warnings()).toEqual([]);
+      });
+
+      it('survives a failed write, which is logged once and does not fail the tip', async () => {
+        await connect();
+        gives(0.00001);
+        const good = await run();
+        const save = jest.spyOn(BitcoinStore.prototype, 'saveRelayFee').mockRejectedValue(new Error('write failed'));
+        try {
+          expect([await run(), await run()]).toEqual([good, good]);
+        } finally {
+          save.mockRestore();
+        }
+        expect(log.entries.filter((entry) => entry.message === 'relay fee not stored')).toEqual([
+          expect.objectContaining({
+            level: 'warn',
+            fields: { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'Error' },
+          }),
+        ]);
+        expect(sync.indexHealth()).toMatchObject({ status: 'ok' });
+        gives(0.00005);
+        expect((await run())?.rate).toBe(5);
+      });
+
+      it('keeps the time of its answer when its write has to wait for a connection of the database', async () => {
+        await connect();
+        gives(0.00001);
+        const WAIT = 61_000;
+        const databaseNow = async () => (await one<{ now: Date }>(`SELECT clock_timestamp() AS "now"`)).now.getTime();
+        const now = performance.now.bind(performance);
+        let waited = 0;
+        const clock = jest.spyOn(performance, 'now').mockImplementation(() => now() + waited);
+        // Every transaction waits that long before the pool gives it a connection; after the answer there is only the one
+        // that stores the rate.
+        const transaction = db.transaction.bind(db);
+        const pool = jest.spyOn(db, 'transaction').mockImplementation((work) => {
+          waited += WAIT;
+          return transaction(work);
+        });
+        try {
+          const before = await databaseNow();
+          const row = (await run()) as Stored;
+          const after = await databaseNow();
+          expect(row.rate).toBe(1);
+          expect(row.readAt.getTime()).toBeLessThanOrEqual(after - WAIT);
+          expect(row.readAt.getTime()).toBeGreaterThanOrEqual(before - WAIT - (after - before) - 1);
+        } finally {
+          pool.mockRestore();
+          clock.mockRestore();
+        }
+        // Older than the bound of wallet-api from the start: it refuses nothing.
+        const rate = (maxAgeMs: number) =>
+          new BitcoinSendStore(source).underReadSnapshot('BitcoinRegtest', (tx) => tx.relayFeeRate(maxAgeMs));
+        expect(await rate(MAX_TIP_AGE_MS)).toBeUndefined();
+        expect(await rate(3_600_000)).toBe(1);
+      });
+
+      describe('read on a connection of its own, as the module builds it', () => {
+        let feeConnection: ElectrumConnection;
+        let runner: JobRunner;
+        /** The height of the tip at the end of each run of the tip job. */
+        let finished: number[];
+        const reads = () => mock.calls.filter((call) => call.method === 'blockchain.relayfee').length;
+        const disconnects = (role: string) =>
+          metrics.get('wallet_sync_electrum_disconnects_total', { blockchain: 'BitcoinRegtest', connection: role });
+        const open = (role: 'chain' | 'relayFee', requestTimeoutMs: number) =>
+          new ElectrumConnection(
+            'BitcoinRegtest',
+            { host: '127.0.0.1', port: mock.port },
+            GENESIS,
+            sync,
+            log,
+            metrics,
+            { requestTimeoutMs, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
+            connector,
+            role,
+          );
+        /** The server holds back every answer to the read until `release`. */
+        const holdReads = () => {
+          mock.handlers['blockchain.relayfee'] = (_params, socket) => hold(socket, () => 0.00001);
+        };
+
+        beforeEach(() => {
+          finished = [];
+          // The interval never passes in a test: every run after the first one comes from an event.
+          runner = new JobRunner(
+            [
+              {
+                name: 'tip',
+                intervalMs: 3_600_000,
+                run: async () => {
+                  await sync.syncTip();
+                  finished.push((await one<{ height: number }>(`SELECT "height" FROM "btc_chain_tip"`)).height);
+                },
+              },
+            ],
+            {
+              recordRun: async () => undefined,
+              recordSuccess: async () => undefined,
+              recordFailure: async () => undefined,
+            } as unknown as JobStateStore,
+            metrics,
+            log,
+            60_000,
+          );
+          sync = new BitcoinChainSync(
+            { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+            { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
+            new BitcoinStore(db, 'BitcoinRegtest'),
+            () => connection,
+            metrics,
+            log,
+            (job) => runner.trigger(job),
+            undefined,
+            undefined,
+            undefined,
+            () => feeConnection,
+          );
+          connection = open('chain', 1000);
+          feeConnection = open('relayFee', 200);
+        });
+
+        afterEach(async () => {
+          await runner.stop();
+          await feeConnection.stop();
+          await sync.relayFeeSettled();
+        });
+
+        const startAll = async () => {
+          feeConnection.start();
+          await connect();
+          await until(() => feeConnection.connected);
+          runner.start();
+          await until(() => finished.includes(100));
+        };
+        /** A new block header arrives, and a run of the tip job stores its tip and ends. */
+        const nextBlock = async () => {
+          const height = chain.length;
+          await setChain(makeChain(height, 0, 0, chain));
+          await until(() => finished.includes(height));
+        };
+
+        it('lets new headers through while the server holds back the answer, with one read under way', async () => {
+          heldTimeoutsWait = true;
+          holdReads();
+          await startAll();
+          await until(() => reads() === 1);
+          await nextBlock();
+          await nextBlock();
+          expect(finished).toContain(102);
+          expect(reads()).toBe(1);
+          expect(await stored()).toBeUndefined();
+
+          gives(0.00005);
+          release();
+          await until(async () => (await stored()) !== undefined);
+          await nextBlock();
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('lets new headers through while the write of the rate is blocked, with one refresh under way', async () => {
+          gives(0.00001);
+          const blocker = source.createQueryRunner();
+          await blocker.startTransaction();
+          try {
+            await blocker.query('LOCK TABLE "btc_relay_fee" IN ACCESS EXCLUSIVE MODE');
+            await startAll();
+            await until(async () => {
+              const { count } = await one<{ count: string }>(
+                `SELECT count(*) FROM pg_locks WHERE "relation" = 'btc_relay_fee'::regclass AND NOT "granted"`,
+              );
+              return count === '1';
+            });
+            await nextBlock();
+            await nextBlock();
+            expect(reads()).toBe(1);
+          } finally {
+            await blocker.rollbackTransaction();
+            await blocker.release();
+          }
+          await until(async () => (await stored())?.rate === 1);
+          gives(0.00005);
+          await nextBlock();
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('closes only its own connection when the server does not answer, and reads again after it', async () => {
+          gives(0.00001);
+          await startAll();
+          await sync.relayFeeSettled();
+          const good = await stored();
+          expect(good?.rate).toBe(1);
+
+          holdReads();
+          await nextBlock();
+          // The reconnect brings the header again, and with it the next read, which times out as well.
+          await until(() => (disconnects('relayFee') ?? 0) >= 2);
+          await nextBlock();
+          expect(connection.connected).toBe(true);
+          expect(disconnects('chain')).toBeUndefined();
+          expect(log.messages('error')).toEqual([]);
+          expect(await stored()).toEqual(good);
+          expect(warnings().map((entry) => entry.fields)).toEqual([
+            { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumTimeoutError' },
+          ]);
+
+          gives(0.00005);
+          await until(async () => (await stored())?.rate === 5);
+        });
+
+        it('ends no address run when it times out: a notified address is read in the same run', async () => {
+          const address = account.address(0, 0);
+          await insertAddresses(address);
+          gives(0.00001);
+          await startAll();
+          await sync.relayFeeSettled();
+          await sync.syncAddresses();
+          expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '0' });
+
+          heldTimeoutsWait = true;
+          holdReads();
+          const before = reads();
+          await nextBlock();
+          await until(() => reads() > before);
+          const funding = fundingTx([[address, 2_000n]]);
+          addTx(funding);
+          await setAddress(
+            hashOf(0, 0),
+            [{ tx_hash: funding.txid, height: 0 }],
+            [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 2_000 }],
+          );
+          // The run has taken the notification and looks for its address when the read of the rate times out.
+          const lookUp = BitcoinStore.prototype.addressesByScripthash;
+          const spy = jest
+            .spyOn(BitcoinStore.prototype, 'addressesByScripthash')
+            .mockImplementationOnce(async function (this: BitcoinStore, hashes: readonly string[]) {
+              heldTimeoutsWait = false;
+              await until(() => (disconnects('relayFee') ?? 0) > 0);
+              return lookUp.call(this, hashes);
+            });
+          try {
+            await sync.syncAddresses();
+          } finally {
+            spy.mockRestore();
+          }
+          expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '2000' });
+        });
+
+        it('ends with its connection when the service stops, and nothing is stored', async () => {
+          heldTimeoutsWait = true;
+          holdReads();
+          await startAll();
+          await until(() => reads() === 1);
+          await runner.stop();
+          await feeConnection.stop();
+          await sync.relayFeeSettled();
+          expect(await stored()).toBeUndefined();
+        });
+      });
     });
 
     it('stores payments in the mempool although the histogram call fails or times out on the shared connection', async () => {
@@ -3748,7 +4089,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(refusedAfterTimeouts()).toBeUndefined();
       });
 
-      it('is not refused when its lookup timed out behind an earlier timeout of the run', async () => {
+      it.each([
+        ['a ping', 'server.ping', 'chain'],
+        // This one does not end the run, but the server was slow before the lookup timed out.
+        ['the lowest fee rate', 'blockchain.relayfee', 'relayFee'],
+      ] as const)('is not refused behind an earlier timeout of %s', async (_, method, role) => {
         await connectAll();
         const address = account.address(0, 0);
         await insertAddresses(address);
@@ -3757,10 +4102,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const request = probeConnection.request.bind(probeConnection);
         const spy = jest
           .spyOn(probeConnection, 'request')
-          .mockImplementation(async (method: string, params?: readonly unknown[]) => {
-            const answer = request(method, params);
-            if (method === 'blockchain.scripthash.get_history' && params?.[0] === hashOf(0, 0)) {
-              split.onTimeout('server.ping', []);
+          .mockImplementation(async (asked: string, params?: readonly unknown[]) => {
+            const answer = request(asked, params);
+            if (asked === 'blockchain.scripthash.get_history' && params?.[0] === hashOf(0, 0)) {
+              split.onTimeout(method, [], role);
             }
             return answer;
           });
@@ -3779,6 +4124,68 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           'address timed out behind an earlier timeout of this run, nothing booked',
         );
         expect(refusedAfterTimeouts()).toBeUndefined();
+      });
+
+      it('is not quarantined when the relay fee handshake timed out first, on the same block header', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        // A payment in a block the store lacks, which is the checkpoint of the chain as well (block 2000000 of Mutinynet).
+        const CHECKPOINT = 50;
+        const funding = fundingTx([[address, 1_000n]]);
+        addTx(funding);
+        histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: CHECKPOINT }]);
+        unspent.set(hashOf(0, 0), [{ tx_hash: funding.txid, tx_pos: 0, height: CHECKPOINT, value: 1_000 }]);
+        const timeouts = jest.spyOn(split, 'onTimeout');
+        const relayFee = new ElectrumConnection(
+          'BitcoinRegtest',
+          { host: '127.0.0.1', port: mock.port },
+          { genesisHash: GENESIS, checkpoint: { height: CHECKPOINT, hash: chain[CHECKPOINT].hash } },
+          split,
+          log,
+          metrics,
+          // No second connect during the test.
+          { requestTimeoutMs: TIMEOUT, pingIntervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 },
+          connector,
+          'relayFee',
+        );
+        // First the handshake of the relay fee times out, during the lookup of the address.
+        const history = mock.handlers['blockchain.scripthash.get_history'];
+        mock.handlers['blockchain.scripthash.get_history'] = async (params, socket) => {
+          relayFee.start();
+          await until(() => timeouts.mock.calls.length > 0);
+          return history(params, socket);
+        };
+        // Then a ping of the chain connection, while the probe waits for the same header, which times out last.
+        const header = mock.handlers['blockchain.block.header'];
+        mock.handlers['blockchain.block.header'] = (params, socket) => {
+          if (params[0] !== CHECKPOINT) {
+            return header(params, socket);
+          }
+          if (timeouts.mock.calls.length > 0) {
+            split.onTimeout('server.ping', [], 'chain');
+          }
+          return hold(socket, () => header(params, socket));
+        };
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          await relayFee.stop();
+        }
+        expect(timeouts.mock.calls).toEqual([
+          ['blockchain.block.header', [CHECKPOINT], 'relayFee'],
+          ['server.ping', [], 'chain'],
+          ['blockchain.block.header', [CHECKPOINT], 'probe'],
+        ]);
+        expect(await watched(address)).toMatchObject({
+          status: 'pending',
+          failed_attempts: 0,
+          next_retry_at: null,
+          last_error: null,
+        });
+        expect(log.messages('warn')).toContain(
+          'address timed out behind an earlier timeout of this run, nothing booked',
+        );
       });
 
       it('refuses a synced requested address when the decision on it times out, and deletes its rows', async () => {

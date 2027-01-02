@@ -121,6 +121,29 @@ export function estimateVsize(
 }
 
 /**
+ * Bytes one signature can be shorter than the 72 bytes {@link estimateVsize} counts, for {@link leastVsize}: each
+ * leading zero byte of its two numbers shortens it by one, so a signature 8 bytes shorter is no practical case (seven
+ * zero bytes beyond the usual form, once in 2^56 signatures).
+ */
+export const SIGNATURE_SHORTFALL_BYTES = 8;
+
+/**
+ * The size {@link estimateVsize} counts, with every signature at its shortest: a signed transaction is never smaller, so
+ * a fee that is too low for this size is too low for certain. `signatures` per input: 1 for P2WPKH.
+ */
+export function leastVsize(
+  inputCount: number,
+  outputScriptLengths: number[],
+  spend: SpendProfile,
+  signatures: number,
+): number {
+  return estimateVsize(inputCount, outputScriptLengths, {
+    ...spend,
+    inputWitnessWeight: spend.inputWitnessWeight - signatures * SIGNATURE_SHORTFALL_BYTES,
+  });
+}
+
+/**
  * The order of {@link selectCoins}: confirmed outputs first, so unconfirmed ones are spent only when the confirmed ones
  * do not pay; within each, largest value first, then by txid and vout.
  */

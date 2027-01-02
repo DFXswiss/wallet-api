@@ -56,7 +56,11 @@ export function prepareDto(overrides: Partial<BitcoinPrepareRequestDto> = {}): B
 
 /** What the device does: sign each input with the key of the address the response names. */
 export function deviceSign(psbt: string, inputAddresses: string[], finalize = true): btc.Transaction {
-  const keys: Record<string, Uint8Array> = { [RECEIVE]: privateKey(1), [CHANGE]: privateKey(2) };
+  const keys: Record<string, Uint8Array> = {
+    [RECEIVE]: privateKey(1),
+    [CHANGE]: privateKey(2),
+    [DESTINATION]: privateKey(3),
+  };
   const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbt, 'base64')));
   inputAddresses.forEach((address, index) => tx.signIdx(keys[address], index));
   if (finalize) {

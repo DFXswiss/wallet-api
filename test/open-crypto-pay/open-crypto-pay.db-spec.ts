@@ -936,6 +936,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
       for (const call of [
         () => service.submit(PRF, id, signed(PRF, prepared)),
+        () => bitcoin.check(PRF, BLOCKCHAIN, prepared.prepareId),
         () => service.prepare(PRF, id, prepareBody(PRF)),
         () => service.select(PRF, id, LIGHTNING_METHOD_ID),
         () => service.renew(PRF, id),
@@ -1059,6 +1060,15 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     it('stores nothing after the quote ran out, and a renewal gets a new one', async () => {
       const id = await activated(PRF);
       const prepared = await service.prepare(PRF, id, prepareBody(PRF));
+      // It ends when it may no longer be handed over, 15 seconds before the quote, and can be sent until then.
+      const end = new Date(Date.parse(provider.quote.expiration as string) - 15_000);
+      expect(prepared.expiresAt).toBe(end.toISOString());
+      expect(
+        await owner.query('SELECT expires_at, handover_until FROM bitcoin_prepared_payment WHERE id = $1', [
+          prepared.prepareId,
+        ]),
+      ).toEqual([{ expires_at: end, handover_until: end }]);
+      expect(await bitcoin.check(PRF, BLOCKCHAIN, prepared.prepareId)).toMatchObject({ live: true });
       await expire(id);
       const expired = { status: 410, code: 'OpenCryptoPayExpired' };
       expect(await walletCodeAsync(() => service.submit(PRF, id, signed(PRF, prepared)))).toEqual(expired);
@@ -1209,6 +1219,10 @@ describe('OpenCryptoPay payments (Postgres)', () => {
 
       const back = await service.prepareRecovery(PRF, id, recovery);
       expect(back.inputs.map(({ txid }) => txid)).toEqual(prepared.inputs.map(({ txid }) => txid));
+      expect(await bitcoin.check(PRF, BLOCKCHAIN, back.prepareId)).toMatchObject({
+        live: true,
+        replacesTxid: prepared.txid,
+      });
       expect(back).toMatchObject({ originalTransaction: received[0], originalFee: prepared.fee });
       expect(txidOf(back.originalTransaction)).toBe(prepared.txid);
       expect(await service.submitRecovery(PRF, id, signed(PRF, back))).toMatchObject({
@@ -1223,6 +1237,22 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       // Only the transaction that takes the coins back is broadcast here.
       expect(await broadcaster()).toBe(back.txid);
       expect(await broadcaster()).toBeUndefined();
+      // Out, and refused only for its fee since: the coins can be taken back again at a higher fee, until the node has it.
+      const refusedFor = (error: string | null) =>
+        owner.query(`UPDATE btc_outgoing_transaction SET last_error = $1 WHERE txid = $2`, [error, back.txid]);
+      const recoverableAt = async () => (await service.payment(PRF, id)).bitcoin?.recoverableAt;
+      expect(await recoverableAt()).toBeNull();
+      await refusedFor('mempool min fee not met, 220 < 1100');
+      expect(await recoverableAt()).toEqual(expect.any(String));
+      const next = await service.prepareRecovery(PRF, id, { ...recovery, feeRateSatPerVb: 20 });
+      expect(next.inputs).toEqual(back.inputs);
+      expect(next.fee).toBeGreaterThan(back.fee);
+      expect(await bitcoin.check(PRF, BLOCKCHAIN, next.prepareId)).toMatchObject({ live: true });
+      await refusedFor(null);
+      expect(await walletCodeAsync(() => bitcoin.check(PRF, BLOCKCHAIN, next.prepareId))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayNotRecoverable',
+      });
       await owner.query(
         `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, block_time, vsize, status, synced_at)
          VALUES ($1, $2, '00', 201, now(), 110, 'confirmed', now())`,

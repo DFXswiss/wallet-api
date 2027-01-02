@@ -1,5 +1,5 @@
 import { HttpException } from '@nestjs/common';
-import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from './wallet-error-catalog';
+import { REPLACEMENT_NOT_SENT, WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from './wallet-error-catalog';
 
 export type WalletErrorBody = {
   statusCode: number;
@@ -10,15 +10,18 @@ export type WalletErrorBody = {
   userMessage?: string;
   /** For the codes of `WALLET_ERROR_CATALOG`: whether the same request can succeed when it is sent again. */
   retryable?: boolean;
-  /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
+  /**
+   * For `PaymentUnresolved`: the prepared payment that is still being sent, or that sent exactly the transaction asked
+   * for again, when this account has one.
+   */
   prepareId?: string;
   /** For `PaymentUnresolved`: the OpenCryptoPay payment that one belongs to, when it does. */
   openCryptoPayId?: string;
   /**
    * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
-   * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
-   * from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the accepted
-   * rates).
+   * the lowest step from its floor up that its rate guards do not refuse, or, from the recovery of an OpenCryptoPay
+   * payment, the lowest rate that outbids a stuck one. For `FeeRateTooLow`: the lowest 0.1 step from the requested rate
+   * up that the rate guards of the speed-up do not refuse (no lower bound of the accepted rates).
    */
   min?: number;
   /**
@@ -44,7 +47,14 @@ export type WalletErrorBody = {
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
-  /** For a code answered with a sentence of its own for one reason: that reason (`WALLET_ERROR_REASONS`). */
+  /**
+   * For a code answered with a sentence of its own for one reason: that reason (`WALLET_ERROR_REASONS`). For a Bitcoin
+   * `PrepareExpired`: why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`,
+   * `feeTooLow`; absent when no cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee,
+   * `inputsSpent` when another transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the
+   * payment before, so that it may still be confirmed. For `PaymentUnresolved`: `alreadySent` when the prepare built
+   * exactly a transaction that was sent already; absent while a payment is queued.
+   */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
   index?: number;
@@ -87,7 +97,16 @@ export type WalletErrorDetails = {
   missing?: string;
 };
 
-export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
+/**
+ * The error `code` with its sentence from the catalog. `replacement`: it is about a transaction that was to replace a
+ * payment and was not sent, so the sentence is {@link REPLACEMENT_NOT_SENT}; code, reason and the rest stay the same.
+ */
+export function walletError(
+  status: number,
+  code: string,
+  details: WalletErrorDetails = {},
+  replacement = false,
+): HttpException {
   const catalogEntry = WALLET_ERROR_CATALOG[code];
   // A reason with a sentence of its own: the user is told why, not only what kind of refusal it is.
   const entry =
@@ -102,7 +121,7 @@ export function walletError(status: number, code: string, details: WalletErrorDe
         statusCode: status,
         code,
         message: code,
-        userMessage,
+        userMessage: replacement ? REPLACEMENT_NOT_SENT : userMessage,
         retryable: entry.retryable,
         ...details,
       }

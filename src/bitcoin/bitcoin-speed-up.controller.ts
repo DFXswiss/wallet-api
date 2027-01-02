@@ -46,8 +46,10 @@ export class BitcoinSpeedUpController {
       'The prepared replacement (replace-by-fee): the same amount to the same destination with a higher fee. 404 ' +
       '`PaymentNotFound`; 409 `SpeedUpNotPossible` (also when no rate from `currentFeeRate` plus 0.1 up to `max` of ' +
       'the bounds of a custom fee rate passes the rate guards), `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
-      '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward` (also while a stored mempool transaction spends an ' +
-      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`), `FeeRateOutOfRange` ' +
+      '`PaymentCancelled`, `CancelPending` (not for a cancellation the node refuses only for its fee and no mempool or ' +
+      'block has: the speed-up must outbid it), `PaymentSpentOnward` (also while a stored mempool transaction spends an ' +
+      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`, also for a rate that does ' +
+      'not outbid such a cancellation), `FeeRateOutOfRange` ' +
       '(also with `min` and `max` the lowest and highest step below the requested rate that the rate guards pass, when ' +
       'they refuse every rate from the requested one up to the maximum), ' +
       '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`, `AncestryUnknown` (an unconfirmed ancestor of ' +

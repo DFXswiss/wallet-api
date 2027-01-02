@@ -39,7 +39,9 @@ export class WalletErrorResponseDto {
   retryable?: boolean;
 
   @ApiPropertyOptional({
-    description: 'For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one.',
+    description:
+      'For `PaymentUnresolved`: the prepared payment that is still being sent, or that sent exactly the transaction asked ' +
+      'for again; absent when this account has none. `submit` of this id answers its status.',
   })
   prepareId?: string;
 
@@ -55,9 +57,12 @@ export class WalletErrorResponseDto {
     description:
       'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
       'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +
-      'refuse every rate from the requested one up to `max` of `feeRateLimits`. For `FeeRateTooLow` (the outgoing ' +
+      'refuse every rate from the requested one up to `max` of `feeRateLimits`; from `recover/prepare` of OpenCryptoPay ' +
+      'also the lowest rate that outbids a transaction that takes the coins back already and that the node refuses only ' +
+      'for its fee. For `FeeRateTooLow` (the outgoing ' +
       'speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of ' +
-      '`feeRateLimits` that the rate guards of the speed-up do not refuse. A prepare at either answers the speed-up or ' +
+      '`feeRateLimits` that the rate guards of the speed-up do not refuse, those against a cancellation the node ' +
+      'refuses only for its fee included. A speed-up prepared at either is answered, or gets ' +
       'another refusal at that rate. The `min` of `FeeRateTooLow` is no lower bound of the accepted rates: a rate ' +
       'below the requested one may be accepted where a higher one is refused.',
   })
@@ -101,8 +106,15 @@ export class WalletErrorResponseDto {
       'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
       'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale`, `PaymentCancelled`, ' +
       '`PaymentNotBroadcast` and `PrepareNotFound`. There `evmPaymentInProgress` and `evmPaymentOvertaken` come with ' +
-      'any code of a version that was not sent while the payment itself may have been. `userMessage` is then the ' +
-      'sentence of that reason.',
+      'any code of a version that was not sent while the payment itself may have been. On the Bitcoin routes, for ' +
+      '`PrepareExpired`: why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, ' +
+      '`feeTooLow`); absent when no cause was recorded. That answer is final: the payment has ended, and every later request for it answers the same. For ' +
+      '`BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another ' +
+      'transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the payment before, so ' +
+      'that it may still be confirmed. For `PaymentUnresolved` of a prepare: `alreadySent` when it would ' +
+      'build exactly a transaction that was sent already; absent while a payment is queued. `userMessage` and ' +
+      '`retryable` are then those of that reason; for a cancellation, a speed-up or the recovery of an OpenCryptoPay ' +
+      'payment that was not sent, `userMessage` says that the payment it was to replace may still be confirmed.',
   })
   reason?: string;
 

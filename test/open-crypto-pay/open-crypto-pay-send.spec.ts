@@ -1,6 +1,6 @@
 import type { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
-import { PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
+import { CHECK_LOCK_TIMEOUT_MS, MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import {
   HandoverPrepare,
   MAX_HANDOVER_INPUTS,
@@ -9,6 +9,7 @@ import {
 } from '../../src/bitcoin/bitcoin-send.service';
 import { MAX_FEE_RATE_SAT_PER_VB } from '../../src/bitcoin/fee-estimates';
 import { FINAL_SEQUENCE, RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
+import { walletError } from '../../src/common/wallet-error';
 import { walletCode, walletCodeAsync } from '../bitcoin-fixtures';
 import { ACCOUNT, CHANGE, OTHER_ACCOUNT, RECEIVE, prepareDto, sendSetup, signedHex } from '../send/send.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -80,17 +81,26 @@ describe('the fee rate of a payment the provider broadcasts', () => {
 });
 
 describe('preparing a Bitcoin payment of OpenCryptoPay', () => {
-  it('ends with the quote, or after the time of every prepared payment when that is earlier', async () => {
+  it('ends with the quote, however far away that is', async () => {
     const { store, prepare } = setup();
-    const expiresAt = new Date(Date.now() + 60_000);
-    const prepared = await prepare({ expiresAt });
-    expect(Math.abs(Date.parse(prepared.expiresAt) - expiresAt.getTime())).toBeLessThan(5_000);
-    expect(store.prepared.get(prepared.prepareId)).toMatchObject({
-      openCryptoPayId: PAYMENT,
-      handoverUntil: expiresAt,
-    });
-    const longer = await prepare({ expiresAt: new Date(Date.now() + PREPARE_TTL_MS + HOUR) });
-    expect(Date.parse(longer.expiresAt)).toBeLessThanOrEqual(Date.now() + PREPARE_TTL_MS);
+    for (const ahead of [60_000, 3 * HOUR]) {
+      const expiresAt = new Date(Date.now() + ahead);
+      const prepared = await prepare({ expiresAt });
+      expect(prepared.expiresAt).toBe(expiresAt.toISOString());
+      expect(store.prepared.get(prepared.prepareId)).toMatchObject({
+        openCryptoPayId: PAYMENT,
+        handoverUntil: expiresAt,
+        expiresAt,
+      });
+    }
+  });
+
+  it('ends the oldest prepared payment at the cap instead of refusing', async () => {
+    const { store, prepare } = setup();
+    const [oldest] = store.fillLive(ACCOUNT);
+    await prepare();
+    expect(oldest.endReason).toBe('superseded');
+    expect(await store.countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
   });
 
   it('refuses a quote that ran out, and reserves nothing', async () => {
@@ -226,6 +236,24 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
     expect(store.outbox.size).toBe(0);
   });
 
+  it('is checked before it is signed, with the refusals of its submit', async () => {
+    const { service, store, prepare } = setup();
+    const prepared = await prepare();
+    const check = () => walletCodeAsync(() => service.check(ACCOUNT, BLOCKCHAIN, prepared.prepareId));
+    expect(await service.check(ACCOUNT, BLOCKCHAIN, prepared.prepareId)).toMatchObject({ txid: prepared.txid });
+    store.openCryptoPayStands = true;
+    expect(await check()).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
+    store.openCryptoPayStands = false;
+    store.now = () => Date.now() + 120_001;
+    expect(await check()).toEqual({ status: 410, code: 'PrepareExpired' });
+    // An ordinary payment does not end with time, nor does it ask for another payment of the link.
+    const plain = setup();
+    const ordinary = await plain.service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
+    plain.store.now = () => Date.now() + 365 * 24 * HOUR;
+    plain.store.openCryptoPayStands = true;
+    expect(await plain.service.check(ACCOUNT, BLOCKCHAIN, ordinary.prepareId)).toMatchObject({ live: true });
+  });
+
   it('refuses it once it expired', async () => {
     const { service, store, prepare } = setup();
     const prepared = await prepare();
@@ -235,6 +263,63 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
       status: 410,
       code: 'PrepareExpired',
     });
+  });
+
+  it('is refused after its quote only under the locks of submit, which see an attempt that queued it meanwhile', async () => {
+    const { service, store, prepare } = setup();
+    const prepared = await prepare();
+    const { prepareId, txid } = prepared;
+    const dto = { prepareId, transactionHex: signedHex(prepared) };
+    const refuse = (id: unknown = prepareId) => service.refuseQuoteEnded(ACCOUNT, BLOCKCHAIN, id, PAY);
+    const expired = { status: 410, code: 'OpenCryptoPayExpired' };
+    store.locks.length = 0;
+    store.lockWaits.length = 0;
+    for (const id of [prepareId, 'no-uuid', OTHER_PAYMENT]) {
+      expect(await walletCodeAsync(() => refuse(id))).toEqual(expired);
+    }
+    expect(store.locks).toEqual([1, 2, 3].map(() => [BLOCKCHAIN, ACCOUNT]));
+    // The wait handed to the locks, not the time that passes: it only reads, so it waits as briefly as the check.
+    expect(store.lockWaits).toEqual([1, 2, 3].map(() => CHECK_LOCK_TIMEOUT_MS));
+    jest.spyOn(store, 'underSpendLock').mockRejectedValueOnce(walletError(503, 'SpendLockBusy'));
+    expect(await walletCodeAsync(() => refuse())).toEqual({ status: 503, code: 'SpendLockBusy' });
+    // Another payment of the link stands meanwhile: nobody is asked to pay it again.
+    store.openCryptoPayStands = true;
+    expect(await walletCodeAsync(() => refuse())).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
+    store.openCryptoPayStands = false;
+    // Its transaction is out, sent elsewhere.
+    store.seen.add(txid);
+    await expect(refuse()).resolves.toBeUndefined();
+    store.seen.clear();
+    // The earlier attempt holds the locks and commits before this one gets them.
+    const lock = store.underSpendLock.bind(store);
+    jest.spyOn(store, 'underSpendLock').mockImplementationOnce(async (blockchain, account, work, waitMs) => {
+      await service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY);
+      return lock(blockchain, account, work, waitMs);
+    });
+    await expect(refuse()).resolves.toBeUndefined();
+    store.now = () => Date.now() + 120_001;
+    expect(await service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY)).toMatchObject({
+      body: { txid, status: 'queued', alreadySubmitted: true },
+    });
+    expect(store.outbox.size).toBe(1);
+  });
+
+  it('ends with a refusal that asks for a new payment, and answers the same before and after its quote', async () => {
+    const { service, store, prepare } = setup();
+    const prepared = await prepare();
+    const dto = { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) };
+    const submit = () => service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY);
+    const answer = (run: () => Promise<unknown>) => run().catch((error: HttpException) => error.getResponse());
+    const refused = { statusCode: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
+    const relay = store.relay;
+    store.relay = { rate: 50 };
+    expect(await answer(submit)).toMatchObject(refused);
+    store.relay = relay;
+    expect(await answer(submit)).toMatchObject(refused);
+    expect(await answer(() => service.refuseQuoteEnded(ACCOUNT, BLOCKCHAIN, dto.prepareId, PAY))).toMatchObject(
+      refused,
+    );
+    expect(store.outbox.size).toBe(0);
   });
 
   it('needs the confirmation of every Bitcoin payment while that feature is on', async () => {
@@ -367,6 +452,9 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     expect(back.amount + back.fee).toBe(prepared.totalInput);
     // High enough to replace the payment should the provider have broadcast it after all.
     expect(back.fee).toBeGreaterThan(prepared.fee);
+    // It has no time limit, and the check before signing knows its own rule although `bitcoinCancel` is off.
+    expect(back.expiresAt).toBe(PREPARE_EXPIRES_AT);
+    expect(await service.check(ACCOUNT, BLOCKCHAIN, back.prepareId)).toMatchObject({ replacesTxid: row.txid });
 
     const dto = { prepareId: back.prepareId, transactionHex: signedHex(back) };
     expect(await walletCodeAsync(() => service.submit(ACCOUNT, BLOCKCHAIN, dto))).toEqual({
@@ -389,6 +477,79 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     ).toEqual({ status: 409, code: 'OpenCryptoPayNotRecoverable' });
   });
 
+  it('is taken back again at a higher fee while the node refuses the first recovery only for its fee', async () => {
+    const { service, store, lost } = setup();
+    const { row } = await lost(HOUR + 60_000);
+    const take = (feeRateSatPerVb: number) =>
+      service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, { changeAddress: CHANGE, feeRateSatPerVb });
+    const send = (back: Awaited<ReturnType<typeof take>>) => {
+      const dto = { prepareId: back.prepareId, transactionHex: signedHex(back) };
+      return service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, TAKE_BACK);
+    };
+    const first = await take(5);
+    expect(first.fee).toBe(550);
+    await send(first);
+    const firstRow = store.rowOf(first.prepareId)!;
+    firstRow.status = 'broadcast';
+    const refused = { status: 409, code: 'OpenCryptoPayNotRecoverable' };
+    expect(await walletCodeAsync(() => take(10))).toEqual(refused);
+
+    const stuckFor = 'mempool min fee not met, 550 < 1100';
+    firstRow.lastError = stuckFor;
+    // The device takes no fee above the rate it asked for, so a rate that does not outbid the first one is refused with
+    // the lowest one that does: 550 sat plus 0.1 sat/vB for 110 vB.
+    const tooLow = await take(5).catch((error: HttpException) => error.getResponse());
+    expect(tooLow).toMatchObject({ code: 'FeeRateOutOfRange', min: 5.1 });
+    expect((await take(5.1)).fee).toBe(561);
+    const next = await take(10);
+    expect(next).toMatchObject({
+      fee: 1_100,
+      inputs: first.inputs,
+      originalTransaction: row.rawHex,
+      originalFee: Number(row.fee),
+    });
+
+    // Not while the first one may still be taken: at its check and at its submit.
+    for (const [change, back] of [
+      [() => (firstRow.lastError = null), () => (firstRow.lastError = stuckFor)],
+      [() => store.seen.add(first.txid), () => store.seen.delete(first.txid)],
+      [() => (firstRow.status = 'confirmed'), () => (firstRow.status = 'broadcast')],
+    ]) {
+      change();
+      for (const attempt of [() => service.check(ACCOUNT, BLOCKCHAIN, next.prepareId), () => send(next)]) {
+        expect(await walletCodeAsync(attempt)).toEqual(refused);
+      }
+      back();
+    }
+    // Nor one that pays no more than the first one.
+    firstRow.fee = String(next.fee);
+    const noMore = await service.check(ACCOUNT, BLOCKCHAIN, next.prepareId).catch((error) => error.getResponse());
+    expect(noMore).toMatchObject({ code: 'PrepareExpired', reason: 'feeTooLow' });
+    firstRow.fee = String(first.fee);
+    // That answer ended it: it stays refused, and another one is prepared and sent.
+    expect(await send(next).catch((error) => error.getResponse())).toMatchObject({
+      code: 'PrepareExpired',
+      reason: 'feeTooLow',
+    });
+    const last = await take(10);
+    expect(await send(last)).toMatchObject({ body: { status: 'queued', txid: last.txid } });
+    expect(store.rowOf(last.prepareId)).toMatchObject({ handover: false, replacesTxid: row.txid });
+    // One at a time again.
+    expect(await walletCodeAsync(() => take(20))).toEqual(refused);
+  });
+
+  it('is not prepared to be taken back again by a transaction that is out already', async () => {
+    const { service, store, lost } = setup();
+    await lost(HOUR + 60_000);
+    const take = () =>
+      service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, { changeAddress: CHANGE, feeRateSatPerVb: 2 });
+    const back = await take();
+    store.seen.add(back.txid);
+    const stored = store.prepared.size;
+    expect(await walletCodeAsync(take)).toEqual({ status: 409, code: 'PaymentUnresolved' });
+    expect(store.prepared.size).toBe(stored);
+  });
+
   it('is not taken back any more when it was found or handed over again since', async () => {
     for (const change of [{ status: 'confirmed' as const }, { handoverSentAt: new Date() }]) {
       const { service, store, lost } = setup();
@@ -398,11 +559,35 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
         feeRateSatPerVb: 2,
       });
       Object.assign(row, change);
+      expect((await walletCodeAsync(() => service.check(ACCOUNT, BLOCKCHAIN, back.prepareId))).status).toBe(409);
       const dto = { prepareId: back.prepareId, transactionHex: signedHex(back) };
       expect((await walletCodeAsync(() => service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, TAKE_BACK))).status).toBe(
         409,
       );
       expect(store.outbox.size).toBe(1);
     }
+  });
+
+  it('is not taken back by a transaction that was prepared for another one of its transactions', async () => {
+    const { service, store, lost } = setup();
+    await lost(HOUR + 60_000);
+    const back = await service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, {
+      changeAddress: CHANGE,
+      feeRateSatPerVb: 2,
+    });
+    const stored = store.prepared.get(back.prepareId);
+    Object.assign(stored as object, { replacesTxid: 'ff'.repeat(32) });
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, BLOCKCHAIN, back.prepareId))).toEqual({
+      status: 409,
+      code: 'OpenCryptoPayNotRecoverable',
+    });
+  });
+
+  it('is not taken back at the cap by a refusal: the oldest prepared payment ends', async () => {
+    const { service, store, lost } = setup();
+    await lost(HOUR + 60_000);
+    const [oldest] = store.fillLive(ACCOUNT);
+    await service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, { changeAddress: CHANGE, feeRateSatPerVb: 2 });
+    expect(oldest.endReason).toBe('superseded');
   });
 });

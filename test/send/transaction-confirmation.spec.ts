@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PasswordConfirmations, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, OutState } from '../../src/bitcoin/bitcoin-send.store';
 import { walletError } from '../../src/common/wallet-error';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import {
@@ -675,8 +675,8 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     const passkey = await setup.passkeyOf(ACCOUNT);
     const { payment, target, transactionHex } = await preparedPayment(setup);
     const confirmation = await setup.confirm(passkey, target);
-    const row = setup.store.prepared.get(payment.prepareId) as { expiresAt: Date };
-    row.expiresAt = new Date(Date.now() - 1);
+    // Another device releases the payment after it was confirmed.
+    await setup.service.cancel(ACCOUNT, REGTEST, payment.prepareId);
     expect(
       await walletCodeAsync(() =>
         setup.service.submit(
@@ -718,6 +718,33 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(
       await walletCodeAsync(() => setup.service.confirmationTarget(ACCOUNT, REGTEST, released.payment.prepareId)),
     ).toEqual({ status: 410, code: 'PrepareExpired' });
+  });
+
+  it('begins and queues after any wait, and begins nothing once a coin of the payment is spent', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    // Prepared three days ago.
+    setup.store.now = () => Date.now() - 3 * 24 * 60 * 60 * 1000;
+    const { payment, transactionHex } = await preparedPayment(setup);
+    setup.store.now = () => Date.now();
+    const target = await setup.service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId);
+    const confirmation = await setup.confirm(passkey, target);
+    const result = await setup.service.submit(
+      ACCOUNT,
+      REGTEST,
+      { prepareId: payment.prepareId, transactionHex, confirmation } as never,
+      SESSION,
+    );
+    expect(result.body).toMatchObject({ txid: payment.txid, alreadySubmitted: false });
+
+    // The same seed in another wallet spends the coin before the payment is confirmed.
+    const other = await confirmationSetup();
+    const next = await preparedPayment(other);
+    other.store.outputs[0].spentBy = 'e'.repeat(64);
+    const refusal = await other.service
+      .confirmationTarget(ACCOUNT, REGTEST, next.payment.prepareId)
+      .catch((error: { getResponse(): unknown }) => error.getResponse());
+    expect(refusal).toMatchObject({ statusCode: 410, code: 'PrepareExpired', reason: 'inputsSpent' });
   });
 });
 
@@ -1065,8 +1092,13 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
 describe('the check of a confirmation after a refusal', () => {
   const TARGET = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
 
-  function serviceWith(failure: unknown, queued = true) {
-    const store = { outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)) };
+  function serviceWith(failure: unknown, queued = true, out: OutState | null = null) {
+    const outState = jest.fn(async () => out);
+    const store = {
+      outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)),
+      underReadSnapshot: jest.fn((_blockchain: string, read: (tx: unknown) => unknown) => read({ outState })),
+      outState,
+    };
     const check = { check: jest.fn(async () => Promise.reject(failure)) };
     const service = new BitcoinSendService(
       isolatedConfig({ ENVIRONMENT: 'loc' }),
@@ -1088,6 +1120,22 @@ describe('the check of a confirmation after a refusal', () => {
       expect(store.outgoingOfPrepare).toHaveBeenCalledWith(REGTEST, TARGET.prepareId, ACCOUNT);
       const none = serviceWith(walletError(status, code), false);
       expect(await walletCodeAsync(() => none.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {}))).toEqual({
+        status,
+        code,
+      });
+      // Its transaction is out, sent elsewhere: `confirm/begin` answers it as submitted, so it gets no confirmation.
+      // How far it got is answered with it: queued through another prepared payment is not broadcast.
+      for (const state of ['queued', 'broadcast'] as const) {
+        const out = serviceWith(walletError(status, code), false, state);
+        await expect(out.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {})).resolves.toEqual({
+          queued: true,
+          out: state,
+        });
+        expect(out.store.outState).toHaveBeenCalledWith(TARGET.txid);
+      }
+      // Refused by the node through another prepare: this one is not on its way, so the refusal stands.
+      const refused = serviceWith(walletError(status, code), false, 'rejected');
+      expect(await walletCodeAsync(() => refused.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {}))).toEqual({
         status,
         code,
       });

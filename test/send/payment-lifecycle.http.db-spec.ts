@@ -5,7 +5,8 @@ import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
-import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { CHECK_LOCK_TIMEOUT_MS, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { LOCK_ACCOUNT_REQUESTS } from '../../src/bitcoin/chain/address-request';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { SyncDatabase } from '../../src/sync/database';
 import { BroadcastOutcome, OutgoingStore } from '../../src/sync/bitcoin/outgoing-store';
@@ -297,11 +298,11 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       body: { status: 'broadcast', alreadySubmitted: true },
     });
 
-    // Long after its expiry and the retention of unsubmitted prepares, the submitted payment is still answered.
+    // Whatever its end marker says, and long after the retention of ended unsubmitted prepares, the submitted payment is still answered.
     await owner.query(`UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1)`, [
       (PREPARE_RETENTION_MS + 60_000) / 1000,
     ]);
-    await app.get(BitcoinSendStore).sweepExpired();
+    await app.get(BitcoinSendStore).sweepEnded();
     await expect(call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId }, relogin)).resolves.toMatchObject({
       status: 200,
       body: { status: 'broadcast', alreadySubmitted: true },
@@ -333,6 +334,78 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await prepare();
   });
 
+  it('lets a new payment take the coins of one the node refuses for its fee, which then ends as a conflict', async () => {
+    const payment = await prepare(token, '150000');
+    await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+    await broadcast({ kind: 'broadcast', nextAttemptMs: 0 });
+    expect(await call('POST', `${BITCOIN}/prepare`, prepareBody('150000'))).toMatchObject({
+      status: 422,
+      body: { code: 'InsufficientFunds' },
+    });
+    // The node dropped it and takes it back only for a higher fee: still `broadcast`, its coins listed and free again.
+    await broadcast({ kind: 'retry', error: 'mempool min fee not met, 400 < 900', nextAttemptMs: 0 });
+    expect((await account()).utxos).toHaveLength(2);
+    const next = await prepare(token, '140000');
+    expect(next.inputs.map((input: { txid: string }) => input.txid).sort()).toEqual(
+      payment.inputs.map((input: { txid: string }) => input.txid).sort(),
+    );
+    expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
+      status: 200,
+      body: { status: 'broadcast', alreadySubmitted: true },
+    });
+    await expect(
+      call('POST', `${BITCOIN}/submit`, { prepareId: next.prepareId, transactionHex: signedHex(next) }),
+    ).resolves.toMatchObject({ status: 202, body: { status: 'queued' } });
+    expect((await account()).utxos).toEqual([]);
+    // The node takes the new one and refuses the old one as a conflict, whichever is sent first.
+    for (let sent = 0; sent < 2; sent++) {
+      await outbox.sendNext(async (row) =>
+        row.txid === next.txid
+          ? { kind: 'broadcast', nextAttemptMs: 600_000 }
+          : { kind: 'rejected', error: 'txn-mempool-conflict' },
+      );
+    }
+    const rows = await owner.query(`SELECT txid, status FROM btc_outgoing_transaction ORDER BY created_at`);
+    expect(rows).toEqual([
+      { txid: payment.txid, status: 'rejected' },
+      { txid: next.txid, status: 'broadcast' },
+    ]);
+  });
+
+  it('answers the same payment prepared again as the one that is out, and queues it only once', async () => {
+    const payment = await prepare(token, 'max');
+    await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+    await broadcast({ kind: 'broadcast', nextAttemptMs: 0 });
+    await broadcast({ kind: 'retry', error: 'mempool min fee not met, 400 < 900', nextAttemptMs: 0 });
+    // No change output, so the same coins, destination and fee are the same transaction.
+    expect(await call('POST', `${BITCOIN}/prepare`, prepareBody('max'))).toMatchObject({
+      status: 409,
+      body: { code: 'PaymentUnresolved', prepareId: payment.prepareId, reason: 'alreadySent', retryable: false },
+      retryAfter: null,
+    });
+    // One that was prepared all the same is live, and its submit answers the payment that is out.
+    const [{ id }] = await owner.query(
+      `INSERT INTO bitcoin_prepared_payment (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee,
+         fee_rate, expires_at)
+       SELECT wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee, fee_rate, expires_at
+       FROM bitcoin_prepared_payment WHERE id = $1 RETURNING id`,
+      [payment.prepareId],
+    );
+    expect(await call('POST', `${BITCOIN}/prepare/${id}/check`)).toMatchObject({
+      status: 409,
+      body: { code: 'PrepareAlreadySubmitted' },
+    });
+    expect(
+      await call('POST', `${BITCOIN}/submit`, { prepareId: id, transactionHex: signedHex(payment) }),
+    ).toMatchObject({ status: 200, body: { txid: payment.txid, status: 'broadcast', alreadySubmitted: true } });
+    const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
+    expect(count).toBe(1);
+    // With a higher fee it is another transaction, which conflicts with it.
+    expect(await call('POST', `${BITCOIN}/prepare`, { ...prepareBody('max'), feeRateSatPerVb: 9 })).toMatchObject({
+      status: 201,
+    });
+  });
+
   it('keeps the answer "not sent" true: a signed submit that arrives after it cannot send the payment', async () => {
     const payment = await prepare();
     // The signed submit's answer is lost, or the request is still on its way; the client asks by the id alone.
@@ -343,7 +416,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     // The signed submit arrives late: refused, nothing queued.
     expect(
       await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) }),
-    ).toMatchObject({ status: 410, body: { code: 'PrepareExpired', retryable: false } });
+    ).toMatchObject({ status: 410, body: { code: 'PrepareExpired', reason: 'released', retryable: false } });
     const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
     expect(count).toBe(0);
     // The payment's inputs are free again for the next payment.
@@ -351,7 +424,221 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     expect(next.inputs[0].txid).toBe(payment.inputs[0].txid);
   });
 
-  it('ends an unsubmitted prepare as expired, then unknown, and says that nothing was sent', async () => {
+  it('queues only one of two prepared payments of two accounts that share a coin', async () => {
+    // An address nobody has spent from yet, asked for by both accounts (one seed, two accounts): neither prepared
+    // payment reserves the coin against the other account, and the submit decides under the spend lock.
+    const second = await register(new TestAuthenticator('localhost', ORIGIN));
+    await owner.query(`DELETE FROM btc_address_owner`);
+    await owner.query(
+      `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+       SELECT $1, $2, address, now() - interval '1 hour' FROM unnest($3::text[]) AS address`,
+      [REGTEST, second.accountId, [RECEIVE, CHANGE]],
+    );
+    const mine = await prepare(token, '150000');
+    const theirs = await prepare(second.token, '140000');
+    const coins = (payment: { inputs: { txid: string }[] }) => payment.inputs.map((input) => input.txid).sort();
+    expect(coins(theirs)).toEqual(coins(mine));
+    const submits = await Promise.all([
+      call('POST', `${BITCOIN}/submit`, { prepareId: mine.prepareId, transactionHex: signedHex(mine) }),
+      call(
+        'POST',
+        `${BITCOIN}/submit`,
+        { prepareId: theirs.prepareId, transactionHex: signedHex(theirs) },
+        second.token,
+      ),
+    ]);
+    expect(submits.map((answer) => answer.status).sort()).toEqual([202, 410]);
+    expect(submits.find((answer) => answer.status === 410)?.body).toMatchObject({
+      code: 'PrepareExpired',
+      reason: 'inputsSpent',
+    });
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
+  });
+
+  it('answers an ended payment 202 queued, then 200 broadcast, while its transaction goes out through another one', async () => {
+    const payment = await prepare();
+    // The same transaction prepared once more; the first review is superseded.
+    const [{ id }] = await owner.query(
+      `INSERT INTO bitcoin_prepared_payment
+       SELECT (jsonb_populate_record(p, jsonb_build_object('id', gen_random_uuid()))).* FROM bitcoin_prepared_payment p
+       WHERE p.id = $1 RETURNING id`,
+      [payment.prepareId],
+    );
+    await owner.query(
+      `UPDATE bitcoin_prepared_payment SET expires_at = now(), end_reason = 'superseded' WHERE id = $1`,
+      [payment.prepareId],
+    );
+    const transactionHex = signedHex(payment);
+    expect(await call('POST', `${BITCOIN}/submit`, { prepareId: id, transactionHex })).toMatchObject({ status: 202 });
+    for (const [status, answer] of [
+      [202, 'queued'],
+      [200, 'broadcast'],
+    ] as const) {
+      for (const body of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+        expect(await call('POST', `${BITCOIN}/submit`, body)).toMatchObject({
+          status,
+          body: { txid: payment.txid, prepareId: payment.prepareId, status: answer, alreadySubmitted: true },
+        });
+      }
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 409,
+        body: { code: 'PrepareAlreadySubmitted' },
+      });
+      if (answer === 'queued') {
+        await broadcast({ kind: 'broadcast', nextAttemptMs: 600_000 });
+      }
+    }
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
+
+    // The submitted one is sped up and the speed-up is in a block: the ended one answers that outcome, for good.
+    const spedUp = 'ff'.repeat(32);
+    await owner.query(`UPDATE btc_outgoing_transaction SET status = 'replaced'`);
+    await owner.query(
+      `INSERT INTO btc_outgoing_transaction (blockchain, txid, wallet_account_id, raw_hex, inputs, amount, fee,
+         destination, status, replaces_txid, replacement_kind)
+       SELECT blockchain, $1, wallet_account_id, raw_hex, inputs, amount, fee, destination, 'confirmed', txid, 'speedUp'
+       FROM btc_outgoing_transaction`,
+      [spedUp],
+    );
+    for (const swept of [false, true]) {
+      if (swept) {
+        await owner.query(
+          `UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1) WHERE id = $2`,
+          [(PREPARE_RETENTION_MS + 60_000) / 1000, payment.prepareId],
+        );
+        await app.get(BitcoinSendStore).sweepEnded();
+      }
+      for (const body of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+        expect(await call('POST', `${BITCOIN}/submit`, body)).toMatchObject({
+          status: 409,
+          body: { code: 'PaymentSpedUp', replacedBy: spedUp },
+        });
+      }
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 409,
+        body: { code: 'PrepareAlreadySubmitted' },
+      });
+    }
+  });
+
+  it('refuses a payment whose address is no longer watched until it is synced again, and asks for that', async () => {
+    const payment = await prepare();
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    // The watch and the request expired while the review was open, and the outputs went with them.
+    const coin = [REGTEST, payment.inputs[0].txid];
+    const outputs = await owner.query(`DELETE FROM btc_utxo RETURNING *`).then(([rows]) => rows);
+    expect(outputs).toHaveLength(2);
+    await owner.query(`DELETE FROM btc_address_request`);
+    await owner.query(`DELETE FROM btc_watched_address`);
+    const pending = { status: 409, retryAfter: '5', body: { code: 'AccountSyncPending', retryable: true } };
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+    // The check asked the sync service for the address; that alone proves nothing yet.
+    await expect(owner.query(`SELECT address, status FROM btc_watched_address`)).resolves.toEqual([
+      { address: RECEIVE, status: 'pending' },
+    ]);
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(pending);
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 0 }]);
+
+    // Synced with the coin: the same payment is sent. Without it, it was spent elsewhere, and that answer ends the payment
+    // (the test below).
+    await owner.query(`UPDATE btc_watched_address SET status = 'synced', synced_at = clock_timestamp()`);
+    for (const output of outputs) {
+      await owner.query(`INSERT INTO btc_utxo SELECT * FROM jsonb_populate_record(NULL::btc_utxo, $1::jsonb)`, [
+        JSON.stringify(output),
+      ]);
+    }
+    await expect(
+      owner.query(`SELECT count(*)::int AS "n" FROM btc_utxo WHERE blockchain = $1 AND txid = $2`, coin),
+    ).resolves.toEqual([{ n: 1 }]);
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject({
+      status: 202,
+      body: { status: 'queued', alreadySubmitted: false },
+    });
+  });
+
+  it('ends a signed payment it refuses with 410, so that no later submit sends it beside the one made instead', async () => {
+    const payment = await prepare();
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1 WHERE txid = $2`, [
+      'ee'.repeat(32),
+      payment.inputs[0].txid,
+    ]);
+    const refused = { status: 410, body: { code: 'PrepareExpired', reason: 'inputsSpent', retryable: false } };
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(refused);
+    // The end is committed with the refusal, and stays once the coin is back.
+    await expect(
+      owner.query(
+        `SELECT end_reason, expires_at <= clock_timestamp() AS "ended" FROM bitcoin_prepared_payment WHERE id = $1`,
+        [payment.prepareId],
+      ),
+    ).resolves.toEqual([{ end_reason: 'inputsSpent', ended: true }]);
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
+    for (const ask of [
+      () => call('POST', `${BITCOIN}/submit`, signed),
+      () => call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId }),
+      () => call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`),
+    ]) {
+      expect(await ask()).toMatchObject(refused);
+    }
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 0 }]);
+  });
+
+  it('refuses an address that is not synced the same while the lock of the requests is taken, and asks later', async () => {
+    const payment = await prepare();
+    await owner.query(`DELETE FROM btc_address_request`);
+    await owner.query(`DELETE FROM btc_watched_address`);
+    const pending = { status: 409, retryAfter: '5', body: { code: 'AccountSyncPending', retryable: true } };
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    const watched = () => owner.query(`SELECT address, status FROM btc_watched_address`);
+    const holder = owner.createQueryRunner();
+    await holder.startTransaction();
+    try {
+      await holder.query(LOCK_ACCOUNT_REQUESTS, [REGTEST, accountId]);
+      // Without its own wait each call would wait for the holder, which is released only below.
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+      expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(pending);
+      expect(await watched()).toEqual([]);
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+    expect(await watched()).toEqual([{ address: RECEIVE, status: 'pending' }]);
+  });
+
+  it('answers a check that must repeat a 410 under locks that stay taken 503, with a short wait', async () => {
+    const payment = await prepare();
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let entered: () => void = () => undefined;
+    const taken = new Promise<void>((resolve) => (entered = resolve));
+    const holder = app.get(BitcoinSendStore).underSpendLock(REGTEST, null, async () => {
+      entered();
+      await held;
+    });
+    try {
+      await taken;
+      const locks = jest.spyOn(app.get(BitcoinSendStore), 'underSpendLock');
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 503,
+        retryAfter: '5',
+        body: { code: 'SpendLockBusy' },
+      });
+      // The wait handed to the locks, not the time that passed: no test judges a time (REVIEW.md, "Response times").
+      expect(locks.mock.calls).toEqual([[REGTEST, accountId, expect.any(Function), CHECK_LOCK_TIMEOUT_MS]]);
+      locks.mockRestore();
+    } finally {
+      release();
+      await holder;
+    }
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+      status: 410,
+      body: { reason: 'inputsSpent' },
+    });
+  });
+
+  it('answers an ended unsubmitted prepare as ended, then unknown, and says that nothing was sent', async () => {
     const payment = await prepare();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
       status: 409,
@@ -375,7 +662,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await owner.query(`UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1)`, [
       (PREPARE_RETENTION_MS + 1_000) / 1000,
     ]);
-    await app.get(BitcoinSendStore).sweepExpired();
+    await app.get(BitcoinSendStore).sweepEnded();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
       status: 404,
       body: { code: 'PrepareNotFound', retryable: false },

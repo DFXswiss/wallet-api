@@ -229,7 +229,7 @@ export async function topUpXpubWallet(
     [wallet.blockchain, asking, keyId],
   );
   // What others had prepared from an address that belongs to the holder of the key from now on.
-  await releaseForeignPrepares(runner, wallet.blockchain, keyId, asking);
+  await releaseForeignPrepares(runner, wallet.blockchain, [{ keyId, addresses: asking }]);
   // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again; not
   // where the address has coins or transactions of an earlier sync that do not carry the key yet: the sync service marks
   // them and then adds the public key (`fillAddressKeys`), until when a payment waits. What the account sees of an

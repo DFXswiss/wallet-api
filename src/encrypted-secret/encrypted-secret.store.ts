@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
 import { LOCK_ACCOUNT_REQUESTS, LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
+import { STATEMENT_TIME } from '../bitcoin/in-flight';
 import { SeedProtection } from '../entities/wallet-account.entity';
 import {
   ENCRYPTED_SECRET_ALG,
@@ -322,7 +323,7 @@ export class EncryptedSecretStore {
    * (`payment-pending`) while a payment of the secret is live: an outgoing transaction that
    * is `queued` or `broadcast`, whose status follows the chain through the watched addresses the delete would take with
    * it. A prepared payment that was never submitted is no payment yet: the delete releases it (its `expires_at` becomes
-   * the start of this transaction, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
+   * the time of the release, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
    * of it answers 410 `PrepareExpired`. Under the prepare lock of the account, which prepare and submit hold, so no
    * payment of the secret starts or is queued while it is deleted.
    */
@@ -382,12 +383,14 @@ export class EncryptedSecretStore {
       // The prepared payments only after the watch rows, and in the order of their ids: a wallet write that ends the
       // payments of others (`src/bitcoin/chain/device-account.ts`), which another account may run at the same moment,
       // locks both in this order, so the two never wait for each other in a circle. The watch rows that go with the seed
-      // take no ownership along: which key derives an address stays stored (`account_key_address`).
+      // take no ownership along: which key derives an address stays stored (`account_key_address`). By the clock, not by
+      // `now()`, the start of this transaction before it waited for its locks: one that ended meanwhile keeps its time
+      // and its reason (`canEnd` in src/bitcoin/bitcoin-send.store.ts).
       await manager.query(
-        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" IN (
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = ${STATEMENT_TIME}, "end_reason" = 'released' WHERE "id" IN (
            SELECT p."id" FROM "bitcoin_prepared_payment" p
            WHERE p."encrypted_secret_id" = $1 AND p."wallet_account_id" = $2 AND p."submitted_at" IS NULL
-             AND p."expires_at" > now()
+             AND p."end_reason" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
            ORDER BY p."id" FOR UPDATE)`,
         [id, walletAccountId],
       );

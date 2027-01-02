@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { WalletErrors, walletError } from '../src/common/wallet-error';
-import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
+import { REPLACEMENT_NOT_SENT, WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 
 /** Every source file below `dir`. */
 function sources(dir: string): string[] {
@@ -37,6 +37,7 @@ describe('the codes of the payment routes', () => {
       'raw-transaction.ts',
       'bitcoin-network.ts',
       'account-limiter.ts',
+      'prepare-check-limiter.ts',
       'prepare-limiter.ts',
       'submit-limiter.ts',
       'chain/chain-networks.ts',
@@ -137,6 +138,47 @@ describe('the codes of the payment routes', () => {
       retryable: false,
       reason: 'hostNotAllowed',
     });
+  });
+
+  // The app keys its translation on the English sentence, so the one of a queued payment stays as released.
+  it('says that a payment is out and names only what conflicts with it, and asks to wait only for a queued one', () => {
+    expect(WALLET_ERROR_CATALOG.PaymentUnresolved).toEqual({
+      userMessage: 'Another payment from your account is still being sent. Please wait until it is sent or has failed.',
+      retryable: true,
+    });
+    const sent = walletError(409, 'PaymentUnresolved', { prepareId: 'p', reason: 'alreadySent' });
+    expect(sent.getResponse()).toEqual({
+      statusCode: 409,
+      code: 'PaymentUnresolved',
+      message: 'PaymentUnresolved',
+      userMessage:
+        'This payment is already on its way, so it is not sent a second time. If it is not confirmed yet, you can speed it up or cancel it where the wallet offers this.',
+      retryable: false,
+      prepareId: 'p',
+      reason: 'alreadySent',
+    });
+  });
+
+  // A new payment, also one with a higher fee, can spend other coins than the one that is out: both would be made.
+  it('never suggests a new payment or a higher fee while a payment is out', () => {
+    const invites = /new payment|higher (network )?fee|Nothing left your wallet/;
+    const sentence = (error: { getResponse(): unknown }) =>
+      (error.getResponse() as { userMessage: string }).userMessage;
+    expect(sentence(walletError(409, 'PaymentUnresolved', { reason: 'alreadySent' }))).not.toMatch(invites);
+    expect(sentence(walletError(422, 'BroadcastRejected', { reason: 'refusedAfterSent' }))).not.toMatch(invites);
+    // A cancellation or speed-up that was not sent: the payment it was to replace is out, whatever the reason.
+    for (const code of ['PrepareExpired', 'BroadcastRejected', 'BroadcastFailed']) {
+      for (const reason of [undefined, 'released', 'superseded', 'inputsSpent', 'feeTooLow'] as const) {
+        const plain = walletError(410, code, reason ? { reason } : {});
+        const replacement = walletError(410, code, reason ? { reason } : {}, true);
+        expect(sentence(plain)).toMatch(invites);
+        expect(sentence(replacement)).not.toMatch(invites);
+        expect(replacement.getResponse()).toEqual({
+          ...(plain.getResponse() as object),
+          userMessage: REPLACEMENT_NOT_SENT,
+        });
+      }
+    }
   });
 
   // Codes of Bitcoin the EVM routes answer too. Released clients translate by the sentence of the code, so it stays as it

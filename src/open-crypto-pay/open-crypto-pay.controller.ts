@@ -23,6 +23,7 @@ import {
   ApiGoneResponse,
   ApiOkResponse,
   ApiTags,
+  ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
@@ -206,7 +207,15 @@ export class OpenCryptoPayController {
   @ApiCreatedResponse({ type: OpenCryptoPayRecoverPrepareResponseDto })
   @ApiConflictResponse({
     type: WalletErrorResponseDto,
-    description: 'OpenCryptoPayNotRecoverable, and the codes of the Bitcoin prepare.',
+    description:
+      'OpenCryptoPayNotRecoverable (also while another transaction takes the coins back, unless the node refuses that one ' +
+      'only for its fee and no mempool or block has it: the new one must outbid it), and the codes of the Bitcoin prepare.',
+  })
+  @ApiUnprocessableEntityResponse({
+    type: WalletErrorResponseDto,
+    description:
+      'CancelNotAffordable; FeeRateOutOfRange with `min` and `max`, also for a rate that does not outbid such a ' +
+      'transaction: `min` is then the lowest rate that does.',
   })
   prepareRecovery(
     @Req() request: AuthenticatedRequest,
@@ -227,6 +236,7 @@ export class OpenCryptoPayController {
     type: WalletErrorResponseDto,
     description: 'OpenCryptoPayNotRecoverable, and the codes of the Bitcoin submit.',
   })
+  @ApiGoneResponse({ type: WalletErrorResponseDto, description: 'PrepareExpired.' })
   submitRecovery(
     @Req() request: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,

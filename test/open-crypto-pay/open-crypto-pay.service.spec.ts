@@ -1,3 +1,4 @@
+import { walletError } from '../../src/common/wallet-error';
 import type { WalletNetworks } from '../../src/config/wallet-networks';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
 import { LNURL_LOOKUP_LIMITS } from '../../src/lnurl/lnurl-lookup.service';
@@ -50,6 +51,9 @@ function setup(
     prepare: jest.fn(async () => ({ prepareId: PREPARE })),
     prepareRecovery: jest.fn(async () => ({ prepareId: PREPARE })),
     submit: jest.fn(async () => ({ httpStatus: 202, body: { prepareId: PREPARE, status: 'queued' } })),
+    refuseQuoteEnded: jest.fn(async (): Promise<void> => {
+      throw walletError(410, 'OpenCryptoPayExpired');
+    }),
   };
   const sleep = jest.fn(async () => undefined);
   const service = new OpenCryptoPayService(
@@ -434,11 +438,18 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       });
     }
     expect(late.bitcoin.submit).not.toHaveBeenCalled();
+    // The refusal is decided under the locks of submit, never from the payment read here.
+    const payment = { openCryptoPayId: PAYMENT, key: KEY, recover: false };
+    expect(late.bitcoin.refuseQuoteEnded).toHaveBeenCalledWith(ACCOUNT, 'Bitcoin', PREPARE, payment);
     await late.service.submit(ACCOUNT, PAYMENT, { prepareId: PREPARE });
     expect(late.bitcoin.submit).toHaveBeenCalledTimes(1);
+    // An earlier attempt queued it meanwhile: its outcome is answered.
+    late.bitcoin.refuseQuoteEnded.mockResolvedValueOnce(undefined);
+    expect(await late.service.submit(ACCOUNT, PAYMENT, signed)).toMatchObject({ status: 'queued' });
     const repeat = setup([bitcoinRow({ handover: handover() })], { now: () => END });
     await repeat.service.submit(ACCOUNT, PAYMENT, signed);
     expect(repeat.bitcoin.submit).toHaveBeenCalledTimes(1);
+    expect(repeat.bitcoin.refuseQuoteEnded).not.toHaveBeenCalled();
 
     const unread = setup([pendingRow()]);
     expect(await walletCodeAsync(() => unread.service.submit(ACCOUNT, PAYMENT, signed))).toEqual({

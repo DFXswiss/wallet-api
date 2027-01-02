@@ -35,7 +35,7 @@ export type ReplacementFeeInput = {
   /** Number of inputs of the payment, all P2WPKH; the replacement spends all of them. */
   inputCount: number;
   totalInput: number;
-  /** The fee and the vsize of the signed payment that is replaced. */
+  /** The fee and the vsize of the signed payment that is replaced, or of the stuck replacement of it that is outbid. */
   originalFee: number;
   originalVsize: number;
   /** The current `fast` rate of the fee estimates, sat/vB. */
@@ -94,7 +94,32 @@ export type CancelFacts = {
    * the routes of that payment take it back.
    */
   handover?: boolean;
+} & CancelStandsFacts;
+
+/**
+ * Why a cancellation that is `broadcast` may not stand in the way of a further version of the payment (a cancellation or
+ * a speed-up), which spends the same coins, so that at most one of them is ever in a block.
+ */
+export type CancelStandsFacts = {
+  /**
+   * The node refuses it only for its fee and the chain sync has it in neither the mempool nor a block, as for a payment
+   * whose coins are free (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee"), and no queued or
+   * broadcast payment spends its output. It can only be outbid.
+   */
+  cancelStuck?: boolean;
+  /** A newer speed-up of the payment is live, which was let past it because it was stuck. */
+  cancelOutdated?: boolean;
 };
+
+/** Whether the cancellation is on its way, so that no other version of the payment is prepared or queued beside it. */
+export function cancelStands(
+  facts: CancelStandsFacts & { cancelStatus: CancelOutgoingStatus | null | undefined },
+): boolean {
+  return (
+    facts.cancelStatus === 'queued' ||
+    (facts.cancelStatus === 'broadcast' && facts.cancelStuck !== true && facts.cancelOutdated !== true)
+  );
+}
 
 /** The state of the newest replacement of a payment, or null when it has none. */
 export function cancellationState(facts: CancelFacts): CancellationState | null {
@@ -111,7 +136,8 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
   if (facts.status === 'replaced') {
     return 'cancelled';
   }
-  if (facts.cancelStatus === 'queued' || facts.cancelStatus === 'broadcast') {
+  // A stuck one is still out and may be in a block; one a newer speed-up outbid is no longer what the payment waits for.
+  if (facts.cancelStatus === 'queued' || (facts.cancelStatus === 'broadcast' && facts.cancelOutdated !== true)) {
     return 'pending';
   }
   return 'failed';
@@ -120,9 +146,10 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
 /**
  * Why the payment cannot be cancelled now, as the error the route answers, or null when it can: only a payment the
  * node accepted and no block holds (`broadcast`), that cancels nothing itself, whose outputs no other payment spends,
- * and without a replacement that is prepared, pending, or in a block. A failed replacement may be tried again. `submit`
- * checks the same again for a replacement under the spend lock, so a replacement is never queued for a payment that
- * confirmed, was replaced, or got a descendant meanwhile.
+ * and without a replacement that is prepared, pending, or in a block. A failed replacement may be tried again, and so may
+ * a stuck one, at a fee that outbids it ({@link CancelStandsFacts}). `submit` checks the same again for a replacement
+ * under the spend lock, so a replacement is never queued for a payment that confirmed, was replaced, or got a
+ * descendant meanwhile.
  */
 export function cancelRefusal(facts: CancelFacts) {
   if (facts.replacesTxid !== null || facts.handover === true) {
@@ -138,10 +165,9 @@ export function cancelRefusal(facts: CancelFacts) {
   if (facts.status !== 'broadcast') {
     return walletError(409, 'PaymentNotCancellable');
   }
-  const state = cancellationState(facts);
-  // A second replacement would be priced against the payment only, not against the first replacement, and the node
-  // would refuse it: one at a time, also while the first one is only prepared.
-  if (state === 'pending' || state === 'cancelled' || facts.cancelPrepared === true) {
+  // One at a time, also while the first one is only prepared. A stuck one is the exception: the next one is priced
+  // against it.
+  if (cancelStands(facts) || facts.cancelStatus === 'confirmed' || facts.cancelPrepared === true) {
     return walletError(409, 'CancelPending');
   }
   if (facts.hasDescendant) {

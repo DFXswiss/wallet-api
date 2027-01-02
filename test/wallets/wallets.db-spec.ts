@@ -1780,7 +1780,6 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       amount: 500,
       fee: 100,
       feeRate: 2,
-      ttlMs: 60_000,
     });
 
     it('spends a private-key wallet as its own wallet, and a watch-only address as before', async () => {

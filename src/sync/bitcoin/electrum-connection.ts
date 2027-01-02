@@ -24,9 +24,9 @@ export type ElectrumHandlers = {
   /**
    * A request of this connection that the server did not answer in time (it closed the connection), before its caller
    * learns of it: every request, also the handshake of a connect, a resubscription, a ping, and an unsubscribe, whose
-   * answers nobody waits for.
+   * answers nobody waits for. `role` names the connection.
    */
-  onTimeout?(method: string, params: readonly unknown[]): void;
+  onTimeout?(method: string, params: readonly unknown[], role: ElectrumRole): void;
   /**
    * The server confirmed further subscriptions: how many this connection (`connects`, the number of the connect) has
    * now. Called after every group.
@@ -36,9 +36,10 @@ export type ElectrumHandlers = {
 
 /**
  * What a connection carries: the tip, fees, broadcasts, and the control request (`chain`), the confirmed addresses
- * with their subscriptions (`addresses`), or the reads of addresses on probation, without subscriptions (`probe`).
+ * with their subscriptions (`addresses`), the reads of addresses on probation, without subscriptions (`probe`), or the
+ * lowest fee rate the node relays (`relayFee`).
  */
-export type ElectrumRole = 'chain' | 'addresses' | 'probe';
+export type ElectrumRole = 'chain' | 'addresses' | 'probe' | 'relayFee';
 
 export type ElectrumConnectionOptions = {
   requestTimeoutMs: number;
@@ -337,7 +338,9 @@ export class ElectrumConnection {
       const opened = client;
       opened.on('notification', (method: string, params: unknown[]) => this.notification(method, params));
       opened.on('close', () => this.closed(opened));
-      opened.on('timeout', (method: string, params: readonly unknown[]) => this.handlers.onTimeout?.(method, params));
+      opened.on('timeout', (method: string, params: readonly unknown[]) =>
+        this.handlers.onTimeout?.(method, params, this.role),
+      );
       await opened.request('server.version', [CLIENT_NAME, PROTOCOL_VERSION]);
       await this.checkIdentity(opened);
       const header = await opened.request<{ height: number; hex: string }>('blockchain.headers.subscribe');

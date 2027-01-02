@@ -22,9 +22,11 @@ const FEE_RATE_PROPERTY = {
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
     'A replacement needs at least the package rate of the version it replaces plus 0.1 (`currentFeeRate` of the ' +
-    'answer), and a replacement a higher own rate than that version (in whole sat/kvB). A rate refused for either ' +
+    'answer), and a replacement a higher own rate than that version (in whole sat/kvB). While the node refuses a ' +
+    'cancellation of the payment only for its fee and no mempool or block has it, the replacement must outbid that one ' +
+    'too: a higher own rate, and at least its fee plus 0.1 sat/vB for the new size. A rate refused for any of these ' +
     'answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up to `max` of the bounds ' +
-    'that neither refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
+    'that none of them refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
     '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. The accepted rates need not be one ' +
     'range: when they refuse every rate from the requested one up to that `max` but pass a lower step from ' +
     '`currentFeeRate` plus 0.1 up, 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest such step ' +
@@ -94,7 +96,10 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({ description: 'Pass to `submit` with the signed transaction.' })
   prepareId: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    deprecated: true,
+    description: 'Always `9999-12-31T23:59:59.999Z`, as on `prepare`: a prepared payment has no time limit.',
+  })
   expiresAt: string;
 
   @ApiProperty()
@@ -173,9 +178,10 @@ export class BitcoinSpeedUpPrepareBaseDto {
     type: FeeRateLimitsDto,
     description:
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
-      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces; a ' +
-      'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up to ' +
-      'this `max` that neither refuses, else 422 `FeeRateOutOfRange` with the lowest and highest such step below the ' +
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces, and ' +
+      'must outbid a cancellation the node refuses only for its fee; a ' +
+      'rate refused for any of these answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up to ' +
+      'this `max` that none of them refuses, else 422 `FeeRateOutOfRange` with the lowest and highest such step below the ' +
       'requested rate, or 409 `SpeedUpNotPossible` when no step from `currentFeeRate` plus 0.1 up to this `max` passes ' +
       '(see `feeRateSatPerVb` of the request).',
   })

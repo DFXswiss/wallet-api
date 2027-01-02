@@ -66,6 +66,18 @@ describe('wallet exception filter', () => {
         retryable: false,
       },
     });
+    // With its cause: the reason, and the sentence of the reason instead of the code's.
+    expect(respond(walletError(410, 'PrepareExpired', { reason: 'inputsSpent' }))).toEqual({
+      status: 410,
+      body: {
+        statusCode: 410,
+        code: 'PrepareExpired',
+        message: 'PrepareExpired',
+        userMessage: WALLET_ERROR_REASONS.inputsSpent.userMessage,
+        retryable: false,
+        reason: 'inputsSpent',
+      },
+    });
     // A code outside the catalog keeps message equal to the code and has no retryable.
     expect(respond(walletError(403, 'WalletFamilyDisabled'))).toEqual({
       status: 403,

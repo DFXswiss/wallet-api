@@ -10,14 +10,15 @@ import {
   MAX_LIVE_PREPARES,
   MAX_REORG_DEPTH_BLOCKS,
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  PREPARE_EXPIRES_AT,
 } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, NewPrepared, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
-import { RELEASE_BATCH, keyProofMessage } from '../../src/bitcoin/chain/device-account';
+import { RELEASE_BATCH, endForeignPrepares, keyProofMessage } from '../../src/bitcoin/chain/device-account';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -238,7 +239,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
     return Promise.all(
       rows.map(async ({ open, ...row }) => ({
         ...row,
-        live: open && (await sends.findConfirmable(row.id, row.account, REGTEST))?.live === true,
+        live:
+          open && (await sends.underReadSnapshot(REGTEST, (tx) => tx.readPrepared(row.id, row.account)))?.live === true,
       })),
     );
   };
@@ -535,9 +537,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
         await fund(deviceAddress(0, 0));
         const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
         expect(prepared.inputs.map((input) => input.address)).toEqual([deviceAddress(0, 0)]);
-        expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
-        await send.cancel(ACCOUNT, REGTEST, prepared.prepareId);
         await service.remove(ACCOUNT, id);
+        const late = { prepareId: prepared.prepareId, transactionHex: signed(prepared) };
+        expect(await failure(send.submit(ACCOUNT, REGTEST, late))).toBe('410 PrepareExpired');
         expect((await service.list(ACCOUNT)).items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID]);
       },
     );
@@ -656,7 +658,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
           amount: 500,
           fee: 500,
           feeRate: 2,
-          ttlMs: 60_000,
         } as NewPrepared),
       );
       expect((await sends.findPrepared(prepareId, OTHER, REGTEST))?.live).toBe(true);
@@ -729,7 +730,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
           amount: 500,
           fee: 500,
           feeRate: 2,
-          ttlMs: 60_000,
         }) as NewPrepared;
       const sends = new BitcoinSendStore(api);
       expect(await failure(sends.underSpendLock(REGTEST, OTHER, (tx) => tx.insertPrepared(payment(OTHER))))).toBe(
@@ -777,6 +777,15 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(earlier.id)))).toBe('409 ProofRequired');
       await settle();
       await releases();
+      // Ended for good, at the moment of its end and without a reason: nothing of it is a cause the account may learn.
+      expect(
+        await owner.query(
+          `SELECT "end_reason" AS "reason", "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"`,
+        ),
+      ).toEqual([{ reason: null, ended: true }]);
+      const refused = await send.check(ACCOUNT, REGTEST, prepared.prepareId).catch((error) => error.getResponse());
+      expect(refused).toMatchObject({ statusCode: 410, code: 'PrepareExpired' });
+      expect(refused).not.toHaveProperty('reason');
       await expect(send.prepare(OTHER, REGTEST, pay(next.id))).resolves.toMatchObject({ amount: 40_000 });
       // The earlier account may remove its wallet; nothing of the new one goes.
       await service.remove(ACCOUNT, earlier.id);
@@ -1081,17 +1090,22 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
     });
 
-    it('frees its coins for everybody, with the job the removal leaves work for', async () => {
+    it('takes its coins from nobody else, and ends with the job the removal leaves work for', async () => {
       await funded(OTHER, THIRD);
-      await prepare(OTHER);
-      expect(await failure(prepare(THIRD))).toBe('422 InsufficientFunds');
+      const prepared = await prepare(OTHER);
+      // A prepared payment reserves nothing against another account: neither the removal nor the job has to free a coin.
+      await expect(prepare(THIRD)).resolves.toMatchObject({ amount: 40_000 });
       const id = await bound(ACCOUNT);
       expect(await openWork()).toBe(1);
       await service.remove(ACCOUNT, id);
       expect(await openWork()).toBe(2);
-      expect(await failure(prepare(THIRD))).toBe('422 InsufficientFunds');
+      const later = await prepare(THIRD);
+      expect(later).toMatchObject({ amount: 40_000 });
+      expect([await outcome(OTHER, prepared), await ended(prepared.prepareId)]).toEqual([RELEASED, false]);
       expect([await releases(), await openWork()]).toEqual([1, 0]);
-      await expect(prepare(THIRD)).resolves.toMatchObject({ amount: 40_000 });
+      expect(await ended(prepared.prepareId)).toBe(true);
+      // What was prepared after the removal stays.
+      expect(await outcome(THIRD, later)).toEqual(['confirmable', true]);
     });
 
     it('is released when the holder prepared by address and the key moved away', async () => {
@@ -1101,6 +1115,135 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await bound(OTHER);
       await bind(ACCOUNT, id);
       expect(await outcome(ACCOUNT, prepared)).toEqual(RELEASED);
+    });
+
+    it('answers 410 without a reason by its id alone, as its check does, before and after the job ran', async () => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      const id = await bound(ACCOUNT);
+      const refusal = async (request: Promise<unknown>) => {
+        const error = await request.then(
+          () => undefined,
+          (refused) => refused,
+        );
+        const { code, reason } = error.getResponse();
+        return [error.getStatus(), code, reason];
+      };
+      const answers = async () => {
+        const [row] = await owner.query(`SELECT "end_reason" AS "reason" FROM "bitcoin_prepared_payment"`);
+        return [
+          await refusal(send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId })),
+          await refusal(send.check(OTHER, REGTEST, prepared.prepareId)),
+          row.reason,
+        ];
+      };
+      const BLOCKED = [[410, 'PrepareExpired', undefined], [410, 'PrepareExpired', undefined], null];
+      expect(await answers()).toEqual(BLOCKED);
+      await service.remove(ACCOUNT, id);
+      expect(await answers()).toEqual(BLOCKED);
+      await releases();
+      expect(await ended(prepared.prepareId)).toBe(true);
+      expect(await answers()).toEqual(BLOCKED);
+    });
+
+    // Every transaction locks the payments it ends in the order of their ids, over all of its statements: two that end the
+    // same ones at once wait for each other, never in a circle (40P01).
+    describe('ended by two transactions at once', () => {
+      const LOW = '00000000-0000-4000-8000-000000000001';
+      const HIGH = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
+      const TXID = 'ab'.repeat(32);
+      const second = p2wpkh(41, REGTEST_PARAMS);
+
+      /** A live payment of OTHER from `address` with this id. */
+      const stored = async (id: string, address: string, of: { replaces?: string; parent?: string } = {}) =>
+        owner.query(
+          `UPDATE "bitcoin_prepared_payment" SET "id" = $1, "replaces_txid" = $2,
+             "replacement_kind" = CASE WHEN $2::text IS NOT NULL THEN 'speedUp' END, "parent_txid" = $3 WHERE "id" = $4`,
+          [id, of.replaces ?? null, of.parent ?? null, await insert(OTHER, address)],
+        );
+      const reasons = async () =>
+        owner.query(
+          `SELECT "id", "end_reason" AS "reason", "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"
+           ORDER BY "id"`,
+        );
+
+      it.each<[string, { replaces?: string; parent?: string }, (tx: SpendTransaction) => Promise<unknown>]>([
+        ['speed-up', { replaces: TXID }, (tx) => tx.endPreparedReplacements(TXID, OTHER)],
+        ['child', { parent: TXID }, (tx) => tx.endPreparedChildren(TXID, OTHER)],
+      ])('a new %s and the job after a removal', async (_name, of, endEarlier) => {
+        await stored(LOW, first);
+        await stored(HIGH, first, of);
+        await service.remove(ACCOUNT, await bound(ACCOUNT));
+        let releasing: Promise<unknown> = Promise.resolve();
+        // The two statements of the route, with the job between them.
+        const preparing = new BitcoinSendStore(api).underSpendLock(REGTEST, OTHER, async (tx) => {
+          await endEarlier(tx);
+          releasing = releases();
+          releasing.catch(() => undefined);
+          await pollUntil(waiting);
+          await tx.releaseReplacedPrepares(OTHER, [first]);
+        });
+        const outcomes = [await preparing.catch(String), await releasing.catch(String)];
+        expect(outcomes).toEqual([undefined, 1]);
+        expect(await reasons()).toEqual([LOW, HIGH].map((id) => ({ id, reason: 'superseded', ended: true })));
+        expect(await openWork()).toBe(0);
+      });
+
+      it.each<[string, () => Promise<() => Promise<unknown>>]>([
+        [
+          'the candidates of an extended key, over all of its keys',
+          async () => {
+            const other = randomUUID();
+            const [{ id }] = await owner.query(
+              `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+               VALUES ($1, 'xpub', $2, 'x', 'x') RETURNING "id"`,
+              [ACCOUNT, REGTEST],
+            );
+            await owner.query(
+              `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+               VALUES ($1, $2, $3, $4)`,
+              [id, ACCOUNT, REGTEST, other],
+            );
+            const keys = [
+              { keyId: walletDescriptor.accountKeyId('wpkh', CORE_KEY), addresses: [first] },
+              { keyId: other, addresses: [second] },
+            ];
+            return () => store.candidateStates(THIRD, REGTEST, [[first], [second]], 1_000, keys);
+          },
+        ],
+        [
+          'the job, over all batches of addresses',
+          async () => {
+            const key = { blockchain: REGTEST, keyId: walletDescriptor.accountKeyId('wpkh', CORE_KEY) };
+            const more = Array.from({ length: RELEASE_BATCH }, (_v, index) => `bcrt1qmore${index}`);
+            return () => syncDb.transaction((tx) => endForeignPrepares(tx, key, [first, ...more, second]));
+          },
+        ],
+      ])('locks by id for %s', async (_name, prepared) => {
+        await bound(ACCOUNT);
+        const end = await prepared();
+        // The payment of the first key, or batch, has the higher id.
+        await stored(HIGH, first);
+        await stored(LOW, second);
+        const other = owner.createQueryRunner();
+        await other.startTransaction();
+        let ending: Promise<unknown> = Promise.resolve();
+        try {
+          const lock = (id: string) =>
+            other.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
+          await lock(LOW);
+          ending = end();
+          ending.catch(() => undefined);
+          await pollUntil(waiting);
+          // It waits for the lower id and holds no higher one.
+          await lock(HIGH);
+        } finally {
+          await other.rollbackTransaction();
+          await other.release();
+          await ending;
+        }
+        expect(await reasons()).toEqual([LOW, HIGH].map((id) => ({ id, reason: null, ended: true })));
+      });
     });
 
     const openWork = async (): Promise<number> =>
@@ -1132,11 +1275,10 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect([await ended(prepared.prepareId), await openWork()]).toEqual([false, 1]);
       await settle();
       await job();
-      // Until the job ran, a payment that names addresses finds the coin reserved; one of the device account does not.
-      expect(await failure(prepare(ACCOUNT))).toBe('422 InsufficientFunds');
+      // The holder waits for no job: the blocked payment reserves nothing against a payment that names addresses either.
+      await expect(prepare(ACCOUNT)).resolves.toMatchObject({ amount: 40_000 });
       const { prepareId } = await send.prepare(ACCOUNT, REGTEST, pay(id));
       await send.cancel(ACCOUNT, REGTEST, prepareId);
-      expect(await failure(prepare(ACCOUNT))).toBe('422 InsufficientFunds');
       expect(await releases()).toBe(1);
       expect([await ended(prepared.prepareId), await openWork()]).toEqual([true, 0]);
       await expect(prepare(ACCOUNT)).resolves.toMatchObject({ amount: 40_000 });
@@ -1286,7 +1428,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const id = await bound(ACCOUNT);
       await releases();
       expect(await outcome(ACCOUNT, prepared)).toEqual(['confirmable', true]);
-      expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
       await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
       expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
@@ -1672,11 +1813,31 @@ describe('the device account (Postgres, role wallet_api)', () => {
   });
 
   describe('the removal', () => {
-    it('is refused while a payment is prepared or queued', async () => {
+    it('ends the payments of the wallet that were only prepared, as released, and no other one', async () => {
+      // One the account prepared by address before the proof, and one of another wallet of the account.
+      const other = p2wpkh(31, REGTEST_PARAMS);
+      await new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [deviceAddress(0, 0), other], 9);
+      await syncPass();
+      await coin(deviceAddress(0, 0), 100_000, '1');
+      await coin(other, 100_000, '2');
+      await send.prepare(ACCOUNT, REGTEST, fromAddress(deviceAddress(0, 0), deviceAddress(0, 0)));
+      const { id } = await device();
+      await fund(deviceAddress(0, 1), 100_000, '3');
+      await send.prepare(ACCOUNT, REGTEST, fromAddress(other, other));
+      const ends = async () =>
+        (
+          await owner.query(`SELECT "end_reason" AS "reason" FROM "bitcoin_prepared_payment" ORDER BY "created_at"`)
+        ).map((row: { reason: string | null }) => row.reason);
+      expect(await ends()).toEqual([null, null]);
+      await service.remove(ACCOUNT, id);
+      expect(await ends()).toEqual(['released', null]);
+      expect((await prepares()).map((row) => row.live)).toEqual([false, true]);
+    });
+
+    it('is refused while a payment is queued', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0));
       const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
-      expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
       await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
       expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
       expect((await listed(id)).device).toEqual({ bound: true });
@@ -1794,7 +1955,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [true, 2, 2],
       ] as const) {
         const [named, keyed] = await new BitcoinSendStore(api).underSpendLock(REGTEST, null, async (tx) => [
-          await tx.spendableOutputs(addresses, unconfirmed, limit),
+          await tx.spendableOutputs(ACCOUNT, addresses, unconfirmed, limit),
           await tx.walletOutputs(ACCOUNT, id, keyId, unconfirmed, limit),
         ]);
         expect(named).toHaveLength(count);
@@ -1953,6 +2114,25 @@ describe('the device account (Postgres, role wallet_api)', () => {
         second.prepareId,
       ]);
       expect((await outgoing()).map((each) => each.prepareId)).toEqual([prepared.prepareId]);
+    });
+
+    it('offers the coins of a payment the node refuses for its fee alone, in the view and to the next payment', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0));
+      const view = async () =>
+        new ChainService(config, new ChainStore(api), allFamiliesOn()).account(ACCOUNT, REGTEST, { importId: id });
+      const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
+      await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
+      const state = (error: string | null) =>
+        owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast', "last_error" = $1`, [error]);
+      await state(null);
+      expect((await view()).utxos).toEqual([]);
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('422 InsufficientFunds');
+      await state('min relay fee not met');
+      expect((await view()).utxos).toMatchObject([{ address: deviceAddress(0, 0), value: 100_000 }]);
+      await expect(send.prepare(ACCOUNT, REGTEST, pay(id, { feeRateSatPerVb: 5 }))).resolves.toMatchObject({
+        inputs: prepared.inputs,
+      });
     });
 
     it('derives no key in the request, neither for the payment nor for its cancellation', async () => {
@@ -2230,7 +2410,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       );
     });
 
-    it('keeps the limit of live payments of the account', async () => {
+    it('ends the oldest live payment of the account at the limit, and refuses none', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0));
       for (let n = 0; n < MAX_LIVE_PREPARES; n++) {
@@ -2241,7 +2421,11 @@ describe('the device account (Postgres, role wallet_api)', () => {
           [ACCOUNT, REGTEST, n.toString(16).padStart(64, '0')],
         );
       }
-      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('429 PrepareRateLimited');
+      await expect(send.prepare(ACCOUNT, REGTEST, pay(id))).resolves.toMatchObject({
+        amount: 40_000,
+        expiresAt: PREPARE_EXPIRES_AT,
+      });
+      expect((await prepares()).map((row) => row.live)).toEqual([false, ...Array(MAX_LIVE_PREPARES).fill(true)]);
     });
   });
 

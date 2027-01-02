@@ -140,7 +140,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacementKind: null,
       currentTxid: txid('1'),
       currentStatus: 'broadcast',
-      preparedDescendant: false,
       replacedByTxid: null,
       replacedByKind: null,
       // Only a broadcast payment carries its signed transaction, to read whether it signals BIP 125.
@@ -180,30 +179,65 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a') });
   });
 
-  it('reads the payment of a version for the early count of a cancellation', async () => {
+  it('reads a cancellation as stuck only while the node refuses it for its fee and the chain does not have it', async () => {
     await row('a', { status: 'broadcast', created_at: ago(300) });
+    const refused = 'mempool min fee not met, 330 < 1100';
+    await row('c', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      fee: 330,
+      last_error: refused,
+      created_at: ago(200),
+    });
+    /** The facts of the cancellation as the lock and the account view read them, which always agree. */
+    const facts = async () => {
+      const locked = (await lock('a')) as CancelCandidate;
+      const view = (await rowsOf()).get(txid('a')) as OutgoingRow;
+      expect([view.cancelStuck, view.cancelOutdated]).toEqual([locked.cancelStuck, locked.cancelOutdated]);
+      return [locked.cancelStuck, locked.cancelOutdated, locked.stuckFee, locked.stuckRawHex];
+    };
+    const set = (byte: string, column: string, value: unknown) =>
+      owner.query(`UPDATE "btc_outgoing_transaction" SET "${column}" = $1 WHERE "txid" = $2`, [value, txid(byte)]);
+    const stuck = [true, false, '330', 'cc'];
+    const free = [false, false, null, null];
+    expect(await facts()).toEqual(stuck);
+    for (const error of [null, 'insufficient fee']) {
+      await set('c', 'last_error', error);
+      expect(await facts()).toEqual(free);
+    }
+    await set('c', 'last_error', refused);
+    for (const [status, outcome] of [
+      ['mempool', free],
+      ['confirmed', free],
+      ['dropped', stuck],
+    ] as const) {
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
+         VALUES ($1, $2, '00', 110, $3, now(), $4)`,
+        [REGTEST, txid('c'), status, status === 'confirmed' ? 100 : null],
+      );
+      expect([status, await facts()]).toEqual([status, outcome]);
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [txid('c')]);
+    }
+    // A payment that spends the refund would end with it.
+    await row('d', { status: 'queued', created_at: ago(150) }, [input('c')]);
+    expect(await facts()).toEqual(free);
+    await set('d', 'status', 'rejected');
+    expect(await facts()).toEqual(stuck);
+    // A newer speed-up outbid it; a newer cancellation takes its place.
     await row('1', {
       status: 'broadcast',
       replaces_txid: txid('a'),
       replacement_kind: 'speedUp',
-      created_at: ago(200),
+      created_at: ago(100),
     });
-    await row('c', { status: 'rejected', replaces_txid: txid('a'), created_at: ago(100) });
-    const of = (byte: string, account = ACCOUNT, blockchain = REGTEST) =>
-      store.paymentOfVersion(blockchain, txid(byte), account);
-    // A speed-up names its payment; the payment, a cancellation and an unknown txid name themselves.
-    expect(await of('1')).toBe(txid('a'));
-    expect(await of('a')).toBe(txid('a'));
-    expect(await of('c')).toBe(txid('c'));
-    expect(await of('9')).toBe(txid('9'));
-    // Only the account's own row of the blockchain, never a DFX Ultra row.
-    expect(await of('1', OTHER)).toBe(txid('1'));
-    expect(await of('1', ACCOUNT, 'BitcoinTestnet4')).toBe(txid('1'));
-    await owner.query(
-      `UPDATE "btc_outgoing_transaction" SET "multisig_descriptor_id" = gen_random_uuid() WHERE "txid" = $1`,
-      [txid('1')],
-    );
-    expect(await of('1')).toBe(txid('1'));
+    expect(await facts()).toEqual([true, true, null, null]);
+    await row('e', { status: 'broadcast', replaces_txid: txid('a'), fee: 400, created_at: ago(50) });
+    expect(await facts()).toEqual(free);
+    expect((await rowsOf()).get(txid('a'))).toMatchObject({ cancelTxid: txid('e'), cancelFee: '400' });
+    // The older one in a block decides.
+    await set('c', 'status', 'confirmed');
+    expect((await rowsOf()).get(txid('a'))).toMatchObject({ cancelTxid: txid('c'), cancelStatus: 'confirmed' });
   });
 
   it('reads the speed-ups of a payment that were versions of it, oldest first', async () => {
@@ -299,39 +333,16 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     );
   }
 
-  it('counts a live prepared payment of the account on an output of a version of the payment as its descendant', async () => {
+  it('counts no payment that is only prepared as a descendant of the payment', async () => {
     await row('a', { status: 'broadcast', created_at: ago(300) });
-    await row('1', {
-      status: 'broadcast',
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: ago(200),
-    });
-    await row('2', { status: 'rejected', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(100) });
-    const descendant = async () => ({
-      locked: (await lock('a'))?.preparedDescendant,
-      view: (await rowsOf()).get(txid('a'))?.preparedDescendant,
-    });
-    expect(await descendant()).toEqual({ locked: false, view: false });
-
-    // Expired, submitted, of another account, or on the payment's input (as a replacement spends it): no descendant.
-    await prepareOn([{ txid: txid('a'), vout: 1 }], { expires: `now() - interval '1 second'` });
-    await prepareOn([{ txid: txid('a'), vout: 1 }], { submitted: 'now()', byte: 'e' });
+    await prepareOn([{ txid: txid('a'), vout: 1 }]);
     await prepareOn([{ txid: txid('a'), vout: 1 }], { account: OTHER, byte: 'd' });
-    await prepareOn([input('0')], { byte: 'c' });
-    expect(await descendant()).toEqual({ locked: false, view: false });
-
-    // On the change of the payment, of its live speed-up, or of a version the node refused: a descendant.
-    for (const version of ['a', '1', '2']) {
-      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "txid" = $1`, [txid('b')]);
-      await prepareOn([{ txid: txid(version), vout: 1 }], { byte: 'b' });
-      expect(await descendant()).toEqual({ locked: true, view: true });
-    }
-    // The view reads it for a broadcast payment only; the route reads it for every row.
-    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'queued' WHERE "txid" = $1`, [txid('a')]);
-    expect(await descendant()).toEqual({ locked: true, view: false });
-    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast' WHERE "txid" = $1`, [txid('a')]);
-    expect((await rowsOf()).get(txid('1'))?.preparedDescendant).toBe(false);
+    expect((await lock('a'))?.hasDescendant).toBe(false);
+    expect((await rowsOf()).get(txid('a'))?.hasDescendant).toBe(false);
+    // Queued, it is one.
+    await row('c', { status: 'queued' }, [input('a', 1)]);
+    expect((await lock('a'))?.hasDescendant).toBe(true);
+    expect((await rowsOf()).get(txid('a'))?.hasDescendant).toBe(true);
   });
 
   it('leaves out the outputs of an out-of-date version of a payment, and never those of the live version', async () => {
@@ -346,7 +357,9 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
         [REGTEST, txid(byte), ADDRESS, blockHeight],
       );
     const read = async () => {
-      const spendable = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.spendableOutputs([ADDRESS], true, 50));
+      const spendable = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.spendableOutputs(ACCOUNT, [ADDRESS], true, 50),
+      );
       const stale = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
         tx.staleInputs(['a', 'b', '1', '2', '3', 'c', 'e', '7'].map(txid)),
       );
@@ -535,66 +548,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     });
   });
 
-  it('reads the unconfirmed outputs that live prepared payments reserve', async () => {
-    await owner.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
-      [REGTEST, ADDRESS],
-    );
-    const utxo = (byte: string, vout: number, blockHeight: number | null) =>
-      owner.query(
-        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
-         VALUES ($1, $2, $3, $4, 5000, '0014', $5, now())`,
-        [REGTEST, txid(byte), vout, ADDRESS, blockHeight],
-      );
-    await utxo('b', 0, null);
-    await utxo('b', 1, null);
-    await utxo('b', 2, null);
-    await utxo('a', 0, 100);
-    await prepareOn(
-      [
-        { txid: txid('b'), vout: 1 },
-        { txid: txid('a'), vout: 0 },
-      ],
-      { account: OTHER, byte: '1' },
-    );
-    await prepareOn([{ txid: txid('b'), vout: 0 }], { byte: '2' });
-    await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '3', expires: `now() - interval '1 second'` });
-    await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '4', submitted: 'now()' });
-    expect(await store.reservedUnconfirmedOutpoints(REGTEST, ACCOUNT)).toEqual([`${txid('b')}:0`, `${txid('b')}:1`]);
-    expect(await store.reservedUnconfirmedOutpoints('BitcoinTestnet4', ACCOUNT)).toEqual([]);
-    // A child of the account reserves nothing of its parent for the account (a new child would end it); for any
-    // other account it does, and so does a child whose parent is another transaction.
-    await utxo('c', 0, null);
-    await utxo('c', 1, null);
-    await owner.query(
-      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at", "parent_txid")
-       VALUES ($1, $2, $3, 'p', $4, '[]', 1, 1, 1, now() + interval '1 minute', $5),
-         ($1, $2, $6, 'p', $7, '[]', 1, 1, 1, now() + interval '1 minute', $8)`,
-      [
-        ACCOUNT,
-        REGTEST,
-        txid('5'),
-        JSON.stringify([{ txid: txid('c'), vout: 0, value: 1_000, address: ADDRESS }]),
-        txid('c'),
-        txid('6'),
-        JSON.stringify([{ txid: txid('c'), vout: 1, value: 1_000, address: ADDRESS }]),
-        txid('9'),
-      ],
-    );
-    expect(await store.reservedUnconfirmedOutpoints(REGTEST, ACCOUNT)).toEqual([
-      `${txid('b')}:0`,
-      `${txid('b')}:1`,
-      `${txid('c')}:1`,
-    ]);
-    expect(await store.reservedUnconfirmedOutpoints(REGTEST, OTHER)).toEqual([
-      `${txid('b')}:0`,
-      `${txid('b')}:1`,
-      `${txid('c')}:0`,
-      `${txid('c')}:1`,
-    ]);
-  });
-
   /** A prepared replacement or child of `account` (as wallet-api stores it) spending `inputs`; answers its id. */
   async function prepared(
     byte: string,
@@ -613,7 +566,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
         amount: 600,
         fee: 400,
         feeRate: 4,
-        ttlMs: 60_000,
         ...extra,
       }),
     );
@@ -639,18 +591,10 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     // Another account's child of the same parent, and a child of the account of another parent, stay.
     const otherChild = await prepared('3', [{ txid: txid('c'), vout: 1 }], { parentTxid: txid('c') }, OTHER);
     const otherParent = await prepared('4', [{ txid: txid('d'), vout: 0 }], { parentTxid: txid('d') });
-    expect(await store.countLive(ACCOUNT)).toBe(3);
-    // The early count leaves out exactly what the prepare ends.
-    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: txid('a') })).toBe(2);
-    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, parentTxid: txid('c') })).toBe(2);
-    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', parentTxid: txid('c') })).toBe(3);
-    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: txid('e') })).toBe(3);
-
     const read = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       const before = {
-        spendable: (await tx.spendableOutputs([ADDRESS], false, 50)).map((output) => output.txid),
-        parent: (await tx.parentOutputs(txid('c'), [ADDRESS])).map((output) => output.taken),
-        live: await tx.countLive(ACCOUNT),
+        spendable: (await tx.spendableOutputs(ACCOUNT, [ADDRESS], false, 50)).map((output) => output.txid),
+        parent: (await tx.parentOutputs(ACCOUNT, txid('c'), [ADDRESS])).map((output) => output.taken),
       };
       const ended = [
         await tx.endPreparedReplacements(txid('a'), ACCOUNT),
@@ -659,19 +603,18 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
         await tx.endPreparedChildren(txid('c'), ACCOUNT),
       ];
       // The reads of the same transaction agree with the end: X can be added again, the parent's output is free, and
-      // neither counts as live.
+      // neither is live.
       const after = {
-        spendable: (await tx.spendableOutputs([ADDRESS], false, 50)).map((output) => output.txid),
-        parent: (await tx.parentOutputs(txid('c'), [ADDRESS])).map((output) => output.taken),
-        live: await tx.countLive(ACCOUNT),
+        spendable: (await tx.spendableOutputs(ACCOUNT, [ADDRESS], false, 50)).map((output) => output.txid),
+        parent: (await tx.parentOutputs(ACCOUNT, txid('c'), [ADDRESS])).map((output) => output.taken),
         locked: [(await tx.lockPrepared(speedUp, ACCOUNT))?.live, (await tx.lockPrepared(child, ACCOUNT))?.live],
       };
       return { before, ended, after };
     });
     expect(read).toEqual({
-      before: { spendable: [], parent: [true], live: 3 },
+      before: { spendable: [], parent: [true] },
       ended: [1, 1, 0, 0],
-      after: { spendable: [txid('7')], parent: [false], live: 1, locked: [false, false] },
+      after: { spendable: [txid('7')], parent: [false], locked: [false, false] },
     });
     // Committed: a submit of either answers 410 (`live` false under the locks); the others stay live.
     const live = (id: string, account = ACCOUNT) =>
@@ -682,8 +625,11 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       true,
       true,
     ]);
-    expect(await store.countLive(ACCOUNT)).toBe(1);
-    expect(await store.countLive(OTHER)).toBe(1);
+    expect(
+      await owner.query(
+        `SELECT "id" FROM "bitcoin_prepared_payment" WHERE "end_reason" = 'superseded' ORDER BY "txid"`,
+      ),
+    ).toEqual([{ id: speedUp }, { id: child }]);
   });
 
   it('keeps the kind and the parent of a prepared payment and copies them into the outbox', async () => {
@@ -699,7 +645,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
           amount: 600,
           fee: 400,
           feeRate: 4,
-          ttlMs: 60_000,
           ...extra,
         });
         const locked = await tx.lockPrepared(record.id, ACCOUNT);
@@ -783,19 +728,25 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
          '0014', NULL, now())`,
       [REGTEST, txid('b'), ADDRESS],
     );
-    const reserve = (expires: string, submitted: string | null, vout: number) =>
+    const reserve = (account: string, expires: string, vout: number) =>
       owner.query(
         `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-           "amount", "fee", "fee_rate", "expires_at", "submitted_at")
-         VALUES ($1, $2, $3, 'p', $4, '[]', 1, 1, 1, ${expires}, ${submitted})`,
-        [OTHER, REGTEST, `${vout}`.repeat(64), JSON.stringify([{ txid: txid('b'), vout, value: 1, address: ADDRESS }])],
+           "amount", "fee", "fee_rate", "expires_at")
+         VALUES ($1, $2, $3, 'p', $4, '[]', 1, 1, 1, ${expires})`,
+        [
+          account,
+          REGTEST,
+          `${vout}`.repeat(64),
+          JSON.stringify([{ txid: txid('b'), vout, value: 1, address: ADDRESS }]),
+        ],
       );
-    await reserve(`now() + interval '1 minute'`, null, 2); // live: taken
-    await reserve(`now() - interval '1 minute'`, null, 3); // expired: free
+    await reserve(ACCOUNT, `now() + interval '1 minute'`, 2); // live: taken
+    await reserve(ACCOUNT, `now() - interval '1 minute'`, 3); // ended: free
+    await reserve(OTHER, `now() + interval '1 minute'`, 0); // live, of another account: free
     await row('8', { status: 'queued' }, [{ txid: txid('b'), vout: 4, value: 1, address: ADDRESS }]); // taken
     await row('6', { status: 'rejected' }, [{ txid: txid('b'), vout: 5, value: 1, address: ADDRESS }]); // free
 
-    expect(await under((tx) => tx.parentOutputs(txid('b'), [ADDRESS]))).toEqual([
+    expect(await under((tx) => tx.parentOutputs(ACCOUNT, txid('b'), [ADDRESS]))).toEqual([
       { txid: txid('b'), vout: 0, value: 1_000, address: ADDRESS, taken: false },
       { txid: txid('b'), vout: 1, value: 1_001, address: ADDRESS, taken: true },
       { txid: txid('b'), vout: 2, value: 1_002, address: ADDRESS, taken: true },
@@ -803,7 +754,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       { txid: txid('b'), vout: 4, value: 1_004, address: ADDRESS, taken: true },
       { txid: txid('b'), vout: 5, value: 1_005, address: ADDRESS, taken: false },
     ]);
-    expect(await under((tx) => tx.parentOutputs(txid('b'), ['bcrt1qnone']))).toEqual([]);
+    expect(await under((tx) => tx.parentOutputs(ACCOUNT, txid('b'), ['bcrt1qnone']))).toEqual([]);
   });
 
   /** An output of the transaction `byte` at ADDRESS, unconfirmed, spent in the mempool by `spentBy` or unspent. */

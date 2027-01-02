@@ -73,7 +73,6 @@ describe('the swap of a payment (Postgres, role wallet_api)', () => {
         amount: 26_000,
         fee: 43,
         feeRate: 1,
-        ttlMs: 60_000,
         ...extra,
       });
       await tx.queue({

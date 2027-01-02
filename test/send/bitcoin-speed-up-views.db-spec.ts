@@ -949,6 +949,16 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     }
   }
 
+  /** How many unsubmitted prepared payments of the account are live. */
+  const countLive = async (): Promise<number> =>
+    (
+      await source.query(
+        `SELECT count(*)::int AS "count" FROM "bitcoin_prepared_payment"
+         WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+        [ACCOUNT],
+      )
+    )[0].count;
+
   const fees = () =>
     source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
   /**
@@ -984,7 +994,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const second = await speedUp(14);
     expect(second.inputs).toEqual(first.inputs);
     expect(second.fee).toBeGreaterThan(first.fee);
-    expect(await new BitcoinSendStore(api).countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect(await countLive()).toBe(MAX_LIVE_PREPARES);
     expect(
       await walletCodeAsync(() =>
         send.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
@@ -1020,7 +1030,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const second = await child(14);
     expect(second.inputs).toEqual(first.inputs);
     expect(second.fee).toBeGreaterThan(first.fee);
-    expect(await new BitcoinSendStore(api).countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect(await countLive()).toBe(MAX_LIVE_PREPARES);
     expect(
       await walletCodeAsync(() =>
         send.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),

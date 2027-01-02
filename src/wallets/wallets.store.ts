@@ -12,6 +12,7 @@ import {
 import { spendWallet } from '../bitcoin/bitcoin-send.store';
 import { bindDeviceAccount, releaseForeignPrepares } from '../bitcoin/chain/device-account';
 import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { STATEMENT_TIME } from '../bitcoin/in-flight';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
@@ -361,7 +362,7 @@ export class WalletsStore {
     const list = missing.map((row) => row.address);
     await this.dataSource.transaction(async (manager) => {
       await storeKeyAddresses(manager, blockchain, keyId, list);
-      await releaseForeignPrepares(manager, blockchain, keyId, list);
+      await releaseForeignPrepares(manager, blockchain, [{ keyId, addresses: list }]);
     });
   }
 
@@ -579,9 +580,7 @@ export class WalletsStore {
         await storeKeyAddresses(manager, blockchain, keyId, addresses);
       }
       const rows = await requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap);
-      for (const { keyId, addresses } of keys) {
-        await releaseForeignPrepares(manager, blockchain, keyId, addresses);
-      }
+      await releaseForeignPrepares(manager, blockchain, keys);
       return rows;
     });
     if (!requested) {
@@ -648,8 +647,10 @@ export class WalletsStore {
    * Deletes a watch-only wallet of the account (`xpub` or `address`) with its addresses, under the prepare lock of the
    * account, like the delete of an imported seed. The account's requests of the fixed addresses stay and expire as usual.
    * A bound device account goes with its binding and the ownership of its addresses, and is refused (`payment-pending`)
-   * while a payment of it is prepared and can still be submitted, or is queued: one stored for it, or one the account
-   * prepared from its addresses before the proof (`spendWallet`). What others had prepared from its addresses stays
+   * while a payment of it is queued: one stored for it, or one the account prepared from its addresses before the proof
+   * (`spendWallet`). One that is only prepared ends here as `released`, as with the delete of an imported seed: it has no
+   * time limit, so a review the user left would keep the wallet for good. Its row is locked in the order of the ids, as
+   * every end of payments locks them. What others had prepared from its addresses stays
    * blocked: the deletion of the binding leaves the work to end it for good in this transaction (trigger `key_unbound`),
    * the row of work blocks it from the commit on (`blockedByRemoval`), and the job `.releases` of the sync service ends it
    * and takes the row away. So the request does not wait for it, whatever the number of addresses. The row of the binding
@@ -674,11 +675,7 @@ export class WalletsStore {
           SELECT 1 FROM jsonb_array_elements(${payment}."inputs") i
           WHERE ${spendWallet('$3', '$2', `i->>'address'`)} = $1::text))`;
         const pending: unknown[] = await manager.query(
-          `SELECT 1 FROM "bitcoin_prepared_payment" p
-           WHERE p."wallet_account_id" = $2 AND p."blockchain" = $3 AND p."submitted_at" IS NULL
-             AND p."expires_at" > clock_timestamp() AND ${ofWallet('p')}
-           UNION ALL
-           SELECT 1 FROM "btc_outgoing_transaction" o
+          `SELECT 1 FROM "btc_outgoing_transaction" o
            WHERE o."wallet_account_id" = $2 AND o."blockchain" = $3 AND o."status" = 'queued' AND ${ofWallet('o')}
            LIMIT 1`,
           [id, walletAccountId, binding.blockchain],
@@ -686,6 +683,14 @@ export class WalletsStore {
         if (pending.length > 0) {
           return 'payment-pending';
         }
+        await manager.query(
+          `UPDATE "bitcoin_prepared_payment" SET "expires_at" = ${STATEMENT_TIME}, "end_reason" = 'released' WHERE "id" IN (
+             SELECT p."id" FROM "bitcoin_prepared_payment" p
+             WHERE p."wallet_account_id" = $2 AND p."blockchain" = $3 AND p."submitted_at" IS NULL
+               AND p."end_reason" IS NULL AND p."expires_at" > ${STATEMENT_TIME} AND ${ofWallet('p')}
+             ORDER BY p."id" FOR UPDATE)`,
+          [id, walletAccountId, binding.blockchain],
+        );
       }
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(

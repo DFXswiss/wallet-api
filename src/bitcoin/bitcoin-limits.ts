@@ -13,14 +13,25 @@ export const RECEIVE_ADDRESS_GAP = 5;
 export const MIN_ADDRESS_LENGTH = 14;
 export const MAX_ADDRESS_LENGTH = 90;
 
-/** A prepared payment can be submitted for this long. */
+/**
+ * The `expires_at` of a live prepared payment and the `expiresAt` of every prepare answer: a fixed instant in the far
+ * future, because a prepared payment has no time limit (docs/payment-lifecycle.md). In the database it means "not
+ * ended"; ending a payment writes the time of its end. In the answers it carries no meaning: released apps compare it
+ * with the device clock and refuse to sign without a readable instant that lies ahead. Not for a payment the provider of
+ * OpenCryptoPay broadcasts: that one ends with the provider's quote, and both name that time.
+ */
+export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
+
+/** How long a prepared payment of an EVM network can be submitted (src/evm/evm-payment.store.ts); no Bitcoin payment. */
 export const PREPARE_TTL_MS = 10 * 60 * 1000;
 
 /**
- * Unsubmitted prepared payments are deleted once they expired this long ago; until then a submit of one answers 410
- * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A submitted one is kept, so its outcome is answered at any time.
- * The delete runs in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each running instance
- * (BitcoinSendStore).
+ * Unsubmitted prepared payments are deleted once they ended this long ago; until then a submit of one answers 410
+ * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, a submitted one neither, so its outcome
+ * is answered at any time. One whose transaction is out all the same, or can still be sent or was submitted through
+ * another prepared payment of the account, stays answered as well: its row is kept, or another row of the same
+ * transaction answers for it (`prepare-kin.ts`). The delete runs every {@link PREPARE_SWEEP_INTERVAL_MS} in each running
+ * instance (BitcoinSendStore), never in a request.
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -28,8 +39,20 @@ export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
- * Unexpired, unsubmitted prepared payments per wallet account, not counting those a new single-key prepare replaces
- * (`releaseReplacedPrepares`). The next prepare answers 429.
+ * Prepared payments one transaction of the sweep decides. Each batch takes the spend lock of its blockchain, which every
+ * prepare and submit waits for, and gives it back before the next one.
+ */
+export const PREPARE_SWEEP_BATCH = 100;
+
+/**
+ * Ended, unsubmitted prepared payments an account keeps per transaction (the newest ones). A new prepare of the same
+ * transaction deletes the ones beyond at once; their ids are answered from the rows that are left (`prepare-kin.ts`).
+ */
+export const MAX_ENDED_PREPARES_PER_TRANSACTION = 5;
+
+/**
+ * Live, unsubmitted prepared payments per wallet account, of every blockchain and kind. A prepare that would exceed it
+ * ends the account's oldest ones (`endOldestPrepares`), so the cap never refuses a payment.
  */
 export const MAX_LIVE_PREPARES = 20;
 
@@ -148,6 +171,15 @@ export const MAX_SPENDABLE_OUTPUTS_READ = 1_000;
 export const SPEND_LOCK_TIMEOUT_MS = 5_000;
 
 /**
+ * The same wait for `prepare/:prepareId/check` and `confirm/begin`, per lock: they take the two locks (the account's, then
+ * the blockchain's) only to repeat a 410, so together they wait at most 200 ms, within the 500 ms these routes may take
+ * (docs/response-times). They queue nothing, and a client that gets the 503 `SpendLockBusy` of a check goes on: submit
+ * decides. Every check and submit that refuses with 409 `AccountSyncPending` also waits this long at most, per lock, to
+ * ask the sync service for the addresses again; it answers the 409 with or without the lock.
+ */
+export const CHECK_LOCK_TIMEOUT_MS = 100;
+
+/**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
  * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
  * signature with its key (about 115), each with its PSBT key and length bytes.
@@ -177,6 +209,15 @@ export const CONFIRM_BEGIN_REQUESTS_PER_WINDOW = 10;
 export const CONFIRM_BEGIN_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the confirmation begin limiter of one instance; the least recently used one is dropped beyond. */
 export const CONFIRM_BEGIN_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `prepare/:prepareId/check` requests per wallet account and minute, in each running instance: a budget of its own, so
+ * checking a payment never takes the budget of `submit`. A client asks once before the device signs.
+ */
+export const PREPARE_CHECK_REQUESTS_PER_WINDOW = 30;
+export const PREPARE_CHECK_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the check limiter of one instance; the least recently used one is dropped beyond. */
+export const PREPARE_CHECK_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
  * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued

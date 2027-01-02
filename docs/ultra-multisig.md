@@ -51,10 +51,11 @@ request of its own, on the order of a person, that changes only the switch line 
   - the `bip32Derivation` of all three keys (fingerprint and full path).
 
   The change output carries its `witnessScript` and the three derivations. The inputs are reserved like those of the
-  single-key prepare, except that a new prepare does not replace an Ultra prepared payment: only
-  `POST prepare/:prepareId/cancel` frees it before it expires (README, `POST prepare`). While a payment of the wallet
+  single-key prepare. The prepared payment has no time limit; the next prepare of the same Ultra account ends it, and so
+  does `POST prepare/:prepareId/cancel` (docs/payment-lifecycle.md, "What ends a prepared payment"). While a payment of the wallet
   account is `queued` (of any of its wallets), prepare answers 409 `PaymentUnresolved`, as the single-key prepare does
-  (docs/payment-lifecycle.md, "Unresolved payments").
+  (docs/payment-lifecycle.md, "Unresolved payments"). So does a prepare that would build exactly a transaction that is out
+  already ("The same payment prepared again" there).
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
@@ -70,11 +71,11 @@ then combine and submit. Transfer: prepare, both devices sign, then combine and 
 
 ### Known limitation: change address reuse
 
-Prepare takes the first change address (chain 1) without a transaction. It does not reserve it: two prepared payments
-of one Ultra account that are live at the same time get the same change address, and so do both of them once they are
-submitted, until the sync service has seen the first one's change output. The funds are safe (the address belongs to
+Prepare takes the first change address (chain 1) without a transaction. It does not reserve it: a payment prepared after
+another one of the Ultra account was submitted gets the same change address, until the sync service has seen the first
+one's change output. The funds are safe (the address belongs to
 the account), but the address is used twice, which links the two payments on chain. A fix would skip the change
-addresses of live prepared payments and of queued or broadcast outbox rows of the account (both are in the database),
+addresses of queued or broadcast outbox rows of the account (they are in the database),
 and let the sync service extend the gap of chain 1 accordingly.
 
 ## Ethereum: Safe 2-of-3 (finding, not built)

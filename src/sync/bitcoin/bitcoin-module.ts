@@ -7,6 +7,8 @@ import {
 } from '../database-listener';
 import type { JobResult, SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
+import { SwapSafetyNet, SwapSafetyNetOptions, swapSafetyNet } from '../dfx/dfx-module';
+import { ADDRESS_REQUEST_CHANNEL } from '../../bitcoin/chain/address-request';
 import {
   ADDRESS_REQUESTED_CHANNEL,
   KEY_RELEASES_CHANNEL,
@@ -35,11 +37,16 @@ export type BitcoinModuleDependencies = {
   connector: Connector;
   resolve?: Resolve;
   electrumOptions: ElectrumConnectionOptions;
-  /** The `LISTEN` connection that wakes the broadcaster; `pg` by default. */
+  /** The `LISTEN` connection that wakes the broadcaster and the address job; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
   broadcast?: BroadcastSettings;
+  /** The clock and the timers of the safety net (`swapSafetyNet`), for tests. */
+  safetyNet?: SwapSafetyNetOptions;
 };
+
+/** The log line of the requests for an address whose notification did not arrive, with their number. */
+export const ADDRESS_WAKE_MISSED = 'request for a Bitcoin address found by the address job without its notification';
 
 export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys' | 'gaps' | 'releases';
 
@@ -52,9 +59,10 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
- * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
- * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
+ * The Bitcoin part of the sync service: per configured blockchain four Electrum connections to its one server (its
+ * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, for the addresses on probation,
+ * and for the lowest fee rate the node relays, the jobs tip (with reorgs and the index lag; it also starts the refresh of
+ * that rate), fees, addresses, broadcast (the outbox of wallet-api), and
  * from the database alone keys (missing public keys and states of wallet addresses), gaps (the scan of `xpub` wallets
  * goes on behind a used address) and releases (the payments of others from a key a proof bound, or whose bound wallet was
  * removed, end), and the index and subscription checks of `/health`. One database listener wakes the jobs of a blockchain
@@ -74,6 +82,7 @@ export function bitcoinModule(
     const connections: ElectrumConnection[] = [];
     const syncs: BitcoinChainSync[] = [];
     const jobs: SyncJob[] = [];
+    const nets: SwapSafetyNet[] = [];
     /** End the runs that are planned or repeated by themselves. */
     const stops: (() => void)[] = [];
     const listener = new DatabaseListener(
@@ -85,10 +94,12 @@ export function bitcoinModule(
     );
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
-      // Three connections: a request that times out closes its connection, and electrs answers in order. The address
+      // Four connections: a request that times out closes its connection, and electrs answers in order. The address
       // work has its own, so a timed-out address read never closes the connection of the tip, the fees, and the
       // broadcasts; the addresses on probation (never synced, or failed) are read on a third one, so a timed-out read
-      // on probation never closes the connection of the confirmed addresses. The connections do not isolate the
+      // on probation never closes the connection of the confirmed addresses. The lowest fee rate the node relays, a value
+      // the service can do without, is read on a fourth one: the requests of a new block header never queue behind that
+      // read, and its timeout closes no connection that carries anything else. The connections do not isolate the
       // server's work: electrs 0.12 serves all of them one request after the other, so a slow address lookup still
       // delays the tip, the fees, and a broadcast, and can make them time out. Isolating that needs a separate Electrum
       // server for the addresses on probation. Only the subscription that confirms an address after its read goes to
@@ -108,8 +119,9 @@ export function bitcoinModule(
         () => ref.addresses as ElectrumConnection,
         () => ref.probe as ElectrumConnection,
         balanceReloads?.source(`bitcoin.${blockchain}`, () => trigger(bitcoinJobName(blockchain, 'addresses'))),
+        () => ref.relayFee as ElectrumConnection,
       );
-      for (const role of ['chain', 'addresses', 'probe'] as const) {
+      for (const role of ['chain', 'addresses', 'probe', 'relayFee'] as const) {
         const connection = new ElectrumConnection(
           blockchain,
           chain.electrum,
@@ -216,15 +228,37 @@ export function bitcoinModule(
         // An address the server refused is read again when its pause ends; at once when that was while this run ended.
         job.wakeDue(await store.nextRetry());
       };
+      // An account asked for an address that has to be read: the address job runs now, not at its next interval. The
+      // payload also names the mark that request left (`NOTIFY_ADDRESS_REQUEST`). Every run takes the marks, so one whose
+      // notification never arrived is logged as a defect of this event path; without a payload the listener has just
+      // connected, and the run it starts catches up with what was sent meanwhile (`swapSafetyNet`).
+      const addressJob = bitcoinJobName(blockchain, 'addresses');
+      const net = swapSafetyNet(log, { ...deps.safetyNet, missedLine: ADDRESS_WAKE_MISSED });
+      nets.push(net);
+      listener.on(ADDRESS_REQUEST_CHANNEL, (payload) => {
+        if (payload === undefined) {
+          net.connected();
+        } else if (payload.startsWith(`${blockchain}:`)) {
+          net.notified(payload);
+        } else {
+          return;
+        }
+        trigger(addressJob);
+      });
+      // The trigger `address_requested` wakes the same job for a first or restarted request; one run answers both.
+      const runAddresses = woken('addresses', ADDRESS_REQUESTED_CHANNEL, requested, syncAddresses);
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
-        {
-          name: bitcoinJobName(blockchain, 'addresses'),
+        net.guard({
+          name: addressJob,
           intervalMs: bitcoin.addressIntervalMs,
-          run: woken('addresses', ADDRESS_REQUESTED_CHANNEL, requested, syncAddresses),
+          run: async () => {
+            net.taken(await store.takeAddressWakes(), 0);
+            return runAddresses();
+          },
           advancedAt: () => sync.subscriptionsAdvancedAt,
-        },
+        }),
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: broadcast },
         {
           name: bitcoinJobName(blockchain, 'keys'),
@@ -266,9 +300,12 @@ export function bitcoinModule(
         listener.start();
       },
       stop: async () => {
+        nets.forEach((net) => net.stop());
         stops.forEach((stop) => stop());
         await listener.stop();
         await Promise.all(connections.map((connection) => connection.stop()));
+        // The jobs have ended, and a closed connection ends an open read: at most the write of the rate is left.
+        await Promise.all(syncs.map((sync) => sync.relayFeeSettled()));
       },
     };
   };

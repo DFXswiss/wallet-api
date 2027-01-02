@@ -52,6 +52,13 @@ export class OpenCryptoPayRecoverRequestDto extends PickType(BitcoinPrepareReque
 export class OpenCryptoPayPrepareResponseDto extends BitcoinPrepareResponseDto {
   @ApiProperty({ format: 'uuid', description: 'The OpenCryptoPay payment it pays or takes back.' })
   paymentId: string;
+
+  @ApiProperty({
+    description:
+      'Until when the payment can be submitted: 15 seconds before the quote of the provider ends. Always ' +
+      '`9999-12-31T23:59:59.999Z` on `recover/prepare`: the transaction that takes the coins back has no time limit.',
+  })
+  expiresAt: string;
 }
 
 export class OpenCryptoPayRecoverPrepareResponseDto extends OpenCryptoPayPrepareResponseDto {
@@ -156,7 +163,9 @@ export class OpenCryptoPayBitcoinDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'From when on `recover/prepare` takes the coins back, ISO 8601; null while they cannot be taken back.',
+    description:
+      'From when on `recover/prepare` takes the coins back, ISO 8601; null while they cannot be taken back. Set again ' +
+      'while the node refuses a transaction that takes them back only for its fee: another one can then outbid it.',
   })
   recoverableAt: string | null;
 }

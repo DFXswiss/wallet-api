@@ -71,7 +71,7 @@ export class OpenCryptoPayService {
   constructor(
     private readonly store: OpenCryptoPayStore,
     private readonly lookups: Pick<LnurlLookupStore, 'create'>,
-    private readonly bitcoin: Pick<BitcoinSendService, 'prepare' | 'prepareRecovery' | 'submit'>,
+    private readonly bitcoin: Pick<BitcoinSendService, 'prepare' | 'prepareRecovery' | 'refuseQuoteEnded' | 'submit'>,
     private readonly hosts: LnurlHostList,
     private readonly networks: Pick<WalletNetworks, 'isEffective' | 'assertServed'>,
     private readonly now: () => number = Date.now,
@@ -256,27 +256,25 @@ export class OpenCryptoPayService {
 
   /**
    * Stores the signed transaction for the sync service to hand to the provider; this service never broadcasts it. A
-   * repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after {@link handoverEndsAt}.
+   * repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after {@link handoverEndsAt},
+   * unless an earlier attempt queued it meanwhile (`BitcoinSendService.refuseQuoteEnded`).
    */
   async submit(accountId: string, id: string, dto: BitcoinSubmitRequestDto, sessionKey?: string) {
     this.networks.assertServed([this.bitcoinNetwork]);
     const row = await this.read(accountId, id);
-    const key = keyOf(row);
+    const payment = { openCryptoPayId: id, key: keyOf(row), recover: false };
     const signed = (dto.transactionHex ?? dto.psbt ?? null) !== null;
     if (signed && !row.handover && handoverEndsAt(row).getTime() <= this.now()) {
-      throw walletError(410, 'OpenCryptoPayExpired');
+      await this.bitcoin.refuseQuoteEnded(accountId, this.bitcoinNetwork, dto.prepareId, payment);
     }
-    const { body } = await this.bitcoin.submit(accountId, this.bitcoinNetwork, dto, sessionKey, {
-      openCryptoPayId: id,
-      key,
-      recover: false,
-    });
+    const { body } = await this.bitcoin.submit(accountId, this.bitcoinNetwork, dto, sessionKey, payment);
     return { ...body, paymentId: id };
   }
 
   /**
    * Prepares the transaction that takes the coins of a payment without a known outcome back
-   * (`BitcoinSendService.prepareRecovery`). 409 `OpenCryptoPayNotRecoverable` before `recoverableAt`.
+   * (`BitcoinSendService.prepareRecovery`). 409 `OpenCryptoPayNotRecoverable` before `recoverableAt`
+   * and while another one is on its way.
    */
   async prepareRecovery(accountId: string, id: string, request: OpenCryptoPayRecoverRequest) {
     this.networks.assertServed([this.bitcoinNetwork]);

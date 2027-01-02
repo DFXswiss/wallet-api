@@ -164,11 +164,13 @@ export class BitcoinCancellationDto {
   @ApiProperty({
     enum: CANCELLATION_STATES,
     description:
-      '`pending`: the replacement is being sent or waits for a block; `cancelled`: the replacement is in a block, the ' +
+      '`pending`: the replacement is being sent or waits for a block, also while the node refuses to take it again only ' +
+      'for its fee (the payment can then be cancelled again or sped up at a higher fee); `cancelled`: the replacement is in a block, the ' +
       'payment never will be, and the refund is back in the wallet; `confirmedFirst`: the payment (or a speed-up of ' +
       'it, feature `bitcoinSpeedUp`) reached a block before the replacement, so it was not cancelled; `failed`: the ' +
       'node refused the replacement (or it could not ' +
-      'be sent for 24 hours) while the payment is still unconfirmed, and the payment may be cancelled again.',
+      'be sent for 24 hours), or a newer speed-up outbid it, while the payment is still unconfirmed, and the payment ' +
+      'may be cancelled again.',
   })
   state: CancellationState;
 
@@ -229,7 +231,8 @@ export class BitcoinOutgoingDto {
     enum: OUTGOING_STATUSES,
     description:
       '`prepared`: only in the view of a bound device account (`importId` of an `xpub` wallet): prepared, not ' +
-      'submitted yet, and live until `expiresAt`; `queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
+      'submitted yet, and without a time limit; `queued`: waiting for the broadcast; `broadcast`: accepted by the node, ' +
+      'not in a block yet; `confirmed`: in a ' +
       'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere), or, for a replacement, ' +
       'ended because an older version of its payment is in a block; `failed`: could not be sent for 24 hours; ' +
       '`replaced`: a newer version of the payment is in a block, so this one never will be: a cancellation (the ' +
@@ -237,7 +240,7 @@ export class BitcoinOutgoingDto {
       'destination as that speed-up). On the payment’s own row `cancellation` or `currentTxid` names that version; ' +
       'a replaced speed-up row names neither, the row of its payment (`replacesTxid`) does. Until the chain view ' +
       'shows a `queued` or `broadcast` transaction, show it as pending: its inputs are reserved and prepare does not ' +
-      'spend them again.',
+      'spend them again, except while the node refuses a `broadcast` one only for its fee (docs/payment-lifecycle.md).',
   })
   status: BitcoinOutgoingStatus;
 
@@ -253,7 +256,11 @@ export class BitcoinOutgoingDto {
   @ApiProperty()
   createdAt: string;
 
-  @ApiPropertyOptional({ description: 'Only with `prepared`: until when the payment can be submitted.' })
+  @ApiPropertyOptional({
+    description:
+      'Only with `prepared`: `9999-12-31T23:59:59.999Z`, as on `prepare`, because the payment has no time limit; for a ' +
+      'payment the provider of OpenCryptoPay broadcasts the end of its quote.',
+  })
   expiresAt?: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -292,7 +299,7 @@ export class BitcoinOutgoingDto {
     description:
       'True when `POST outgoing/:txid/cancel` would prepare a cancellation of this payment now (feature ' +
       '`bitcoinCancel` on, the node accepted the payment and its live version, no block holds a version of it, no ' +
-      'cancellation is pending, no other payment spends its outputs or those of its live version). Always false on ' +
+      'cancellation is pending unless the node refuses it only for its fee, no other payment spends its outputs or those of its live version). Always false on ' +
       'a replacement and while the feature is off. After a speed-up (feature `bitcoinSpeedUp`) it is false while the ' +
       'speed-up is `queued` (the route answers 409 `PaymentNotBroadcast`) and true again once it is broadcast; the ' +
       'request then names the live version, `currentTxid`, and the payment’s own txid answers 409 `PaymentSpedUp` ' +
@@ -392,7 +399,10 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit with the signed replacement.' })
   prepareId: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    deprecated: true,
+    description: 'Always `9999-12-31T23:59:59.999Z`, as on `prepare`: a prepared payment has no time limit.',
+  })
   expiresAt: string;
 
   @ApiProperty()

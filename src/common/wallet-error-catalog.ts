@@ -26,12 +26,14 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment was not sent. Nothing left your wallet.',
     retryable: false,
   },
+  // The prepared payment ended before it was sent; `reason` names the cause when it is known. One of Bitcoin never ends
+  // because time passed, one of an EVM network does after 10 minutes.
   PrepareExpired: {
-    userMessage: 'This payment expired before it was sent. Nothing left your wallet. Please start a new payment.',
+    userMessage: 'This payment can no longer be sent. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
   PrepareAlreadySubmitted: {
-    userMessage: 'This payment was already submitted and can no longer be cancelled.',
+    userMessage: 'This payment was already submitted. Please check its status before you pay again.',
     retryable: false,
   },
   PrepareNotFound: {
@@ -93,8 +95,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Answered when a queued or sent payment of the outbox or a stored mempool transaction spends an output of the live
-  // version, and when a payment of the account prepared on one and not submitted yet would spend it (it may still be
-  // released or expire), so the text says "spends or is about to spend" and does not ask to wait for a confirmation.
+  // version. A queued one is not out yet, so the text says "spends or is about to spend".
   PaymentSpentOnward: {
     userMessage: 'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
     retryable: false,
@@ -104,8 +105,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Only the outgoing speed-up answers it, always with `min` (README.md "Speed up a transaction"): the rate may be
-  // refused because it is not above `currentFeeRate`, or because the replacement pays no higher own rate than the live
-  // version, so the text names neither cause.
+  // refused because it is not above `currentFeeRate`, because the replacement pays no higher own rate than the live
+  // version, or because it does not outbid a stuck cancellation, so the text names no cause.
   FeeRateTooLow: {
     userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
@@ -363,7 +364,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
   // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types. The outgoing speed-up
   // also answers it with the range of the rates it can take now, below the requested one (README.md "Speed up a
-  // transaction").
+  // transaction"), and the recovery of an OpenCryptoPay payment with the lowest rate that outbids a stuck one as `min`.
   FeeRateOutOfRange: {
     userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
     retryable: false,
@@ -642,6 +643,14 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
 };
 
 /**
+ * The sentence of `PrepareExpired`, `BroadcastRejected` and `BroadcastFailed` for a transaction that was to replace a
+ * payment (a cancellation, a speed-up, or what takes the coins of an OpenCryptoPay payment back) and was not sent itself,
+ * whatever the `reason`. Their own sentences invite a new payment; here the payment to be replaced may still be confirmed.
+ */
+export const REPLACEMENT_NOT_SENT =
+  'This transaction was meant to replace a payment that was already sent, and was not sent itself. That payment may still be confirmed. Please check its status before you try again.';
+
+/**
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
@@ -656,8 +665,43 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * or its nonce was used without it. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
  * Bitcoin, and `evmPrepareNotFound` (`PrepareNotFound`) is for an id nobody knows anymore, which can have been that of a
  * replacement.
+ * `released`, `superseded`, `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent
+ * (`PrepareExpired`, docs/payment-lifecycle.md). They may ask for a new payment because that answer ends the prepared
+ * one. The last two also name why the node refused a payment (`BroadcastRejected`).
+ * `alreadySent`: `PaymentUnresolved` of a prepare that built exactly a transaction that was sent already. Waiting, as
+ * the code's own sentence asks, may never end for it (a payment the node refuses only for its fee stays `broadcast`), so
+ * its sentence says that the payment is out and names only what always conflicts with it, a speed-up or a cancellation:
+ * never a new payment or a higher fee, which can spend other coins, so that both would be made. `refusedAfterSent`:
+ * `BroadcastRejected` of a payment the node had taken before it refused it; other nodes may still hold it.
  */
 export const WALLET_ERROR_REASONS = {
+  alreadySent: {
+    userMessage:
+      'This payment is already on its way, so it is not sent a second time. If it is not confirmed yet, you can speed it up or cancel it where the wallet offers this.',
+    retryable: false,
+  },
+  refusedAfterSent: {
+    userMessage:
+      'The Bitcoin network had accepted this payment and now refuses it. It may still be confirmed. Please check your history and your balance before you pay again.',
+    retryable: false,
+  },
+  released: {
+    userMessage: 'This payment was discarded before it was sent. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  superseded: {
+    userMessage: 'A newer payment replaced this one. Nothing left your wallet with it. Please start a new payment.',
+    retryable: false,
+  },
+  inputsSpent: {
+    userMessage:
+      'The coins of this payment were spent in the meantime. This payment was not sent. Please check your balance and start a new payment.',
+    retryable: false,
+  },
+  feeTooLow: {
+    userMessage: 'The Bitcoin network now asks for a higher fee. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
   notAPayment: {
     userMessage: 'This request asks for something other than a simple payment. The wallet cannot carry it out.',
     retryable: false,

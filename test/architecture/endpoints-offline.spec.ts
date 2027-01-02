@@ -5,6 +5,7 @@ import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
+import { MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -30,6 +31,7 @@ import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { responseTimeLogger } from '../response-time-logger';
 import { CORE, deviceAddress, deviceKey, signMessage } from '../wallets/device.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
+import { storeRelayFee } from '../support/relay-fee';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
   cosign,
@@ -333,6 +335,10 @@ type Context = {
   deviceProofBody: () => Promise<unknown>;
   /** The body of a payment of the device wallet, bound, synced and funded for this case. */
   devicePrepareBody: () => Promise<unknown>;
+  /** Binds the device account and stores the most live payments of it: for the wallet, and by address before the proof. */
+  deviceRemoveBody: () => Promise<unknown>;
+  /** Checks that the removal ended each of these payments. */
+  devicePaymentsEnded: () => Promise<void>;
   /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
    * the contract state or in that of the balances. It gives no body: the reload takes none.
@@ -830,6 +836,16 @@ function cases(context: Context): Case[] {
       code: 'PrepareNotFound',
       method: 'POST',
       path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/confirm/begin`,
+      session: true,
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/check`,
+      label: 'check a prepared payment before it is signed',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/check`,
       session: true,
     },
     {
@@ -2187,6 +2203,14 @@ function successCases(context: Context): Case[] {
       session: 'keeper',
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/check`,
+      label: 'check a stored prepared payment',
+      status: 204,
+      method: 'POST',
+      path: `${bitcoin}/prepare/${KEEPER_CONFIRMED_PREPARE}/check`,
+      session: 'keeper',
+    },
+    {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
       label: 'cancel a stored prepared payment',
       status: 204,
@@ -2431,6 +2455,17 @@ function successCases(context: Context): Case[] {
       session: 'keeper',
       json: () =>
         context.withSecret('keeper', `${wallets}/private-key`, keyWallet(24, id('c004'), ownSlot(id('d006')))),
+    },
+    // The last case of this route, so the value of the endpoint is its answer. No case after it uses the device account.
+    {
+      route: `POST ${wallets}/:id/delete`,
+      label: 'delete a device account with live prepared payments',
+      status: 204,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/delete`,
+      session: 'keeper',
+      json: () => context.deviceRemoveBody(),
+      stored: () => context.devicePaymentsEnded(),
     },
 
     // Password changes of an account with one secret under its password, then the wallet seed of the e-mail account (a
@@ -2706,6 +2741,39 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         feeRateSatPerVb: 2,
       });
     },
+    deviceRemoveBody: async () => {
+      await context().devicePrepareBody();
+      const dataSource = app.get(DataSource);
+      await dataSource.query(
+        `UPDATE bitcoin_prepared_payment SET expires_at = now(), end_reason = 'superseded'
+         WHERE wallet_account_id = (SELECT wallet_account_id FROM account_wallet WHERE id = $1)
+           AND submitted_at IS NULL AND expires_at > now()`,
+        [KEEPER_DEVICE_WALLET],
+      );
+      await dataSource.query(
+        `INSERT INTO bitcoin_prepared_payment (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee,
+           fee_rate, expires_at, encrypted_secret_id)
+         SELECT w.wallet_account_id, 'BitcoinRegtest', lpad(to_hex(n), 64, 'd'), 'x',
+           jsonb_build_array(jsonb_build_object('txid', lpad(to_hex(n), 64, 'e'), 'vout', 0, 'value', 50000,
+             'address', ($2::text[])[1 + n % 10])),
+           '[]', 40000, 1000, 2, $3::timestamptz, CASE WHEN n % 2 = 0 THEN w.id END
+         FROM account_wallet w, generate_series(1, $4::int) n WHERE w.id = $1`,
+        [
+          KEEPER_DEVICE_WALLET,
+          Array.from({ length: 10 }, (_, index) => deviceAddress(0, index)),
+          PREPARE_EXPIRES_AT,
+          MAX_LIVE_PREPARES,
+        ],
+      );
+      return undefined;
+    },
+    devicePaymentsEnded: async () => {
+      const ended = await app.get(DataSource).query(
+        `SELECT end_reason AS reason, expires_at <= now() AS ended, count(*)::int AS count
+         FROM bitcoin_prepared_payment WHERE txid LIKE 'dddd%' GROUP BY 1, 2`,
+      );
+      expect(ended).toEqual([{ reason: 'released', ended: true, count: MAX_LIVE_PREPARES }]);
+    },
     reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(
         `UPDATE "${table}" SET "accepted_at" =
@@ -2865,6 +2933,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    // The lowest fee rate of the node as the sync service stores it: check and submit judge by it from the database.
+    await storeRelayFee(dataSource, 0.1);
     await storeEvmFees(dataSource);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
@@ -3500,6 +3570,7 @@ async function storeEvmPayment(
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
+  await dataSource.query(`UPDATE btc_relay_fee SET read_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
   await dataSource.query(`UPDATE evm_chain_head SET synced_at = now()`);
   await dataSource.query(`UPDATE evm_fee SET synced_at = now()`);
@@ -3610,12 +3681,39 @@ async function storePrepared(
 }
 
 /**
+ * Stores the coin a payment spends, unspent and confirmed, with its previous transaction: a payment whose coin is
+ * missing at a synced address can no longer be sent (410 `PrepareExpired`).
+ */
+async function storeCoin(dataSource: DataSource, payment: SignedPayment): Promise<void> {
+  const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const [coin] = payment.inputs;
+  const raw = PREVIOUS_TRANSACTIONS.get(coin.txid) as string;
+  await dataSource.query(
+    `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
+    [coin.txid, raw, raw.length / 2],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, $3, $4, $5, 100, now())`,
+    [
+      coin.txid,
+      coin.vout,
+      coin.address,
+      coin.value,
+      Buffer.from(decodeWalletAddress(network, coin.address).script).toString('hex'),
+    ],
+  );
+}
+
+/**
  * Stores a prepared payment directly in the database and returns the submit body of its signed transaction, so the
  * submit case reaches the point where the payment is sent. It is at CHANGE, an address the prepare case does not name,
  * so that prepare does not replace this payment.
  */
 async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
   const payment = signedPayment('e', FINAL_SEQUENCE);
+  await storeCoin(dataSource, payment);
   const prepareId = await storePrepared(dataSource, ACCOUNT_ID, payment);
   return { prepareId, transactionHex: payment.transactionHex };
 }
@@ -3627,8 +3725,14 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     [credentialId],
   );
   // Two payments that wait for their signature, and two that the broadcaster sent.
-  await storePrepared(dataSource, account, signedPayment('1', FINAL_SEQUENCE), KEEPER_CONFIRMED_PREPARE);
-  await storePrepared(dataSource, account, signedPayment('2', FINAL_SEQUENCE), KEEPER_CANCELLED_PREPARE);
+  for (const [byte, prepareId] of [
+    ['1', KEEPER_CONFIRMED_PREPARE],
+    ['2', KEEPER_CANCELLED_PREPARE],
+  ]) {
+    const payment = signedPayment(byte, FINAL_SEQUENCE);
+    await storeCoin(dataSource, payment);
+    await storePrepared(dataSource, account, payment, prepareId);
+  }
   for (const payment of [KEEPER_SENT_CANCELLED, KEEPER_SENT_SPED_UP]) {
     const prepareId = await storePrepared(dataSource, account, payment);
     await dataSource.query(`UPDATE bitcoin_prepared_payment SET submitted_at = now() WHERE id = $1`, [prepareId]);

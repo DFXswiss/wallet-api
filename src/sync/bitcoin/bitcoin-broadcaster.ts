@@ -41,6 +41,18 @@ export const ALREADY_KNOWN =
 export const NODE_REJECTION =
   /bad-txns|missing-?inputs|missingorspent|txn-mempool-conflict|insufficient fee|min relay fee not met|mempool min fee not met|script-verify-flag|dust|non-final|non-bip68-final|tx-size|bad-witness|scriptsig-|scriptpubkey|absurdly-high-fee|max-fee-exceeded|replacement-adds-unconfirmed|tx decode failed|unexpected-witness|too-long-mempool-chain/i;
 
+/**
+ * The refusals of {@link NODE_REJECTION} that only say what the node asks for today, not that the transaction is
+ * invalid or conflicts. A transaction the node had accepted before stays `broadcast` with them: other nodes may still
+ * hold it and a miner may take it, so nobody is told that nothing was sent. wallet-api reads the reason in `last_error`
+ * and lets a new payment spend the coins every version of the payment spends (`BELOW_NODE_MINIMUM` of
+ * src/bitcoin/fee-estimates.ts, the same words). While its fee is below the minimum, the node says so before it looks for
+ * a conflict, so this transaction can stay `broadcast` until the new one is in a block; then the node refuses it for its
+ * spent coins, and it ends `rejected`. It ends so earlier when the minimum fell and the node, which has the new one,
+ * refuses it as a conflict.
+ */
+export const BELOW_MINIMUM_FEE = /min relay fee not met|mempool min fee not met/i;
+
 /** Longest node reason kept in `last_error` (and shown to the account). */
 export const MAX_REASON_LENGTH = 500;
 
@@ -135,6 +147,9 @@ export class BitcoinBroadcaster {
       const { kind, reason } = classifyBroadcastError(error);
       if (kind === 'known') {
         return this.outcome(row, { kind: 'broadcast', nextAttemptMs: this.settings.rebroadcastMs }, 'known');
+      }
+      if (kind === 'rejected' && row.status === 'broadcast' && BELOW_MINIMUM_FEE.test(reason)) {
+        return this.outcome(row, { kind: 'retry', error: reason, nextAttemptMs: this.settings.rebroadcastMs }, 'retry');
       }
       if (kind === 'rejected') {
         return this.outcome(row, { kind: 'rejected', error: reason }, 'rejected');

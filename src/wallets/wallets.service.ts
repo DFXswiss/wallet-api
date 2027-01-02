@@ -930,7 +930,7 @@ export class WalletsService {
   /**
    * Removes a wallet of the account with its rows: a watch-only wallet with its addresses and descriptor, a bound `xpub`
    * wallet also with its binding, its open challenges and the ownership of its addresses (refused with 409
-   * `WalletPaymentPending` while a payment of it is prepared and can still be submitted, or is queued; the end of the
+   * `WalletPaymentPending` while a payment of it is queued; one that is only prepared ends; the end of the
    * payments others had prepared from its addresses is left to the job `.releases`), a private-key
    * wallet or an imported seed with its ciphertext, slots, addresses, and descriptors (refused with 409
    * `WalletPaymentPending` while a payment of it is live, as for the imported seeds). Never data of another account:

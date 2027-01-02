@@ -779,7 +779,8 @@ describe('the events of the wallets (Postgres)', () => {
           return false;
         }
       };
-      await pollUntil(() => listener.queries.length === WORK.length);
+      // With the channel of the notification wallet-api itself sends for a requested address.
+      await pollUntil(() => listener.queries.length === WORK.length + 1);
       await pollUntil(succeeded('tip'));
       await new ChainStore(api).requestAddresses(REGTEST, OTHER, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
       await pollUntil(

@@ -10,6 +10,7 @@ import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { PrepareCheckLimiter } from '../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
@@ -49,6 +50,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: AccountLimiter, useValue: { take: () => undefined } },
         { provide: BitcoinSendService, useValue: send.service },
         // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
+        PrepareCheckLimiter,
         { provide: PrepareLimiter, useValue: { take: () => undefined } },
         { provide: SubmitLimiter, useValue: { take: () => undefined } },
         SessionGuard,
@@ -299,6 +301,26 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       expect(response.status).toBe(409);
       expect(response.headers.get('retry-after')).toBe('5');
       expect(await response.json()).toEqual(error(409, 'AccountSyncPending'));
+    });
+
+    it('answers check and submit of a payment 409 AccountSyncPending with Retry-After while its coin’s address is not synced', async () => {
+      send.store.fund(100_000, 'b', CHANGE);
+      const prepared = await call('POST', 'BitcoinRegtest/prepare', prepareBody({ addresses: [CHANGE] }));
+      const payment = prepared.body as { prepareId: string; psbt: string; inputs: { address: string }[] };
+      send.store.watched.delete(CHANGE);
+      for (const [path, body] of [
+        [`prepare/${payment.prepareId}/check`, undefined],
+        ['submit', { prepareId: payment.prepareId, transactionHex: signedHex(payment) }],
+      ] as const) {
+        const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/BitcoinRegtest/${path}`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        expect([response.status, response.headers.get('retry-after')]).toEqual([409, '5']);
+        expect(await response.json()).toEqual(error(409, 'AccountSyncPending'));
+      }
+      send.store.synced(CHANGE);
     });
 
     it('answers other errors of prepare without Retry-After', async () => {

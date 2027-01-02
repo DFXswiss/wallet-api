@@ -8,7 +8,14 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
-import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
+import { reservedInFlightSql } from '../in-flight';
+import {
+  ADDRESS_REQUEST_CHANNEL,
+  LOCK_ACCOUNT_REQUESTS,
+  NOTIFY_ADDRESS_REQUEST,
+  refusedForHistory,
+  requestExpired,
+} from './address-request';
 import { DescriptorScriptType, accountKeyId, descriptorScriptType } from './wallet-descriptor';
 
 /**
@@ -221,9 +228,12 @@ export async function newAddressRequests(
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
  * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
  * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
- * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it. With
- * `backlog` false (a scan the sync service drives itself, one window per used one) only `cap` applies. The first request
- * of an address wakes the address job of the sync service with its commit (the trigger `address_requested`).
+ * requests and the sync service's expiry cannot deadlock. While one of the addresses has to be read, the same transaction
+ * notifies the sync service ({@link ADDRESS_REQUEST_CHANNEL}). `account`, `balance-history`, and `prepare` share it, and
+ * so does the check or submit of a prepared payment whose address is not in step. With
+ * `backlog` false (a scan the sync service drives itself, one window per used one) only `cap` applies, and this
+ * notification is left out: its role may not write the mark of it. The first request of an address also wakes that job by
+ * the trigger `address_requested`, with its commit, whoever makes it; both lead to one run.
  *
  * The count below is the one definition of what counts toward `cap`. Every change of the database that can lower it leaves
  * work for the wallets the cap stopped, by triggers on the tables it reads (migration `1799470000000-DeviceAccounts`,
@@ -294,9 +304,12 @@ export async function requestWatchedAddresses(
          THEN now() ELSE r."first_requested_at" END`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );
-  const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
+  const rows: { address: string; status: AddressRow['status']; visible: boolean; due: boolean }[] = await runner.query(
     `SELECT w."address", w."status",
-       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible"
+       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible",
+       (w."status" <> 'synced' OR w."synced_at" < r."first_requested_at")
+         AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+         AND COALESCE(w."next_retry_at" <= now(), true) AND NOT ${refusedForHistory('w')} AS "due"
      FROM "btc_watched_address" w
      LEFT JOIN "btc_address_request" r
        ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
@@ -304,6 +317,14 @@ export async function requestWatchedAddresses(
      ORDER BY w."address"`,
     [blockchain, walletAccountId, sorted],
   );
+  // The sync service hears of an address it has to read when this transaction commits, instead of finding the row with
+  // the next run of its address job (CONTRIBUTING.md, the rule on events). An address that is in step, waits out its
+  // quarantine, is no address of the network (`error` without a scripthash), or is not followed any more wakes nobody,
+  // as the job reads none of them: a wallet that is polled asks for its addresses every time. The sync service's own
+  // requests (`backlog` false) are first ones, which the trigger `address_requested` announces.
+  if (backlog && rows.some((row) => row.due)) {
+    await runner.query(NOTIFY_ADDRESS_REQUEST, [ADDRESS_REQUEST_CHANNEL, blockchain]);
+  }
   const isFresh = new Set(fresh.map((row) => row.address));
   return rows.map((row) => ({
     address: row.address,
@@ -368,15 +389,6 @@ const netRow = (row: Record<string, unknown>): ConfirmedNetRow => ({
   time: nullableNumber(row.time),
   net: number(row.net),
 });
-
-/**
- * SQL: no queued or broadcast outgoing transaction spends the output `u` (step 6): its input is reserved until the chain
- * sync shows the spend.
- */
-const NOT_OUTGOING = `NOT EXISTS (
-  SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-  WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
-    AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`;
 
 /**
  * The reads (and the request writes) of the Bitcoin routes on the tables the sync service fills
@@ -539,13 +551,15 @@ export class ChainStore {
 
   /**
    * Unspent outputs. An output a mempool transaction spends already is left out, and so is an input of a queued or
-   * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent.
+   * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent,
+   * unless the payment is one that frees its coins (`inFlightSql`), as for prepare.
    */
   async utxos(blockchain: string, addresses: readonly string[]): Promise<UtxoRow[]> {
     const rows = await this.db.query(
-      `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+      `WITH "reserved" AS MATERIALIZED (${reservedInFlightSql('$1')})
+       SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
-         AND ${NOT_OUTGOING}`,
+         AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")`,
       [blockchain, addresses],
     );
     return rows.map(utxoRow);
@@ -681,10 +695,8 @@ export class ChainStore {
           `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
            WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL
              AND (u."txid", u."vout") NOT IN (
-               SELECT i->>'txid', (i->>'vout')::int
-               FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-               WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
-                 AND i->>'txid' IS NOT NULL AND i->>'vout' IS NOT NULL)`,
+               SELECT r."txid", r."vout" FROM (${reservedInFlightSql('$1')}) r
+               WHERE r."txid" IS NOT NULL AND r."vout" IS NOT NULL)`,
           [blockchain, wallet.keyId],
         );
         return [
