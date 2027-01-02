@@ -297,7 +297,9 @@ locally:
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
-  `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
+  `1799226000000-SessionLastUse`), of the key sets of multisig wallets (their routes, the part of the key job for their
+  addresses, the migration `1799581200000-KeySets`, and the migration `1799581260000-KeySetIndexes`, which builds its
+  indexes and fills in the rows from before outside the transaction of the run), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
   the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes, the migration
   `1799492160000-WalletContacts`, and its live event with the migration `1799561300000-ContactLiveEvents`), of the opaque ids of the history (the migration
@@ -644,6 +646,12 @@ DFXswiss/app.
      `evm-keys.ts:9-13`, `keyring.ts:99-103`, `spark-keys.ts:10`): Bitcoin BIP-84 `m/84'/0'/0'` on mainnet
      (`m/84'/1'/0'` on testnet4 and regtest) with receive chain 0 and change chain 1; EVM `m/44'/60'/0'/0/i`; the Spark
      identity `m/8797555'/1'/0'`. The descriptors and xpubs this service stores follow them.
+   - The key of the DFX Web Wallet in a multisig wallet (DFXswiss/packages
+     `packages/wallet/src/derivation/bitcoin-keys.ts`): BIP-48 P2WSH `m/48'/0'/0'/2'` on mainnet and `m/48'/1'/0'/2'` on
+     the test networks, from the wallet's own seed, with receive chain 0 and change chain 1; it signs the proof of the
+     key at `/0/0` below it. Pinned by the known-answer vectors of
+     `packages/wallet/src/__tests__/multisig-keys.test.ts`, which `test/chain/multisig-descriptor.spec.ts` checks against
+     this service.
 
 6. Every input of a derivation, a key or an associated data is a constant that is the same on every platform, or an
    input of the user (the PRF output, the password) or an id this service stores (wallet account, credential, secret
@@ -1448,6 +1456,11 @@ hosted environment: wallet-api answers and the sync service may sync `Bitcoin` a
 and `prd` alike, and `BitcoinTestnet4` and `BitcoinRegtest` only on `loc` (`bitcoinBlockchainsOf` in
 `src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"; which of them the sync service syncs is set by
 `SYNC_BITCOIN_BLOCKCHAINS`). A test on Staging covers the feature configuration of Production, not its servers.
+
+`keySetPaymentSeconds` of the section `walletLifetimes` is a setting in whole seconds and no switch: how long a prepared
+payment of a key set can be signed and submitted (`src/config/wallet-lifetimes.ts`; README.md, "Configuration"). Staging
+and Production set it alike, and only on `loc` an environment variable may set another value, so a test sees a payment
+expire.
 
 How this repository implements the chapter
 [Feature switches](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches) of the A38 method,
