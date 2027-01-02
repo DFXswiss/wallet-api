@@ -4127,16 +4127,17 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
-removes both. The app's asset list on the home reads `holdings` and follows the rule.
+**Known deviations** (app `develop` ff854bbe). The asset list of the app's home takes every amount from `holdings`, on
+Mainnet and on Testnet; a test network without an answer shows a notice without an amount. While the asset list is off,
+the home shows "Assets not available" in its place and no amount from another source: on Testnet where the list stands, on
+Mainnet in the details of the card ("Show wallet"), in both once `GET /v1/wallet/config` has answered. Apart from the list,
+with it on or off, Mainnet shows the cash balances in EUR and CHF from `GET /v1/wallet/fiat` while `fiatBalances` is on.
+What is left:
 
-- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
-  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has the balance of both in one holding,
-  `test:BTC`.
-- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
-  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
-  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
-  leaves the asset list out.
+- While the feature `portfolioHistory` is off, this service answers no total over the assets. The app's home then shows
+  the value of the Bitcoin account as the total, with its chart, but only where that account is the whole asset: while
+  Lightning is off and no other network of the same asset is offered (`partOfAsset` in
+  `src/components/home/wallet/passkey-desk.tsx`). Otherwise it shows neither.
 
 ### `GET portfolio`
 
