@@ -87,6 +87,8 @@ export class EvmAddressesJob implements SyncJob {
        * job then (`wakeIn`).
        */
       onHeld(ms: number): void;
+      /** Addresses are stored with the transactions of their blocks: a payment of this wallet can be one of them. */
+      onStored?(): void;
       balanceReloads?: BalanceReloadSource;
       now?: () => number;
     },
@@ -219,6 +221,7 @@ export class EvmAddressesJob implements SyncJob {
     }
     if (snapshots.length > 0) {
       await this.save(head, registry, snapshots);
+      this.deps.onStored?.();
       const whole = snapshots.filter(({ balances }) => ![...balances.values()].includes(null));
       reloaded(new Set(whole.map(({ address }) => address)));
       snapshots.forEach(({ address }) => this.deps.index.drop(address));

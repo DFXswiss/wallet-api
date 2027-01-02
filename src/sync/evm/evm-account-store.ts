@@ -776,9 +776,13 @@ async function saveComparison(
   // The same head has nothing new to say, so the index has a second at least before it is asked again.
   const pause = `greatest($9::integer, ${pauseAfter('incomplete_reads')})`;
   // While a look is open, what it will decide keeps its value. What became due or failed during the look stays so.
+  // `nonce` waits until everything that used one is known. `chain_nonce` is what the chain says, for the payments: also a
+  // nonce nothing explains is news for the one that has it (`NONCE_NEWS` of `evm-payment-store.ts`).
   await tx.query(
     `UPDATE "evm_address" SET "nonce" = CASE WHEN $10 THEN coalesce($11::bigint, "nonce") ELSE $3 END,
        "nonce_height" = CASE WHEN $10 THEN coalesce($12::bigint, "nonce_height") ELSE greatest("nonce_height", $4) END,
+       "chain_nonce" = CASE WHEN "chain_nonce_height" > $4 THEN "chain_nonce" ELSE $3 END,
+       "chain_nonce_height" = greatest("chain_nonce_height", $4),
        "synced_height" = greatest("synced_height", $4), "synced_at" = CASE WHEN $13::boolean THEN "synced_at" ELSE now() END,
        "explained_height" = $5,
        "due_at" = CASE WHEN $13::boolean AND ("failed_attempts" > 0 OR "due_at" <= clock_timestamp()) THEN "due_at"
@@ -898,6 +902,12 @@ async function saveBalances(
     address,
     read.filter((entry) => !kept.includes(entry)).map(([assetId]) => assetId),
   ]);
+  // What did not answer keeps its amount, but no block: after a reorg that of its last read can have the height of this
+  // one again, and it would pass for a part of this read (`BALANCE_UNREAD`).
+  await tx.query(
+    `UPDATE "evm_balance" SET "height" = 0 WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = ANY($3)`,
+    [network, address, [...balances].filter(([, amount]) => amount === null).map(([assetId]) => assetId)],
+  );
   await tx.query(
     `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height", "unexplained",
        "unexplained_height", "unexplained_since")

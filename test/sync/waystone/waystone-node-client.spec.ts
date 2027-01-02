@@ -7,6 +7,7 @@ import {
   MAX_SATS,
   NodeResultError,
   NODE_ANSWER_LIMIT_BYTES,
+  NodeAnswerTooLargeError,
   NodeLateError,
   NodeRpcError,
   NODE_TIMEOUT_MS,
@@ -14,6 +15,7 @@ import {
   PostJson,
   RUN_TIME_USED_UP,
   RunOverError,
+  SCAN_ANSWER_LIMIT_BYTES,
   ScanBusyError,
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
@@ -22,6 +24,7 @@ import {
   satsOf,
   tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
+import { WaystoneStopped } from '../../../src/sync/waystone/waystone-http';
 import { pollUntil } from '../../support/poll';
 import {
   COINBASE_INPUT,
@@ -118,6 +121,7 @@ describe('the client of the Waystone regtest node', () => {
           txid: mockTxid(`coinbase-of-${hash}`),
           coinbase: true,
           feeSats: null,
+          spends: [],
           vout: [
             { valueSats: 5_000_000_000, script: '' },
             { valueSats: 0, script: '6a24aa21a9ed' },
@@ -502,12 +506,15 @@ describe('the client of the Waystone regtest node', () => {
         hash: HASH,
         height: 1,
         previousblockhash: HASH,
-        tx: [{ txid: TXID, coinbase: true, feeSats: null, vout: [{ valueSats: 100_000_000, script: '51' }] }],
+        tx: [
+          { txid: TXID, coinbase: true, feeSats: null, spends: [], vout: [{ valueSats: 100_000_000, script: '51' }] },
+        ],
       };
       expect(await answered('getblock', block)).toEqual(read);
       // An output may have an empty script and pay nothing.
       const empty = { ...spend, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
-      const other = { txid: HASH, coinbase: false, vout: [{ valueSats: 0, script: '' }] };
+      const spends = [`${mockTxid(`input-of-${HASH}`)}:0`];
+      const other = { txid: HASH, coinbase: false, spends, vout: [{ valueSats: 0, script: '' }] };
       expect(await answered('getblock', { ...block, nTx: 2, tx: [tx, empty] })).toEqual({
         ...read,
         tx: [...read.tx, { ...other, feeSats: 1_000 }],
@@ -688,16 +695,30 @@ describe('the client of the Waystone regtest node', () => {
       expect(await client.getBlockCount()).toBe(7);
       body = '{"result":7,"id":2}'.padEnd(1001);
       const large = await failure(client.getBlockCount());
-      expect([large instanceof NodeUnreachableError, large.message]).toEqual([
-        true,
-        'node unreachable: the answer is larger than 1000 bytes',
-      ]);
+      expect([
+        large instanceof NodeAnswerTooLargeError && large instanceof NodeUnreachableError,
+        large.message,
+      ]).toEqual([true, 'node unreachable: the answer is larger than 1000 bytes']);
       await pollUntil(() => closed === 2);
-      expect(NODE_ANSWER_LIMIT_BYTES).toBe(64 * 1024 * 1024);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('takes less from a scan than from a block, both far below the memory of the service', async () => {
+    const limits: number[] = [];
+    const post: PostJson = async (_port, _auth, body, _timeoutMs, _signal, maxBytes) => {
+      limits.push(maxBytes as number);
+      const { id } = JSON.parse(body);
+      return { status: 200, body: JSON.stringify({ result: 7, error: null, id }) };
+    };
+    const client = new WaystoneNodeClient(port, '/c', post, cookie);
+    // The limit is the one of the call, whatever the node answers.
+    await client.getBlockCount();
+    await failure(client.scanScripts(['00']));
+    expect(limits).toEqual([NODE_ANSWER_LIMIT_BYTES, SCAN_ANSWER_LIMIT_BYTES]);
+    expect(limits).toEqual([32 * 1024 * 1024, 16 * 1024 * 1024]);
   });
 
   it('tells a call its own limit ended from one the time of the run ended', async () => {
@@ -713,6 +734,35 @@ describe('the client of the Waystone regtest node', () => {
       [true, false],
       [false, true],
     ]);
+  });
+
+  it.each([
+    ['its own end', false],
+    ['the stop of the service', true],
+  ])('ends a call under way by %s, also where a client has both, and leaves the other clients', async (_case, all) => {
+    node.dripping.add('getblockcount');
+    const stop = new AbortController();
+    const end = new AbortController();
+    const client = new WaystoneNodeClient(
+      port,
+      '/c',
+      undefined,
+      cookie,
+      1_000,
+      WAYSTONE_SHARED_NODE_METHODS,
+      stop.signal,
+    );
+    const ended = failure(client.within(() => 1_000, end.signal).getBlockCount());
+    await pollUntil(() => node.methods().includes('getblockcount'));
+    (all ? stop : end).abort();
+    expect(await ended).toBeInstanceOf(WaystoneStopped);
+    node.dripping.clear();
+    if (!all) {
+      expect(await client.getBlockCount()).toBe(node.height);
+    }
+    const alone = new WaystoneNodeClient(port, '/c', undefined, cookie).within(() => 1_000, end.signal);
+    const answer = all ? await alone.getBlockCount() : await failure(alone.getBlockCount());
+    expect(answer instanceof WaystoneStopped).toBe(!all);
   });
 
   it('gives a call of a run at most what is left of it, and asks nothing with nothing left', async () => {

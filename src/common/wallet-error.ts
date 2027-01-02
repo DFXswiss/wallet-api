@@ -44,12 +44,17 @@ export type WalletErrorBody = {
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
-  /** For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused. */
+  /** For a code answered with a sentence of its own for one reason: that reason (`WALLET_ERROR_REASONS`). */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
   index?: number;
   /** For `ContactAddressDuplicate`: the contact of the same account that holds the address already. */
   contact?: { id: string; name: string };
+  /** For `InsufficientFunds` of an EVM network: the asset, and amounts in its smallest unit. */
+  assetId?: string;
+  required?: string;
+  available?: string;
+  missing?: string;
 };
 
 /** The reasons of a code that has a sentence of its own for one of them (`WALLET_ERROR_REASONS`). */
@@ -60,8 +65,9 @@ export type WalletErrorReason = keyof typeof WALLET_ERROR_REASONS;
  * `FeeRateOutOfRange` (`min` also of `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a
  * block; cancel: the live version), `packageFee` of `FeeExceedsAmount`, `retryAfter`, `sendId` (`SparkInvoiceSendOpen`:
  * the Spark send that holds the invoice), `reason` (a reason of `WALLET_ERROR_REASONS`, whose sentence replaces
- * the code's), `index` (the refused address of a contact) and `contact` (`ContactAddressDuplicate`: the contact of the
- * account that holds the address).
+ * the code's), `index` (the refused address of a contact), `contact` (`ContactAddressDuplicate`: the contact of the
+ * account that holds the address), and `assetId`, `required`, `available` and `missing` (`InsufficientFunds` of an EVM
+ * network).
  */
 export type WalletErrorDetails = {
   prepareId?: string;
@@ -75,6 +81,10 @@ export type WalletErrorDetails = {
   reason?: WalletErrorReason;
   index?: number;
   contact?: { id: string; name: string };
+  assetId?: string;
+  required?: string;
+  available?: string;
+  missing?: string;
 };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
@@ -155,6 +165,14 @@ export const WalletErrors = {
   destinationNameNotSupported: () => walletError(400, 'DestinationUnsupported', { reason: 'nameNotSupported' }),
   destinationAssetNotListed: () => walletError(400, 'DestinationUnsupported', { reason: 'assetNotListed' }),
   destinationEvmAddressInvalid: () => walletError(400, 'DestinationInvalid', { reason: 'evmAddressInvalid' }),
+  // The payments of the EVM networks (docs/evm-foundation.md, section 10): codes of Bitcoin, whose sentences name it.
+  evmAmountInvalid: () => walletError(400, 'AmountInvalid', { reason: 'evmAmountInvalid' }),
+  evmBroadcastRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmBroadcastRejected' }),
+  evmReplacementRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmReplacementRejected' }),
+  evmChainSyncStale: () => walletError(503, 'ChainSyncStale', { reason: 'evmChainSyncStale' }),
+  evmPaymentNotBroadcast: () => walletError(409, 'PaymentNotBroadcast', { reason: 'evmPaymentNotBroadcast' }),
+  evmPaymentCancelled: () => walletError(409, 'PaymentCancelled', { reason: 'evmPaymentCancelled' }),
+  evmPrepareNotFound: () => walletError(404, 'PrepareNotFound', { reason: 'evmPrepareNotFound' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),
   destinationExpired: () => walletError(400, 'DestinationExpired'),
 };

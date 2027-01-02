@@ -6,14 +6,18 @@ export type ComputeCost = { readonly units: number; readonly throughput: number 
 
 /**
  * What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment, and no
- * number of looks at the transfer index (`index`) a balance (`accounts`).
+ * number of looks at the transfer index (`index`) a balance (`accounts`). `payment` estimates and sends, `follow` is what
+ * becomes of a payment: it leaves room for 27 sends a minute, and {@link SendsCap} leaves room for it. `proof` is what a
+ * payment far below the head needs: it never delays a balance, and no look at the index and no history holds it back.
  */
-export type ComputeUse = 'payment' | 'head' | 'accounts' | 'index' | 'history';
+export type ComputeUse = 'payment' | 'follow' | 'head' | 'accounts' | 'proof' | 'index' | 'history';
 
 const SHARES: Readonly<Record<ComputeUse, number>> = {
   payment: 1,
+  follow: 0.97,
   head: 0.95,
   accounts: 0.85,
+  proof: 0.8,
   index: 0.75,
   history: 0.5,
 };
@@ -71,6 +75,81 @@ export class SlidingWindow {
   take(weight: number, now: number): void {
     this.entries.push({ at: now, weight });
     this.used += weight;
+  }
+}
+
+/** The requests of the sender of one network in any minute: at most 12,000 of its 36,000 units. */
+export const SENDS_PER_MINUTE = 300;
+
+/**
+ * The requests of the proofs far below the head of one network in any minute: at most 6,240 of its 36,000 units, so
+ * beside them the accounts keep 24,360 of the 30,600 of their share.
+ */
+export const PROOFS_PER_MINUTE = 240;
+
+/** A cap of the requests of one caller in any minute (`charge` of `EvmRpcOptions`), beside its share of the budget. */
+class RequestsCap {
+  private readonly minute: SlidingWindow;
+
+  constructor(
+    limit: number,
+    private readonly what: string,
+    private readonly now: () => number,
+  ) {
+    this.minute = new SlidingWindow(limit, MINUTE);
+  }
+
+  take(): void {
+    const now = this.now();
+    if (this.minute.waitFor(1, 1, now) > 0) {
+      throw new EvmBudgetUsedUp(`${this.what} of the minute are used up`);
+    }
+    this.minute.take(1, now);
+  }
+}
+
+/** So no number of payments to send keeps others from being followed. */
+export class SendsCap extends RequestsCap {
+  constructor(network: EvmNetworkId, now: () => number = Date.now) {
+    super(SENDS_PER_MINUTE, `${network}: the requests to send payments`, now);
+  }
+}
+
+/** So no payment, however far below the head, keeps the balances from being read. */
+export class ProofsCap extends RequestsCap {
+  constructor(network: EvmNetworkId, now: () => number = Date.now) {
+    super(PROOFS_PER_MINUTE, `${network}: the requests to prove old blocks`, now);
+  }
+}
+
+/** The nonces read per head for the payments of one network (`EvmNonceReads`): this many at once after a pause, */
+export const NONCES_AT_A_HEAD = 120;
+/** and this many a second however long it goes on: at most 360 requests, 7,200 of the 36,000 units, in any minute. */
+export const NONCES_PER_SECOND = 4;
+
+/**
+ * So no number of waiting payments keeps the balances from being read. It fills up again all the time: unlike a cap of a
+ * whole minute it never leaves a payment without any read for the rest of one.
+ */
+export class NoncesCap {
+  private left = NONCES_AT_A_HEAD;
+  private at: number;
+
+  constructor(
+    private readonly network: EvmNetworkId,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.at = now();
+  }
+
+  take(): void {
+    const now = this.now();
+    this.left = Math.min(NONCES_AT_A_HEAD, this.left + (Math.max(0, now - this.at) / SECOND) * NONCES_PER_SECOND);
+    this.at = now;
+    if (this.left < 1) {
+      throw new EvmBudgetUsedUp(`${this.network}: the requests for the nonces of the payments are used up`);
+    }
+    this.left -= 1;
   }
 }
 

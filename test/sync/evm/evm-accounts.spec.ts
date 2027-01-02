@@ -37,6 +37,7 @@ import {
 } from '../../../src/sync/evm/evm-provider';
 import { EVM_METHOD_COSTS, EvmMethod } from '../../../src/sync/evm/evm-rpc-client';
 import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
+import { pollUntil } from '../../support/poll';
 import { accountJobs, simulatedRegistry } from './support/accounts.fixtures';
 
 const REGISTRY = simulatedRegistry('Ethereum');
@@ -2667,6 +2668,53 @@ describe('the account jobs of an EVM network', () => {
       expect(store.scans.has(A)).toBe(false);
       expect(store.stored.size).toBe(count);
       expect(new Set(store.movements.map(({ id }) => id)).size).toBe(2 * count);
+    });
+
+    it('tells of every batch of transactions right after it is stored, whatever becomes of the next page', async () => {
+      const [first, second] = [sent(A, 30), sent(A, 31).slice(30)];
+      let answer: (page: { transfers: EvmIndexedTransfer[]; next: string | null }) => void;
+      let fail: (error: Error) => void;
+      store.scans.set(A, scan({ contracts: [] }));
+      const jobs = jobsWith(() => ({
+        receipt: receiptOf,
+        indexedTransfers: async ({ direction, page }) => {
+          if (direction === 'in') {
+            return { transfers: [], next: null };
+          }
+          return page === null || page === undefined
+            ? { transfers: first, next: 'second' }
+            : new Promise((resolve, reject) => ([answer, fail] = [resolve, reject]));
+        },
+      }));
+      const run = jobs.history.run();
+      await pollUntil(() => answer !== undefined);
+      // The scan stands at its second page. Both batches of the first one are told of, and the history has not ended.
+      expect([store.stored.size, jobs.state.stored, jobs.state.read]).toEqual([30, 2, 0]);
+      fail(new EvmProviderUnavailable('Ethereum: no answer'));
+      await run;
+      expect([jobs.state.stored, jobs.state.read]).toEqual([2, 0]);
+      answer = undefined;
+      const again = jobs.history.run();
+      await pollUntil(() => answer !== undefined);
+      answer({ transfers: second, next: null });
+      await again;
+      expect(store.stored.size).toBe(31);
+      expect(jobs.state.read).toBe(1);
+    });
+
+    it('tells of nothing that is not stored, and of nothing without a transaction', async () => {
+      store.scans.set(A, scan({ contracts: [] }));
+      const incoming = sent(B, 3).map((transfer) => ({ ...transfer, to: A }));
+      const jobs = jobsWith(() => ({
+        indexedTransfers: async ({ direction }) => ({ transfers: direction === 'in' ? incoming : [], next: null }),
+      }));
+      await jobs.history.run();
+      expect([store.movements.length, jobs.state.stored]).toEqual([3, 0]);
+      store.holds = false;
+      store.scans.set(A, scan({ contracts: [] }));
+      const gone = jobsWith(() => ({ receipt: receiptOf, indexedTransfers: onlySent(sent(A, 3)) }));
+      await gone.history.run();
+      expect(gone.state.stored).toBe(0);
     });
 
     it('compares a gap that came up in the run with the head of its own turn', async () => {
