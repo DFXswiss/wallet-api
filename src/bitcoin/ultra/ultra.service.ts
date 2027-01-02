@@ -77,8 +77,9 @@ export const MAX_ULTRA_DESCRIPTOR_LENGTH = 1_000;
 const MAX_PROOFS = 3;
 
 /**
- * Unspent outputs of a key set the account view lists, the unconfirmed ones first, then the largest. Anyone can send to
- * its addresses, so their number has no bound; the balance and `spendable` count all of them.
+ * Unspent outputs of a key set the account view lists: unconfirmed ones before confirmed ones, of each the largest, in
+ * the order of every account view. Anyone can send to its addresses, so their number has no bound; the balance and
+ * `spendable` count all of them.
  */
 export const MAX_KEY_SET_OUTPUTS_IN_VIEW = 1_000;
 

@@ -4163,8 +4163,9 @@ password-protected seed: no route reads how the seed is protected.
     or in a block; or null, and then `receiveMissing` says why: `scanning` until its first scan ended (a gap that grows
     later never brings it back), `sync-error` while an address could not be read;
   - `spendable`: the confirmed sats no payment spends or reserves; 0 while it is not bound;
-  - `utxosComplete`: false when it has more than 1,000 unspent outputs. `utxos` then lists the unconfirmed ones first,
-    then the largest; `balance` and `spendable` count all of them;
+  - `utxosComplete`: false when it has more than 1,000 unspent outputs. `utxos` then lists 1,000
+    of them, unconfirmed ones before confirmed ones and of each the largest, in the order of every account view;
+    `balance` and `spendable` count all of them;
   - `prepared`: its payments that can still be submitted, newest first, each
     `{ preparedId, expiresAt, destination, amount, fee }`, bound or not: a key set stored before the proofs existed may
     have one;

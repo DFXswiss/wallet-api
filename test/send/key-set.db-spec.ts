@@ -771,7 +771,7 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       await expect(view()).resolves.toMatchObject({ spendable: 0, prepared: [], utxosComplete: true });
     });
 
-    it('lists a bounded number of outputs, the unconfirmed and the largest first, and counts all', async () => {
+    it('lists a bounded number of outputs, the unconfirmed and the largest, and counts all', async () => {
       const id = await funded();
       await owner.query(
         `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at",
@@ -785,10 +785,14 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       const wallet = await view(ACCOUNT, id);
       expect(wallet.utxosComplete).toBe(false);
       expect(wallet.utxos).toHaveLength(MAX_KEY_SET_OUTPUTS_IN_VIEW);
-      expect(wallet.utxos.map((utxo) => utxo.value).slice(0, 3)).toEqual([
+      // The order is the one of every account view; the output left out is the smallest confirmed one.
+      expect(wallet.utxos[0]).toMatchObject({ value: 1, confirmed: false });
+      const values = wallet.utxos.map((utxo) => utxo.value).sort((a, b) => a - b);
+      expect([...values.slice(0, 2), ...values.slice(-2)]).toEqual([
         1,
-        100_000,
+        1003,
         1000 + MAX_KEY_SET_OUTPUTS_IN_VIEW,
+        100_000,
       ]);
       const sum =
         100_000 + Array.from({ length: MAX_KEY_SET_OUTPUTS_IN_VIEW - 1 }, (_v, n) => 1002 + n).reduce((a, b) => a + b);
