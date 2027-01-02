@@ -237,8 +237,11 @@ const EVM_PAYMENTS = {
   email: evmPaymentFixture('00000000-0000-4000-8000-0000000e0002', EVM_NONCE + 1),
 };
 type EvmPaymentFixture = 'none' | 'prepared' | 'broadcast';
-/** The OpenCryptoPay payment the account of `EVM_PAYMENTS.stepUp` pays on Base. */
-const EVM_OPEN_CRYPTO_PAY_PAYMENT = '00000000-0000-4000-8000-00000000f0e4';
+/** The OpenCryptoPay payment the account of each of `EVM_PAYMENTS` pays on Base. */
+const EVM_OPEN_CRYPTO_PAY_PAYMENTS = {
+  stepUp: '00000000-0000-4000-8000-00000000f0e4',
+  email: '00000000-0000-4000-8000-00000000f0e5',
+};
 
 const UPSTREAMS = {
   // The local pair of the LNURL host list (loc only): the lookup route accepts a link of it and writes the lookup; only
@@ -354,8 +357,13 @@ type Context = {
   openCryptoPayBody: (step: 'prepare' | 'submit' | 'recover/prepare' | 'recover/submit') => Promise<unknown>;
   /** Leaves the account of `session` with this one EVM payment, or with none, and gives `body`. */
   evmPayment: (session: keyof typeof EVM_PAYMENTS, state: EvmPaymentFixture, body?: unknown) => Promise<unknown>;
-  openCryptoPayEvmBody: (step: 'prepare' | 'submit') => Promise<unknown>;
-  openCryptoPayEvmStored: () => Promise<void>;
+  /**
+   * Leaves the account of `session` with its OpenCryptoPay payment on Base, activated as the sync service leaves it, and
+   * gives the body of the step; for a submit its payment of the family is prepared for it first.
+   */
+  openCryptoPayEvmBody: (session: keyof typeof EVM_PAYMENTS, step: 'prepare' | 'submit') => Promise<unknown>;
+  /** Checks that the submit queued the payment of `session` for the provider. */
+  openCryptoPayEvmStored: (session: keyof typeof EVM_PAYMENTS) => Promise<void>;
 };
 
 function cases(context: Context): Case[] {
@@ -2263,30 +2271,38 @@ function successCases(context: Context): Case[] {
       session: 'keeper',
       json: () => context.openCryptoPayBody('submit'),
     },
-    // On an EVM network: the payment of the account of the EVM cases, whose way the sync service activated.
-    {
-      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/evm/prepare',
-      label: 'prepare the EVM payment of an activated OpenCryptoPay payment',
-      status: 202,
-      openCryptoPayEvm: true,
-      method: 'POST',
-      path: `/v1/wallet/open-crypto-pay/payments/${EVM_OPEN_CRYPTO_PAY_PAYMENT}/evm/prepare`,
-      session: 'stepUp',
-      json: () => context.openCryptoPayEvmBody('prepare'),
-    },
-    {
-      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/evm/submit',
-      label: 'submit the EVM payment of an OpenCryptoPay payment',
-      status: 202,
-      openCryptoPayEvm: true,
-      // As for the submit of the EVM routes: the signed transaction carries no confirmation.
-      featureOff: 'transactionPasskeyConfirmation',
-      method: 'POST',
-      path: `/v1/wallet/open-crypto-pay/payments/${EVM_OPEN_CRYPTO_PAY_PAYMENT}/evm/submit`,
-      session: 'stepUp',
-      json: () => context.openCryptoPayEvmBody('submit'),
-      stored: () => context.openCryptoPayEvmStored(),
-    },
+    // On an EVM network: the payment of an account of the EVM cases, whose way the sync service activated. For a passkey
+    // account (seed protection `prf`) and for the e-mail account, whose seed its password protects (CONTRIBUTING.md,
+    // "A password account is a full DFX Web Wallet account").
+    ...(['stepUp', 'email'] as const).flatMap((session): Case[] => {
+      const payment = `/v1/wallet/open-crypto-pay/payments/${EVM_OPEN_CRYPTO_PAY_PAYMENTS[session]}`;
+      const who = session === 'email' ? 'e-mail account' : 'passkey account';
+      return [
+        {
+          route: 'POST /v1/wallet/open-crypto-pay/payments/:id/evm/prepare',
+          label: `prepare the EVM payment of an activated OpenCryptoPay payment, ${who}`,
+          status: 202,
+          openCryptoPayEvm: true,
+          method: 'POST',
+          path: `${payment}/evm/prepare`,
+          session,
+          json: () => context.openCryptoPayEvmBody(session, 'prepare'),
+        },
+        {
+          route: 'POST /v1/wallet/open-crypto-pay/payments/:id/evm/submit',
+          label: `submit the EVM payment of an OpenCryptoPay payment, ${who}`,
+          status: 202,
+          openCryptoPayEvm: true,
+          // As for the submit of the EVM routes: the signed transaction carries no confirmation.
+          featureOff: 'transactionPasskeyConfirmation',
+          method: 'POST',
+          path: `${payment}/evm/submit`,
+          session,
+          json: () => context.openCryptoPayEvmBody(session, 'submit'),
+          stored: () => context.openCryptoPayEvmStored(session),
+        },
+      ];
+    }),
     {
       route: 'POST /v1/wallet/spark/send/:id/confirm/begin',
       label: 'begin the passkey confirmation of a stored prepared send',
@@ -2744,23 +2760,23 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await storeEvmPayment(app.get(DataSource), sub, EVM_PAYMENTS[session], state);
       return body;
     },
-    openCryptoPayEvmBody: async (step) => {
-      const [, payload] = sessionToken('stepUp').split('.');
+    openCryptoPayEvmBody: async (session, step) => {
+      const [, payload] = sessionToken(session).split('.');
       const { sub } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sub: string };
-      const { id, raw } = EVM_PAYMENTS.stepUp;
+      const { id, raw } = EVM_PAYMENTS[session];
       const dataSource = app.get(DataSource);
-      await storeEvmPayment(dataSource, sub, EVM_PAYMENTS.stepUp, step === 'prepare' ? 'none' : 'prepared');
-      await storeOpenCryptoPayEvmPayment(dataSource, sub, step === 'prepare' ? null : id);
+      await storeEvmPayment(dataSource, sub, EVM_PAYMENTS[session], step === 'prepare' ? 'none' : 'prepared');
+      await storeOpenCryptoPayEvmPayment(dataSource, sub, session, step === 'prepare' ? null : id);
       return step === 'prepare' ? { fee: 'normal' } : { prepareId: id, transaction: raw };
     },
-    openCryptoPayEvmStored: async () => {
+    openCryptoPayEvmStored: async (session) => {
       // Queued for the provider: the broadcaster takes no row with `handover_until`.
       const rows = await app.get(DataSource).query(
         `SELECT status, handover_until IS NOT NULL AS "handover", open_crypto_pay_id AS "payment"
            FROM evm_outgoing_transaction WHERE prepare_id = $1`,
-        [EVM_PAYMENTS.stepUp.id],
+        [EVM_PAYMENTS[session].id],
       );
-      expect(rows).toEqual([{ status: 'queued', handover: true, payment: EVM_OPEN_CRYPTO_PAY_PAYMENT }]);
+      expect(rows).toEqual([{ status: 'queued', handover: true, payment: EVM_OPEN_CRYPTO_PAY_PAYMENTS[session] }]);
     },
   });
 
@@ -3075,10 +3091,6 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 });
 
 /**
- * Puts the live Waystone routes into the shared mode, as a controller started with `WAYSTONE_REGTEST_MODE=shared` has it;
- * gives the way back to the isolated mode. Imported only here: the configuration must not be loaded before `beforeAll`.
- */
-/**
  * Lets OpenCryptoPay pay on the EVM networks and gives the way back. It does so only where these networks are the chains
  * the provider names (`openCryptoPayEvmNetworks`: `prd`), never on `loc`, where this test runs. So for one case its
  * service sees that environment, and the request does the whole work of its endpoint on the rows of this test; the EVM
@@ -3102,8 +3114,10 @@ async function payOnEvm(app: INestApplication): Promise<() => void> {
 async function storeOpenCryptoPayEvmPayment(
   dataSource: DataSource,
   account: string,
+  session: keyof typeof EVM_OPEN_CRYPTO_PAY_PAYMENTS,
   prepareId: string | null,
 ): Promise<void> {
+  const payment = EVM_OPEN_CRYPTO_PAY_PAYMENTS[session];
   const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
   const method = {
     id: 'Base:ETH',
@@ -3119,14 +3133,14 @@ async function storeOpenCryptoPayEvmPayment(
     expiresAt,
   };
   // The outbox row of an earlier case goes with its prepared payment; this one only loses its payment.
-  await dataSource.query(`DELETE FROM open_crypto_pay_payment WHERE id = $1`, [EVM_OPEN_CRYPTO_PAY_PAYMENT]);
+  await dataSource.query(`DELETE FROM open_crypto_pay_payment WHERE id = $1`, [payment]);
   await dataSource.query(
     `INSERT INTO open_crypto_pay_payment (id, wallet_account_id, link, offer_status, offer, resolved_at, selected_method,
        selected_at, activation_method, activated_at, activation)
      VALUES ($1, $2, 'http://localhost:3999/v1/lnurlp/pl_evm', 'offered', $3, now(), 'Base:ETH', now(), 'Base:ETH', now(),
        $4)`,
     [
-      EVM_OPEN_CRYPTO_PAY_PAYMENT,
+      payment,
       account,
       JSON.stringify(offer({ paymentId: 'plp_evm', expiresAt, methods: [method] })),
       JSON.stringify(paid),
@@ -3136,11 +3150,15 @@ async function storeOpenCryptoPayEvmPayment(
     await dataSource.query(
       `UPDATE evm_prepared_payment SET open_crypto_pay_id = $2, handover_until = now() + interval '30 minutes'
        WHERE id = $1`,
-      [prepareId, EVM_OPEN_CRYPTO_PAY_PAYMENT],
+      [prepareId, payment],
     );
   }
 }
 
+/**
+ * Puts the live Waystone routes into the shared mode, as a controller started with `WAYSTONE_REGTEST_MODE=shared` has it;
+ * gives the way back to the isolated mode. Imported only here: the configuration must not be loaded before `beforeAll`.
+ */
 async function runWaystoneShared(app: INestApplication): Promise<() => void> {
   const { ConfigService } = await import('@nestjs/config');
   const { WaystoneLiveController } = await import('../../src/waystone/live/live.controller');

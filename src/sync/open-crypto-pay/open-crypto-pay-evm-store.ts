@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
+import { EVM_OUTGOING_CHANNEL } from '../../evm/evm-payment';
 import { afterEvent } from '../../evm/evm-payment-states';
 import type { SyncDatabase } from '../database';
 import { changeVersions, readVersions } from '../evm/evm-payment-versions';
@@ -101,5 +102,10 @@ export class OpenCryptoPayEvmStore {
        WHERE "id" = $1 AND "status" = 'queued' AND "handover_attempts" = $6`,
       [id, outcome.error, outcome.kind === 'notSent', row.previousSentAt, retryMs, attempts],
     );
+    if (outcome.kind === 'notSent') {
+      // The row may be one the provider never had again, which ends when its quote runs out: the broadcaster of its
+      // network is told, so its wake-up for that moment is set also when the quote ran out during the request.
+      await this.db.query(`SELECT pg_notify('${EVM_OUTGOING_CHANNEL}', $1)`, [row.network]);
+    }
   }
 }

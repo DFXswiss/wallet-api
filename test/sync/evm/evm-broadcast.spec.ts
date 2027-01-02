@@ -1239,6 +1239,109 @@ describe('a payment its provider broadcasts', () => {
     }
   });
 
+  it('wakes the broadcaster at the end of its quote, also while nothing is sent', async () => {
+    for (const [isConfirmed, nextMs, expiryMs, woken] of [
+      // The earlier of the two moments.
+      [true, 1_000, 4_000, [1_000]],
+      [true, 9_000, 4_000, [4_000]],
+      [true, null, 4_000, [4_000]],
+      // One that is over already is ended by the very next run.
+      [true, null, -5, [0]],
+      // Without a confirmed chain nothing is sent, so only the end of a quote wakes.
+      [false, 1_000, 4_000, [4_000]],
+      [false, 1_000, null, []],
+      [true, null, null, []],
+    ] as const) {
+      const steps: string[] = [];
+      const wakes: number[] = [];
+      const store = {
+        expireHandovers: async () => {
+          steps.push('expire');
+          return 0;
+        },
+        takeQueued: async (): Promise<null> => {
+          steps.push('take');
+          return null;
+        },
+        pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs, expiryMs }),
+      };
+      const { sender } = paymentJobs(
+        {
+          network: EVM_NETWORKS.Base,
+          chainId: EVM_NETWORKS.Base.chainId,
+          store: store as never,
+          provider: {} as EvmProvider,
+          parents: new EvmParents(),
+          isConfirmed: () => isConfirmed,
+          metrics: new SyncMetrics(),
+          log,
+        },
+        heads,
+        (job, ms) => void (job === 'broadcast' && wakes.push(ms)),
+      );
+      await sender.run();
+      expect([isConfirmed, nextMs, expiryMs, wakes]).toEqual([isConfirmed, nextMs, expiryMs, woken]);
+      // The run the wake-up starts ends the payment first, and takes only what a node gets.
+      expect(steps).toEqual(isConfirmed ? ['expire', 'take'] : ['expire']);
+    }
+  });
+
+  it('reads the end of the next quote of a queued one with the wake-up', async () => {
+    const pending = { queued: 0, oldestSeconds: 0, nextMs: null as null, expiryMs: 12 };
+    const { calls, store } = recording(() => [pending]);
+    expect(await store.pendingSends('Base', ['3'])).toEqual(pending);
+    const sql = squeezed(calls[0].sql);
+    expect(sql).toContain(`min(h."handover_until") - clock_timestamp()`);
+    expect(sql).toContain(
+      `h."handover_until" IS NOT NULL AND h."status" = 'queued' ` +
+        `AND (h."handover_sent_at" IS NULL OR h."handover_until" > clock_timestamp())) AS "expiryMs"`,
+    );
+    // What a node gets stays without them.
+    expect(sql).toContain(`"next_attempt_at" IS NOT NULL AND ${HANDOVER_EXCLUDED}`);
+    expect(calls[0].params).toEqual(['Base', ['3']]);
+  });
+
+  it('is noted by the follower while no node shows what the provider accepted, and sent by nobody', async () => {
+    const own = payment([original]);
+    const noted: [string, boolean][] = [];
+    Object.assign(own.store, {
+      takeDue: async () => own.due.splice(0).map((id) => ({ ...own.row(id), isHandover: true })),
+      noteHandoverLook: async ({ id }: { id: string }, isUnseen: boolean) => void noted.push([id, isUnseen]),
+    });
+    own.due.push('1');
+    await own.job().run();
+    expect(noted).toEqual([['1', true]]);
+    // Not marked to be sent again, and nothing went to a node.
+    expect([own.queue, own.sent]).toEqual([[], []]);
+    expect(own.versions).toEqual([original]);
+
+    // A node shows it: the note ends.
+    own.options.known = { result: WAITING };
+    own.due.push('1');
+    await own.job().run();
+    expect(noted).toEqual([
+      ['1', true],
+      ['1', false],
+    ]);
+    expect([own.queue, own.sent]).toEqual([[], []]);
+  });
+
+  it('notes the first look that found it at no node, and writes only a change', async () => {
+    const { calls, store } = recording();
+    await store.noteHandoverLook({ id: '7' }, true);
+    await store.noteHandoverLook({ id: '7' }, false);
+    expect(calls.map(({ params }) => params)).toEqual([
+      ['7', true],
+      ['7', false],
+    ]);
+    const sql = squeezed(calls[0].sql);
+    expect(sql).toContain(`SET "handover_unseen_since" = CASE WHEN $2::boolean THEN clock_timestamp() END`);
+    expect(sql).toContain(
+      `WHERE "id" = $1 AND "handover_until" IS NOT NULL AND "status" = 'broadcast' AND "height" IS NULL ` +
+        `AND ("handover_unseen_since" IS NULL) = $2::boolean`,
+    );
+  });
+
   it('is never sped up, and cancelled only once it is recoverable', () => {
     const version = { version: 0, kind: 'payment', height: null } as const;
     const speedUp = { possible: false, reason: 'SpeedUpNotPossible' };

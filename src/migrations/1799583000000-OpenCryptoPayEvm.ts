@@ -8,6 +8,7 @@ export const OPEN_CRYPTO_PAY_EVM_SYNC_UPDATE = [
   'handover_sent_at',
   'handover_attempts',
   'handover_attempt_at',
+  'handover_unseen_since',
 ] as const;
 
 /**
@@ -28,9 +29,12 @@ export const OPEN_CRYPTO_PAY_EVM_SYNC_UPDATE = [
  *   provider never had it.
  * - `handover_attempts`: how often it was handed over.
  * - `handover_attempt_at`: when it is due to be handed over; null once its outcome is known.
+ * - `handover_unseen_since`: of one the provider accepted (`broadcast`) that is in no block: since when every look of
+ *   the follower found it at no node; null while one shows it, and before the first look. From it the nonce may be
+ *   taken back earlier (`evmRecoverableAtSql`).
  *
  * The endpoints write `open_crypto_pay_id` and `handover_until` with the row (they may insert every column of both
- * tables); the sync service updates the three of the hand-over. Every check allows null explicitly. The purge of old
+ * tables); the sync service updates the four of the hand-over. Every check allows null explicitly. The purge of old
  * payments leaves the rows in place (ON DELETE SET NULL).
  */
 export class OpenCryptoPayEvm1799583000000 implements MigrationInterface {
@@ -59,7 +63,10 @@ export class OpenCryptoPayEvm1799583000000 implements MigrationInterface {
            CHECK ("handover_sent_at" IS NULL OR "handover_until" IS NOT NULL),
          ADD COLUMN "handover_attempts" integer NOT NULL DEFAULT 0 CHECK ("handover_attempts" >= 0),
          ADD COLUMN "handover_attempt_at" timestamptz NULL CONSTRAINT "CHK_evm_outgoing_transaction_handover_attempt_at"
-           CHECK ("handover_attempt_at" IS NULL OR "handover_until" IS NOT NULL)`,
+           CHECK ("handover_attempt_at" IS NULL OR "handover_until" IS NOT NULL),
+         ADD COLUMN "handover_unseen_since" timestamptz NULL
+           CONSTRAINT "CHK_evm_outgoing_transaction_handover_unseen_since"
+           CHECK ("handover_unseen_since" IS NULL OR "handover_until" IS NOT NULL)`,
     );
     // The sync service takes the transactions to hand over, and ends those whose quote ran out before.
     await queryRunner.query(

@@ -56,8 +56,12 @@ export const MAX_HANDOVER_PRICE_FACTOR = 2n;
 
 /**
  * The price per gas of a payment its provider broadcasts: the one of the choice, with its highest price raised to the
- * lowest one the provider takes. The provider compares that with what the transaction pays at most (DFXswiss/backend,
- * `EvmUtil.getGasPriceLimitFromHex`). Null when the provider asks for more than the wallet pays.
+ * lowest one the provider takes. The provider compares its lowest price with the lower of two: what the transaction
+ * pays at most (`maxFeePerGas`), and the gas price of the moment on its node plus the tip of the transaction
+ * (DFXswiss/backend, `EvmUtil.getGasPriceLimitFromHex`). Raising the highest price therefore covers the first of them
+ * only: while the price of the network is below the provider's lowest one, the provider can still refuse the payment,
+ * which it does before it broadcasts, so nonce and funds are free again. Null when the provider asks for more than the
+ * wallet pays.
  */
 export function handoverPrice(
   network: EvmNetwork,

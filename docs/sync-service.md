@@ -1568,8 +1568,20 @@ payment not found …`) does not: a repeated delivery of one request gets it aft
   404, 429 and 5xx prove nothing. From the first hand-over on the follower looks for the transaction, so the chain
   decides whatever the provider answers, or does not. After `handover_until` the EVM broadcast job ends a row that was
   never handed over (`rejected`, `handoverExpired` in its run), also while the feature is off; one the provider may
-  have waits for the chain or the user's cancellation at the same nonce. The log names the kind of outcome, never the
-  transaction, an address or the link.
+  have waits for the chain or the user's cancellation at the same nonce. That end is an event, not the work of the
+  interval: the wake-up of the broadcast job covers the end of the next quote of a queued row beside the next attempt
+  of a payment it sends (`pendingSends`, `expiryMs`), also while the chain is not confirmed and no flight is free; the
+  run it starts ends the row and hands nothing to a node. A hand-over that was never made (`notSent`) tells that job
+  (`NOTIFY evm_outgoing`), so the wake-up is set also where the quote ran out during the request. The log names the
+  kind of outcome, never the transaction, an address or the link.
+
+  **Accepted and never published.** The provider answers the hash also where its own broadcast failed without a
+  definite refusal, and the row is `broadcast` then. The follower marks no such row to be sent again. While it finds the
+  transaction at no node and in no block and the chain does not count the nonce, it notes since when
+  (`handover_unseen_since`, `noteHandoverLook`); a look that finds it at a node, a block and an end take the note away,
+  so a reorganization starts the time anew. One hour after that note the user may cancel at the same nonce (README.md,
+  "OpenCryptoPay"), instead of 14 days after the hand-over. Until a block has a version of the nonce the row is the
+  account's unresolved payment of the network, so no later payment takes the next nonce behind it.
 
 - `openCryptoPay.purge` removes payments without a transaction after 24 hours, once an hour.
 

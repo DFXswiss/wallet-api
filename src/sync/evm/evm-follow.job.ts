@@ -263,6 +263,11 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     const known = await this.proof.knownOf(payment);
+    if (payment.isHandover) {
+      // Its provider broadcasts it and this service never does: that no node shows it is noted, with the time since when,
+      // and nothing is sent. The user may take the nonce back earlier for it (README.md, "OpenCryptoPay").
+      await store.noteHandoverLook(payment, known === null && !isNonceUsed(payment));
+    }
     // In a block by the word of a node, or named by the history: soon again, and news of it are not answered yet.
     const isSoon = payment.isNamed || (known !== null && known.height !== null);
     const nextMs = isSoon ? MIN_BACKOFF_MS : LOOK_AGAIN_MS;
@@ -290,8 +295,9 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     const isLost = known === null && !isUsed && payment.status === 'broadcast';
-    // Only the newest version is ever sent again; the last look before it goes out is that of the sender.
-    if (isLost && (await store.nextStep(network.id, payment)) === 'send') {
+    // Only the newest version is ever sent again; the last look before it goes out is that of the sender. Never one its
+    // provider broadcasts: it is not marked here, and the statement that marks one leaves it out as well.
+    if (isLost && !payment.isHandover && (await store.nextStep(network.id, payment)) === 'send') {
       await store.sendAgain(payment);
       onLost();
     }

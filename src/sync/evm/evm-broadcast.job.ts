@@ -79,16 +79,23 @@ export class EvmBroadcastJob implements SyncJob {
     if (expired > 0) {
       this.report.count('handoverExpired', expired);
     }
-    if (!isConfirmed()) {
-      // The confirmation of the chain starts it again.
+    const canSend = isConfirmed();
+    if (canSend) {
+      await this.launchDue();
+    }
+    const { queued, oldestSeconds, nextMs, expiryMs } = await store.pendingSends(network.id, this.flights.ids);
+    // The end of a quote is an event too: a wake-up at its moment, which ends the payment above and hands nothing to a
+    // node. It needs no free flight and no confirmed chain, as the expiry needs neither.
+    const sendMs = canSend && this.flights.free > 0 ? nextMs : null;
+    const dueMs = [sendMs, expiryMs].filter((ms): ms is number => typeof ms === 'number');
+    if (dueMs.length > 0) {
+      wake.in(Math.max(Math.min(...dueMs), 0));
+    }
+    if (!canSend) {
+      // The confirmation of the chain starts the sending again.
       return;
     }
-    await this.launchDue();
-    const { queued, oldestSeconds, nextMs } = await store.pendingSends(network.id, this.flights.ids);
     this.report.outgoing('queued', queued);
-    if (nextMs !== null && this.flights.free > 0) {
-      wake.in(Math.max(nextMs, 0));
-    }
     this.flights.rethrow();
     return { lagSeconds: oldestSeconds };
   }

@@ -1848,13 +1848,16 @@ payment, and the account still cannot pay a second time (below).
    with `handover_until` (the take of the broadcaster, the note of a start, the second send of a lost transaction and the
    wake-up), also after a restart, a retry or the roll-back of a reorganization. It is never sped up (`speedUp.possible`
    `false`).
-4. The nonce and the funds stay reserved until the outcome is known, and while the payment is `queued` every other
-   payment of the account on that network answers 409 `PaymentUnresolved`. The provider answers the hash of the
+4. The nonce and the funds stay reserved until the outcome is known. Until a block has the payment or another version
+   of its nonce, every other payment of the account on that network answers 409 `PaymentUnresolved`, also once the
+   provider accepted it: this service never sends the transaction, so it cannot fill the nonce itself, and a later
+   payment would take the next nonce and wait behind that gap. The provider answers the hash of the
    transaction it took (`accepted`); from then on the chain decides: `confirmed`, or `failed` with `reverted` when the
    transaction is in a block and moved nothing (its fee is paid and the merchant got nothing; the link can be paid
    again). A refusal that proves that nothing was broadcast ends it `rejected` with `refused`
    ([docs/sync-service.md](docs/sync-service.md) lists them, beside Bitcoin's). A transaction that was never handed over
-   before `handover_until` ends `rejected` with `expired`. After an answer that never came (a timeout, a 5xx) or any
+   before `handover_until` ends `rejected` with `expired`, at that moment: the broadcaster of the network is woken for
+   it, and sends nothing. After an answer that never came (a timeout, a 5xx) or any
    other refusal nothing is released (`outcomeUnknown`): it is handed over again until `handover_until`, and the sync
    service looks for the transaction on the chain all the while, so a block or a used nonce settles it.
 5. Recovery: the nonce of a payment that never got into a block is taken back with the cancellation of the family,
@@ -1864,6 +1867,19 @@ payment, and the account still cannot pay a second time (below).
    cancellation is an ordinary version of the payment at the same nonce, which this service broadcasts; at most one of
    the two is ever in a block, and the payment is `recovered` once the cancellation is. There is no speed-up: the merchant
    counts on exactly the transaction the provider holds.
+
+   **Accepted and never published.** The provider answers the hash also where its own broadcast failed without a
+   definite refusal. The payment is `accepted` then, no node ever gets it, and this service does not send it either. So
+   an acceptance no node confirms counts as an outcome nobody knows, with the time of one: while the follower finds the
+   transaction at no node and in no block, and the chain does not count its nonce, it notes since when
+   (`handover_unseen_since`), and `evm.recoverableAt` is one hour after that first look instead of 14 days after the
+   hand-over. A look that finds the transaction at a node, and a block that has it, end the note, so the hour starts
+   anew. The cancellation needs a head of the chain sync that is at most 60 seconds old, as every payment does, so it is
+   never allowed on an observation the sync service no longer makes. It cannot pay twice: it has the nonce of the
+   payment, so a node takes at most one of the two into a block, also when the provider publishes the payment later
+   after all; then whichever is mined first decides, and the merchant is paid or the payment is `recovered`, never both.
+   A payment a node shows keeps the 14 days: the merchant counts on it. Bitcoin has no such earlier time, because the
+   coins of one payment hold no other payment back, while here every later payment of the address waits behind the nonce.
 
 **Never paid twice.** The submit of a payment on Bitcoin or an EVM network and the creation and signing of the Spark send
 take one lock per account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
@@ -1894,8 +1910,8 @@ broadcast by this service. The revert then fails and changes nothing; to stop th
 
 The payments of the EVM networks are stored as every other one of the family. Migration `1799583000000-OpenCryptoPayEvm`
 adds to `evm_prepared_payment` and `evm_outgoing_transaction` the payment they pay (`open_crypto_pay_id`) and
-`handover_until`, and to the outbox the hand-over (`handover_sent_at`, `handover_attempts`, `handover_attempt_at`); all
-are null for every other payment. The same holds as for Bitcoin: a signed payment the provider never got ends `rejected`
+`handover_until`, and to the outbox the hand-over (`handover_sent_at`, `handover_attempts`, `handover_attempt_at`,
+`handover_unseen_since`); all are null for every other payment. The same holds as for Bitcoin: a signed payment the provider never got ends `rejected`
 when its quote runs out, by the broadcaster of its network and whatever the switch says, and the migration cannot be
 reverted once a payment was handed to the provider.
 

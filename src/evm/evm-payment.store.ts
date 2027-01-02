@@ -101,6 +101,14 @@ export type EvmPaymentRow = {
  * chain does not count its nonce as used as far as the chain sync knows, and no other version of it stands. The times
  * are those of a Bitcoin payment (`recoverableAtSql`): an hour after the last hand-over while its outcome is not known,
  * 14 days once the provider took it. One that was never handed over needs none: it ends `rejected` and reserves nothing.
+ *
+ * One the provider took and never published has an earlier time: the provider answers the hash also where its own
+ * broadcast failed without a definite refusal, and this service never sends the transaction. So an acceptance no node
+ * confirms is an outcome nobody knows, with the time of one: an hour from when the follower first found the
+ * transaction at no node, with its nonce not counted, and has found it so at every look since (`handover_unseen_since`,
+ * `EvmPaymentSyncStore.noteHandoverLook`). The Bitcoin payment has no such time because the coins of one payment hold
+ * no other payment back; here every later payment of the address waits behind the nonce. Taking it back can never pay
+ * twice: the cancellation has the same nonce, so at most one of the two is ever in a block.
  */
 export const evmRecoverableAtSql = (alias: string) => `CASE
   WHEN ${alias}."handover_sent_at" IS NOT NULL AND ${alias}."status" IN (${LIVE_STATES_SQL})
@@ -108,8 +116,10 @@ export const evmRecoverableAtSql = (alias: string) => `CASE
     AND NOT EXISTS (SELECT 1 FROM "evm_outgoing_transaction" rv
       WHERE rv."network_id" = ${alias}."network_id" AND rv."from" = ${alias}."from" AND rv."nonce" = ${alias}."nonce"
         AND rv."id" <> ${alias}."id" AND rv."status" <> 'rejected')
-  THEN ${alias}."handover_sent_at" + CASE ${alias}."status"
-    WHEN 'queued' THEN ${HANDOVER_SETTLE_SQL} ELSE ${HANDOVER_ACCEPTED_SETTLE_SQL} END END`;
+  THEN CASE ${alias}."status"
+    WHEN 'queued' THEN ${alias}."handover_sent_at" + ${HANDOVER_SETTLE_SQL}
+    ELSE least(${alias}."handover_sent_at" + ${HANDOVER_ACCEPTED_SETTLE_SQL},
+      ${alias}."handover_unseen_since" + ${HANDOVER_SETTLE_SQL}) END END`;
 
 /** Everything a prepare checks, read in one statement. */
 export type EvmSpendContext = {
@@ -250,11 +260,18 @@ async function paymentOf(
  * A queued payment of the account on the network whose outcome nobody knows yet, so the account starts no other one: no
  * version of it is in a block. One statement over all payments of the account, for the answer of the account and for
  * every prepare and submit alike.
+ *
+ * The payment of an OpenCryptoPay link (`handover_until`) counts also once its provider took it (`broadcast`), until a
+ * version of its nonce is in a block: this service never sends it, so it cannot fill the nonce itself when the provider
+ * did not publish it, and a later payment would take the next nonce and wait behind that gap. Its cancellation is no
+ * new payment and stays possible.
  */
 async function unresolvedOf(db: Queryable, accountId: string, network: EvmNetworkId): Promise<string | null> {
   const rows: { prepare_id: string }[] = await db.query(
     `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
-     WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
+     WHERE o."wallet_account_id" = $1 AND o."network_id" = $2
+       AND (o."status" = 'queued' OR (o."status" = 'broadcast' AND o."handover_until" IS NOT NULL))
+       AND NOT EXISTS (
        SELECT 1 FROM "evm_outgoing_transaction" m
        WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
          AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))

@@ -36,6 +36,8 @@ import {
 } from './open-crypto-pay.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
+/** An account whose seed its password protects; the service never reads which kind an account is. */
+const PASSWORD_ACCOUNT = '00000000-0000-4000-8000-0000000000e3';
 const PREPARE = '00000000-0000-4000-8000-0000000000e2';
 const KEY = { link: LINK, paymentId: PROVIDER_PAYMENT };
 const END = Date.parse(QUOTE_EXPIRATION);
@@ -653,6 +655,31 @@ describe('the payment of an OpenCryptoPay link on an EVM network', () => {
       assetId: EVM_COIN.id,
       amount: '7',
     });
+  });
+
+  // CONTRIBUTING.md, "A password account is a full DFX Web Wallet account": both routes know the account by its id alone
+  // and never read its seed protection, so an account whose seed its password protects gets what one with `prf` gets.
+  // With real accounts of both kinds: test/architecture/endpoints-offline.spec.ts.
+  it.each([
+    ['prf', ACCOUNT],
+    ['password', PASSWORD_ACCOUNT],
+  ])('is prepared and submitted for a %s account alike', async (_seedProtection, account) => {
+    const { service, store, evm } = setup([evmRow()], prd);
+    expect(await service.prepareEvm(account, PAYMENT, 'normal')).toEqual({
+      prepareId: EVM_PREPARE,
+      status: 'estimating',
+      paymentId: PAYMENT,
+    });
+    expect(await service.submitEvm(account, PAYMENT, signed, 'session')).toEqual({
+      httpStatus: 202,
+      body: { prepareId: EVM_PREPARE, status: 'queued', paymentId: PAYMENT },
+    });
+    expect(evm.prepareHandover).toHaveBeenCalledWith(account, 'Polygon', expect.objectContaining(handedOver));
+    expect(evm.submit).toHaveBeenCalledWith(account, 'Polygon', signed, 'session', handedOver);
+    // The payment of the account is all that is read of it.
+    expect(store.payment.mock.calls).toEqual(store.payment.mock.calls.map(() => [account, PAYMENT]));
+    expect(store.create).not.toHaveBeenCalled();
+    expect(store.select).not.toHaveBeenCalled();
   });
 
   it('takes no signed transaction after the quote ran out, but answers the stored outcome', async () => {

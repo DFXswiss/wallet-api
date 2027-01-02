@@ -2,7 +2,7 @@ import { HttpException } from '@nestjs/common';
 import { EvmStoredFees, paymentPrice } from '../../src/evm/evm-fees';
 import { EVM_NETWORKS } from '../../src/evm/evm-networks';
 import type { EvmFunds } from '../../src/evm/evm-payment';
-import type { EvmPaymentRow } from '../../src/evm/evm-payment.store';
+import { EvmPaymentRow, EvmPaymentStore, evmRecoverableAtSql } from '../../src/evm/evm-payment.store';
 import { EvmHandoverPrepare, EvmPayments, MAX_HANDOVER_PRICE_FACTOR, handoverPrice } from '../../src/evm/evm-payments';
 import { TestKey, recipientOf } from './support/evm.fixtures';
 
@@ -313,5 +313,43 @@ describe('submitting the payment of an OpenCryptoPay link on an EVM network', ()
       code: 'PrepareExpired',
     });
     expect(inside.queue).not.toHaveBeenCalled();
+  });
+});
+
+// On a database, with the follower and a cancellation that is mined: test/sync/open-crypto-pay/open-crypto-pay-evm.db-spec.ts.
+describe('a payment the provider accepted and no node shows', () => {
+  const squeezed = (sql: string) => sql.replace(/\s+/g, ' ');
+
+  it('may be taken back an hour after the follower first found it nowhere, and 14 days after its hand-over at the latest', () => {
+    const sql = squeezed(evmRecoverableAtSql('o'));
+    // Never one in a block, one whose nonce the chain counts, or one another version stands for.
+    expect(sql).toContain(
+      `o."handover_sent_at" IS NOT NULL AND o."status" IN ('queued', 'broadcast') AND o."height" IS NULL ` +
+        `AND o."nonce_height" IS NULL AND NOT EXISTS`,
+    );
+    expect(sql).toContain(
+      `THEN CASE o."status" WHEN 'queued' THEN o."handover_sent_at" + interval '1 hour' ` +
+        `ELSE least(o."handover_sent_at" + interval '14 days', o."handover_unseen_since" + interval '1 hour') END END`,
+    );
+  });
+
+  it('keeps every other payment of the account from the next nonce until a block has one of its versions', async () => {
+    const calls: { sql: string; params: unknown[] }[] = [];
+    const answers: unknown[][] = [[{ prepare_id: ID }], []];
+    const db = {
+      query: async (sql: string, params: unknown[] = []) => {
+        calls.push({ sql: squeezed(sql), params });
+        return answers.shift() ?? [];
+      },
+    };
+    const store = new EvmPaymentStore(db as never);
+    expect([await store.unresolved(ACCOUNT, 'Base'), await store.unresolved(ACCOUNT, 'Base')]).toEqual([true, false]);
+    expect(calls[0].params).toEqual([ACCOUNT, 'Base']);
+    expect(calls[0].sql).toContain(
+      `AND (o."status" = 'queued' OR (o."status" = 'broadcast' AND o."handover_until" IS NOT NULL)) AND NOT EXISTS (`,
+    );
+    expect(calls[0].sql).toContain(
+      `AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN ('confirmed', 'reverted'))`,
+    );
   });
 });

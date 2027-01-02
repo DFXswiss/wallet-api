@@ -114,6 +114,11 @@ describe('the migration of OpenCryptoPay on the EVM networks', () => {
         '"CHK_evm_outgoing_transaction_handover_until" CHECK ("handover_until" IS NULL OR "version" = 0)',
     );
     expect(added[4]).toContain('ADD COLUMN "handover_attempts" integer NOT NULL DEFAULT 0');
+    // Since when no node shows what the provider accepted: of such a row only.
+    expect(added[4]).toMatch(
+      /ADD COLUMN "handover_unseen_since" timestamptz NULL\s+CONSTRAINT "CHK_evm_outgoing_transaction_handover_unseen_since"\s+CHECK \("handover_unseen_since" IS NULL OR "handover_until" IS NOT NULL\)/,
+    );
+    expect(OPEN_CRYPTO_PAY_EVM_SYNC_UPDATE).toContain('handover_unseen_since');
     // No column without a default that is not null: the rows stored before stay valid.
     expect(added.every((sql) => !/ADD COLUMN "\w+" \w+ NOT NULL(?! DEFAULT)/.test(sql))).toBe(true);
     expect(statements[statements.length - 1]).toBe(

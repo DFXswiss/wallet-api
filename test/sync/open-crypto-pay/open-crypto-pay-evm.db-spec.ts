@@ -38,6 +38,7 @@ const NEW_COLUMNS = [
   'evm_outgoing_transaction.handover_attempt_at',
   'evm_outgoing_transaction.handover_attempts',
   'evm_outgoing_transaction.handover_sent_at',
+  'evm_outgoing_transaction.handover_unseen_since',
   'evm_outgoing_transaction.handover_until',
   'evm_outgoing_transaction.open_crypto_pay_id',
   'evm_prepared_payment.handover_until',
@@ -220,7 +221,9 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       // The same payment of the provider stands also once it was accepted.
       await own.handovers.handedOver(await take(own), { kind: 'accepted' }, MINUTE);
       expect(await row(paid)).toMatchObject({ status: 'broadcast' });
-      const same = { ...second, key: { link: `${LINK}x`, paymentId: paid.key.paymentId } };
+      // And no other payment of the account takes the next nonce behind one its provider took and no block has.
+      expect(await codeOf(own.payments.prepareTransfer(own.account, NETWORK, transfer))).toBe('PaymentUnresolved');
+      const same ={ ...second, key: { link: `${LINK}x`, paymentId: paid.key.paymentId } };
       expect(await codeOf(own.payments.prepareHandover(own.account, NETWORK, same))).toBe('OpenCryptoPayUnresolved');
     });
 
@@ -490,6 +493,43 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       expect(own.chain.pending(paid.hash)).toBeUndefined();
       expect(await own.payments.payment(own.account, NETWORK, paid.prepareId)).toMatchObject({ state: 'rejected' });
     });
+
+    it('wakes the broadcaster at the end of the quote, which ends the payment then and sends nothing', async () => {
+      const own = await wallet();
+      const paid = await queued(own);
+      const store = new EvmPaymentSyncStore(limited);
+      const inTime = (ms: number | null) => ms !== null && ms > 4 * MINUTE && ms <= 5 * MINUTE;
+      // Nothing waits for a node, and the quote of the payment ends in five minutes.
+      const waiting = await store.pendingSends(NETWORK);
+      expect([waiting.queued, waiting.nextMs, inTime(waiting.expiryMs)]).toEqual([0, null, true]);
+      own.wakes.broadcast.length = 0;
+      await own.broadcast.sender.run();
+      expect(own.wakes.broadcast.map(inTime)).toEqual([true]);
+      expect(await row(paid)).toMatchObject({ status: 'queued', sends: 0 });
+
+      // Handed over, it may still come back as one the provider never had: the wake-up stays until that moment.
+      const taken = await take(own);
+      expect(inTime((await store.pendingSends(NETWORK)).expiryMs)).toBe(true);
+      await own.handovers.handedOver(taken, { kind: 'notSent', error: 'unreachable' }, MINUTE);
+      await quoteRanOut();
+      expect((await store.pendingSends(NETWORK)).expiryMs).toBeLessThanOrEqual(0);
+
+      // The run of that wake-up: the payment ends, nothing goes to a node, and nothing is left to wake for.
+      own.wakes.broadcast.length = 0;
+      await own.broadcast.sender.run();
+      expect(await row(paid)).toMatchObject({ status: 'rejected', last_error: EVM_HANDOVER_EXPIRED_ERROR, sends: 0 });
+      expect(own.chain.pending(paid.hash)).toBeUndefined();
+      expect(own.wakes.broadcast).toEqual([]);
+      expect(await store.pendingSends(NETWORK)).toMatchObject({ nextMs: null, expiryMs: null });
+
+      // One the provider may have is not ended when its quote runs out, so nothing wakes for it afterwards.
+      const other = await wallet();
+      await queued(other);
+      await take(other);
+      expect(inTime((await store.pendingSends(NETWORK)).expiryMs)).toBe(true);
+      await quoteRanOut();
+      expect((await store.pendingSends(NETWORK)).expiryMs).toBeNull();
+    });
   });
 
   describe('the recovery', () => {
@@ -531,6 +571,127 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       await own.mine(EVM_NETWORKS[NETWORK].confirmations);
       expect(await row({ prepareId })).toMatchObject({ status: 'confirmed' });
       expect(await row(paid)).toMatchObject({ status: 'replaced', sends: 0 });
+    });
+
+    /** The follower looks for every payment now, on the head there is. */
+    const look = async (own: Wallet) => {
+      await source.query(
+        `UPDATE "evm_outgoing_transaction" SET "next_look_at" = now() - interval '1 second'
+         WHERE "next_look_at" IS NOT NULL`,
+      );
+      await own.broadcast.follow();
+    };
+
+    // The provider answers the hash also where its own broadcast failed without a definite refusal.
+    it('takes the nonce back one hour after no node showed what the provider accepted, and queues nothing behind it', async () => {
+      const own = await wallet();
+      const paid = await queued(own);
+      await own.handovers.handedOver(await take(own), { kind: 'accepted' }, MINUTE);
+      const cancelled = () => own.payments.replace(own.account, NETWORK, paid.prepareId, 'cancel', 'normal');
+      const transfer = { assetId: ASSET, recipient: TO, amount: '1000', fee: 'normal' as const };
+      expect(await row(paid)).toMatchObject({ status: 'broadcast', handover_unseen_since: null });
+      expect(await codeOf(cancelled())).toBe('PaymentNotCancellable');
+      // No later payment takes the next nonce and waits behind the gap.
+      expect(await codeOf(own.payments.prepareTransfer(own.account, NETWORK, transfer))).toBe('PaymentUnresolved');
+
+      // The follower finds it at no node: that is noted with its time, and nothing is sent.
+      await look(own);
+      const first = await row(paid);
+      expect(first).toMatchObject({ status: 'broadcast', handover_unseen_since: expect.any(Date), sends: 0 });
+      expect(first.next_attempt_at).toBeNull();
+      expect(own.chain.pending(paid.hash)).toBeUndefined();
+      // Every further look that finds the same keeps the time of the first one.
+      await look(own);
+      expect((await row(paid)).handover_unseen_since).toEqual(first.handover_unseen_since);
+      expect(await codeOf(cancelled())).toBe('PaymentNotCancellable');
+      expect(await codeOf(own.payments.prepareTransfer(own.account, NETWORK, transfer))).toBe('PaymentUnresolved');
+
+      // An hour of that, long before the 14 days of a payment a node shows.
+      await source.query(
+        `UPDATE "evm_outgoing_transaction" SET "handover_unseen_since" = now() - interval '61 minutes'
+         WHERE "prepare_id" = $1`,
+        [paid.prepareId],
+      );
+      expect(await own.payments.payment(own.account, NETWORK, paid.prepareId)).toMatchObject({
+        state: 'broadcast',
+        speedUp: { possible: false, reason: 'SpeedUpNotPossible' },
+        cancel: { possible: true },
+      });
+      const { prepareId } = await cancelled();
+      await own.estimates.run();
+      const cancel = await own.payments.payment(own.account, NETWORK, prepareId);
+      expect(cancel.signing.transaction.nonce).toBe(paid.prepared.signing.transaction.nonce);
+      const raw = signPayment(own.key, cancel);
+      await own.payments.submit(own.account, NETWORK, { prepareId, transaction: raw }, 'session');
+      await makeDue();
+      await own.broadcast.run();
+      // Only the cancellation goes to a node, never the payment of the provider.
+      expect(own.chain.pending(decodeTransaction(raw).hash)).toBeDefined();
+      expect(own.chain.pending(paid.hash)).toBeUndefined();
+
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS[NETWORK].confirmations);
+      expect(await row({ prepareId })).toMatchObject({ status: 'confirmed' });
+      expect(await row(paid)).toMatchObject({ status: 'replaced', sends: 0, handover_unseen_since: null });
+      // The nonce is used for good, and the account pays again with the next one.
+      own.chain.mine(1);
+      await own.round();
+      const next = await ordinary(own);
+      expect(next.signing.transaction.nonce).toBe(paid.prepared.signing.transaction.nonce + 1);
+    });
+
+    it('starts that hour anew whenever a node shows the transaction or a block had it', async () => {
+      const own = await wallet();
+      const paid = await queued(own);
+      await own.handovers.handedOver(await take(own), { kind: 'accepted' }, MINUTE);
+      await look(own);
+      expect(await row(paid)).toMatchObject({ handover_unseen_since: expect.any(Date) });
+
+      // The provider publishes it after all: the next look ends the note, whatever its age.
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "handover_unseen_since" = now() - interval '2 hours'`);
+      await own.real.broadcast(paid.raw, async () => true);
+      await look(own);
+      expect(await row(paid)).toMatchObject({ status: 'broadcast', handover_unseen_since: null, sends: 0 });
+      expect(
+        await codeOf(own.payments.replace(own.account, NETWORK, paid.prepareId, 'cancel', 'normal')),
+      ).toBe('PaymentNotCancellable');
+
+      // The note is written with the role of the sync service, and only a change of it.
+      const store = new EvmPaymentSyncStore(limited);
+      const sent = await outgoing(paid);
+      await store.noteHandoverLook(sent, true);
+      const noted = await row(paid);
+      expect(noted.handover_unseen_since).toEqual(expect.any(Date));
+      await store.noteHandoverLook(sent, true);
+      expect(await row(paid)).toEqual(noted);
+
+      // A block answers it, and a reorganization that takes the block back starts the time anew.
+      own.chain.mine(1);
+      await makeDue();
+      await own.round();
+      const mined = await row(paid);
+      expect(mined.height).not.toBeNull();
+      expect(mined.handover_unseen_since).toBeNull();
+      await store.noteHandoverLook(sent, true);
+      expect((await row(paid)).handover_unseen_since).toBeNull();
+      await db.transaction((tx) => rollBackPayments(tx, NETWORK, 0));
+      expect(await row(paid)).toMatchObject({ status: 'broadcast', height: null, handover_unseen_since: null });
+    });
+
+    it('notes nothing of a payment this service sends itself', async () => {
+      const own = await wallet();
+      const usual = await ordinary(own);
+      await own.payments.submit(
+        own.account,
+        NETWORK,
+        { prepareId: usual.prepareId, transaction: signPayment(own.key, usual) },
+        'session',
+      );
+      await own.broadcast.run();
+      expect(await row(usual)).toMatchObject({ status: 'broadcast', handover_until: null });
+      await new EvmPaymentSyncStore(limited).noteHandoverLook(await outgoing(usual), true);
+      expect(await row(usual)).toMatchObject({ handover_unseen_since: null });
     });
   });
 
@@ -600,7 +761,7 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       );
       const owner = (await source.query(`SELECT current_user AS "name"`))[0].name as string;
       const refused = (constraint: string) => expect.stringContaining(constraint);
-      for (const column of ['handover_sent_at', 'handover_attempt_at']) {
+      for (const column of ['handover_sent_at', 'handover_attempt_at', 'handover_unseen_since']) {
         expect(await asRole(owner, `UPDATE "evm_outgoing_transaction" SET "${column}" = now()`)).toEqual(
           refused(`CHK_evm_outgoing_transaction_${column}`),
         );
@@ -611,6 +772,7 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       expect(await named('pg_constraint', 'conname')).toEqual([
         'CHK_evm_outgoing_transaction_handover_attempt_at',
         'CHK_evm_outgoing_transaction_handover_sent_at',
+        'CHK_evm_outgoing_transaction_handover_unseen_since',
         'CHK_evm_outgoing_transaction_handover_until',
         'CHK_evm_prepared_payment_handover_until',
         'FK_evm_outgoing_transaction_open_crypto_pay',

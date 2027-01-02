@@ -721,7 +721,12 @@ describe('the EVM networks in the OpenCryptoPay module of the sync service', () 
           fetch: async () => Promise.reject(refused),
         });
         await run(OPEN_CRYPTO_PAY_JOBS.handovers);
-        expect(db.calls[db.calls.length - 1].params.slice(2, 4)).toEqual([true, previousSentAt]);
+        expect(db.calls[db.calls.length - 2].params.slice(2, 4)).toEqual([true, previousSentAt]);
+        // The broadcaster of the network is told: it ends a payment the provider never had when its quote runs out, and
+        // sets its wake-up for that moment by this.
+        const told = db.calls[db.calls.length - 1];
+        expect(told.sql).toContain(`pg_notify('evm_outgoing', $1)`);
+        expect(told.params).toEqual(['Polygon']);
       }
     });
   });

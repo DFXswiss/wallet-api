@@ -111,12 +111,14 @@ It can be neither cancelled nor sped up.
 
 An OpenCryptoPay payment on an EVM network is a version of the EVM outbox (`evm_outgoing_transaction`) with
 `handover_until`, and follows the states of [evm-foundation.md](evm-foundation.md): `queued` until the provider answers
-(nonce and funds reserved, the account's unresolved payment of that network), `accepted` once it answered with a
-transaction id, `rejected` after a refusal that proves that nothing was sent or when it was never handed over before
-the quote ended. The EVM broadcaster never sends it. It cannot be sped up; the existing cancellation at the same nonce
-(`POST /v1/wallet/evm/:network/payments/:prepareId/cancel`) takes the nonce back, from one hour after the last
-hand-over while the outcome is unknown and from 14 days after it while the provider accepted it and the chain shows
-nothing. Either the payment or the cancellation is mined, never both.
+(nonce and funds reserved), `accepted` once it answered with a transaction id, `rejected` after a refusal that proves
+that nothing was sent or, at the end of the quote, when it was never handed over before. Until a block has a version
+of its nonce it is the account's unresolved payment of that network, also once it is `accepted`: nothing is queued
+behind a nonce this service cannot fill itself. The EVM broadcaster never sends it. It cannot be sped up; the existing
+cancellation at the same nonce (`POST /v1/wallet/evm/:network/payments/:prepareId/cancel`) takes the nonce back, from
+one hour after the last hand-over while the outcome is unknown, from one hour after the sync service first found an
+accepted transaction at no node and in no block (and has found it so since), and from 14 days after the hand-over of
+an accepted one a node shows. Either the payment or the cancellation is mined, never both.
 
 ## Lost answers
 
