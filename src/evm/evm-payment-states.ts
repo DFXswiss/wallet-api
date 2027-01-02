@@ -173,21 +173,17 @@ export function outcomeOf(versions: readonly Pick<EvmVersion, 'kind' | 'status' 
   return { state: versions.length === 0 ? 'none' : versions.some(isLive) ? 'open' : 'overtaken' };
 }
 
-/** Why a payment cannot be sped up or cancelled anymore, each with a sentence that says what became of it. */
+/** What became of a payment one of whose versions is in a block, each with a sentence that says it. */
 export type EvmOutcomeCode =
   | 'PaymentInBlock'
   | 'CancellationInBlock'
   | 'PaymentAlreadyConfirmed'
   | 'PaymentConfirmed'
   | 'PaymentReverted'
-  | 'PaymentCancelled'
-  | 'SpeedUpNotPossible'
-  | 'PaymentNotCancellable';
+  | 'PaymentCancelled';
 
-function outcomeCode(outcome: Exclude<EvmOutcome, { state: 'none' | 'open' }>, isCancelling: boolean): EvmOutcomeCode {
+function outcomeCode(outcome: Extract<EvmOutcome, { isCancel: boolean }>, isCancelling: boolean): EvmOutcomeCode {
   switch (outcome.state) {
-    case 'overtaken':
-      return isCancelling ? 'PaymentNotCancellable' : 'SpeedUpNotPossible';
     case 'inBlock':
       return outcome.isCancel ? 'CancellationInBlock' : 'PaymentInBlock';
     case 'ended':
@@ -205,7 +201,8 @@ function outcomeCode(outcome: Exclude<EvmOutcome, { state: 'none' | 'open' }>, i
  * What a submit or a begun confirmation answers for a version of this kind that was not sent: refused by the network,
  * expired, released, or not accepted here. It follows the whole payment. `nothingSent`: the plain answer, whose sentence
  * says that nothing left the wallet, which only `none` proves. `inProgress`: another version can still be mined.
- * `overtaken`: another transaction took the place of the payment itself. Else the code of what became of it.
+ * `overtaken`: another transaction took the place of the payment, with all its versions. Else the code of what became
+ * of it.
  */
 export function unsentAnswer(
   kind: EvmPaymentKind,
@@ -218,14 +215,15 @@ export function unsentAnswer(
     case 'open':
       return 'inProgress';
     case 'overtaken':
-      return kind === 'payment' ? 'overtaken' : outcomeCode(outcome, kind === 'cancel');
+      return 'overtaken';
     default:
       return outcomeCode(outcome, kind === 'cancel');
   }
 }
 
 /** Every `reason` of {@link possibleOf}. */
-export type EvmImpossible = EvmOutcomeCode | 'PaymentNotBroadcast' | 'CancelPending';
+export type EvmImpossible =
+  EvmOutcomeCode | 'PaymentNotBroadcast' | 'CancelPending' | 'SpeedUpNotPossible' | 'PaymentNotCancellable';
 
 /** `EvmPossible` of the answer, with the codes it can name. */
 type Possible = { possible: true } | { possible: false; reason: EvmImpossible };

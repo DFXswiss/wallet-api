@@ -147,14 +147,15 @@ describe('what the customer is answered', () => {
   const CANCELLED: EvmPaymentKind[] = ['payment', 'cancel'];
 
   /**
-   * Every row of the table "answers" of the document: the versions, `speedUp` and `cancel`, and what a speed-up and a
-   * cancellation that were not sent are answered.
+   * The rows of the first table "The states of a payment" of the document by their numbers: the versions, `speedUp` and
+   * `cancel`, and what a speed-up and a cancellation that were not sent are answered. Rows 1 and 2, which have no
+   * version that counts, follow below. 7, 10 and 15 are answered as the rows their versions are in then.
    */
   it.each<[string, EvmPaymentKind[], string[], object, object, string, string]>([
-    ['queued', PAID, ['queued'], no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'inProgress', 'inProgress'],
-    ['on its way', PAID, ['broadcast'], yes, yes, 'inProgress', 'inProgress'],
+    ['3, queued', PAID, ['queued'], no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'inProgress', 'inProgress'],
+    ['4, on its way', PAID, ['broadcast'], yes, yes, 'inProgress', 'inProgress'],
     [
-      'on its way with a version missing',
+      '6, on its way with a version missing',
       [...PAID, ...SPED_UP],
       ['broadcast', 'gap', 'broadcast'],
       no('SpeedUpNotPossible'),
@@ -162,39 +163,59 @@ describe('what the customer is answered', () => {
       'inProgress',
       'inProgress',
     ],
-    ['being cancelled', CANCELLED, ['broadcast', 'broadcast'], no('CancelPending'), yes, 'inProgress', 'inProgress'],
+    ['5, being cancelled', CANCELLED, ['broadcast', 'broadcast'], no('CancelPending'), yes, 'inProgress', 'inProgress'],
+    [
+      '14, overtaken',
+      SPED_UP,
+      ['replaced<9', 'replaced<9'],
+      no('SpeedUpNotPossible'),
+      no('PaymentNotCancellable'),
+      'overtaken',
+      'overtaken',
+    ],
     ...(
       [
-        ['in a block', PAID, ['broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
-        ['in a block, sped up', SPED_UP, ['broadcast', 'broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
+        ['8, in a block', PAID, ['broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
+        ['8, in a block, sped up', SPED_UP, ['broadcast', 'broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
         [
-          'in a block before its cancellation',
+          '8, in a block before its cancellation',
           CANCELLED,
           ['broadcast@7', 'broadcast'],
           'PaymentInBlock',
           'PaymentInBlock',
         ],
-        ['cancelled in a block', CANCELLED, ['broadcast', 'broadcast@7'], 'CancellationInBlock', 'CancellationInBlock'],
-        ['confirmed', PAID, ['confirmed@7<7'], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
-        ['confirmed, sped up', SPED_UP, ['replaced<7', 'confirmed@7<7'], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
-        ['reverted', PAID, ['reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
-        ['reverted, sped up', SPED_UP, ['replaced<7', 'reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
         [
-          'reverted beside one still queued',
+          '9, cancelled in a block',
+          CANCELLED,
+          ['broadcast', 'broadcast@7'],
+          'CancellationInBlock',
+          'CancellationInBlock',
+        ],
+        ['11, confirmed', PAID, ['confirmed@7<7'], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
+        [
+          '11, confirmed, sped up',
+          SPED_UP,
+          ['replaced<7', 'confirmed@7<7'],
+          'PaymentAlreadyConfirmed',
+          'PaymentConfirmed',
+        ],
+        ['12, reverted', PAID, ['reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
+        ['12, reverted, sped up', SPED_UP, ['replaced<7', 'reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
+        [
+          '12, reverted beside one still queued',
           CANCELLED,
           ['reverted@7<7', 'queued'],
           'PaymentReverted',
           'PaymentReverted',
         ],
-        ['cancelled', CANCELLED, ['replaced<7', 'confirmed@7<7'], 'PaymentCancelled', 'PaymentCancelled'],
+        ['13, cancelled', CANCELLED, ['replaced<7', 'confirmed@7<7'], 'PaymentCancelled', 'PaymentCancelled'],
         [
-          'cancelled by one that reverted',
+          '13, cancelled by one that reverted',
           CANCELLED,
           ['replaced<7', 'reverted@7<7'],
           'PaymentCancelled',
           'PaymentCancelled',
         ],
-        ['overtaken', PAID, ['replaced<9'], 'SpeedUpNotPossible', 'PaymentNotCancellable'],
       ] as [string, EvmPaymentKind[], string[], string, string][]
     ).map(
       ([name, kinds, all, speedUp, cancel]) =>
@@ -208,7 +229,7 @@ describe('what the customer is answered', () => {
           string,
         ],
     ),
-  ])('while the payment is %s (%j, %j)', (_name, kinds, all, speedUp, cancel, unsentSpeedUp, unsentCancel) => {
+  ])('in row %s (%j, %j)', (_name, kinds, all, speedUp, cancel, unsentSpeedUp, unsentCancel) => {
     // A `gap` is a version that was refused, so it is not among those that count.
     const given = answered(kinds, ...all.map((one) => (one === 'gap' ? 'rejected' : one))).filter(
       ({ status }) => status !== 'rejected',
@@ -217,6 +238,48 @@ describe('what the customer is answered', () => {
       expect(possibleOf(given, isRejected)).toEqual({ speedUp, cancel });
     }
     expect([unsentAnswer('speedUp', given), unsentAnswer('cancel', given)]).toEqual([unsentSpeedUp, unsentCancel]);
+  });
+
+  /** Rows 10 and 15: after a reorg the payment is answered as one that is on its way, whatever it was before. */
+  it.each<[string, EvmPaymentKind[], string[], number, string[], object, object]>([
+    ['10, a shallow reorg', SPED_UP, ['broadcast', 'broadcast@7'], 6, ['broadcast', 'broadcast'], yes, yes],
+    [
+      '10, a shallow reorg of a cancellation',
+      CANCELLED,
+      ['broadcast', 'broadcast@7'],
+      6,
+      ['broadcast', 'broadcast'],
+      no('CancelPending'),
+      yes,
+    ],
+    ['15, a deep reorg of a confirmed one', PAID, ['confirmed@7<7'], 6, ['broadcast'], yes, yes],
+    [
+      '15, a deep reorg of a reverted one',
+      SPED_UP,
+      ['replaced<7', 'reverted@7<7'],
+      6,
+      ['broadcast', 'broadcast'],
+      yes,
+      yes,
+    ],
+    [
+      '15, a deep reorg of a cancelled one',
+      CANCELLED,
+      ['replaced<7', 'confirmed@7<7'],
+      6,
+      ['broadcast', 'broadcast'],
+      no('CancelPending'),
+      yes,
+    ],
+    ['15, a deep reorg of an overtaken one', PAID, ['replaced<9'], 8, ['broadcast'], yes, yes],
+  ])('in row %s, by the versions that are open again', (_name, kinds, before, forkHeight, after, speedUp, cancel) => {
+    const now = afterEvent(versions(...before), { type: 'reorganised', forkHeight });
+    expect(now.map(text)).toEqual(after);
+    const open = now.map((version, at) => ({ ...version, kind: kinds[at] }));
+    expect(possibleOf(open, false)).toEqual({ speedUp, cancel });
+    for (const kind of ['speedUp', 'cancel'] as const) {
+      expect(unsentAnswer(kind, open)).toBe('inProgress');
+    }
   });
 
   it('says that nothing was sent only when no other version counts', () => {

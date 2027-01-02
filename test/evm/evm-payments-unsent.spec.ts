@@ -168,24 +168,45 @@ describe.each(WAYS)('%s', (_name, plain, rest, work) => {
     expect(body.userMessage).not.toMatch(NOTHING);
   });
 
-  it.each<[string, EvmPaymentRow['versions'], string, string]>([
-    ['is in a block', [version({ height: 7 })], 'PaymentInBlock', 'PaymentInBlock'],
-    ['is confirmed', [version({ status: 'confirmed', height: 7 })], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
-    ['failed', [version({ status: 'reverted', height: 7 })], 'PaymentReverted', 'PaymentReverted'],
+  // The numbers are the rows of the two tables "The states of a payment" of the document; the last column is what the
+  // sentence says of paying again.
+  it.each<[string, EvmPaymentRow['versions'], string, string, RegExp]>([
     [
-      'is being cancelled in a block',
+      'is in a block (8)',
+      [version({ height: 7 })],
+      'PaymentInBlock',
+      'PaymentInBlock',
+      /Please do not send it again\.$/,
+    ],
+    [
+      'is being cancelled in a block (9)',
       [version({}), version({ version: 1, kind: 'cancel', height: 7 })],
       'CancellationInBlock',
       'CancellationInBlock',
+      /Please wait until it is final\.$/,
     ],
     [
-      'was cancelled',
+      'is confirmed (11)',
+      [version({ status: 'confirmed', height: 7 })],
+      'PaymentAlreadyConfirmed',
+      'PaymentConfirmed',
+      /^This payment is already confirmed/,
+    ],
+    [
+      'failed (12)',
+      [version({ status: 'reverted', height: 7 })],
+      'PaymentReverted',
+      'PaymentReverted',
+      /check your balance before you send it again\.$/,
+    ],
+    [
+      'was cancelled (13)',
       [version({ status: 'replaced' }), version({ version: 1, kind: 'cancel', status: 'confirmed', height: 7 })],
       'PaymentCancelled',
       'PaymentCancelled',
+      /did not reach its destination/,
     ],
-    ['was overtaken', [version({ status: 'replaced' })], 'SpeedUpNotPossible', 'PaymentNotCancellable'],
-  ])('says that its payment %s', async (_state, versions, speedUp, cancel) => {
+  ])('says that its payment %s', async (_state, versions, speedUp, cancel, advice) => {
     for (const [kind, code] of [
       ['speedUp', speedUp],
       ['cancel', cancel],
@@ -193,9 +214,20 @@ describe.each(WAYS)('%s', (_name, plain, rest, work) => {
       const body = await answer(kind, versions);
       expect(body.code).toBe(code);
       expect(body.userMessage).not.toMatch(NOTHING);
-      expect(/already confirmed/.test(body.userMessage)).toBe(versions[0].status === 'confirmed');
+      expect(body.userMessage).toMatch(advice);
     }
   });
+
+  it.each(['speedUp', 'cancel'] as const)(
+    'says of a %s that another transaction took the place of its payment (14)',
+    async (kind) => {
+      const body = await answer(kind, [version({ status: 'replaced' })]);
+      // A used nonce is what a submit finds before it looks at the confirmation once more.
+      const code = plain === 'TransactionConfirmationInvalid' ? 'NonceTaken' : plain;
+      expect(body).toMatchObject({ code, reason: 'evmPaymentOvertaken' });
+      expect(body.userMessage).toMatch(/check your balance before you send it again/);
+    },
+  );
 });
 
 describe('the plain answer', () => {
@@ -203,6 +235,10 @@ describe('the plain answer', () => {
     const body = await bodyOf(work(row({ ...rest, kind: 'payment', replacesId: null, version: 0, versions: [] })));
     expect(body).toMatchObject({ code: plain });
     expect(body.reason).toBe(plain === 'BroadcastRejected' ? 'evmBroadcastRejected' : undefined);
+    // Rows 1 and 2: what ended may be paid again.
+    if (['PrepareExpired', 'BroadcastRejected', 'NonceTaken'].includes(plain)) {
+      expect(body.userMessage).toMatch(/Please start a new payment\.$/);
+    }
   });
 
   it('says nothing of the payment for an id nobody knows, which can have been that of a replacement', async () => {

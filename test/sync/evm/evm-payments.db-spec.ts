@@ -878,9 +878,9 @@ describe('the payments of an EVM network', () => {
     });
 
     it.each([
-      ['cancel', 'PaymentConfirmed', 'PaymentNotCancellable'],
-      ['speedUp', 'PaymentAlreadyConfirmed', 'SpeedUpNotPossible'],
-    ] as const)('that is refused answers what became of the payment: %s', async (kind, confirmed, replaced) => {
+      ['cancel', 'PaymentConfirmed'],
+      ['speedUp', 'PaymentAlreadyConfirmed'],
+    ] as const)('that is refused answers what became of the payment: %s', async (kind, confirmed) => {
       const own = await wallet();
       const first = await own.sent({ recipient: recipientOf('c0de01') });
       const replacement = await own.replacement(first, kind);
@@ -908,7 +908,61 @@ describe('the payments of an EVM network', () => {
       await own.end(first, `"status" = 'confirmed'`);
       expect(await outcome()).toMatchObject({ code: confirmed });
       await own.end(first, `"status" = 'replaced', "height" = NULL`);
-      expect(await outcome()).toMatchObject({ code: replaced });
+      expect(await outcome()).toMatchObject({ code: 'BroadcastRejected', reason: 'evmPaymentOvertaken' });
+    });
+
+    // The rows of the second table "The states of a payment" of docs/evm-foundation.md by their numbers: the payment and
+    // the version that replaces it, and which of them are reserved: both (what takes most), the second, or none.
+    const QUEUED = `"status" = 'queued'`;
+    const SENT = `"status" = 'broadcast'`;
+    /** A block the address was not read at yet, and one below its last read. */
+    const LATER = '1000000';
+    const READ = '1';
+    const ended = (status: string, height = LATER) =>
+      `"status" = '${status}', "ended_at" = now(), "ended_height" = ${height}` +
+      (status === 'replaced' ? '' : `, "height" = ${height}`);
+    it.each<[string, 'speedUp' | 'cancel', string, string, 'both' | 'second' | 'none']>([
+      ['3, queued', 'speedUp', SENT, QUEUED, 'both'],
+      ['4, sent', 'speedUp', SENT, SENT, 'both'],
+      ['5, being cancelled', 'cancel', SENT, SENT, 'both'],
+      ['8, in a block', 'speedUp', SENT, `${SENT}, "height" = ${LATER}`, 'both'],
+      ['9, cancelled in a block', 'cancel', SENT, `${SENT}, "height" = ${LATER}`, 'both'],
+      ['11, confirmed', 'speedUp', ended('replaced'), ended('confirmed'), 'second'],
+      ['11, confirmed and read', 'speedUp', ended('replaced', READ), ended('confirmed', READ), 'none'],
+      ['12, reverted', 'speedUp', ended('replaced'), ended('reverted'), 'second'],
+      ['13, cancelled', 'cancel', ended('replaced'), ended('confirmed'), 'second'],
+      ['14, overtaken', 'speedUp', ended('replaced'), ended('replaced'), 'none'],
+    ])('reserves what its state says: row %s', async (_row, kind, before, after, reserved) => {
+      const own = await wallet();
+      const first = await own.sent({ assetId: 'Base:USDC', amount: '200', recipient: recipientOf('c0de01') });
+      const second = await own.replacement(first, kind);
+      await own.submit(second);
+      const held = (await source.query(`SELECT "asset_id", "amount" FROM "evm_balance" WHERE "address" = $1`, [
+        own.key.address,
+      ])) as { asset_id: string; amount: string }[];
+      const balance = (id: string) => BigInt(held.find(({ asset_id }) => asset_id === id).amount);
+      await own.end(first, before);
+      await own.end(second, after);
+      const [one, two] = [first, second].map(({ fee }) => BigInt(fee.ceiling));
+      const fee = { both: one > two ? one : two, second: two, none: 0n }[reserved];
+      // The amount of a token also for its cancellation, which moves none: too much until the next read, never too little.
+      const token = reserved === 'none' ? 0n : 200n;
+      for (const funds of [
+        await new EvmPaymentTransaction(source, 'Base', own.key.address).funds(),
+        await new EvmPaymentSyncStore(db).funds('Base', own.key.address, '999'),
+      ]) {
+        const available = availableOf(funds);
+        expect(balance('Base:USDC') - available('Base:USDC')).toBe(token);
+        expect(balance(own.native) - available(own.native)).toBe(fee);
+      }
+      // A queued payment keeps the next one waiting.
+      if (after === QUEUED) {
+        expect(await codeOf(own.ask())).toBe('PaymentUnresolved');
+        return;
+      }
+      const { prepareId } = await own.ask();
+      const [next] = await source.query(`SELECT "nonce" FROM "evm_prepared_payment" WHERE "id" = $1`, [prepareId]);
+      expect(next.nonce).toBe('1');
     });
 
     it('that came while the payment ended ends with it, and is not sent', async () => {

@@ -2633,7 +2633,7 @@ A `reason` has a sentence of its own in `userMessage`, because the sentence of t
 A speed-up or a cancellation that was not sent says nothing of the payment it belongs to. So each error of such a version
 (`PrepareExpired`, `PrepareNotFound`, `PaymentNotSubmitted`, `NonceTaken`, `TransactionMismatch`, `SignatureInvalid`,
 `BroadcastRejected` and the errors of the confirmation) has the `reason` `evmPaymentInProgress` while the payment can
-still be mined, and `evmPaymentOvertaken` when another transaction took its nonce. Once the payment or its cancellation
+still be mined, and `evmPaymentOvertaken` when another transaction took its nonce (a submit answers `NonceTaken` then). Once the payment or its cancellation
 is in a block, the answer is the code of that instead. An app must not offer to pay again after any of these. An id
 nobody knows has the `reason` `evmPrepareNotFound`.
 
