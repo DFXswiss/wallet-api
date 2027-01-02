@@ -36,19 +36,33 @@ export function redemptionOf({ balance, canRedeem, holdingDuration, readAt }: Ho
     : { redeemable: false, redeemableFrom: unlockedAt(readAt, holdingDuration) };
 }
 
+/** FPS an address received, also by unwrapping or buying, and when, in seconds since 1970. */
+export interface ReceivedFps {
+  amount: bigint;
+  at: number;
+}
+
 /**
- * From when an address can sell its FPS after it received `received` more, also by unwrapping or buying: the holding
- * time it has counts only for the balance it had, `holdingDuration * balance / (balance + received)`.
+ * From when an address can sell the `balance` of FPS it holds now, after it received some of them since the block of
+ * `state`. The contract asks for the average time of holding: what was received counts from its own time, the rest since
+ * the time the contract said. How much went out in between is not known here, so the newest ones count as those that are
+ * left: the answer is never earlier than that of the contract.
  */
-export function redemptionAfterReceiving(state: HoldingState, received: bigint): Redemption {
-  if (received <= 0n) {
+export function redemptionAfterReceiving(state: HoldingState, received: readonly ReceivedFps[]): Redemption {
+  let rest = state.balance;
+  let sum = 0n;
+  for (const { amount, at } of [...received].sort((a, b) => b.at - a.at)) {
+    const left = amount < rest ? amount : rest;
+    rest -= left;
+    sum += left * BigInt(at);
+  }
+  if (rest === state.balance) {
     return redemptionOf(state);
   }
-  const holdingDuration = Number((BigInt(state.holdingDuration) * state.balance) / (state.balance + received));
-  return redemptionOf({
-    balance: state.balance + received,
-    canRedeem: holdingDuration >= MIN_HOLDING_SECONDS,
-    holdingDuration,
-    readAt: state.readAt,
-  });
+  sum += rest * BigInt(state.readAt - state.holdingDuration);
+  // Rounded up: to the later second.
+  const heldSince = Number((sum + state.balance - 1n) / state.balance);
+  const holdingDuration = state.readAt - heldSince;
+  const canRedeem = state.canRedeem && holdingDuration >= MIN_HOLDING_SECONDS;
+  return redemptionOf({ ...state, canRedeem, holdingDuration });
 }

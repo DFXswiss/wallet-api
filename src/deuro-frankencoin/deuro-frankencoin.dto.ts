@@ -140,7 +140,7 @@ export class SavingsRatesResponseDto {
   rates: SavingsRateDto[];
 }
 
-export class AccountStateDto extends OmitType(ContractStateDto, ['block']) {
+export class AccountStateDto extends OmitType(ContractStateDto, ['block', 'stale']) {
   @ApiProperty({
     type: Number,
     nullable: true,
@@ -149,6 +149,9 @@ export class AccountStateDto extends OmitType(ContractStateDto, ['block']) {
     example: 26744281,
   })
   block: number | null;
+
+  @ApiProperty({ description: 'True once the state is older than 60 seconds; its values are still answered.' })
+  stale: boolean;
 }
 
 export class SavingsPositionDto {
@@ -194,7 +197,8 @@ export class SharesDto {
   @ApiProperty({
     type: Boolean,
     nullable: true,
-    description: 'Whether the FPS can be redeemed; false without any, null while the balance of FPS was not read.',
+    description:
+      'Whether the FPS can be redeemed; false without any. Null while it is not known: the balance of FPS was not read, or a reorg took back the block of `state`.',
   })
   redeemable: boolean | null;
 
@@ -202,7 +206,7 @@ export class SharesDto {
     type: String,
     nullable: true,
     description:
-      'From when the FPS can be redeemed if nothing changes, ISO 8601; null when they can or there are none.',
+      'From when the FPS can be redeemed if nothing changes, ISO 8601, always to come. Null when they can, when there are none, while `redeemable` is null, and once the time has passed but the contract was not asked since.',
   })
   redeemableFrom: string | null;
 }

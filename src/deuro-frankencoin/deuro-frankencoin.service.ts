@@ -86,29 +86,38 @@ const positionOf = (position?: StoredPosition): Omit<SavingsPositionDto, 'versio
 
 /**
  * The shares and whether the FPS can be redeemed. The balance can be newer than the state, and the contract says of an
- * address without FPS that it can redeem: what came in since the state counts as received after it, so FPS that were
- * just bought never show as redeemable.
+ * address without FPS that it can redeem: what came in since the state counts from its own time, so FPS that were just
+ * bought never show as redeemable. FPS of which nobody knows when they came in count from the read of the balance, which
+ * is never too early. Nothing is known of the redemption while the block of the state is no longer on the chain.
  */
-function sharesOf({ fps, wfps, fpsReceivedSince, readAt }: StoredShares, state: StoredAccountState): SharesDto {
+function sharesOf(
+  { fps, wfps, fpsReceivedSince, readAt }: StoredShares,
+  state: StoredAccountState,
+  now: number,
+): SharesDto {
   const amounts = {
     fps: fps?.toString() ?? null,
     wfps: wfps?.toString() ?? null,
     balancesReadAt: readAt?.toISOString() ?? null,
   };
-  if (fps === null) {
+  if (fps === null || (fps > 0n && !state.isOnChain)) {
     return { ...amounts, redeemable: null, redeemableFrom: null };
   }
-  const received = fpsReceivedSince < fps ? fpsReceivedSince : fps;
   const { redeemable, redeemableFrom } = redemptionAfterReceiving(
     {
-      balance: fps - received,
+      balance: fps,
       canRedeem: state.canRedeem,
       holdingDuration: state.holdingDuration,
       readAt: Math.floor(state.block.time.getTime() / 1000),
     },
-    received,
+    fpsReceivedSince.map(({ amount, at }) => ({
+      amount,
+      at: Math.ceil((at ?? readAt ?? new Date(now)).getTime() / 1000),
+    })),
   );
-  return { ...amounts, redeemable, redeemableFrom: redeemableFrom === null ? null : isoOf(redeemableFrom) };
+  // A time that has passed since the state says nothing any more: only the contract unlocks the FPS, at the next read.
+  const isToCome = redeemableFrom !== null && redeemableFrom * 1000 > now;
+  return { ...amounts, redeemable, redeemableFrom: isToCome ? isoOf(redeemableFrom) : null };
 }
 
 const notSynced = () => walletError(503, 'ContractStateNotSynced');
@@ -186,7 +195,7 @@ export class DeuroFrankencoinService {
         const rate = rates.find((candidate) => candidate.version === version);
         return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };
       }),
-      shares: sharesOf(shares, state),
+      shares: sharesOf(shares, state, now),
       state: { ...stateAt(state.block, now), block: state.isOnChain ? state.block.height : null },
     };
   }

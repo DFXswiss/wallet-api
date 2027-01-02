@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { TRANSFERS_SCANNED } from '../../../src/deuro-frankencoin/account-state.store';
 import { checksumAddress } from '../../../src/evm/evm-address';
 import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
@@ -305,9 +306,36 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     expect((await read(session)).shares.redeemable).toBe(true);
     const from = (seconds: number) => new Date(block.time.getTime() + seconds * 1000).toISOString();
     await transfer('received', 'Ethereum:FPS', 50, 12);
-    const received = { redeemable: false, redeemableFrom: from(7_776_000 - 4_000_000) };
-    expect((await read(session)).shares).toMatchObject(received);
+    const shares = async () => (await read(session)).shares;
+    // The old half is held since 8,000,000 seconds before the state, the new one since 12 seconds after it.
+    expect(await shares()).toMatchObject({ redeemable: false, redeemableFrom: from(7_776_000 - 3_999_994) });
+
+    // The wallet was not open for 40 days: the state is that old, and the FPS came in at its own time, 30 days after it.
+    const DAY = 86_400;
+    const age = (days: number) =>
+      owner.query(
+        `UPDATE "deuro_frankencoin_account" SET "block_time" = $2::timestamptz - make_interval(days => $3)
+         WHERE "address" = $1`,
+        [address, block.time, days],
+      );
+    await age(40);
     await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1`, [address]);
+    await transfer('later', 'Ethereum:FPS', 50, -10 * DAY);
+    const late = (-8_000_000 - 40 * DAY - 10 * DAY) / 2 + 7_776_000;
+    expect(await shares()).toMatchObject({ redeemable: false, redeemableFrom: from(late) });
+    // More transfers than are looked at, all newer: then the FPS may be as new as the oldest one of those.
+    await owner.query(
+      `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
+         "block_time")
+       SELECT 'Ethereum', $1, 'many:' || n, $2, 'Ethereum:WFPS', 'token', 1, 3,
+         $3::timestamptz - make_interval(secs => $4 - n)
+       FROM generate_series(1, $4::integer) n`,
+      [address, block.hash, block.time, TRANSFERS_SCANNED],
+    );
+    const oldest = 1 - TRANSFERS_SCANNED;
+    expect(await shares()).toMatchObject({ redeemable: false, redeemableFrom: from(oldest + 90 * DAY) });
+    await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1`, [address]);
+    await age(0);
     // The transfer is not found yet, but the balance has more than the transfers explain.
     const unexplained = (height: number) =>
       owner.query(
@@ -316,15 +344,19 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         [address, height],
       );
     await unexplained(3);
-    expect((await read(session)).shares).toMatchObject(received);
+    const open = await shares();
+    const readAfter = Math.ceil(Date.parse(open.balancesReadAt) / 1000) - block.time.getTime() / 1000;
+    const redeemableFrom = from(Math.ceil((readAfter - 8_000_000) / 2) + 7_776_000);
+    expect(open).toMatchObject({ redeemable: false, redeemableFrom });
     await unexplained(2);
     expect((await read(session)).shares.redeemable).toBe(true);
 
-    // What a reorg does with the state; the values stay until the address is read again.
+    // What a reorg does with the state; the savings stay until the address is read again, the redemption is not known.
     await owner.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [address]);
     const rolledBack = await read(session);
     expect(rolledBack.state).toMatchObject({ block: null, readAt: block.time.toISOString(), stale: false });
     expect(rolledBack.savings).toEqual(first.savings);
+    expect(rolledBack.shares).toMatchObject({ fps: '100', redeemable: null, redeemableFrom: null });
     expect(await read(other)).toEqual({ address: null, ...nothing });
   });
 

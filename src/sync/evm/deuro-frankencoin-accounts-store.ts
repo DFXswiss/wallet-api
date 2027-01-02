@@ -3,6 +3,7 @@ import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { SyncDatabase } from '../database';
 import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
@@ -171,7 +172,9 @@ export class DeuroFrankencoinAccountsStore {
   /**
    * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
    * whose stored state is of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
-   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed.
+   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed. They say nothing of the same
+   * values at a new block, so this write tells of those that replace a state a reorg took back: until then wallet-api
+   * answers that the redemption is not known. Postgres folds both notifications of one account into one.
    */
   async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
     return this.db.transaction(async (tx) => {
@@ -179,7 +182,8 @@ export class DeuroFrankencoinAccountsStore {
         return null;
       }
       // In one order for every process and run, so two of them never wait for each other.
-      const rows = await tx.query<{ address: Hex }>(
+      // The subquery of RETURNING sees the rows as they were before this statement.
+      const rows = await tx.query<{ address: Hex; was_taken_back: boolean }>(
         `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
            "can_redeem", "holding_duration", "height", "block_hash", "block_time")
          SELECT s."address", s."zchf", s."fps", s."deuro", s."redeem", s."duration", $2::bigint, $3, $4::timestamptz
@@ -191,7 +195,10 @@ export class DeuroFrankencoinAccountsStore {
            "can_redeem" = EXCLUDED."can_redeem", "holding_duration" = EXCLUDED."holding_duration",
            "height" = EXCLUDED."height", "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"
          WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"
-         RETURNING "address"`,
+         RETURNING "address", EXISTS (
+           SELECT 1 FROM "deuro_frankencoin_account" o
+           WHERE o."address" = "deuro_frankencoin_account"."address" AND o."height" = 0
+         ) AS "was_taken_back"`,
         [
           JSON.stringify(
             states.map((state) => ({
@@ -241,6 +248,14 @@ export class DeuroFrankencoinAccountsStore {
            "non_compounding" = EXCLUDED."non_compounding"`,
         [kept],
       );
+      const replaced = rows.filter((row) => row.was_taken_back).map(({ address }) => address);
+      if (replaced.length > 0) {
+        await tx.query(
+          `SELECT pg_notify($1, "wallet_account_id"::text || ':deuroFrankencoin') FROM "evm_account_address"
+           WHERE "address" = ANY($2::text[])`,
+          [LIVE_EVENTS_CHANNEL, replaced],
+        );
+      }
       return [...stored];
     });
   }

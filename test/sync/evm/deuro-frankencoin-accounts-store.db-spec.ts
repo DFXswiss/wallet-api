@@ -610,6 +610,21 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await during(() => save(A, blockAt(4)))).toEqual([]);
     });
 
+    it('once of the same values that replace a state a reorg took back', async () => {
+      const ids = [await account(A, 'prf'), await account(A, 'password')];
+      await account(B);
+      await save(A, blockAt(1));
+      await save(B, blockAt(1));
+      await source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [A]);
+      const both = [stateOf(A, blockAt(2)), stateOf(B, blockAt(2))];
+      await checkpoint(blockAt(2));
+      expect(await during(() => store.save(blockAt(2), both))).toEqual(eventsOf(...ids));
+      expect(await during(() => save(A, blockAt(3)))).toEqual([]);
+      // The trigger tells of a changed value as well: that is still one event.
+      await source.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [A]);
+      expect(await during(() => save(A, blockAt(4), { canRedeem: true }))).toEqual(eventsOf(...ids));
+    });
+
     it('nothing of a write that is rolled back', async () => {
       await account(A);
       const broken = { savings: [{ ...V2, nonCompounding: true }, NO_V3] };

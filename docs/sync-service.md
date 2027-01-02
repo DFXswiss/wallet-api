@@ -2330,8 +2330,10 @@ them.
   only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
-A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
-open apps of every account with the address as the live kind `deuroFrankencoin`. wallet-api answers this
+A changed allowance or position, another start of the holding time, a state that is fresh again after 60 s, and the first
+state after a reorg took the one before back reach the
+open apps of every account with the address as the live kind `deuroFrankencoin`. The last one is sent by the write itself,
+the others by the triggers of the tables. wallet-api answers this
 state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`.
 
 | Variable                    | Required                 | Meaning                                                                                                         |

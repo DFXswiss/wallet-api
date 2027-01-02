@@ -33,12 +33,15 @@ export type StoredShares = {
   wfps: bigint | null;
   /**
    * FPS that came in after the block of the state, which therefore does not know of them: the transfers, and what the
-   * balance holds more than they explain.
+   * balance holds more than they explain. Of the latter nobody knows when it came in: `at` is null.
    */
-  fpsReceivedSince: bigint;
+  fpsReceivedSince: { amount: bigint; at: Date | null }[];
   /** Null before the first read. */
   readAt: Date | null;
 };
+
+/** The newest transfers of an address one statement looks at, so its work does not grow with their number. */
+export const TRANSFERS_SCANNED = 1_000;
 
 export type StoredAccount = { address: Hex; state: StoredAccountState | null; shares: StoredShares };
 
@@ -55,7 +58,11 @@ type AccountRow = {
   balances_at: Date | null;
   fps: string | null;
   wfps: string | null;
-  fps_received: string;
+  /** `at` in seconds since 1970. */
+  fps_received: { amount: string; at: number }[];
+  /** The time of the oldest transfer looked at when there may be more of them, else null. */
+  scanned_to: Date | null;
+  fps_unexplained: string | null;
   savings: PositionRow[];
 } & (
   | { height: string; block_time: Date; can_redeem: boolean; holding_duration: string }
@@ -82,6 +89,21 @@ function stateOf(row: AccountRow): StoredAccountState | null {
   };
 }
 
+/** Beyond `TRANSFERS_SCANNED`, all FPS may have come in up to the oldest transfer looked at, and count as if they had. */
+function fpsReceivedOf(row: AccountRow): StoredShares['fpsReceivedSince'] {
+  const received: StoredShares['fpsReceivedSince'] = row.fps_received.map(({ amount, at }) => ({
+    amount: BigInt(amount),
+    at: new Date(at * 1000),
+  }));
+  if (row.scanned_to !== null) {
+    received.push({ amount: BigInt(row.fps ?? 0), at: new Date(row.scanned_to) });
+  }
+  if (row.fps_unexplained !== null) {
+    received.push({ amount: BigInt(row.fps_unexplained), at: null });
+  }
+  return received;
+}
+
 /**
  * Reads what the sync service keeps of the EVM address of an account: the state per address in
  * `deuro_frankencoin_account` and `deuro_savings_account` (migration `1799561200000-DeuroFrankencoinAccount`), and its FPS
@@ -93,7 +115,9 @@ export class AccountStateStore {
 
   /**
    * Null while the account has no EVM address. One statement, so a position belongs to the state beside it. Every table is
-   * read by the keys of the one address. A token without a row is a balance of zero once every token was read.
+   * read by the keys of the one address. A token without a row is a balance of zero once every token was read. The
+   * transfers after the state are read newest first from `IDX_evm_transfer_time`, at most `TRANSFERS_SCANNED` of all
+   * tokens: no index has the token and the time.
    */
   async account(walletAccountId: string): Promise<StoredAccount | null> {
     const balance = (assetId: string) =>
@@ -104,13 +128,10 @@ export class AccountStateStore {
       `SELECT a."address", s."height", s."block_time", s."can_redeem", s."holding_duration",
          e."synced_at" AS "balances_at",
          ${balance('Ethereum:FPS')} AS "fps", ${balance('Ethereum:WFPS')} AS "wfps",
-         ((SELECT coalesce(sum(t."amount"), 0) FROM "evm_transfer" t
-           WHERE t."network_id" = 'Ethereum' AND t."address" = a."address" AND t."asset_id" = 'Ethereum:FPS'
-             AND t."block_time" > s."block_time" AND t."amount" > 0)
-          + coalesce((SELECT b."unexplained" FROM "evm_balance" b
-             WHERE b."network_id" = 'Ethereum' AND b."address" = a."address" AND b."asset_id" = 'Ethereum:FPS'
-               AND b."unexplained" > 0 AND s."height" > 0 AND b."unexplained_height" > s."height"), 0)
-         )::text AS "fps_received",
+         t."received" AS "fps_received", t."scanned_to",
+         (SELECT b."unexplained"::text FROM "evm_balance" b
+          WHERE b."network_id" = 'Ethereum' AND b."address" = a."address" AND b."asset_id" = 'Ethereum:FPS'
+            AND b."unexplained" > 0 AND b."unexplained_height" > s."height") AS "fps_unexplained",
          (SELECT coalesce(jsonb_agg(jsonb_build_object('version', p."version", 'saved', p."saved"::text,
             'accrued', p."accrued_interest"::text, 'claimable', p."claimable_interest"::text,
             'nonCompounding', p."non_compounding")), '[]'::jsonb)
@@ -118,6 +139,17 @@ export class AccountStateStore {
        FROM "evm_account_address" a
        LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
        LEFT JOIN "evm_address" e ON e."network_id" = 'Ethereum' AND e."address" = a."address"
+       CROSS JOIN LATERAL (
+         SELECT coalesce(jsonb_agg(jsonb_build_object('amount', n."amount"::text,
+             'at', extract(epoch FROM n."block_time"))) FILTER (WHERE n."asset_id" = 'Ethereum:FPS' AND n."amount" > 0),
+             '[]'::jsonb) AS "received",
+           CASE WHEN count(*) = ${TRANSFERS_SCANNED} THEN min(n."block_time") END AS "scanned_to"
+         FROM (
+           SELECT "asset_id", "amount", "block_time" FROM "evm_transfer"
+           WHERE "network_id" = 'Ethereum' AND "address" = a."address" AND "block_time" > s."block_time"
+           ORDER BY "block_time" DESC LIMIT ${TRANSFERS_SCANNED}
+         ) n
+       ) t
        WHERE a."wallet_account_id" = $1`,
       [walletAccountId],
     );
@@ -131,7 +163,7 @@ export class AccountStateStore {
       shares: {
         fps: amountOf(row.fps),
         wfps: amountOf(row.wfps),
-        fpsReceivedSince: BigInt(row.fps_received),
+        fpsReceivedSince: fpsReceivedOf(row),
         readAt: row.balances_at && new Date(row.balances_at),
       },
     };
