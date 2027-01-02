@@ -132,9 +132,12 @@ describe('the account data of an EVM network', () => {
     await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "address" = $1`, [address]);
     await source.query(`UPDATE "evm_chain_head" SET "checked_at" = clock_timestamp()`);
   };
-  /** The seconds until an address is due again. A look at the index ends a moment after the comparison it is for. */
-  const pauseOf = ({ due_at, synced_at }: { due_at: Date; synced_at: Date }) =>
-    Math.round((due_at.getTime() - synced_at.getTime()) / 1_000);
+  /**
+   * The pause an answered look at the index left, in seconds. Its transaction writes both times from one clock value, so
+   * this is exact; `synced_at` is of the comparison before it.
+   */
+  const pauseOf = ({ due_at, index_asked_at }: { due_at: Date; index_asked_at: Date }) =>
+    (due_at.getTime() - index_asked_at.getTime()) / 1_000;
   /** How often the provider's transfer index was asked. */
   const indexed = () =>
     started.simulator.requests.filter(({ method }) => method === 'alchemy_getAssetTransfers').length;
@@ -313,11 +316,12 @@ describe('the account data of an EVM network', () => {
     await net.jobs.addresses.run();
     expect(await net.state(address)).toMatchObject({ index_due: true });
     await ask(address);
-    await databaseStores(db).store.takeRequests('Arbitrum');
+    expect(await databaseStores(db).store.takeRequests('Arbitrum')).toEqual([address]);
+    // The request made it due. The look that ends after it leaves that time, and sets no pause of its own.
+    const { asked_at, due_at, index_asked_at } = await net.state(address);
+    expect(due_at.getTime()).toBeGreaterThanOrEqual(asked_at.getTime());
     await net.jobs.index.run();
-    const state = await net.state(address);
-    expect(state.index_due).toBe(true);
-    expect(pauseOf(state)).toBeLessThanOrEqual(0);
+    expect(await net.state(address)).toMatchObject({ index_due: true, asked_at, due_at, index_asked_at });
     const before = indexed();
     await net.jobs.compare();
     expect(indexed()).toBe(before + 2);
@@ -350,12 +354,11 @@ describe('the account data of an EVM network', () => {
       net.chain.mine(blocks);
       await setDue(address);
       await net.round();
-      const [{ seconds }] = await source.query(
-        `SELECT extract(epoch FROM "due_at" - "synced_at")::integer AS "seconds" FROM "evm_address"
-         WHERE "network_id" = 'Ethereum' AND "address" = $1`,
-        [address],
-      );
-      return { requests: indexed() - before, seconds };
+      const requests = indexed() - before;
+      const state = await net.state(address);
+      // Without a look the comparison itself has set the pause, in the transaction of its `synced_at`.
+      const seconds = pauseOf(requests > 0 ? state : { ...state, index_asked_at: state.synced_at });
+      return { requests, seconds };
     };
     expect(await read(1, 2_000)).toEqual({ requests: 2, seconds: 2 });
     expect(await read(1, 500)).toEqual({ requests: 0, seconds: 2 });
@@ -888,7 +891,7 @@ describe('the account data of an EVM network', () => {
     });
     await ask(key.address);
     await setDue(key.address);
-    await net.jobs.addresses.run();
+    await net.jobs.compare();
     net.chain.mine(50);
     await setDue(key.address);
     await net.round();
@@ -922,12 +925,12 @@ describe('the account data of an EVM network', () => {
     await passPayment(net, first, () => undefined);
     await ask(key.address);
     await setDue(key.address);
-    await net.jobs.addresses.run();
+    await net.jobs.compare();
     // What the receipts of the run were enough for is stored, and the nonce waits for the last one.
     expect((await net.ledger(key.address)).slice(4)).toHaveLength(MAX_RECEIPTS);
     expect(await net.state(key.address)).toMatchObject({ nonce: '0', index_due: true, history_done_at: null });
     await setDue(key.address);
-    await net.jobs.addresses.run();
+    await net.jobs.compare();
     const rows = (await net.ledger(key.address)).slice(4);
     expect(rows.map(({ kind }) => kind)).toEqual(Array(MAX_RECEIPTS + 1).fill('fee'));
     const state = await net.state(key.address);
@@ -1597,7 +1600,7 @@ describe('the account data of an EVM network', () => {
         await net.jobs.head.run();
         return notified(async () => {
           await net.jobs.changes.run();
-          await net.jobs.addresses.run();
+          await net.jobs.compare();
         });
       };
       // A block without anything for them, and the same data read once more.
