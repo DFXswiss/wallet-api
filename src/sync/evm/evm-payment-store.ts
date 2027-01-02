@@ -14,6 +14,7 @@ import {
   EvmFollowedVersion,
   EvmPaymentKind,
   EvmSendStart,
+  LIVE_STATES_SQL,
   afterEvent,
   nextStep,
   sendEvent,
@@ -274,13 +275,21 @@ export class EvmPaymentSyncStore {
     );
   }
 
-  /** Another version of the payment is on its way to a node: this one is due once that is over, and made no attempt. */
-  async wait(network: EvmNetworkId, payment: EvmOutgoing): Promise<void> {
+  /**
+   * A queued version that may not be sent now made no attempt. It is due once the other version is not on its way to a
+   * node anymore, or after `followMs` while another one is in a block: its end, or a reorg, decides about this one. Which
+   * of them holds is read with the versions locked, so a reorg that came meanwhile leaves it due at once.
+   */
+  async wait(network: EvmNetworkId, payment: EvmOutgoing, followMs: number): Promise<void> {
     await this.db.transaction(async (tx) => {
-      await changeVersions(tx, network, [payment], (versions) => ({
-        versions,
-        nextMs: ({ id, status }) => (id === payment.id && status === 'queued' ? waitMs(versions, id) : undefined),
-      }));
+      await changeVersions(tx, network, [payment], (versions) => {
+        const step = nextStep(versions, payment.id);
+        const pause = step === 'wait' ? waitMs(versions, payment.id) : step === 'follow' ? followMs : 0;
+        return {
+          versions,
+          nextMs: ({ id, status }) => (id === payment.id && status === 'queued' ? pause : undefined),
+        };
+      });
       await tx.query(
         `UPDATE "evm_outgoing_transaction" SET "attempts" = greatest("attempts" - 1, 0), ${UPDATED}
          WHERE "id" = $1 AND "status" = 'queued'`,
@@ -371,6 +380,9 @@ export class EvmPaymentSyncStore {
    * Takes over the block of each payment the address data names in one: whoever read the sender of a block found it. Also
    * of one whose answer never came, and of one that was given up as replaced. Nothing is asked of the provider. Answers
    * how many; none when a reorg took the head meanwhile. Also follows the nonces ({@link followNonces}).
+   *
+   * The address data can be ahead of this head. The lock on the head only keeps what is at its height or below, so nothing
+   * above it is taken over: a reorg could take that back before the payment is written. The next head covers it.
    */
   followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<number> {
     return this.db.transaction(async (tx) => {
@@ -381,9 +393,9 @@ export class EvmPaymentSyncStore {
       const found = await tx.query<EvmNonce & { id: string; height: string }>(
         `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce", t."height"::text AS "height"
          FROM "evm_outgoing_transaction" o
-         JOIN "evm_transaction" t ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" IS NOT NULL
+         JOIN "evm_transaction" t ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
          WHERE o."network_id" = $1 AND o."next_attempt_at" IS NOT NULL AND o."height" IS NULL`,
-        [network],
+        [network, head.height],
       );
       if (found.length === 0) {
         return 0;
@@ -446,14 +458,17 @@ export class EvmPaymentSyncStore {
     );
   }
 
-  /** The payment is in no block: it is looked for again. */
-  async saveUnseen(id: string, nextMs: number): Promise<void> {
+  /**
+   * The payment is in no block: it is looked for again. Only while it has the state it was looked for in: one a reorg
+   * opened again meanwhile stays due at once.
+   */
+  async saveUnseen({ id, status }: Pick<EvmOutgoing, 'id' | 'status'>, nextMs: number): Promise<void> {
     await this.db.query(
       `UPDATE "evm_outgoing_transaction" SET ${UPDATED},
          "next_attempt_at" = CASE WHEN "ended_at" IS NULL OR "ended_at" > now() - interval '${REPLACED_HOURS} hours'
            THEN ${inMs('$2')} END
-       WHERE "id" = $1 AND "status" IN ('broadcast', 'replaced') AND "height" IS NULL`,
-      [id, nextMs],
+       WHERE "id" = $1 AND "status" = $3 AND "height" IS NULL`,
+      [id, nextMs, status],
     );
   }
 
@@ -564,11 +579,12 @@ async function lockBlock(tx: Queryable, network: EvmNetworkId, head: EvmBlock, b
 }
 
 /**
- * Notes of each sent payment in no block the height at which the chain first counted its nonce as used
+ * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
  * (`evm_address.nonce_height` with the nonce read there), and makes it due the moment that height has the confirmed
  * depth, which is when another transaction can have replaced it for good. So the head that decides it also starts the
- * check. One whose check decides nothing is due again when the head of now has that depth. A reorg that takes the nonce
- * back takes the note with it once the address is read again.
+ * check, for a queued one after its next attempt. One whose check decides nothing is due again when the head of now has
+ * that depth. A reorg that takes the nonce back takes the note with it once the address is read again. What was read
+ * above the head waits for the next one, as in `followBlocks`.
  */
 async function followNonces(
   tx: Queryable,
@@ -585,8 +601,9 @@ async function followNonces(
          THEN least(o."next_attempt_at", clock_timestamp()) ELSE o."next_attempt_at" END,
        "updated_at" = greatest(o."updated_at", clock_timestamp())
      FROM "evm_address" e
-     WHERE o."network_id" = $1 AND o."status" = 'broadcast' AND o."height" IS NULL AND o."next_attempt_at" IS NOT NULL
-       AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" IS NOT NULL
+     WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
+       AND o."next_attempt_at" IS NOT NULL
+       AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" <= $2::bigint
        AND CASE WHEN ${used} THEN o."nonce_height" IS NULL OR o."nonce_height" <= $3::bigint
          ELSE o."nonce_height" IS NOT NULL END`,
     [network, headHeight, confirmedHeight],

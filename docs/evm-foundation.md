@@ -327,7 +327,7 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   `next_attempt_at` is when the row has to be sent, looked for or, in a block of the confirmed depth, decided; null while
   only a reorg can bring news. `ended_height` is the block that decided the end of the row, also when that is the block of
   another version or of another transaction, so a reorg finds every row it has to take back. `nonce_height` is the block
-  at which the chain counted the nonce of a sent row in no block as used (section 9, "Replaced"). `sends` counts how
+  at which the chain counted the nonce of a queued or sent row in no block as used (section 9, "Replaced"). `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
@@ -392,7 +392,8 @@ One set per effective network; a network that is switched off has none. Costs ar
   decided 20 in a run, each attempt noted before it is made and the longest untried first, so one without an answer waits
   5 s and keeps no other back; what a run leaves starts the next one at once. Only a payment that is in no block for a
   minute is looked for, about 140 CU a minute, and sent again when no node has it. Whether another transaction replaced
-  one does not wait for that minute: the head that gives its used nonce the confirmed depth starts that check.
+  one does not wait for that minute: the head that gives its used nonce the confirmed depth starts that check. A send
+  without an answer is looked for in the same run, about 80 CU more.
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
@@ -822,7 +823,7 @@ answer says of it (section 10).
 | 13  | its cancellation is `confirmed` or `reverted`                      | `PaymentCancelled`        | `PaymentCancelled`       | 409 `PaymentCancelled`, `evmPaymentCancelled`                                                                   | not named: the sentence says it did not arrive |
 | 14  | another transaction used its nonce at the confirmed depth          | `SpeedUpNotPossible`      | `PaymentNotCancellable`  | its own code, for a valid submit 409 `NonceTaken`, each with `evmPaymentOvertaken`                              | after a look at the balance                    |
 | 15  | a deep reorg took the block that decided 11, 12, 13 or 14          | as 3 to 6                 | as 3 to 6                | as 3                                                                                                            | no                                             |
-| 16  | not sent, but its very transaction was, under another `prepareId`  | as 2, or as its versions  | as 2, or as its versions | by the other payment: its own code with `evmPaymentInProgress` or `evmPaymentOvertaken`, or the code of 8 to 13 | as the other payment says                      |
+| 16  | not sent, but its very transaction was, under another `prepareId`  | as 1, 2, or its versions  | as 1, 2, or its versions | by the other payment: its own code with `evmPaymentInProgress` or `evmPaymentOvertaken`, or the code of 8 to 13 | as the other payment says                      |
 
 | #   | Versions                                                                                          | `ended_height`        | Nonce                                         | Reserved of the balance                                                       | Event                                     | Next                            |
 | --- | ------------------------------------------------------------------------------------------------- | --------------------- | --------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------- |
@@ -848,7 +849,13 @@ hash, and is signed to the same bytes. Once those are queued, the first payment 
 wallet. So each answer of a version that was not sent first looks for another payment of the same network, address and
 nonce with its signing hash that was submitted and not refused (`decisiveOf`). It is the signing hash and not the hash
 of the bytes, so another signature of the same transaction counts, and so does one of another account with the address. The
-first payment reads as `replaced`, no longer as `rejected` or `expired`.
+first payment reads as `replaced`, no longer as `rejected` or `expired`. `speedUp` and `cancel` still follow its own
+versions: those of 1 for one that was not submitted, those of 2 for one that was refused.
+
+An answer can therefore change by the payment of another account with the same address, and so can `unresolved`, when a
+version of that account gets into a block. So each change of a submitted payment sends `chain` to every account with the
+address, in the transaction of the change. This is the event of every row from 2 on; an estimate and an early end concern
+the account alone.
 
 Only 1 and 2 say that nothing was sent or left the wallet, because only there no version can be with a node. A
 cancellation that reverts still used the nonce, so the payment is cancelled. An id nobody knows (404 `PrepareNotFound`,
@@ -900,7 +907,13 @@ what the versions of the same nonce take, because only one of them can be mined.
 chain can still change, which only the chain itself can decide: then the payment reverts.
 
 **After the submit** (`evm_outgoing_transaction`), for one version and its siblings, the other versions of the nonce. A
-`rejected` version is out of the payment and changes no more. Each change of a state or a block sends `chain`.
+`rejected` version is out of the payment and changes no more. Each change of a state or a block sends `chain` to every
+account with the address.
+
+A block decides only under the lock on the head, which a reorg waits for. That lock keeps the blocks up to this head, and
+the address data can be ahead of it. So a block above the head that is held is not taken over: a reorg could take it back
+before the payment is written, and nothing would take back the payment then. The next head covers it. A look that began
+before a reorg does not move the next look of a payment the reorg opened again.
 
 | From                                 | Event                                                     | To                                              | Siblings                                                                       |
 | ------------------------------------ | --------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -909,7 +922,7 @@ chain can still change, which only the chain itself can decide: then the payment
 | `queued`, its only start             | refused for a used nonce                                  | `broadcast`                                     | unchanged                                                                      |
 | `queued`, a start before or after it | refused                                                   | `broadcast`                                     | unchanged                                                                      |
 | `queued`                             | a sibling is still on its way to a node                   | `queued`, due when that is over                 | unchanged                                                                      |
-| `queued`                             | no definite answer                                        | `queued`                                        | unchanged                                                                      |
+| `queued`                             | no definite answer                                        | `queued`, and looked for in the same run        | unchanged                                                                      |
 | `broadcast`                          | seen waiting at a node                                    | `broadcast`                                     | unchanged                                                                      |
 | `broadcast`, the newest version      | dropped: no node has it, the nonce is unused              | `broadcast`, sent again                         | unchanged                                                                      |
 | `broadcast`, an older version        | dropped                                                   | `broadcast`, never sent again                   | unchanged: only the newest one is sent                                         |
@@ -961,10 +974,12 @@ again after 5 s:
 | target     | the `to` of the signed call                                       |
 | status     | `0x0` or `0x1`; any other value, or none, is no result            |
 | block      | proven to be on the chain of the head, as below                   |
+| each log   | of the same transaction and block, and not marked as removed      |
 | `Transfer` | for a token, of the amount confirmed; without it it is `reverted` |
 
 The other answers are checked in the same way: a block or a header is that of the height asked for, a transaction that of
-the hash asked for, and an accepted broadcast names the hash of the bytes that were sent.
+the hash asked for, a transfer of a range of blocks is inside of it, and an accepted broadcast names the hash of the bytes
+that were sent.
 
 **Proof of a block.** "Mined", "confirmed" and "another transaction used the nonce" need such a receipt of the version, or a nonce read at the hash of a block, and the proof that this block is on the chain of the stored
 head (`src/sync/evm/evm-ancestry.ts`). Every checkpoint is on that chain. So the block is a checkpoint itself, or the
@@ -1059,8 +1074,10 @@ payment is declared as ended while its transaction can still be mined:
   of that block is above the nonce, the block is proven, and after that read no version has a receipt. What starts the
   check is an event: each read of the address stores the nonce the chain counts, the next run notes the block of the
   first one above the nonce of the payment (`nonce_height`), and the head that gives this block the confirmed depth makes
-  the payment due. The timer of a minute only covers what was lost of this. Until then the payment stays
-  `broadcast`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt
+  the payment due. The timer of a minute only covers what was lost of this. A `queued` payment is checked in the same way,
+  after each attempt without an answer: a node that answers reads but takes no transaction would otherwise keep the
+  account waiting for good. It keeps the pause of its attempts and is sent by them alone. Until then the payment stays
+  `broadcast` or `queued`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt
   once an hour for another 24 h, and a receipt of ours always wins: the payment becomes `confirmed` or `reverted`.
 - **A token payment** is `confirmed` only when its receipt holds the matching `Transfer` event (section 8). A successful
   receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
@@ -1560,8 +1577,8 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
 - **Live events.** Triggers on `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6) send the kind
-  `chain` to the account of the payment: when an estimate ended, when a payment that was not submitted is ended before its
-  time, when one is queued, and for each new state or block of it. That its 10 minutes are over sends nothing: nobody
+  `chain` to the account of the payment when an estimate ended and when a payment that was not submitted is ended before its
+  time, and to every account with the address when one is queued and for each new state or block of it (section 9, row 16). That its 10 minutes are over sends nothing: nobody
   writes then, and the client has `expiresAt`. Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4) send it to every
   account that has the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
   another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read

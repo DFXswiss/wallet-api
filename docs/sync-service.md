@@ -166,7 +166,8 @@ same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live e
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
-`evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`). The contract
+`evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`), the latter for every account
+with the address. The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
@@ -2202,9 +2203,10 @@ requests from the whole budget, before everything else:
 - `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, after `addresses` or `index` stored something, and when a
   payment is due, at the latest every 60 s, sends the signed payments and follows them to their end. It is never at rest
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
-  5 min, without an end, because a signed transaction does not expire. Payments at their confirmed depth are decided 20 in
+  5 min, without an end, because a signed transaction does not expire. After each such attempt the chain is asked for it,
+  so it ends when another transaction used its nonce or a block has it. Payments at their confirmed depth are decided 20 in
   a run, those that were not tried for the longest time first; the rest starts the next run at once. A receipt counts only
-  when it names the asked transaction, its sender, its target and a success or a failure, and a block that is proven to be
+  when it names the asked transaction, its sender, its target and a success or a failure, logs that are its own, and a block that is proven to be
   on the stored chain: a checkpoint, or one the parent hashes lead to from the next checkpoint above. A speed-up or a
   cancellation waits while the version before it is on its way to a node: until the answer, at most 20 s. Whether another transaction replaced a payment is looked at as
   soon as a head gives its used nonce the confirmed depth, not with the timer.

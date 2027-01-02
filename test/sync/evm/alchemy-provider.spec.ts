@@ -1,7 +1,7 @@
 import { FAUCET, PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import type { EvmSimulator } from '../../../simulators/evm/server';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
-import { encodeCall, encodeWord } from '../../../src/evm/evm-abi';
+import { TRANSFER_TOPIC, addressTopic, encodeCall, encodeWord } from '../../../src/evm/evm-abi';
 import { Hex, bytesOf } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import {
@@ -572,6 +572,11 @@ describe('the Alchemy client with answers of its own', () => {
       [transaction, { ...transaction, hash: other }, (provider) => provider.transaction(hash)],
       [block, { ...block, number: '0x4' }, (provider) => provider.block(5)],
       [block, { ...block, number: '0x4' }, (provider) => provider.header(5)],
+      [
+        { ...block, transactions: [] },
+        { ...block, number: '0x4', transactions: [] },
+        (provider) => provider.blockTransactions(5),
+      ],
     ];
     for (const [right, wrong, work] of cases) {
       expect(await work(answering('Ethereum', [{ result: right }]))).toMatchObject({ hash });
@@ -581,18 +586,49 @@ describe('the Alchemy client with answers of its own', () => {
     await expect(answering('Ethereum', [{ result: other }]).broadcast(raw)).rejects.toThrow('malformed answer');
   });
 
+  const receipt = {
+    transactionHash: encodeWord(1n),
+    blockHash: encodeWord(2n),
+    blockNumber: '0x5',
+    from: ALICE.address,
+    to: BOB.address,
+    gasUsed: '0x5208',
+    effectiveGasPrice: '0x1',
+    status: '0x1',
+    logs: [] as unknown[],
+  };
+
+  it('takes a receipt that contradicts itself, or is of another transaction, for no answer', async () => {
+    const hash = encodeWord(1n);
+    const transfer = {
+      address: BOB.address,
+      topics: [TRANSFER_TOPIC, addressTopic(ALICE.address), addressTopic(FAUCET)],
+      data: encodeWord(3n),
+      logIndex: '0x2',
+      removed: false,
+      transactionHash: receipt.transactionHash,
+      blockHash: receipt.blockHash,
+      blockNumber: receipt.blockNumber,
+    };
+    const read = (rest: object) => answering('Ethereum', [{ result: { ...receipt, ...rest } }]).receipt(hash);
+    const event = { contract: BOB.address, from: ALICE.address, to: FAUCET, value: 3n, logIndex: 2 };
+    expect((await read({ logs: [transfer] })).transfers).toEqual([event]);
+    for (const wrong of [
+      { removed: true },
+      { transactionHash: encodeWord(9n) },
+      { transactionHash: undefined },
+      { blockHash: encodeWord(9n) },
+      { blockNumber: '0x6' },
+      // Also in a log that is no transfer.
+      { removed: true, topics: [encodeWord(4n)] },
+    ]) {
+      await expect(read({ logs: [transfer, { ...transfer, ...wrong }] })).rejects.toThrow('malformed answer');
+    }
+    await expect(read({ transactionHash: encodeWord(9n) })).rejects.toThrow('malformed answer');
+  });
+
   it('reads the two statuses of a receipt, and takes any other for no answer', async () => {
     const hash = encodeWord(1n);
-    const receipt = {
-      transactionHash: hash,
-      blockHash: encodeWord(2n),
-      blockNumber: '0x5',
-      from: ALICE.address,
-      to: BOB.address,
-      gasUsed: '0x5208',
-      effectiveGasPrice: '0x1',
-      logs: [] as unknown[],
-    };
     const read = (status: unknown) => answering('Ethereum', [{ result: { ...receipt, status } }]).receipt(hash);
     expect([(await read('0x1')).success, (await read('0x0')).success]).toEqual([true, false]);
     for (const status of ['0x2', '0xff', '0x', 1, null, undefined]) {
@@ -694,6 +730,9 @@ describe('the Alchemy client with answers of its own', () => {
     const query = { contracts: [usdc.contract], addresses: [ALICE.address], fromHeight: 1, toHeight: 9 };
     const found = await answering('Ethereum', [{ result: logs }, { result: [] }]).recentTokenTransfers(query);
     expect(found.map((transfer) => transfer.logIndex)).toEqual([2]);
+    // A block outside of the range can be above the head the answer is stored with.
+    const beyond = answering('Ethereum', [{ result: [{ ...log, blockNumber: '0xa' }] }]).recentTokenTransfers(query);
+    await expect(beyond).rejects.toThrow('malformed answer');
 
     const entry = {
       blockNum: '0x5',
@@ -729,6 +768,8 @@ describe('the Alchemy client with answers of its own', () => {
       kind: 'native',
     });
     expect(native.transfers).toEqual([expect.objectContaining({ kind: 'native', to: null, contract: null })]);
+    const above = answering('Ethereum', [{ result: { transfers: [{ ...creation, blockNum: '0xa' }] } }]);
+    await expect(above.indexedTransfers({ ...token, kind: 'native' })).rejects.toThrow('malformed answer');
     const timeless = { transfers: [{ ...entry, metadata: { blockTimestamp: 'never' } }] };
     await expect(
       answering('Ethereum', [{ result: timeless }]).indexedTransfers({ ...token, kind: 'native' }),

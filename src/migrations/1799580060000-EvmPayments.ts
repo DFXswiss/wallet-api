@@ -28,7 +28,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *
  * The sync service can write only what it finds out. Each change of a state or of a block, and a payment that is ended
  * before its time, tells the account with the live event `chain`, in the transaction of the write; what is only noted
- * (attempts, times) tells nobody.
+ * (attempts, times) tells nobody. A change of the outbox tells every account with its address, as the account data of
+ * `1799541600000-EvmAccounts` does: what an account is told of its own payment follows from the payments of that address
+ * in other accounts too (the same transaction under another `prepareId`, a version that got into a block).
  */
 export const EVM_PAYMENT_TABLES = ['evm_prepared_payment', 'evm_outgoing_transaction'] as const;
 export const EVM_PAYMENT_FUNCTION = 'evm_payment_changed';
@@ -176,7 +178,12 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`CREATE FUNCTION "${EVM_PAYMENT_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql
       SET search_path = pg_catalog, pg_temp AS $$
       BEGIN
-        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', NEW."wallet_account_id"::text || ':chain');
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', told."account"::text || ':chain') FROM (
+          SELECT NEW."wallet_account_id" AS "account"
+          UNION
+          SELECT a."wallet_account_id" FROM public."evm_account_address" a
+          WHERE TG_TABLE_NAME = 'evm_outgoing_transaction' AND a."address" = NEW."from"
+        ) told;
         RETURN NULL;
       END
     $$`);

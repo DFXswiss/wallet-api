@@ -144,7 +144,7 @@ export class AlchemyProvider implements EvmProvider {
   async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
     return this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
       nullable(value, (block: Json) => ({
-        hash: parseHash(block.hash),
+        hash: parseHash(ofHeight(block, height).hash),
         parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
         ...this.withAuthorities(block.transactions as Json[]),
@@ -249,7 +249,10 @@ export class AlchemyProvider implements EvmProvider {
         },
       ];
       const transfers = await this.ask('eth_getLogs', params, (logs: Json[]) =>
-        logs.filter((log) => log.removed !== true).flatMap(parseLog),
+        logs
+          .filter((log) => log.removed !== true)
+          .flatMap(parseLog)
+          .map((transfer) => within(transfer, query)),
       );
       for (const transfer of transfers) {
         if (query.contracts.includes(transfer.contract)) {
@@ -290,7 +293,8 @@ export class AlchemyProvider implements EvmProvider {
           (transfer) =>
             transfer !== null &&
             (query.kind === 'token' ? query.contracts.includes(transfer.contract) : transfer.contract === null),
-        ),
+        )
+        .map((transfer) => within(transfer, query)),
       next: nullable(value.pageKey, String),
     }));
   }
@@ -312,7 +316,13 @@ export class AlchemyProvider implements EvmProvider {
     const read = await this.ask('eth_getTransactionReceipt', [hash], (value) =>
       nullable(value, (receipt: Json) => {
         const gasUsed = parseQuantity(receipt.gasUsed);
+        const place: LogPlace = {
+          hash: same(parseHash(receipt.transactionHash), hash),
+          height: parseSmallQuantity(receipt.blockNumber),
+          blockHash: parseHash(receipt.blockHash),
+        };
         return {
+          ...place,
           gasUsed,
           gasFee: gasUsed * parseQuantity(receipt.effectiveGasPrice),
           // A deposit from L1 (type 0x7e) pays no L1 data fee, so its receipt has no `l1Fee`.
@@ -320,13 +330,10 @@ export class AlchemyProvider implements EvmProvider {
           operator: [receipt.operatorFeeScalar, receipt.operatorFeeConstant].some(
             (part) => (nullable(part, parseQuantity) ?? 0n) > 0n,
           ),
-          hash: parseHash(receipt.transactionHash),
-          height: parseSmallQuantity(receipt.blockNumber),
-          blockHash: parseHash(receipt.blockHash),
           from: parseAddress(receipt.from),
           to: nullable(receipt.to, parseAddress),
           success: parseStatus(receipt.status),
-          transfers: (receipt.logs as Json[]).flatMap((log): EvmTransferEvent[] => parseTransferLog(log)),
+          transfers: (receipt.logs as Json[]).flatMap((log) => parseTransferLog(ofReceipt(log, place))),
         };
       }),
     );
@@ -484,6 +491,27 @@ function same<T>(named: T, asked: T): T {
 function ofHeight(block: Json, height: number): Json {
   same(parseSmallQuantity(block.number), height);
   return block;
+}
+
+/** An entry of a range of blocks; one outside of it was not asked for, and can be above the head it is stored with. */
+function within<T extends { height: number }>(entry: T, query: { fromHeight: number; toHeight: number }): T {
+  same(entry.height >= query.fromHeight && entry.height <= query.toHeight, true);
+  return entry;
+}
+
+/** The transaction and the block a log belongs to. */
+type LogPlace = { hash: Hex; height: number; blockHash: Hex };
+
+/**
+ * A log of a receipt, which has to be of the transaction and the block the receipt names, and still be there. One that
+ * says something else contradicts its own receipt, so the whole answer proves nothing.
+ */
+function ofReceipt(log: Json, { hash, height, blockHash }: LogPlace): Json {
+  same(log.removed ?? false, false);
+  same(parseHash(log.transactionHash), hash);
+  same(parseHash(log.blockHash), blockHash);
+  same(parseSmallQuantity(log.blockNumber), height);
+  return log;
 }
 
 /** Only these two exist (EIP-658); another one is no answer about the outcome. */

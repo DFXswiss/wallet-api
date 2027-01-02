@@ -70,10 +70,10 @@ export class EvmBroadcastJob implements SyncJob {
       if (mined > 0) {
         this.count('mined', mined);
       }
-      await this.sendQueued();
+      const unanswered = await this.sendQueued();
       if (head !== null) {
         await this.confirmAll(head);
-        for (const payment of await store.unseen(network.id, BATCH)) {
+        for (const payment of [...(await store.unseen(network.id, BATCH)), ...unanswered]) {
           await this.look(head, payment);
         }
       }
@@ -116,14 +116,19 @@ export class EvmBroadcastJob implements SyncJob {
     this.deps.log.warn(message, { network: this.deps.network.id, payment: id, ...fields });
   }
 
-  private async sendQueued(): Promise<void> {
+  /**
+   * Answers the payments whose attempt had no answer. A node can have them, and the chain can decide them while none takes
+   * them, so each is looked for like a sent one.
+   */
+  private async sendQueued(): Promise<EvmOutgoing[]> {
     const { network, store, metrics } = this.deps;
     const isToldOf = !this.expectsUntold;
     this.expectsUntold = false;
+    const unanswered: EvmOutgoing[] = [];
     for (let sent = 0; sent < BATCH; sent += 1) {
       const payment = await store.takeQueued(network.id, MIN_BACKOFF_MS, MAX_BACKOFF_MS);
       if (payment === null) {
-        return;
+        return unanswered;
       }
       if (isToldOf && payment.attempts === 0 && payment.ageMs > PAYMENT_NOTICE_MS) {
         const help = 'Signed payments the safety net found without their notification.';
@@ -132,22 +137,22 @@ export class EvmBroadcastJob implements SyncJob {
       }
       const step = await store.nextStep(network.id, payment);
       if (step === 'send') {
-        await this.send(payment);
+        if (!(await this.send(payment))) {
+          unanswered.push(payment);
+        }
       } else if (step === 'settle') {
         await store.settle(network.id, payment);
-      } else if (step === 'wait') {
-        await store.wait(network.id, payment);
       } else {
-        // Another version is in a block: its end, or a reorg, decides about this one.
-        await store.saveUnsent(payment, null, { nextMs: LOOK_AGAIN_MS, error: null });
+        await store.wait(network.id, payment, LOOK_AGAIN_MS);
       }
     }
     // The next run goes on at once with the rest, which has waited by then.
     this.expectsUntold = true;
+    return unanswered;
   }
 
-  /** One attempt, which is noted already. */
-  private async send(payment: EvmOutgoing): Promise<void> {
+  /** One attempt, which is noted already. False when it had no answer. */
+  private async send(payment: EvmOutgoing): Promise<boolean> {
     const { network, store } = this.deps;
     const { start, answer } = await this.handOver(payment);
     if (answer instanceof EvmProviderUnavailable) {
@@ -159,13 +164,13 @@ export class EvmBroadcastJob implements SyncJob {
       if (isStopped) {
         throw answer;
       }
-      return;
+      return false;
     }
     if (answer === 'withheld') {
       // Another version came first while this one waited, or its start came too late: no attempt, and the next take sees
       // what is to be done.
       await store.saveUnsent(payment, null, { nextMs: 0, error: null });
-      return;
+      return true;
     }
     const error = typeof answer === 'string' ? null : answer.refused;
     if (error !== null) {
@@ -175,6 +180,7 @@ export class EvmBroadcastJob implements SyncJob {
     const nextMs = error === null ? LOOK_AGAIN_MS : 0;
     const meaning = await store.saveSent(network.id, payment, start, { answer, nextMs });
     this.count(meaning === 'refused' ? 'rejected' : 'broadcast');
+    return true;
   }
 
   /**
@@ -264,7 +270,10 @@ export class EvmBroadcastJob implements SyncJob {
     return isMoved;
   }
 
-  /** Looks for a payment that is in no block: mined, waiting, lost, or replaced by another one. */
+  /**
+   * Looks for a payment that is in no block: mined, waiting, lost, or replaced by another one. Also for a queued one whose
+   * attempt had no answer; that one is sent again by its next attempt alone, after the pause it has already.
+   */
   private async look(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
     const { network, store, provider } = this.deps;
     if ((await store.nextStep(network.id, payment)) === 'settle') {
@@ -274,7 +283,7 @@ export class EvmBroadcastJob implements SyncJob {
     try {
       const height = await this.minedAt(head, payment);
       if (height === 'ahead') {
-        await store.saveUnseen(payment.id, MIN_BACKOFF_MS);
+        await this.lookAgain(payment, MIN_BACKOFF_MS);
         return;
       }
       if (height !== null) {
@@ -282,13 +291,13 @@ export class EvmBroadcastJob implements SyncJob {
         return;
       }
       if (payment.status === 'replaced') {
-        await store.saveUnseen(payment.id, REPLACED_LOOK_MS);
+        await this.lookAgain(payment, REPLACED_LOOK_MS);
         return;
       }
       const known = await provider.transaction(payment.hash);
       if (known !== null && known.height !== null) {
         // In a block whose receipt the node does not answer yet.
-        await store.saveUnseen(payment.id, MIN_BACKOFF_MS);
+        await this.lookAgain(payment, MIN_BACKOFF_MS);
         return;
       }
       const isUsed = Number(payment.addressNonce) > Number(payment.nonce);
@@ -297,7 +306,8 @@ export class EvmBroadcastJob implements SyncJob {
       }
       // Asked first without waiting for the budget, and decided after it: once a speed-up or a cancellation is queued, the
       // version before is never sent again.
-      if (known === null && !isUsed && (await store.nextStep(network.id, payment)) === 'send') {
+      const isLost = known === null && !isUsed && payment.status === 'broadcast';
+      if (isLost && (await store.nextStep(network.id, payment)) === 'send') {
         // No node has it: the same bytes again.
         const { start, answer } = await this.handOver(payment);
         if (answer instanceof EvmProviderUnavailable) {
@@ -311,13 +321,20 @@ export class EvmBroadcastJob implements SyncJob {
           this.count('sentAgain');
         }
       }
-      await store.saveUnseen(payment.id, LOOK_AGAIN_MS);
+      await this.lookAgain(payment, LOOK_AGAIN_MS);
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable) || error instanceof EvmBudgetUsedUp) {
         throw error;
       }
       this.note('evm payment not looked for', payment, { error });
-      await store.saveUnseen(payment.id, MIN_BACKOFF_MS);
+      await this.lookAgain(payment, MIN_BACKOFF_MS);
+    }
+  }
+
+  /** When a payment that was looked for is due again. A queued one keeps the pause of its attempts. */
+  private async lookAgain(payment: EvmOutgoing, nextMs: number): Promise<void> {
+    if (payment.status !== 'queued') {
+      await this.deps.store.saveUnseen(payment, nextMs);
     }
   }
 
@@ -364,7 +381,7 @@ export class EvmBroadcastJob implements SyncJob {
       const height = await this.minedAt(head, version);
       if (height !== null) {
         // Its end ends every version of the nonce.
-        await store.saveUnseen(payment.id, height === 'ahead' ? MIN_BACKOFF_MS : LOOK_AGAIN_MS);
+        await this.lookAgain(payment, height === 'ahead' ? MIN_BACKOFF_MS : LOOK_AGAIN_MS);
         return true;
       }
     }

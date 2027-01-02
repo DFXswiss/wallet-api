@@ -82,11 +82,12 @@ export class EvmStore {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
         // Waits first for everyone who holds the head (`lockHead`): a checkpoint one of them adds meanwhile is not seen by
-        // the statement that waited, and by the next one it is.
-        await tx.query(`SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2 FOR UPDATE`, [
-          network,
-          change.forkHeight,
-        ]);
+        // the statement that waited, and by the next one it is. From the head down, the order in which a payment holds the
+        // head and then the block that decides it, so neither waits for the other.
+        await tx.query(
+          `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2 ORDER BY "height" DESC FOR UPDATE`,
+          [network, change.forkHeight],
+        );
         await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2`, [
           network,
           change.forkHeight,
