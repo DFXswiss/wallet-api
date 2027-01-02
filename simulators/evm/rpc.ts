@@ -174,6 +174,13 @@ function getReceipt(chain: SimulatedChain, hash: Hex): Json | null {
   };
 }
 
+/** The hashes of the transactions of a block, in the order of the chain. */
+const hashesOf = (chain: SimulatedChain, height: number): Hex[] =>
+  chain
+    .minedUntil(height)
+    .filter((transaction) => transaction.height === height)
+    .map(({ hash }) => hash);
+
 function getTransaction(chain: SimulatedChain, hash: Hex): Json | null {
   const mined = chain.mined(hash);
   const transaction = mined ?? chain.pending(hash);
@@ -189,6 +196,7 @@ function getTransaction(chain: SimulatedChain, hash: Hex): Json | null {
     type: quantity(transaction.type),
     blockNumber: mined ? quantity(mined.height) : null,
     blockHash: mined ? chain.block(mined.height).hash : null,
+    transactionIndex: mined ? quantity(hashesOf(chain, mined.height).indexOf(hash)) : null,
     ...(mined?.authorization ? { authorizationList: [mined.authorization.entry] } : {}),
   };
 }
@@ -219,14 +227,15 @@ const METHODS: Readonly<Record<string, (chain: SimulatedChain, params: any[]) =>
     if (block === null) {
       return null;
     }
-    const hashes = chain
-      .minedUntil(block.height)
-      .filter(({ height }) => height === block.height)
-      .map(({ hash }) => hash);
+    const hashes = hashesOf(chain, block.height);
     return {
       ...headerOf(chain, block),
       transactions: full === true ? hashes.map((hash) => getTransaction(chain, hash)) : hashes,
     };
+  },
+  eth_getBlockTransactionCountByHash: (chain, [hash]) => {
+    const height = chain.heightOfHash(parseHash(hash));
+    return height === undefined ? null : quantity(hashesOf(chain, height).length);
   },
   eth_feeHistory: (chain, [count, , percentiles]) => feeHistory(chain, Number(parseQuantity(count)), percentiles),
   eth_gasPrice: (chain) => quantity(chain.gasPrice()),

@@ -120,6 +120,8 @@ function payment(versions: EvmFollowedVersion[]) {
     transactions: [] as { hash: Hex; from: Hex; nonce: number }[],
     /** Every page of that block says that there is another one. */
     isPartial: false,
+    /** What the provider answers to these methods, for the client itself where a test takes its mocks away. */
+    answers: {} as Record<string, Answer>,
   };
   const parents = new EvmParents();
   for (let height = 1; height <= HEAD.height; height += 1) {
@@ -181,6 +183,7 @@ function payment(versions: EvmFollowedVersion[]) {
     },
     pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs: null as null }),
     followBlocks: async () => undefined as void,
+    unreadNonces: async () => [] as Hex[],
     takeDue: async () => due.splice(0).map(row) as object[],
     sendAgain: async ({ id }: { id: string }) => void queue.push(id),
     saveUnseen: async ({ id }: { id: string }, nextMs: number, ahead: number | null = null) =>
@@ -222,6 +225,8 @@ function payment(versions: EvmFollowedVersion[]) {
           answer = { result: options.receipts.shift() ?? null };
         } else if (method === 'eth_getTransactionByHash') {
           answer = options.known;
+        } else if (method in options.answers) {
+          answer = options.answers[method];
         }
         return new Response(JSON.stringify({ jsonrpc: '2.0', id, ...answer }));
       },
@@ -549,6 +554,63 @@ describe('a payment whose nonce is used', () => {
     expect(own.saveHeight.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), provenAt(DEEP)]]);
   });
 
+  it('is not replaced while a node leaves transactions of that block out, and gets the block once all are there', async () => {
+    const own = payment([original]);
+    own.options.usedAt = DEEP;
+    const listed = [hashOf('0x04'), hashOf(RAW['1'])].map((hash, at) => ({
+      ...{ hash, from: at === 0 ? OTHER : FROM, to: TO, nonce: '0x1', value: '0x0' },
+      ...{ blockHash: blockHash(DEEP), blockNumber: '0x41', transactionIndex: `0x${at}` },
+    }));
+    const answer = (transactions: unknown[]) => ({
+      eth_getBlockByNumber: { result: { number: '0x41', hash: blockHash(DEEP), transactions } },
+      eth_getBlockTransactionCountByHash: { result: '0x2' },
+    });
+    const look = async () => {
+      const { follow, provider } = own.job();
+      // The client itself reads the block.
+      (provider.nonceUser as jest.Mock).mockRestore();
+      own.due.push('1');
+      await follow();
+    };
+    for (const part of [[listed[0]], [], [listed[1]]]) {
+      own.options.answers = answer(part);
+      await look();
+      expect(own.versions).toEqual([original]);
+      expect(own.outcomes.splice(0)).toEqual([{ id: '1', nextMs: 5_000 }]);
+    }
+    expect(own.sent).toEqual([]);
+    own.options.answers = answer(listed);
+    await look();
+    expect(own.versions).toEqual([{ ...original, height: DEEP }]);
+  });
+
+  describe('that a node names a block for without its receipt', () => {
+    const look = async (own: ReturnType<typeof payment>) => {
+      own.options.known = { result: { ...WAITING, blockNumber: '0x5a' } };
+      own.due.push('1');
+      await own.job().follow();
+    };
+
+    it('gets that block when the block itself holds it', async () => {
+      const own = payment([original]);
+      own.options.usedAt = 90;
+      own.options.transactions = [{ ...winner, hash: hashOf(RAW['1']) }];
+      await look(own);
+      expect(own.saveHeight.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), provenAt(90)]]);
+      expect(own.versions).toEqual([{ ...original, height: 90 }]);
+      // Whether it did what it should is said by its receipt alone.
+      expect(own.end).not.toHaveBeenCalled();
+    });
+
+    it('gets none when the block does not hold it, is not sent again, and is looked for again soon', async () => {
+      const own = payment([original]);
+      await look(own);
+      expect(own.versions).toEqual([original]);
+      expect(own.sent).toEqual([]);
+      expect(own.outcomes).toEqual([{ id: '1', nextMs: 5_000 }]);
+    });
+  });
+
   it('gets the block of its own receipt', async () => {
     const own = payment([unsent]);
     own.options.usedAt = 90;
@@ -769,6 +831,8 @@ describe('a node that does not answer one payment', () => {
     const due: string[] = [];
     const told: string[] = [];
     const gates = new Map<string, () => void>();
+    /** Whether the nonce of an address has to be read, which the provider answers only behind a gate. */
+    const own = { isWaiting: false };
     const bytes = (name: string): Hex => `0x${Buffer.from(name).toString('hex')}`;
     const payments = new Map<Hex, string>();
     const row = (name: string, height: number | null) => {
@@ -791,12 +855,16 @@ describe('a node that does not answer one payment', () => {
       saveSent: async (_network: string, { id }: { id: string }) => void told.push(`${id} sent`),
       pendingSends: async () => ({ queued: queue.length, oldestSeconds: 0, nextMs: queue.length > 0 ? 0 : null }),
       followBlocks: async () => undefined as void,
+      unreadNonces: async (_network: string, _height: number, _limit: number, without: readonly Hex[]) =>
+        [FROM].filter((address) => own.isWaiting && !without.includes(address)),
+      saveNonce: async (_network: string, _head: unknown, _address: Hex, nonce: number) => told.push(`nonce ${nonce}`),
       takeDue: async (_network: string, _height: number, _pauseMs: number, limit: number) =>
         due.splice(0, limit).map((name) => row(name, 10)),
       end: async (_network: string, _head: unknown, { id }: { id: string }) => told.push(`${id} ended`) > 0,
       pendingLooks: async () => ({ broadcast: 0, nextMs: due.length > 0 ? 0 : null }),
     };
     const provider: Partial<EvmProvider> = {
+      nonce: () => new Promise((resolve) => gates.set('nonce', () => resolve(5))),
       broadcast: async (raw, mayGo): Promise<EvmBroadcastAnswer> => {
         await mayGo();
         await pass(raw);
@@ -827,8 +895,24 @@ describe('a node that does not answer one payment', () => {
       },
       heads,
     );
-    return { ...jobs, queue, due, told, gates };
+    return { ...jobs, own, queue, due, told, gates };
   }
+
+  it('holds no payment either when it does not answer the nonce of an address', async () => {
+    const { own, follower, due, told, gates } = many();
+    own.isWaiting = true;
+    due.push('mined');
+    await follower.run();
+    await pollUntil(() => gates.has('nonce') && told.length === 1);
+    expect(told).toEqual(['mined ended']);
+    // Nor is it asked twice at one head.
+    await follower.run();
+    gates.get('nonce')();
+    await follower.nonces.flights.landed();
+    await follower.run();
+    await follower.nonces.flights.landed();
+    expect(told).toEqual(['mined ended', 'nonce 5']);
+  });
 
   it('holds neither a block of confirmed depth nor the payment a new notification tells of', async () => {
     const own = many();

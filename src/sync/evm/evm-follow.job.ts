@@ -4,7 +4,8 @@ import type { EvmAccountStore } from './evm-account-store';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, paymentReport } from './evm-broadcast.job';
 import type { EvmPaymentDependencies } from './evm-estimates.job';
 import { EvmFlights } from './evm-flights';
-import { EvmUnfinished } from './evm-hops';
+import { EvmHops, EvmUnfinished } from './evm-hops';
+import { EvmNonceReads } from './evm-nonce-reads';
 import { EvmPaymentProof, EvmUndecided } from './evm-payment-proof';
 import type { EvmOutgoing } from './evm-payment-store';
 import {
@@ -59,6 +60,8 @@ export class EvmFollowJob implements SyncJob {
   readonly name: string;
   readonly intervalMs = FOLLOW_INTERVAL_MS;
   readonly flights: EvmFlights;
+  /** What the chain counts of each address a payment waits for, at every head. */
+  readonly nonces: EvmNonceReads;
   private readonly proof: EvmPaymentProof;
   private readonly report: ReturnType<typeof paymentReport>;
 
@@ -68,13 +71,22 @@ export class EvmFollowJob implements SyncJob {
       heads: Pick<EvmAccountStore, 'head'>;
       /** For what is far below the head (`EvmPaymentProof`); `provider` when absent. */
       proofProvider?: EvmProvider;
+      /** The same for every job of the network that goes far below the head. */
+      hops?: EvmHops;
+      /** For the nonces of each head (`EvmNonceReads`), with a cap of its own; `provider` when absent. */
+      nonceProvider?: EvmProvider;
       onLost(): void;
     },
   ) {
     this.name = `evm.${deps.network.id}.follow`;
-    this.proof = new EvmPaymentProof(deps.network, deps.provider, deps.parents, deps.proofProvider);
+    this.proof = new EvmPaymentProof(deps.network, deps.provider, deps.parents, deps.proofProvider, deps.hops);
     this.report = paymentReport(deps);
     this.flights = new EvmFlights(LOOKS_AT_ONCE, () => deps.wake.in(0));
+    this.nonces = new EvmNonceReads({
+      ...deps,
+      provider: deps.nonceProvider ?? deps.provider,
+      onBudgetStop: () => this.report.budgetStop(),
+    });
   }
 
   /** Starts what is due and ends; a flight that lands starts it again. */
@@ -91,6 +103,7 @@ export class EvmFollowJob implements SyncJob {
     }
     const confirmed = this.confirmedHeight(head);
     await store.followBlocks(network.id, head, confirmed);
+    await this.nonces.start(head);
     const { free } = this.flights;
     if (free > 0) {
       for (const payment of await store.takeDue(network.id, confirmed, MIN_BACKOFF_MS, free, this.flights.ids)) {
@@ -103,6 +116,7 @@ export class EvmFollowJob implements SyncJob {
       wake.in(Math.max(nextMs, 0));
     }
     this.flights.rethrow();
+    this.nonces.flights.rethrow();
   }
 
   private confirmedHeight(head: EvmBlock): number {
@@ -182,7 +196,7 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     const known = await this.proof.knownOf(payment);
-    // In a block whose receipt the node does not answer yet, or named by the history: soon again.
+    // In a block by the word of a node, or named by the history: soon again.
     const isSoon = payment.isNamed || (known !== null && known.height !== null);
     const nextMs = isSoon ? MIN_BACKOFF_MS : LOOK_AGAIN_MS;
     if (known !== null && payment.status === 'queued') {
@@ -193,8 +207,17 @@ export class EvmFollowJob implements SyncJob {
       payment = { ...payment, status: 'broadcast' };
     }
     if (known !== null && known.height !== null) {
-      await store.saveUnseen(payment, nextMs, known.height > head.height ? known.height : null);
-      return;
+      if (known.height > head.height) {
+        await store.saveUnseen(payment, nextMs, known.height);
+        return;
+      }
+      // Its receipt is missing, as at a node that is behind. The block itself shows whether it holds the payment.
+      const transaction = await this.proof.includedIn(head, known.height, payment);
+      if (transaction !== null) {
+        await this.saveMined(head, payment, { transaction });
+        this.noteGap(payment, known.height);
+        return;
+      }
     }
     const isUsed = Number(payment.addressNonce) > Number(payment.nonce);
     if ((known === null || isUsed) && (await this.decideByNonce(head, payment))) {

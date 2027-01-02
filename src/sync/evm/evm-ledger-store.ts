@@ -112,7 +112,8 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. The payments of this wallet a block above it had decided are open again with
+ * next run of `changes` reads the new blocks. What the chain counted of an address above the block is forgotten until it is
+ * read again. The payments of this wallet a block above it had decided are open again with
  * all their versions ({@link rollBackPayments}). What the contracts of `dEUROFrankencoin` held of an address above the
  * block has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until
  * then.
@@ -140,12 +141,17 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
      )`,
     `changed AS (
        UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
-         "nonce_height" = least(e."nonce_height", $2), "chain_nonce_height" = least(e."chain_nonce_height", $2),
+         "nonce_height" = least(e."nonce_height", $2),
          "due_at" = CASE WHEN EXISTS (
            SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
              AND b."height" > $2
          ) THEN now() ELSE e."due_at" END
        WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
+     )`,
+    // Read for the payments too, above the sync of the address. A nonce of the lost blocks can be too high: it is forgotten.
+    `changed AS (
+       UPDATE "evm_address" SET "chain_nonce" = NULL, "chain_nonce_height" = NULL
+       WHERE ${above('evm_address', 'address', 'chain_nonce_height')} RETURNING 1
      )`,
   ];
   for (const statement of statements) {

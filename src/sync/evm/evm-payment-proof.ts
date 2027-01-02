@@ -12,7 +12,14 @@ import {
 } from './evm-ancestry';
 import { EvmHops, EvmUnfinished, unfinished } from './evm-hops';
 import type { EvmOutgoing } from './evm-payment-store';
-import { EvmBlock, EvmProvider, EvmProviderUnavailable, EvmReceipt, EvmTransactionState } from './evm-provider';
+import {
+  EvmBlock,
+  EvmNonceRead,
+  EvmProvider,
+  EvmProviderUnavailable,
+  EvmReceipt,
+  EvmTransactionState,
+} from './evm-provider';
 
 /**
  * A transaction in a block the hashes of a head lead to: the evidence every end of a payment needs. Only
@@ -93,7 +100,6 @@ export class EvmUndecided extends EvmProviderUnavailable {
  */
 export class EvmPaymentProof {
   private readonly ancestry: EvmAncestry;
-  private readonly hops: EvmHops;
   private readonly searches = new Map<string, NonceSearch>();
   /** Whole blocks are read one after the other, so no number of payments holds more than one of them in memory. */
   private reading: Promise<unknown> = Promise.resolve();
@@ -103,9 +109,10 @@ export class EvmPaymentProof {
     private readonly provider: EvmProvider,
     parents?: EvmParents,
     private readonly farProvider: EvmProvider = provider,
+    /** The same for every job of the network that goes that far, so each of them uses what the others have walked. */
+    private readonly hops = new EvmHops(network, farProvider),
   ) {
     this.ancestry = new EvmAncestry(network, provider, parents);
-    this.hops = new EvmHops(network, farProvider);
   }
 
   /**
@@ -188,6 +195,20 @@ export class EvmPaymentProof {
       throw new EvmProviderUnavailable(`${this.network.id} transaction: the answer is not the signed one`);
     }
     return known;
+  }
+
+  /**
+   * This version in the block of this height, which a node names for it although it has no receipt: proven by the whole
+   * block alone, and null when that does not hold it. The word of the node is where to look and no proof.
+   */
+  async includedIn(
+    head: EvmBlock,
+    height: number,
+    { hash, from, nonce }: Pick<EvmSignedVersion, 'hash' | 'from' | 'nonce'>,
+  ): Promise<EvmProvenTransaction | null> {
+    const block = { height, hash: await this.hashAt(head, height) };
+    const { transactions } = await this.wholeBlock(head, block, { from, nonce }, 0);
+    return transactions.includes(hash) ? { hash, block: { ...block, provenBelow: head.hash } } : null;
   }
 
   /** Near the head the parents lead there, which the other jobs have read already; further below the hops. */
@@ -277,17 +298,7 @@ export class EvmPaymentProof {
     }
     const block = { height, hash, provenBelow: head.hash };
     for (let page = 0; page < PAGES_PER_ATTEMPT; page += 1) {
-      const at = skip;
-      const read = await this.alone(() =>
-        this.ask(head, height, (provider) => provider.nonceUser(height, from, Number(nonce), at)),
-      );
-      if (read === null || read.hash !== hash) {
-        throw new EvmUnproven(this.network.id, 'the provider has another block');
-      }
-      if (read.transactions.length === 0) {
-        // No nonce moves in an empty block, so the answer lacks what the block holds.
-        throw new EvmUnproven(this.network.id, 'the provider names none of its transactions');
-      }
+      const read = await this.wholeBlock(head, used, { from, nonce }, skip);
       const version = versions.find((own) => read.transactions.includes(own.hash));
       if (version !== undefined) {
         return { by: 'ours', version, transaction: { hash: version.hash, block } };
@@ -308,6 +319,29 @@ export class EvmPaymentProof {
       }
     }
     throw new EvmUnfinished(this.network.id);
+  }
+
+  /**
+   * A page of this very block, whose hash is proven already. Every page names all its transactions, and the provider
+   * answers none of them unless the list is complete (`EvmProvider.nonceUser`).
+   */
+  private async wholeBlock(
+    head: EvmBlock,
+    { height, hash }: EvmBlockRef,
+    { from, nonce }: NonceOf,
+    skip: number,
+  ): Promise<EvmNonceRead> {
+    const read = await this.alone(() =>
+      this.ask(head, height, (provider) => provider.nonceUser(height, from, Number(nonce), skip)),
+    );
+    if (read === null || read.hash !== hash) {
+      throw new EvmUnproven(this.network.id, 'the provider has another block');
+    }
+    if (read.transactions.length === 0) {
+      // No nonce moves in an empty block, so the answer lacks what the block holds.
+      throw new EvmUnproven(this.network.id, 'the provider names none of its transactions');
+    }
+    return read;
   }
 
   /** Whether the nonce was unused, its own or a lower one, after the block right below this one on the chain of the head. */

@@ -449,6 +449,41 @@ export class EvmPaymentSyncStore {
   }
 
   /**
+   * The addresses whose nonce a payment waits for, which was not read at this height yet: those with a live payment in no
+   * block, until the chain counts its nonce. Those read the longest time ago come first. None of `without`.
+   */
+  async unreadNonces(network: EvmNetworkId, height: number, limit: number, without: readonly Hex[]): Promise<Hex[]> {
+    const rows = await this.db.query<{ address: Hex }>(
+      `SELECT e."address" FROM "evm_address" e
+       WHERE e."network_id" = $1 AND coalesce(e."chain_nonce_height", -1) < $2 AND NOT (e."address" = ANY($4::text[]))
+         AND EXISTS (
+           SELECT 1 FROM "evm_outgoing_transaction" o
+           WHERE o."network_id" = e."network_id" AND o."from" = e."address" AND o."status" IN (${LIVE_STATES_SQL})
+             AND o."height" IS NULL AND (o."nonce_height" IS NULL OR e."chain_nonce" IS NULL)
+         )
+       ORDER BY e."chain_nonce_height" NULLS FIRST, e."address" LIMIT $3`,
+      [network, height, limit, without],
+    );
+    return rows.map(({ address }) => address);
+  }
+
+  /**
+   * Stores what the chain counts for an address at this head, for {@link followBlocks}. Nothing when a reorg took the head
+   * meanwhile, or when it was read at a higher one: then that stays.
+   */
+  async saveNonce(network: EvmNetworkId, head: EvmBlock, address: Hex, nonce: number): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      if (await lockHead(tx, network, head)) {
+        await tx.query(
+          `UPDATE "evm_address" SET "chain_nonce" = $3, "chain_nonce_height" = $4
+           WHERE "network_id" = $1 AND "address" = $2 AND coalesce("chain_nonce_height", -1) < $4`,
+          [network, address, nonce, head.height],
+        );
+      }
+    });
+  }
+
+  /**
    * Stores the block a version is in. Answers how many changed, none when that block is stored already. False when its
    * proof does not hold, or not anymore ({@link lockProof}).
    */

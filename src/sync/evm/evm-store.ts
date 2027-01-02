@@ -33,6 +33,15 @@ export class EvmStore {
     return rows[0]?.synced_at ?? null;
   }
 
+  /** The lowest checkpoint the head job has not compared with the chain yet, as the last head stored it; null for none. */
+  async unlinkedHeight(network: EvmNetworkId): Promise<number | null> {
+    const [row] = await this.db.query<{ unlinked_height: string | null }>(
+      `SELECT "unlinked_height" FROM "evm_chain_head" WHERE "network_id" = $1`,
+      [network],
+    );
+    return row === undefined || row.unlinked_height === null ? null : Number(row.unlinked_height);
+  }
+
   /**
    * The time of the database, with its microseconds, and whether a request of a user waits that no head answers yet:
    * only one the provider is asked for after the request does (`takeRequests`).
@@ -71,13 +80,19 @@ export class EvmStore {
    * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
    * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
-   * null for a block it only told.
+   * null for a block it only told. `unlinkedTo` is the lowest checkpoint that is not compared with the chain of this head
+   * yet (`unlinkedHeight`); null when none is left.
    */
   async saveHead(
     network: EvmNetworkId,
     chainId: bigint,
     head: EvmBlock,
-    change: { forkHeight: number | null; anchor: EvmBlock | null; checkedAt?: string | null },
+    change: {
+      forkHeight: number | null;
+      anchor: EvmBlock | null;
+      checkedAt?: string | null;
+      unlinkedTo?: number | null;
+    },
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
@@ -103,21 +118,35 @@ export class EvmStore {
       }
       await tx.query(
         `INSERT INTO "evm_chain_head" AS h ("network_id", "chain_id", "height", "hash", "block_time", "synced_at",
-           "checked_at")
-         VALUES ($1, $2, $3, $4, $5, now(), $6::timestamptz)
+           "unlinked_height", "checked_at")
+         VALUES ($1, $2, $3, $4, $5, now(), $6, $7::timestamptz)
          ON CONFLICT ("network_id") DO UPDATE SET "chain_id" = EXCLUDED."chain_id", "height" = EXCLUDED."height",
            "hash" = EXCLUDED."hash", "block_time" = EXCLUDED."block_time", "synced_at" = EXCLUDED."synced_at",
+           "unlinked_height" = EXCLUDED."unlinked_height",
            "checked_at" = greatest(EXCLUDED."checked_at", h."checked_at")`,
-        [network, chainId.toString(), head.height, head.hash, head.time, change.checkedAt ?? null],
+        [
+          network,
+          chainId.toString(),
+          head.height,
+          head.hash,
+          head.time,
+          change.unlinkedTo ?? null,
+          change.checkedAt ?? null,
+        ],
       );
     });
   }
 
   /**
    * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
-   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop.
+   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. From the height
+   * `unlinkedTo` up none is compared with the chain yet: until they are, all of these stay and the newest one below them.
    */
-  async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
+  async pruneCheckpoints(
+    network: EvmNetworkId,
+    confirmations: number,
+    unlinkedTo: number | null = null,
+  ): Promise<void> {
     await this.db.query(
       `WITH aged AS (
          SELECT "height", "created_at" < now() - make_interval(hours => $2) AS "expired",
@@ -132,8 +161,11 @@ export class EvmStore {
          AND b."height" < (
            SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
              AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
-         )`,
-      [network, CHECKPOINT_HOURS, confirmations],
+         )
+         AND ($4::bigint IS NULL OR b."height" < (
+           SELECT max("height") FROM "evm_block" WHERE "network_id" = $1 AND "height" < $4::bigint
+         ))`,
+      [network, CHECKPOINT_HOURS, confirmations, unlinkedTo],
     );
   }
 

@@ -31,6 +31,7 @@ export function paymentJobs(
     onLost: () => void woken.add('broadcast'),
   });
   const jobs = { broadcast: sender, follow: follower };
+  const flights = { broadcast: [sender.flights], follow: [follower.nonces.flights, follower.flights] };
 
   /** Runs these jobs until all they started is over and nothing wakes them anymore. */
   async function quiet(names: readonly PaymentJob[]): Promise<void> {
@@ -39,8 +40,10 @@ export function paymentJobs(
       for (const name of names) {
         if (woken.delete(name)) {
           await jobs[name].run();
-          await jobs[name].flights.landed();
-          jobs[name].flights.rethrow();
+          for (const open of flights[name]) {
+            await open.landed();
+            open.rethrow();
+          }
         }
       }
     }

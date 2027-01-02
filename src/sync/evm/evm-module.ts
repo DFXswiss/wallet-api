@@ -10,7 +10,7 @@ import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
-import { ComputeBudget, ComputeUse, ProofsCap, SendsCap } from './compute-budget';
+import { ComputeBudget, ComputeUse, NoncesCap, ProofsCap, SendsCap } from './compute-budget';
 import { DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
 import {
   DeuroFrankencoinAccountsJob,
@@ -32,6 +32,7 @@ import { EvmFollowJob } from './evm-follow.job';
 import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
+import { EvmHops } from './evm-hops';
 import { EvmIndexJob } from './evm-index.job';
 import { EvmPaymentSyncStore } from './evm-payment-store';
 import type { EvmProvider } from './evm-provider';
@@ -110,6 +111,9 @@ export function evmModule(
       const { metrics, log, trigger } = context;
       // What one job learns of the chain of blocks holds for all of them.
       const parents = new EvmParents();
+      const proofs = new ProofsCap(network.id);
+      const proofProvider = providerFor('proof', () => proofs.take());
+      const hops = new EvmHops(network, proofProvider);
       const heads = new EvmHeadSubscription({
         network: network.id,
         provider,
@@ -192,10 +196,12 @@ export function evmModule(
         ...paymentsFor(broadcastWake, 'payment', () => sends.take()),
         onSent: () => trigger(follow.name),
       });
-      const proofs = new ProofsCap(network.id);
+      const nonces = new NoncesCap(network.id);
       const follow: EvmFollowJob = new EvmFollowJob({
         ...paymentsFor(followWake, 'follow'),
-        proofProvider: providerFor('proof', () => proofs.take()),
+        proofProvider,
+        hops,
+        nonceProvider: providerFor('follow', () => nonces.take()),
         heads: accountStore,
         onLost: () => trigger(broadcast.name),
       });
@@ -266,6 +272,7 @@ export function evmModule(
         provider,
         store,
         parents,
+        hops,
         confirmChain,
         heads,
         onHead,
@@ -317,7 +324,8 @@ export function evmModule(
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
       const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, follow, ...frankencoin];
       const wakes = [estimatesWake, broadcastWake, followWake];
-      return { guard, confirm, heads, contractState, wakes, flights: [broadcast.flights, follow.flights], jobs };
+      const flights = [broadcast.flights, follow.flights, follow.nonces.flights];
+      return { guard, confirm, heads, contractState, wakes, flights, jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),

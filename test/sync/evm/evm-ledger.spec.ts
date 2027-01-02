@@ -204,7 +204,7 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1, 1];
     const db = new RecordingDb((sql) => (sql.startsWith('WITH') ? [{ count: counts.shift() }] : []));
     await rollBackAccounts(db, 'Base', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE|FROM) "(\w+)"/.exec(sql)[2])).toEqual([
@@ -213,6 +213,8 @@ describe('the statements of the account data', () => {
       'evm_transaction',
       'evm_address',
       'evm_address',
+      'evm_address',
+      // What the chain counted above the block, which the payments read on their own.
       'evm_address',
       'evm_outgoing_transaction',
       'evm_outgoing_transaction',

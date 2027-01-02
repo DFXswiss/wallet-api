@@ -183,6 +183,16 @@ describe('the locks of an EVM payment', () => {
     expect(database.waited()).toBeLessThan(MAXIMUM_MS);
   });
 
+  it('are held for a nonce from above everything the chain counts, whether it is explained or not', async () => {
+    const { source, statements } = slowDatabase();
+    await new EvmPaymentStore(source).underLock('Base', ADDRESS, async (payments) => {
+      statements.length = 0;
+      await payments.freeNonce();
+      await payments.isNonceTaken(prepared);
+    });
+    expect(statements.map((sql) => /greatest\("nonce", "chain_nonce"\)/.test(sql))).toEqual([true, true]);
+  });
+
   it.each(['passkey', 'password'])('of the begin of its confirmation by %s have one too', async (kind) => {
     const database = slowDatabase();
     expect(await beginOn(database, kind)(EVM)).toBeNull();

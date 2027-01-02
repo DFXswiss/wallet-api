@@ -645,6 +645,16 @@ describe('the payments of an EVM network', () => {
       await source.query(`UPDATE "evm_address" SET "nonce" = 1`);
       expect(await codeOf(own.submit(payment))).toBe('NonceTaken');
     });
+
+    it('is never one the chain counts, also while nothing explains what used it', async () => {
+      const own = await wallet();
+      await source.query(`UPDATE "evm_address" SET "chain_nonce" = 3`);
+      const payment = await own.prepared();
+      expect(payment.signing.transaction.nonce).toBe(3);
+      await source.query(`UPDATE "evm_address" SET "chain_nonce" = 4`);
+      expect(await codeOf(own.submit(payment))).toBe('NonceTaken');
+      expect((await own.prepared()).signing.transaction.nonce).toBe(4);
+    });
   });
 
   describe('a submit', () => {
@@ -1804,6 +1814,32 @@ describe('the payments of an EVM network', () => {
       expect(await own.row(payment)).toMatchObject({ ended_height: String(height) });
     });
 
+    it('is taken up with the head alone where no read of the address has news of its nonce', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      // Delegated code created a contract; the address is not read, as when nothing of it moves.
+      own.chain.createContract(own.key.address);
+      own.chain.mine(1);
+      own.chain.forget(payment.hash);
+      const height = String(own.chain.height());
+      await plan();
+      await own.head.run();
+      await own.broadcast.follow();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', nonce_height: height });
+      expect(await own.read(payment.prepareId)).toMatchObject({ cancel: no('PaymentBeingChecked') });
+      for (const [blocks, status] of [
+        [EVM_NETWORKS.Base.confirmations - 2, 'broadcast'],
+        [1, 'replaced'],
+      ] as const) {
+        own.chain.mine(blocks);
+        await plan();
+        await own.head.run();
+        await own.broadcast.follow();
+        expect(await own.row(payment)).toMatchObject({ status });
+      }
+      expect(await own.row(payment)).toMatchObject({ ended_height: height });
+    });
+
     it('is taken up with the reorg that took its block', async () => {
       const own = await wallet();
       const payment = await own.sent();
@@ -1930,10 +1966,10 @@ describe('the payments of an EVM network', () => {
       await own.mine(1);
       await makeDue();
       await own.broadcast.run();
-      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
-      expect(own.count('sentAgain')).toBe(0);
+      // The block itself shows the payment; what became of it only the receipt says.
       const { height } = own.chain.mined(payment.hash);
-      await source.query(`UPDATE "evm_outgoing_transaction" SET "height" = $1`, [height]);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: String(height) });
+      expect(own.count('sentAgain')).toBe(0);
       await makeDue();
       await own.mine(EVM_NETWORKS.Base.confirmations);
       expect(own.log.messages('warn')).toContain('evm receipt of a payment not read');
@@ -2337,6 +2373,42 @@ describe('the payments of an EVM network', () => {
   });
 
   describe('the store', () => {
+    it('names each address whose nonce a payment waits for, until it is read at the head, and forgets it in a reorg', async () => {
+      const own = await wallet();
+      const { address } = own.key;
+      const unread = (height: number, without: Hex[] = []) => own.store.unreadNonces('Base', height, 10, without);
+      const counted = async () => {
+        const [row] = await source.query(`SELECT "chain_nonce", "chain_nonce_height" FROM "evm_address"`);
+        return [row.chain_nonce, row.chain_nonce_height];
+      };
+      const first = await own.real.block(own.chain.height());
+      // Nobody waits for it without a payment.
+      expect(await unread(first.height + 1)).toEqual([]);
+      const payment = await own.sent();
+      expect(await unread(first.height + 1)).toEqual([address]);
+      expect(await unread(first.height + 1, [address])).toEqual([]);
+      // The address is read at this height already.
+      expect(await unread(first.height)).toEqual([]);
+      own.chain.forget(payment.hash);
+      own.chain.mine(1);
+      await own.head.run();
+      const head = await own.real.block(own.chain.height());
+      await own.store.saveNonce('Base', { ...head, hash: `0x${'cd'.repeat(32)}` }, address, 9);
+      expect(await counted()).toEqual(['0', String(first.height)]);
+      await own.store.saveNonce('Base', head, address, 1);
+      await own.store.saveNonce('Base', first, address, 0);
+      expect(await counted()).toEqual(['1', String(head.height)]);
+      expect(await unread(head.height)).toEqual([]);
+      // Once it is noted as used nothing waits for the nonce anymore.
+      await own.store.followBlocks('Base', head, head.height - 10);
+      expect(await own.row(payment)).toMatchObject({ nonce_height: String(head.height) });
+      expect(await unread(head.height + 1)).toEqual([]);
+      own.chain.reorg(1, { drop: true });
+      await own.head.run();
+      expect(await counted()).toEqual([null, null]);
+      expect(await unread(head.height)).toEqual([address]);
+    });
+
     it('writes nothing for a head a reorg took', async () => {
       const own = await wallet();
       const payment = await own.sent();
@@ -2707,7 +2779,8 @@ describe('the payments of an EVM network', () => {
         source.query(
           `SELECT count(*)::integer AS "count", (
              SELECT count(*)::integer FROM pg_attribute
-             WHERE "attrelid" = 'evm_address'::regclass AND "attname" LIKE 'chain\\_nonce%'
+             WHERE ("attrelid" = 'evm_address'::regclass AND "attname" LIKE 'chain\\_nonce%')
+               OR ("attrelid" = 'evm_chain_head'::regclass AND "attname" = 'unlinked_height')
            ) AS "columns" FROM pg_class WHERE "relname" = ANY($1)`,
           [[...EVM_PAYMENT_TABLES]],
         );
@@ -2719,7 +2792,7 @@ describe('the payments of an EVM network', () => {
         expect(await tables()).toEqual([{ count: 0, columns: 0 }]);
         await new EvmPayments1799580060000().up(runner);
         await new EvmSend1799580120000().up(runner);
-        expect(await tables()).toEqual([{ count: 2, columns: 2 }]);
+        expect(await tables()).toEqual([{ count: 2, columns: 3 }]);
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
       } finally {
         await runner.release();

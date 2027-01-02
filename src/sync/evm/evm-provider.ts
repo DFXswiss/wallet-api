@@ -30,7 +30,9 @@ export interface EvmProvider {
    * Who used this nonce of the address in the block of a height; null when the chain has none there. `user` is the
    * transaction the address sent with it, or else the one with its authorization of that nonce (EIP-7702). The whole
    * block is read for that, and the authorizations a page at a time: `next` is where the next one begins, null once
-   * there is none left.
+   * there is none left. Only a list that is proven to be complete is an answer: each transaction names this block and its
+   * place in it, the places have no gap, and there are as many as the node counts for the hash of the block when it is
+   * asked for that alone.
    */
   nonceUser(height: number, address: Hex, nonce: number, skip?: number): Promise<EvmNonceRead | null>;
   /**

@@ -2169,7 +2169,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
 - `evm checkpoints not compared`: a node did not answer a header while older checkpoints were compared by the parents; the
-  next run goes on. Now and then is normal.
+  next run goes on. Now and then is normal. After a gap of any length every older checkpoint is compared like this, in
+  many runs, and a restart goes on where they stood (`evm_chain_head.unlinked_height`, null once it is done). While this
+  comes with every run, a block a reorg took during the gap can still count as valid, and a payment in it stays open.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
   to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
@@ -2216,8 +2218,10 @@ requests before everything else, each from a share of its own:
   success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the hashes the chain
   itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
   of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, or by the
-  block in which the nonce passed without any version of it, proven in the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
-  nonce the confirmed depth, not with the timer, also when the nonce passed without a transaction.
+  block in which the nonce passed without any version of it, proven in the same way and read whole; until then it is being
+  checked and stays reserved. That check starts as soon as a head gives the used nonce the confirmed depth, not with the
+  timer, also when the nonce passed without a transaction and nothing else of the address moved: with each head the job
+  reads the nonce of every address with a payment that is in no block.
 
 **Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
 run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
@@ -2231,6 +2235,7 @@ ends. So a node that does not answer one payment holds neither another one nor a
 | a payment that finds no room | stays due in its row, and the next end of a send or of a look starts the run that takes it, the longest due first         |
 | the budget                   | sends at most 300 requests and so a third of the minute; the following leaves 3 % of it to the sends                      |
 | proofs of old blocks         | 240 requests in any minute, below the share of the balances; what is left goes on a minute later                          |
+| nonces of the payments       | 10 at once beside the looks; 120 requests at once and 4 more each second, at most 360 in any minute                       |
 | a notification, a head       | starts a run at once, which waits only for the statements of the run before, never for a request                          |
 | a stop of the service        | starts nothing new, waits for the open requests, at most their bounds above, and closes the database after the last write |
 
@@ -2250,6 +2255,7 @@ timer is only the safety net.
 | `index` stores what a look found                                       | `follow`                                                                          | the same, for what the blocks did not show                                |
 | `history` stores a batch of a page                                     | `follow`                                                                          | after a stop a payment can stand in any batch of the gap                  |
 | `broadcast` stores the answer to a send, or that there was none        | `follow`                                                                          | a node can have the payment now                                           |
+| `follow` stores the nonce of an address, read at the head              | itself                                                                            | the chain can have used the nonce of a payment                            |
 | `follow` finds that no node has a sent payment                         | `broadcast`                                                                       | it has to be sent again                                                   |
 | `history` ends a scan                                                  | `addresses`, whose snapshot wakes `follow`                                        | the end itself stores no transaction and no nonce                         |
 | `changes` marks addresses due or notes their heights                   | `addresses`, whose snapshot wakes `follow`                                        | neither changes a nonce or a transaction                                  |
@@ -2268,6 +2274,7 @@ The run that is woken takes the payment up, whatever look was planned for it. No
 | a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                    |
 | a snapshot with a used nonce, or the head after it  | the note of the block that used it, once that has the confirmed depth (`nonce_height`)            |
 | a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce              |
+| a nonce read at a head                              | the same, also when nothing else of the address moved                                             |
 | a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`) |
 | a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                    |
 | a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before |
@@ -2283,7 +2290,9 @@ What to watch of them:
 - `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
   refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
   `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
-  the provider is in trouble. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
+  the provider is in trouble. `evm nonce of a payment not read`: read again with the next head. `not every transaction of
+the block`: a node left some of a block out, and the payment waits for a whole one; if it stays, the provider counts
+  the transactions of a block in another way than it lists them. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
   stop. `who used the nonce of a payment is not known`: its whole block names nobody, and a reorg came between that and the
   block below; the next attempt searches anew. What can keep a payment uncertain is listed in evm-foundation.md, section 9.
   The same payment for much longer than some minutes with `the proof of an old block goes on with the next attempt`: the

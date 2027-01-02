@@ -122,6 +122,37 @@ export class ProofsCap extends RequestsCap {
   }
 }
 
+/** The nonces read per head for the payments of one network (`EvmNonceReads`): this many at once after a pause, */
+export const NONCES_AT_A_HEAD = 120;
+/** and this many a second however long it goes on: at most 360 requests, 7,200 of the 36,000 units, in any minute. */
+export const NONCES_PER_SECOND = 4;
+
+/**
+ * So no number of waiting payments keeps the balances from being read. It fills up again all the time: unlike a cap of a
+ * whole minute it never leaves a payment without any read for the rest of one.
+ */
+export class NoncesCap {
+  private left = NONCES_AT_A_HEAD;
+  private at: number;
+
+  constructor(
+    private readonly network: EvmNetworkId,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.at = now();
+  }
+
+  take(): void {
+    const now = this.now();
+    this.left = Math.min(NONCES_AT_A_HEAD, this.left + (Math.max(0, now - this.at) / SECOND) * NONCES_PER_SECOND);
+    this.at = now;
+    if (this.left < 1) {
+      throw new EvmBudgetUsedUp(`${this.network}: the requests for the nonces of the payments are used up`);
+    }
+    this.left -= 1;
+  }
+}
+
 /**
  * The request budget of the EVM provider (docs/evm-foundation.md, section 7), one per process, in memory. Every request
  * takes its cost before it is sent, from a sliding minute of its network and from one sliding second all networks

@@ -1,6 +1,9 @@
 import {
   ComputeBudget,
   PROOFS_PER_MINUTE,
+  NONCES_AT_A_HEAD,
+  NONCES_PER_SECOND,
+  NoncesCap,
   ProofsCap,
   SENDS_PER_MINUTE,
   SendsCap,
@@ -87,6 +90,36 @@ describe('the compute budget of the EVM provider', () => {
     await budget.take('Arbitrum', cost(24_360), 'accounts');
     clock.now += 60_000;
     await hop();
+  });
+
+  it('reads the nonces of many payments at once, and goes on every second when they are more than that', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new NoncesCap('Arbitrum', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_getTransactionCount;
+    const read = () => budget.take('Arbitrum', cost(units), 'follow', () => cap.take());
+    /** How many go through now. */
+    const all = async () => {
+      for (let count = 0; ; count += 1) {
+        try {
+          await read();
+        } catch (error) {
+          expect(error).toBeInstanceOf(EvmBudgetUsedUp);
+          return count;
+        }
+      }
+    };
+    let total = await all();
+    expect(total).toBe(NONCES_AT_A_HEAD);
+    for (let second = 1; second < 60; second += 1) {
+      clock.now += 1_000;
+      const count = await all();
+      expect(count).toBe(NONCES_PER_SECOND);
+      total += count;
+    }
+    // The balances keep the rest of their share in such a minute.
+    expect(total * units).toBeLessThanOrEqual(7_200);
+    clock.now += 3_600_000;
+    expect(await all()).toBe(NONCES_AT_A_HEAD);
   });
 
   it('never lets all networks together exceed the units of a second: the request waits', async () => {

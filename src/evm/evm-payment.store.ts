@@ -271,15 +271,15 @@ export class EvmPaymentTransaction {
   }
 
   /**
-   * The lowest nonce the address has not used: from the one the chain counts on, or the one after the last payment that
-   * ended on the chain when the address was not read since, the first without a version that is queued or sent. The
-   * states are those of `evm-payment-states.ts`.
+   * The lowest nonce the address has not used: from the one the chain counts on, also where nothing explains yet what used
+   * the ones before, or the one after the last payment that ended on the chain when the address was not read since, the
+   * first without a version that is queued or sent. The states are those of `evm-payment-states.ts`.
    */
   async freeNonce(): Promise<string> {
     const [row]: { nonce: string }[] = await this.tx.query(
       `WITH first AS (
          SELECT greatest(
-           (SELECT "nonce" FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2),
+           (SELECT greatest("nonce", "chain_nonce") FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2),
            (SELECT max("nonce") + 1 FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "from" = $2
               AND "status" IN (${ENDED_IN_BLOCK_SQL}, 'replaced'))
          ) AS "nonce"
@@ -347,14 +347,15 @@ export class EvmPaymentTransaction {
     return row.id;
   }
 
-  /** Whether another payment of the address took the nonce of this one, or this version of it. */
+  /** Whether another payment of the address took the nonce of this one, or this version of it, or the chain counts it. */
   async isNonceTaken({ kind, nonce, version }: Pick<EvmPaymentRow, 'kind' | 'nonce' | 'version'>): Promise<boolean> {
     const [row]: { taken: boolean }[] = await this.tx.query(
       `SELECT EXISTS (
          SELECT 1 FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3::bigint
            AND "status" <> 'rejected' AND ($4::boolean OR "version" >= $5::integer)
        ) OR EXISTS (
-         SELECT 1 FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2 AND "nonce" > $3::bigint
+         SELECT 1 FROM "evm_address"
+         WHERE "network_id" = $1 AND "address" = $2 AND greatest("nonce", "chain_nonce") > $3::bigint
        ) AS "taken"`,
       [this.network, this.address, nonce, kind === 'payment', version],
     );

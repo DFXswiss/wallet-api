@@ -156,13 +156,16 @@ export class AlchemyProvider implements EvmProvider {
   async nonceUser(height: number, address: Hex, nonce: number, skip = 0): Promise<EvmNonceRead | null> {
     const block = await this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
       nullable(value, (read: Json) => {
+        const blockHash = parseHash(ofHeight(read, height).hash);
         const transactions = read.transactions as Json[];
+        const hashes = transactions.map((transaction, at) => hashInBlock(transaction, { height, blockHash, at }));
+        same(new Set(hashes).size, hashes.length);
         const sent = transactions.find(
           ({ from, nonce: of }) => parseAddress(from) === address && parseSmallQuantity(of) === nonce,
         );
         return {
-          hash: parseHash(ofHeight(read, height).hash),
-          transactions: transactions.map((transaction) => parseHash(transaction.hash)),
+          hash: blockHash,
+          transactions: hashes,
           sent: sent === undefined ? null : parseHash(sent.hash),
           authorizations: transactions.flatMap(({ hash, authorizationList }) =>
             ((authorizationList ?? []) as Json[])
@@ -176,6 +179,11 @@ export class AlchemyProvider implements EvmProvider {
       return null;
     }
     const { hash, transactions, sent, authorizations } = block;
+    // The places say that nothing is missing in between, and this count that nothing is missing at the end.
+    const count = await this.ask('eth_getBlockTransactionCountByHash', [hash], parseSmallQuantity);
+    if (count !== transactions.length) {
+      throw this.rpc.unavailable('eth_getBlockByNumber', 'not every transaction of the block');
+    }
     if (sent !== null) {
       return { hash, transactions, user: sent, next: null };
     }
@@ -530,6 +538,17 @@ function same<T>(named: T, asked: T): T {
 function ofHeight(block: Json, height: number): Json {
   same(parseSmallQuantity(block.number), height);
   return block;
+}
+
+/** The hash of the transaction at this place of a block, which has to say itself that it stands there. */
+function hashInBlock(
+  transaction: Json,
+  { height, blockHash, at }: { height: number; blockHash: Hex; at: number },
+): Hex {
+  same(parseHash(transaction.blockHash), blockHash);
+  same(parseSmallQuantity(transaction.blockNumber), height);
+  same(parseSmallQuantity(transaction.transactionIndex), at);
+  return parseHash(transaction.hash);
 }
 
 /** An entry of a range of blocks; one outside of it was not asked for, and can be above the head it is stored with. */

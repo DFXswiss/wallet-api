@@ -47,8 +47,11 @@ export class EvmHops {
     private readonly provider: Pick<EvmProvider, 'ancestor'>,
   ) {}
 
-  /** The hash of the block of this height on the chain of `head`; throws when a hop has no answer, and goes on there. */
-  async hashAt(head: EvmBlockRef, height: number): Promise<Hex> {
+  /**
+   * The hash of the block of this height on the chain of `head`; throws when a hop has no answer, and goes on there.
+   * `limit` counts the hops down that are not known yet, over as many calls as share it; with none left it throws too.
+   */
+  async hashAt(head: EvmBlockRef, height: number, limit: { left: number } = { left: Infinity }): Promise<Hex> {
     let at: EvmBlockRef = { height: head.height, hash: head.hash };
     let start: EvmBlockRef | null = null;
     while (at.height > height) {
@@ -61,7 +64,7 @@ export class EvmHops {
         start = at;
       }
       const below = Math.max(height, Math.floor((at.height - 1) / ANCESTOR_BLOCKS) * ANCESTOR_BLOCKS);
-      at = { height: below, hash: await this.hop(at.hash, below) };
+      at = { height: below, hash: await this.hop(at.hash, below, limit) };
       if (start !== null && start.height - below === STRIDE_BLOCKS) {
         this.strides.set(start.hash, at);
       }
@@ -69,12 +72,16 @@ export class EvmHops {
     return at.hash;
   }
 
-  private hop(from: Hex, height: number): Promise<Hex> | Hex {
+  private hop(from: Hex, height: number, limit: { left: number }): Promise<Hex> | Hex {
     const key = `${from}:${height}`;
     const known = this.hops.get(key);
     if (known !== undefined) {
       return known;
     }
+    if (limit.left <= 0) {
+      throw new EvmUnfinished(this.network.id);
+    }
+    limit.left -= 1;
     let read = this.reads.get(key);
     if (read === undefined) {
       read = this.ask(key, from, height).finally(() => this.reads.delete(key));

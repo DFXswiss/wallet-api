@@ -42,6 +42,8 @@ function chain(usedAt = Infinity) {
       return heightOf(hash) >= usedAt ? 5 : 4;
     },
     nonceUser: async (height: number) => {
+      // The block, and how many transactions it has.
+      count('nonceUser');
       count('nonceUser');
       const user = height === usedAt ? WINNER : null;
       return { hash: blockHash(height), transactions: [WINNER], user, next: null as null };
@@ -65,7 +67,7 @@ function worstCase(blocks: number) {
   const depth = Math.ceil(Math.log2(blocks));
   const hops = Math.ceil((2 * blocks) / ANCESTOR_BLOCKS) + 2 * depth + 4;
   const nonces = 2 * depth + 3;
-  return { known: Math.ceil(blocks / ANCESTOR_BLOCKS) + 1, requests: hops + nonces + 1, hops, nonces };
+  return { known: Math.ceil(blocks / ANCESTOR_BLOCKS) + 1, requests: hops + nonces + 2, hops, nonces };
 }
 
 describe('the way to a block far below the head', () => {
@@ -104,6 +106,19 @@ describe('the way to a block far below the head', () => {
     expect(asked.ancestor).toBeLessThanOrEqual(12_001 + 3 * attempts);
   });
 
+  it('asks for no more than it may, over as many calls as share the limit, and goes on with the next one', async () => {
+    const { asked, far } = chain();
+    const hops = new EvmHops(EVM_NETWORKS.Arbitrum, far);
+    const head = headAt(TOP);
+    const limit = { left: 5 };
+    expect(await hops.hashAt(head, TOP - 500, limit)).toBe(blockHash(TOP - 500));
+    await expect(hops.hashAt(head, TOP - 2_000, limit)).rejects.toThrow(EvmUnfinished);
+    expect([asked.ancestor, limit.left]).toEqual([5, 0]);
+    // What is known costs nothing.
+    expect(await hops.hashAt(head, TOP - 500, limit)).toBe(blockHash(TOP - 500));
+    expect(await hops.hashAt(head, TOP - 2_000, { left: 7 })).toBe(blockHash(TOP - 2_000));
+  });
+
   it('is that of the chain of the head, and asked for once by all who need it at the same time', async () => {
     const { asked, far } = chain();
     const hops = new EvmHops(EVM_NETWORKS.Base, far);
@@ -117,18 +132,18 @@ describe('the way to a block far below the head', () => {
 describe('who used a nonce far below the head', () => {
   const stops: [EvmNetworkId, number, number, number][] = [
     // Network, blocks, requests and compute units at most: the table of docs/evm-foundation.md.
-    ['Ethereum', 600, 53, 1_234],
-    ['BinanceSmartChain', 16_000, 192, 4_800],
-    ['Polygon', 4_800, 99, 2_394],
-    ['Arbitrum', 28_800, 299, 7_570],
-    ['Optimism', 3_600, 85, 2_042],
-    ['Base', 36_000, 360, 9_144],
-    ['Ethereum', 7_200, 118, 2_888],
-    ['BinanceSmartChain', 192_000, 1_616, 41_776],
-    ['Polygon', 57_600, 533, 13_642],
-    ['Arbitrum', 345_600, 2_849, 73_822],
-    ['Optimism', 43_200, 418, 10_652],
-    ['Base', 432_000, 3_540, 91_788],
+    ['Ethereum', 600, 54, 1_254],
+    ['BinanceSmartChain', 16_000, 193, 4_820],
+    ['Polygon', 4_800, 100, 2_414],
+    ['Arbitrum', 28_800, 300, 7_590],
+    ['Optimism', 3_600, 86, 2_062],
+    ['Base', 36_000, 361, 9_164],
+    ['Ethereum', 7_200, 119, 2_908],
+    ['BinanceSmartChain', 192_000, 1_617, 41_796],
+    ['Polygon', 57_600, 534, 13_662],
+    ['Arbitrum', 345_600, 2_850, 73_842],
+    ['Optimism', 43_200, 419, 10_672],
+    ['Base', 432_000, 3_541, 91_808],
   ];
   const versions = [{ id: '1', hash: `0x${'1'.repeat(64)}` as Hex, from: FROM, nonce: '4', callTo: FROM }];
 
@@ -136,9 +151,10 @@ describe('who used a nonce far below the head', () => {
     'on %s after %i blocks is proven within %i requests and %i units',
     async (id, blocks, requests, units) => {
       const { eth_call: call, eth_getTransactionCount: count, eth_getBlockByNumber: block } = EVM_METHOD_COSTS;
+      const { eth_getBlockTransactionCountByHash: length } = EVM_METHOD_COSTS;
       const { hops, nonces, ...most } = worstCase(blocks);
       expect(most.requests).toBe(requests);
-      expect(hops * call.units + nonces * count.units + block.units).toBe(units);
+      expect(hops * call.units + nonces * count.units + block.units + length.units).toBe(units);
       const network = EVM_NETWORKS[id];
       const usedAt = TOP - blocks;
       const own = chain(usedAt);

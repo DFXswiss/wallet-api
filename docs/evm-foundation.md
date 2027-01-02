@@ -121,7 +121,10 @@ export interface EvmProvider {
   blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
   /** The hash of the block of this height, at most 250 below the block of this hash, from the state after that one. */
   ancestor(blockHash: Hex, height: number): Promise<Hex>;
-  /** Who used this nonce in the block of a height, and all its transactions: the whole block, authorizations in pages. */
+  /**
+   * Who used this nonce in the block of a height, and all its transactions: the whole block or an error, never a part of
+   * it; authorizations in pages.
+   */
   nonceUser(height: number, address: Hex, nonce: number, skip?: number): Promise<EvmNonceRead | null>;
   /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
   subscribeHeads(listener: EvmHeadListener): () => void;
@@ -187,6 +190,11 @@ failure (`EvmBlockUnknown`): it says nothing about the address that was asked fo
   `external` and, where indexed, `internal`.
 - Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
   `eth_getTransactionByHash`.
+- A whole block, for who used a nonce (section 9, "A whole block"): `eth_getBlockByNumber` with transactions and
+  `eth_getBlockTransactionCountByHash` of the same block, 20 CU each. Compared on public nodes of all six networks,
+  also for blocks of Polygon with a state-sync transaction: the count was the length of the list each time. Whether
+  Alchemy's nodes answer the same has to be confirmed before `evm` is switched on; where they do not, a payment stays
+  uncertain and is never ended wrongly.
 - L1 data fee: `eth_call` of the OP Stack `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) with
   `getL1FeeUpperBound` and `getOperatorFee`.
 - Blocks far below the head (section 9, "Proof of a block"): `eth_call` of Multicall3 with `getBlockHash`, on Arbitrum of
@@ -280,12 +288,15 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 `wallet_account_id` cascades with the account.
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`, `checked_at` (when
-  the provider was last asked for its newest block, null: not yet; a block it only told of leaves it as it is).
+  the provider was last asked for its newest block, null: not yet; a block it only told of leaves it as it is),
+  `unlinked_height` (the checkpoints from here up were not all compared with the chain by the hashes yet, null: they
+  were; section 8, "Reorg").
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
   10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
   the first head, which is stored only together with it. The newest one of confirmed depth
-  always stays, so a reorg has a block to end at also after the first run and after a long stop. Only the head job
-  writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
+  always stays, so a reorg has a block to end at also after the first run and after a long stop. So does each one from
+  `unlinked_height` up, and the newest below it, whatever their age: once one was gone, nothing would find what was read
+  at it. Only the head job writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
   of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
@@ -295,7 +306,7 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
   `synced_at`, `due_at`, `nonce_height` (up to where everything that used a nonce is known, section 7;
   while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `chain_nonce` and `chain_nonce_height` (the nonce the chain
-  counted at the newest read and its block, whatever used the ones before: for the payments, section 9), `explained_height` (up to where
+  counted at the newest read and its block, whatever used the ones before: for the payments, section 9; written with each snapshot and by `follow`, and null after a reorg that took its block), `explained_height` (up to where
   the ledger explained every balance), `asked_at` (the newest request that was taken up),
   `asked_height` (the newest block of the provider when it was asked after that request), `comparing` (generated,
   section 7: the comparison a user asked for has not ended), `index_due` (the next read asks the transfer index without
@@ -371,7 +382,8 @@ One set per effective network; a network that is switched off has none. Costs ar
 - **`evm.<network>.head`**, on each new block the subscription tells of and on the `NOTIFY` of a request of a user,
   together at most twice a second; at the latest every 15 s: head, comparison of the checkpoints with its parents
   (section 8, "Reorg"), fees. 30 to 80 CU a run, and 20 for each block below it whose parent is not known: after a gap,
-  since the subscription names the parent of every block it tells of. A block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
+  since the subscription names the parent of every block it tells of. What is more than 1,000 blocks below costs 26 CU
+  for 250 blocks, at most five such requests a run, with the share and the cap of `proof`. A block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
   after the told one is stored, 20 CU, and 20 more when it is another one, once for all users of the network.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
@@ -413,8 +425,11 @@ One set per effective network; a network that is switched off has none. Costs ar
   While the service runs that is almost none. What is more than 300 blocks below the head, as after a stop, is asked with
   the share `proof` and a cap of its own, 240 requests in any minute, so at most 6,240 CU. A payment that is in no block is looked for every minute, about 80 CU, and
   marked for `broadcast` when no node has it. Whether another transaction replaced one does not wait for that minute: the
-  head that gives its used nonce the confirmed depth starts that check, about 100 CU and 20 to 40 for each step back to
-  the block that used the nonce.
+  head that gives its used nonce the confirmed depth starts that check, about 120 CU and 20 to 40 for each step back to
+  the block that used the nonce. With each head it reads the nonce of every address with a payment that is in no block
+  and whose nonce is not noted as used yet, 20 CU each, ten at once and beside the payments, the longest unread first. The
+  cap of these reads is 120 at once and 4 more each second, so at most 7,200 CU in any minute; with more addresses than
+  that each is read at every second or third head, and none is left out.
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
@@ -635,6 +650,9 @@ weight from both before it is sent, so neither maximum can be exceeded:
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
 - **Sending and following leave each other room.** 3 % of a minute stay for sends, 27 of them, whatever is followed. The
   cap of 300 requests of `broadcast` leaves two thirds of the minute to everything else, whatever waits to be sent.
+- **The nonces of the payments** take the share of the following, with a cap of their own below it: 120 requests at once
+  and 4 more each second, at most 360 and so 7,200 CU in any minute. It refills all the time and not once a minute, so
+  no payment goes without a read for the rest of a minute.
 - **Proofs of old blocks never hold a balance back.** Their cap of 240 requests leaves the changes and addresses 24,360 CU
   of their 30,600 in any minute. Looks at the index and histories leave them at least 1,800 CU, so they go on beside both.
 - **The state per address of `dEUROFrankencoin`** takes the share of the addresses too, with a cap of its own below it:
@@ -764,10 +782,14 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   50 blocks in a run. What a node says of a height does not count there: one that is behind still names the block a reorg
   took, and a checkpoint kept by its word would stay beside a head that is not above it. Where the asked nodes do not
   lead down to the last checkpoint, the block is not stored, and the next run asks again. Over a longer way, as after a
-  stop, the heights decide first, and the runs after it compare the rest by the parents, up to 1,000 blocks; what is
-  then not on the chain is removed in the same way. The reorg ends at the last checkpoint that still holds: in one
+  stop, the heights decide first, so the head is stored at once, but never for good: the runs after it compare each
+  checkpoint the hashes did not reach yet, however long the gap was, up to 1,000 blocks below the head by the parents and
+  further below by the links of 250 blocks (section 9, "Far below the head"). They begin with the lowest one, a few
+  requests in each run, and `unlinked_height` notes where they stand, so a restart goes on there. What is then not on the
+  chain is removed in the same way, with the payments in it opened again. Until it is compared no checkpoint is pruned.
+  The reorg ends at the last checkpoint that still holds: in one
   transaction, `head` removes the checkpoints and the transfers above it, takes their transactions out of
-  their block, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
+  their block, forgets the nonce the chain counted there, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
   marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
@@ -1072,7 +1094,16 @@ after which the nonce was used first, by the nonce at the hash of proven blocks,
 address with this nonce is the winner or, when the address sent none, the one that carries its authorization of this
 nonce (EIP-7702), which uses a nonce too. Of the authorizations those of this nonce have their signers recovered, 1,000 a
 page and four pages an attempt; the next attempt goes on with the next page. When its hash is that of a version, this
-version is mined, whether its receipt is there or not. When it is another one, it replaces them.
+version is mined, whether its receipt is there or not. When it is another one, it replaces them. A version a node names a
+block for without a receipt is looked for in that block in the same way, and gets it only when the block holds it.
+
+**A whole block.** What a block does not hold counts only when nothing of it is missing. A list of its transactions is
+taken as whole when all of this holds; otherwise it is no answer, and is asked for again:
+
+- the block has the hash that is proven on the chain of the locked head;
+- each transaction names that hash, that height and its own place in the block, with no place twice and none left out;
+- their number is the one the provider states for the block of this hash (`eth_getBlockTransactionCountByHash`), a
+  request of its own that can reach another node. So a list that lacks its end is found too, and an empty one as well.
 
 **The nonce passed without a transaction.** When the block names none, the payment is replaced all the same once all of
 this is proven:
@@ -1080,7 +1111,7 @@ this is proven:
 1. The block is on the chain of the locked head, by the one function of "Proof of a block", and has the confirmed depth.
 2. The nonce of the address is that of the payment or a lower one after the block right below it, and higher after this
    one. Both are read at the hashes of these blocks.
-3. The block was read in full, to the last page, and holds no transaction with the hash of any version of the payment.
+3. The block was read whole, to the last page, and holds no transaction with the hash of any version of the payment.
 
 A block takes a transaction only while the nonce of its sender is the one the transaction has, and then raises it; no
 block lowers it. So a version in a block below would have left a higher nonce there, in this block no version stands, and
@@ -1092,12 +1123,12 @@ somebody else, which raises its nonce and leaves nothing to name. What ends the 
 It is state 14, with the same answer as after another transaction: nothing of this payment left the wallet, and what it
 reserved is free. A reorg that takes the block opens the payment again like every other end.
 
-The end comes by events alone, as after another transaction. A read of the address stores what the chain counts
+The end comes by events alone, as after another transaction, also when nothing else of the address moved. With each head
+`follow` reads the nonce of every address whose payment is in no block (section 7), and stores what the chain counts
 (`chain_nonce`) also while nothing explains it, beside the explained `nonce` the history of the address goes by (section
-8). So the payment is being checked from that read on (state 7), and the head that gives its block the confirmed depth
-decides it. What makes the address read is a change of its balance, or its name in the block. A call that created a
-contract, moved nothing of the address and has no authorization of it leaves neither: there the look of each minute finds
-the payment, or the comparison of the nonces of open wallets (section 7).
+8). A snapshot of the address stores it as well. So the payment is being checked from that read on (state 7), and the head
+that gives its block the confirmed depth decides it. Such a read ends nothing by itself. One that fails is made again with
+the next head, and the look of each minute is only the safety net.
 
 Each of these has to hold for itself. A block read in part, a nonce that is not read or not at that hash, and a block
 without any transaction, in which no nonce can move, leave the payment uncertain. The proof names the versions that were
@@ -1147,22 +1178,23 @@ Base over two hours of blocks and led to the same hash; those of BinanceSmartCha
 A stop of `B` blocks costs at most, with `L` the logarithm of `B` to the base 2, rounded up:
 
 - a block the receipt names: `B / 250 + 1` links of 26 CU;
-- the search for who used the nonce: `2B / 250 + 2L + 4` links, `2L + 3` nonces of 20 CU, and 20 CU for each page.
+- the search for who used the nonce: `2B / 250 + 2L + 4` links, `2L + 3` nonces of 20 CU, and two requests, 40 CU, for
+  each page.
 
 | Network           | Seconds per block | Stop | Blocks  | Named block: requests, CU | Search: requests, CU | Minutes of the cap |
 | ----------------- | ----------------- | ---- | ------- | ------------------------- | -------------------- | ------------------ |
-| Ethereum          | 12                | 2 h  | 600     | 4, 104                    | 53, 1,234            | 1                  |
-| BinanceSmartChain | 0.45              | 2 h  | 16,000  | 65, 1,690                 | 192, 4,800           | 1                  |
-| Polygon           | 1.5               | 2 h  | 4,800   | 21, 546                   | 99, 2,394            | 1                  |
-| Arbitrum          | 0.25              | 2 h  | 28,800  | 117, 3,042                | 299, 7,570           | 2                  |
-| Optimism          | 2                 | 2 h  | 3,600   | 16, 416                   | 85, 2,042            | 1                  |
-| Base              | 0.2               | 2 h  | 36,000  | 145, 3,770                | 360, 9,144           | 2                  |
-| Ethereum          | 12                | 24 h | 7,200   | 30, 780                   | 118, 2,888           | 1                  |
-| BinanceSmartChain | 0.45              | 24 h | 192,000 | 769, 19,994               | 1,616, 41,776        | 7                  |
-| Polygon           | 1.5               | 24 h | 57,600  | 232, 6,032                | 533, 13,642          | 3                  |
-| Arbitrum          | 0.25              | 24 h | 345,600 | 1,384, 35,984             | 2,849, 73,822        | 12                 |
-| Optimism          | 2                 | 24 h | 43,200  | 174, 4,524                | 418, 10,652          | 2                  |
-| Base              | 0.2               | 24 h | 432,000 | 1,729, 44,954             | 3,540, 91,788        | 15                 |
+| Ethereum          | 12                | 2 h  | 600     | 4, 104                    | 54, 1,254            | 1                  |
+| BinanceSmartChain | 0.45              | 2 h  | 16,000  | 65, 1,690                 | 193, 4,820           | 1                  |
+| Polygon           | 1.5               | 2 h  | 4,800   | 21, 546                   | 100, 2,414           | 1                  |
+| Arbitrum          | 0.25              | 2 h  | 28,800  | 117, 3,042                | 300, 7,590           | 2                  |
+| Optimism          | 2                 | 2 h  | 3,600   | 16, 416                   | 86, 2,062            | 1                  |
+| Base              | 0.2               | 2 h  | 36,000  | 145, 3,770                | 361, 9,164           | 2                  |
+| Ethereum          | 12                | 24 h | 7,200   | 30, 780                   | 119, 2,908           | 1                  |
+| BinanceSmartChain | 0.45              | 24 h | 192,000 | 769, 19,994               | 1,617, 41,796        | 7                  |
+| Polygon           | 1.5               | 24 h | 57,600  | 232, 6,032                | 534, 13,662          | 3                  |
+| Arbitrum          | 0.25              | 24 h | 345,600 | 1,384, 35,984             | 2,850, 73,842        | 12                 |
+| Optimism          | 2                 | 24 h | 43,200  | 174, 4,524                | 419, 10,672          | 2                  |
+| Base              | 0.2               | 24 h | 432,000 | 1,729, 44,954             | 3,541, 91,808        | 15                 |
 
 The figures are calculated, and the test counts that no search needs more. The last column is for the search: how many
 minutes of 240 requests it takes. An attempt that ends with the cap waits a minute, so one payment alone needs that
@@ -1180,6 +1212,7 @@ budget can hold a proof back").
 | the node is behind, ahead of the head, or on another chain      | with the next answers, or the head that reaches the block |
 | the proof is not finished                                       | each minute goes on with it; the table above is its bound |
 | the receipt is missing                                          | the block itself proves it                                |
+| the list of a block lacks a transaction, or may lack one        | asked again until it is whole                             |
 | the authorization stands behind many others in its block        | its page is read                                          |
 | the provider has no state of an old block                       | once it has; its plan has to contain the archive          |
 | the full block names nothing that used the nonce                | replaced: the nonce passed without a version of ours      |
@@ -1196,7 +1229,8 @@ lasts. The payment stays uncertain and reserved then, nothing is decided, and th
 goes on where it stood. The share has to be set by a measurement on Arbitrum before `evm` is switched on.
 
 Everything that compares blocks near the head rests on this function: the checkpoints of the head job, the receipts and
-used nonces of payments, and what `addresses`, `index` and `history` read of a block above the confirmed depth.
+used nonces of payments, and what `addresses`, `index` and `history` read of a block above the confirmed depth. The
+checkpoints far below the head rest on the links of 250 blocks, as the payments there do.
 
 A payment is `PaymentUnresolved` for the next one of the account while it is `queued` and none of its versions is in a
 block. One statement over all payments of the account decides that, for `prepare`, `submit` and `unresolved` of the
@@ -1228,7 +1262,9 @@ before it hands a payment to a node, with the note of the start. Neither asks th
 **Nonce.** The lowest free one: the lowest nonce from the chain's nonce on for which the address has no version that is
 `queued` or `broadcast`, all from the database. So a nonce that became free below a live one, because its payment ended
 as `rejected`, is taken by the next payment, and the later payments that waited for it can be mined. The chain's nonce is
-the one the address was read at; when a payment of ours has ended on the chain above it, the nonce after that one counts.
+the one the address was read at, or the one the chain counted (`chain_nonce`) where that is higher, so a nonce is never
+taken that is used already without an explanation; when a payment of ours has ended on the chain above it, the nonce
+after that one counts.
 The lock and the unique index on `nonce` and `version` decide between two payments, also of two accounts with the same
 address: the second submit gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves nothing
 against other accounts.
@@ -1293,7 +1329,8 @@ that has no receipt yet is asked every 5 s and not without a pause.
 - **Replaced:** another transaction used the nonce, for example a payment from another wallet with the same seed, and it
   is proven itself, or the nonce passed without any version of the payment, at the depth of section 2 and never at the
   head ("What ends a payment"). What starts the check is an
-  event: each read of the address stores the nonce the chain counts, the next run notes the block of the
+  event: with each head the nonce the chain counts is read and stored for every address with such a payment, whether
+  anything else of it moved or not, the next run notes the block of the
   first one above the nonce of the payment (`nonce_height`), and the head that gives this block the confirmed depth makes
   the payment due, also when no transaction used the nonce. The timer of a minute only covers what was lost of this. A `queued` payment is checked in the same way,
   after each attempt without an answer: a node that answers reads but takes no transaction would otherwise keep the

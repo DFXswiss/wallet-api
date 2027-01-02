@@ -2,7 +2,7 @@ import { FAUCET, PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profile
 import type { EvmSimulator } from '../../../simulators/evm/server';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { TRANSFER_TOPIC, addressTopic, encodeCall, encodeWord } from '../../../src/evm/evm-abi';
-import { Hex, bytesOf } from '../../../src/evm/evm-hex';
+import { Hex, bytesOf, toQuantity } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import {
   ALCHEMY_URLS,
@@ -769,12 +769,13 @@ describe('the Alchemy client with answers of its own', () => {
     const [mine, foreign] = [ALICE, BOB].map((key) => key.authorize('Ethereum', 0));
     const transaction = { hash: encodeWord(1n), from: FAUCET, to: BOB.address, nonce: '0x0', value: '0x0' };
     const read = (authorizationList: unknown[], skip?: number) => {
+      const at = { blockHash: encodeWord(2n), blockNumber: '0x1' };
       const transactions = [
-        { ...transaction, hash: encodeWord(7n) },
-        { ...transaction, authorizationList },
+        { ...transaction, ...at, hash: encodeWord(7n), transactionIndex: '0x0' },
+        { ...transaction, ...at, authorizationList, transactionIndex: '0x1' },
       ];
       const block = { number: '0x1', hash: encodeWord(2n), transactions };
-      return answering('Ethereum', [{ result: block }]).nonceUser(1, ALICE.address, 0, skip);
+      return answering('Ethereum', [{ result: block }, { result: '0x2' }]).nonceUser(1, ALICE.address, 0, skip);
     };
     const block = { hash: encodeWord(2n), transactions: [encodeWord(7n), transaction.hash] };
     const answer = { ...block, user: transaction.hash, next: null as number | null };
@@ -788,6 +789,47 @@ describe('the Alchemy client with answers of its own', () => {
     expect(await read(full)).toEqual({ ...answer, user: null, next: AUTHORIZATIONS_PER_PAGE });
     expect(await read(full, AUTHORIZATIONS_PER_PAGE)).toEqual(answer);
     expect(await read([...page, foreign], AUTHORIZATIONS_PER_PAGE)).toEqual({ ...answer, user: null });
+  });
+
+  describe('a whole block', () => {
+    const hash = encodeWord(2n);
+    const listed = [0, 1, 2].map((at) => ({
+      hash: encodeWord(BigInt(10 + at)),
+      from: FAUCET,
+      to: BOB.address,
+      nonce: toQuantity(at),
+      value: '0x0',
+      blockHash: hash,
+      blockNumber: '0x1',
+      transactionIndex: toQuantity(at),
+    }));
+    const [first, second, third] = listed;
+    const read = (transactions: unknown[], count: unknown = '0x3') => {
+      const block = { number: '0x1', hash, transactions };
+      return answering('Base', [{ result: block }, { result: count }]).nonceUser(1, ALICE.address, 0);
+    };
+
+    it('is read once every transaction it has is there', async () => {
+      const transactions = listed.map((transaction) => transaction.hash);
+      expect(await read(listed)).toEqual({ hash, transactions, user: null, next: null });
+      expect(await read([], '0x0')).toEqual({ hash, transactions: [], user: null, next: null });
+    });
+
+    it.each<[string, unknown[], unknown]>([
+      ['lacks the last ones', [first, second], '0x3'],
+      ['lacks all of them', [], '0x3'],
+      ['lacks the first one', [second, third], '0x3'],
+      ['lacks one in the middle', [first, third], '0x3'],
+      ['names one twice', [first, second, { ...second, transactionIndex: '0x2' }], '0x3'],
+      ['is in another order', [second, first, third], '0x3'],
+      ['holds one of another block', [first, second, { ...third, blockHash: encodeWord(3n) }], '0x3'],
+      ['holds one of another height', [first, second, { ...third, blockNumber: '0x2' }], '0x3'],
+      ['does not say where one is', [first, second, { ...third, transactionIndex: null }], '0x3'],
+      ['has more than the node counts', listed, '0x2'],
+      ['is not known where it is counted', listed, null],
+    ])('is no answer when it %s', async (_name, transactions, count) => {
+      await expect(read(transactions, count)).rejects.toThrow(EvmProviderUnavailable);
+    });
   });
 
   it('takes a block hash the chain does not keep for no answer', async () => {

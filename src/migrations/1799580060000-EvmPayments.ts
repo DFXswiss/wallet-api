@@ -27,6 +27,8 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_address.chain_nonce` and `chain_nonce_height`: the next nonce the chain counted for the address at the newest
  *   block it was read at, whatever used the ones before. The `nonce` beside it stays below it while something of it is not
  *   explained, which the history of the address needs; the payments need what the chain counts.
+ * - `evm_chain_head.unlinked_height`: the lowest checkpoint the sync service has not compared with the chain yet, null for
+ *   none. After a start it goes on there, so a block a reorg took during a long stop never stays below a payment.
  *
  * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
  * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
@@ -191,6 +193,9 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "evm_address"
       ADD COLUMN "chain_nonce" bigint CHECK ("chain_nonce" >= 0),
       ADD COLUMN "chain_nonce_height" bigint CHECK ("chain_nonce_height" >= 0)`);
+    await queryRunner.query(
+      `ALTER TABLE "evm_chain_head" ADD COLUMN "unlinked_height" bigint CHECK ("unlinked_height" >= 0)`,
+    );
 
     await queryRunner.query(`CREATE FUNCTION "${EVM_PAYMENT_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql
       SET search_path = pg_catalog, pg_temp AS $$
@@ -228,5 +233,6 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`DROP TABLE "evm_outgoing_transaction", "evm_prepared_payment"`);
     await queryRunner.query(`DROP FUNCTION "${EVM_PAYMENT_FUNCTION}"()`);
     await queryRunner.query(`ALTER TABLE "evm_address" DROP COLUMN "chain_nonce", DROP COLUMN "chain_nonce_height"`);
+    await queryRunner.query(`ALTER TABLE "evm_chain_head" DROP COLUMN "unlinked_height"`);
   }
 }

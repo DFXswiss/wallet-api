@@ -15,6 +15,7 @@ export const EVM_METHOD_COSTS = {
   eth_feeHistory: cost(10),
   eth_gasPrice: cost(20),
   eth_getBlockByNumber: cost(20),
+  eth_getBlockTransactionCountByHash: cost(20),
   eth_getTransactionCount: cost(20),
   eth_getTransactionByHash: cost(20),
   eth_getTransactionReceipt: cost(20),
