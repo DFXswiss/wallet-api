@@ -100,6 +100,9 @@ const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."n
       AND t."height" IS NOT NULL) AS "isNamed",o."next_look_at"::text AS "lookAt"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
   LEFT JOIN "evm_address" e ON e."network_id" = o."network_id" AND e."address" = o."from"`;
+/** Whether anybody still waits for the estimate of a payment: later, wallet-api has answered that it did not come. */
+const IS_AWAITED = `"expires_at" > clock_timestamp()
+  AND "created_at" > clock_timestamp() - make_interval(secs => ${ESTIMATE_SECONDS})`;
 const UPDATED = `"updated_at" = greatest("updated_at", clock_timestamp())`;
 const inMs = (param: string) => `clock_timestamp() + ${param}::float * interval '1 millisecond'`;
 
@@ -152,9 +155,9 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * Stores an estimate, unless the payment has ended or got one meanwhile. The provider was asked in between, so the
-   * funds it was made with are read again under the lock of the address: false, and nothing stored, when they are not the
-   * same anymore, as after another payment of the address was queued.
+   * Stores an estimate, unless the payment has ended, got one meanwhile, or is not waited for anymore. The provider was
+   * asked in between, so the funds it was made with are read again under the lock of the address: false, and nothing
+   * stored, when they are not the same anymore, as after another payment of the address was queued.
    */
   saveEstimate(
     network: EvmNetworkId,
@@ -170,7 +173,7 @@ export class EvmPaymentSyncStore {
       await tx.query(
         `UPDATE "evm_prepared_payment" SET "state" = $2, "refusal" = $3::jsonb, "gas_limit" = $4, "l1_fee" = $5,
            "call_to" = $6, "call_value" = $7, "call_data" = $8, "result" = $9::jsonb, "signing_hash" = $10
-         WHERE "id" = $1 AND "state" = 'estimating' AND "expires_at" > clock_timestamp()`,
+         WHERE "id" = $1 AND "state" = 'estimating' AND ${IS_AWAITED}`,
         [
           id,
           refusal === null ? 'prepared' : 'refused',
@@ -511,31 +514,41 @@ export class EvmPaymentSyncStore {
    * Takes the payments that are due to be looked for or, in a block of this height or below, to be decided, and notes
    * that before it is done: those that waited longest come first, so none that fails keeps the others back. Each is due
    * again after `pauseMs`, whatever becomes of this look. Never one of `busy`.
+   *
+   * None when a reorg took the head meanwhile: what it made due is for a look at the new chain, which would wait for the
+   * end of `pauseMs` else. A reorg that comes later waits for this, and then makes them due again by itself.
    */
-  async takeDue(
+  takeDue(
     network: EvmNetworkId,
+    head: EvmBlock,
     confirmedHeight: number,
     pauseMs: number,
     limit: number,
     busy: readonly string[] = [],
   ): Promise<EvmOutgoing[]> {
-    const taken = await this.db.query<{ id: string }>(
-      `WITH due AS MATERIALIZED (
-         SELECT o."id" FROM "evm_outgoing_transaction" o
-         WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_look_at" <= clock_timestamp()
-           AND (o."height" IS NULL OR o."height" <= $2) AND NOT (o."id" = ANY($5::bigint[]))
-         ORDER BY o."next_look_at", o."id" LIMIT $4 FOR UPDATE SKIP LOCKED
-       )
-       UPDATE "evm_outgoing_transaction" o SET "next_look_at" = ${inMs('$3')},
-         "updated_at" = greatest(o."updated_at", clock_timestamp())
-       FROM due WHERE o."id" = due."id" RETURNING o."id"::text AS "id"`,
-      [network, confirmedHeight, pauseMs, limit, busy],
-    );
-    return taken.length === 0
-      ? []
-      : this.db.query<EvmOutgoing>(`${OUTGOING} WHERE o."id" = ANY($1::bigint[]) ORDER BY o."id"`, [
-          taken.map(({ id }) => id),
-        ]);
+    return this.db.transaction(async (tx) => {
+      if (!(await lockHead(tx, network, head))) {
+        return [];
+      }
+      const taken = await tx.query<{ id: string }>(
+        `WITH due AS MATERIALIZED (
+           SELECT o."id" FROM "evm_outgoing_transaction" o
+           WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_look_at" <= clock_timestamp()
+             AND (o."height" IS NULL OR o."height" <= $2) AND NOT (o."id" = ANY($5::bigint[]))
+           ORDER BY o."next_look_at", o."id" LIMIT $4 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE "evm_outgoing_transaction" o SET "next_look_at" = ${inMs('$3')},
+           "updated_at" = greatest(o."updated_at", clock_timestamp())
+         FROM due WHERE o."id" = due."id" RETURNING o."id"::text AS "id"`,
+        [network, confirmedHeight, pauseMs, limit, busy],
+      );
+      // In the same transaction, so the time of the look that is read is the one that was just written.
+      return taken.length === 0
+        ? []
+        : tx.query<EvmOutgoing>(`${OUTGOING} WHERE o."id" = ANY($1::bigint[]) ORDER BY o."id"`, [
+            taken.map(({ id }) => id),
+          ]);
+    });
   }
 
   /**

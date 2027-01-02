@@ -544,6 +544,20 @@ describe('the payments of an EVM network', () => {
       expect(await own.read(prepareId)).toMatchObject({ state: 'refused' });
     });
 
+    it('stores no estimate that was begun in time and comes too late, after 503 was answered', async () => {
+      const own = await wallet();
+      const { prepareId } = await own.ask();
+      const [begun] = await own.store.estimating('Base', 1);
+      const funds = await own.store.funds('Base', begun.from, begun.nonce);
+      await source.query(
+        `UPDATE "evm_prepared_payment" SET "created_at" = now() - make_interval(secs => ${ESTIMATE_SECONDS + 1})`,
+      );
+      expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
+      const late = { refusal: { code: 'WouldRevert' as const }, gasLimit: null as null, l1Fee: null as null };
+      await own.store.saveEstimate('Base', begun, late, funds);
+      expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
+    });
+
     it('answers 503 for an estimate that did not come in time, which nobody makes anymore', async () => {
       const own = await wallet();
       const { prepareId } = await own.ask();
@@ -907,6 +921,22 @@ describe('the payments of an EVM network', () => {
       );
       expect(await codeOf(own.replacement(first, 'speedUp'))).toBe('PaymentAlreadyConfirmed');
       expect(await codeOf(own.replacement(first, 'cancel'))).toBe('PaymentConfirmed');
+    });
+
+    it('replaces one without an estimate and a refused one, each with the action of the payment', async () => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const faster = (id: string) => own.payments.replace(own.account, 'Base', id, 'speedUp', 'normal');
+      const estimating = await faster(first.prepareId);
+      expect(estimating).toMatchObject({ state: 'estimating', action: first.action });
+      const second = await faster(estimating.prepareId);
+      expect(second).toMatchObject({ state: 'estimating', replaces: first.prepareId, action: first.action });
+      await source.query(
+        `UPDATE "evm_prepared_payment" SET "state" = 'refused', "refusal" = '{"code":"WouldRevert"}' WHERE "id" = $1`,
+        [second.prepareId],
+      );
+      const cancel = await own.replacement(second, 'cancel');
+      expect(cancel).toMatchObject({ state: 'prepared', replaces: first.prepareId, action: first.action });
     });
 
     it('cancels with a payment of nothing to the own address', async () => {
@@ -2748,7 +2778,7 @@ describe('the payments of an EVM network', () => {
       const own = await wallet();
       const payment = await own.sent();
       const head = await own.real.block(own.chain.height());
-      const take = async () => (await own.store.takeDue('Base', head.height, pauseMs, 10))[0];
+      const take = async () => (await own.store.takeDue('Base', head, head.height, pauseMs, 10))[0];
       await makeDue();
       const taken = await take();
       // Its nonce is used by a block of the confirmed depth, which is found out while it is looked for.
@@ -2760,6 +2790,20 @@ describe('the payments of an EVM network', () => {
       const again = await take();
       expect(again.id).toBe(taken.id);
       expect(await own.waits(payment, LOOK_AGAIN_MS, () => own.store.saveUnseen(again, LOOK_AGAIN_MS))).toBe(true);
+    });
+
+    it('takes none for a look at a head a reorg took, so the look at the new chain comes at once', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      const old = await own.real.block(own.chain.height());
+      const fork = await own.real.block(old.height - 1);
+      // The run has read its head. The reorg comes before it takes what is due.
+      await new EvmStore(db).saveHead('Base', 1n, fork, { forkHeight: fork.height, anchor: null });
+      await makeDue();
+      const before = await own.row(payment);
+      expect(await own.store.takeDue('Base', old, old.height, MIN_BACKOFF_MS, 10)).toEqual([]);
+      expect(await own.row(payment)).toEqual(before);
+      expect(await own.store.takeDue('Base', fork, fork.height, MIN_BACKOFF_MS, 10)).toMatchObject([{ id: before.id }]);
     });
 
     it('lets only the latest start write, and takes back one of which nothing went out', async () => {
