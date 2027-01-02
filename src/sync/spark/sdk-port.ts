@@ -66,8 +66,14 @@ export type SdkUnsignedPackage = Record<string, unknown> & {
   target?: unknown;
 };
 
+/** The SDK's events, of which the sync service reads `paymentSucceeded` and `paymentFailed`; both carry the payment. */
+export type SdkEvent = { type: string; payment?: SdkPayment };
+
 export interface SdkInstance {
+  /** Tells `listener` every event of this instance until it disconnects. */
+  addEventListener(listener: { onEvent: (event: SdkEvent) => void }): Promise<string>;
   getInfo(request: { ensureSynced?: boolean }): Promise<{ identityPubkey: string; balanceSats: bigint | number }>;
+  /** An error of the sync's reads is answered in `lastSyncError`, not thrown (SDK 0.28.3, `SyncWalletResponse`). */
   syncWallet(request: Record<string, never>): Promise<unknown>;
   listPayments(request: {
     offset?: number;

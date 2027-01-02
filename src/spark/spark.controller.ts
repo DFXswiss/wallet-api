@@ -128,6 +128,13 @@ export class SparkController {
     return this.spark.state(request.walletAccountId as string);
   }
 
+  /** No body: starts a full comparison with the Spark network, or joins the one that runs (`SparkService.startRefresh`). */
+  @Post('refresh')
+  @HttpCode(202)
+  refresh(@Req() request: AuthenticatedRequest) {
+    return this.spark.startRefresh(request.walletAccountId as string);
+  }
+
   @Get('sign-requests')
   signRequests(
     @Req() request: AuthenticatedRequest,

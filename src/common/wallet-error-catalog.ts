@@ -292,6 +292,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment request is not known. Please scan it again.',
     retryable: false,
   },
+  // `POST /v1/wallet/spark/refresh`; `retryAfter` travels with it.
+  SparkRefreshRateLimited: {
+    userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
+    retryable: true,
+  },
   // OpenCryptoPay (`/v1/wallet/open-crypto-pay`, feature `openCryptoPay`).
   OpenCryptoPayNotFound: {
     userMessage: 'This payment request is not known. Please scan it again.',

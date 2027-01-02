@@ -59,23 +59,26 @@ wallet-api has to send it to the app through its live stream, `GET /v1/wallet/ev
 ([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a reload included, has to write
 its request row and wake the sync service with a `NOTIFY`; it must not call a source itself.
 
-Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
-live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address or for
-the contract state of the feature `dEUROFrankencoin`, while the family `evm` is on. The exception there is the history
-row of an internal transfer (coins a contract moves inside a call): its source sends no event to this service, so the
-sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
-in DFXswiss/wallet-api#457. The DFX history, the fiat
-balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and only three kinds of routes let the user ask for a comparison with the source (reload, point 4).
+Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription, a change of a Spark
+wallet over the event stream of the operators, and both are passed on over the live stream `GET /v1/wallet/events`. So
+is a new block of an EVM network with what it changes for an address or for the contract state of the feature
+`dEUROFrankencoin`, while the family `evm` is on. The exception there is the history row of an internal transfer (coins a
+contract moves inside a call): its source sends no event to this service, so the sync service asks for it again with
+later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision in DFXswiss/wallet-api#457. The DFX
+history, the fiat balances, the prices and, except after a change of the Spark wallet, the portfolio are brought up to
+date by timers, some data of the account sends no notification, and only four kinds of routes let the user ask for a
+comparison with the source (reload, point 4). One is the Spark wallet (`POST /v1/wallet/spark/refresh`).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
-chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
-reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
-([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
-for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
-([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again,
-and its Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat
-balances. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
-as soon as it has opened it, but that is no reload. These are defects under point 8;
+chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second
+at most once a minute. The reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the
+account's address ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a
+minute for one account and once a second for all, and nothing else of the account. The reload of the balances on the
+chains ([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again, and its
+Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat balances. No
+source announces the end of a claim that another wallet with the same seed makes, so a comparison finds it; the rule for
+that case is an event, and none was found in the places
+[docs/sync-service.md](docs/sync-service.md#process) names (point 7). And with a directory as `SPARK_STORAGE` the sync service has no session for the
+event stream of the operators, so a timer finds every change of a Spark wallet. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
 account once the link job stores them wake the matching with a `NOTIFY` in the transaction of the write, and the
@@ -322,7 +325,7 @@ locally:
   `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`,
-  `1799573280000-SparkSendWait`).
+  `1799573280000-SparkSendWait`, `1799573400000-SparkLiveEvents`).
 
 ### Heavy test runs
 

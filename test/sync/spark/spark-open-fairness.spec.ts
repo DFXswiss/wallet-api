@@ -74,6 +74,7 @@ function fakeSdkModule() {
                   operatorLoginChallenge(Buffer.from(identity).toString('hex')),
                 );
               },
+              addEventListener: async () => 'listener',
               disconnect: async () => undefined,
             } as unknown as SdkInstance;
           },
@@ -121,6 +122,7 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       setWalletState: jest.fn(async () => undefined),
       interruptedPublishes: jest.fn(async () => undefined),
       interruptedSwaps: jest.fn(async () => undefined),
+      runningRefreshes: jest.fn(async () => []),
     };
     const wallets = new SparkWallets({
       config: CONFIG,

@@ -181,6 +181,16 @@ class WalletFeaturesDto {
   sessionReloadSecret: boolean;
 
   @ApiProperty({
+    enum: [true],
+    description:
+      'Refresh of the Spark wallet (POST /v1/wallet/spark/refresh), with refresh and wallet.incoming of the Spark state ' +
+      'and the live event kind spark. A signal, not a switch: always true on a service that has them, and absent on an ' +
+      'older one; the route itself needs the wallet family spark',
+    example: true,
+  })
+  sparkRefresh: true;
+
+  @ApiProperty({
     description:
       'Passkey ceremony bound to one prepared payment (POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin), required by POST submit',
     example: false,

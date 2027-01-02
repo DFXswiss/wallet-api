@@ -84,6 +84,7 @@ import { BalanceReload1799561600000 } from '../migrations/1799561600000-BalanceR
 import { WaystoneRulesVersion1799561961000 } from '../migrations/1799561961000-WaystoneRulesVersion';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
+import { SparkLiveEvents1799573400000 } from '../migrations/1799573400000-SparkLiveEvents';
 import { DeuroFrankencoinBounds1799573500000 } from '../migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DeviceAccountIndexes1799578200000 } from '../migrations/1799578200000-DeviceAccountIndexes';
@@ -191,6 +192,7 @@ export const WALLET_MIGRATIONS = [
   WaystoneRulesVersion1799561961000,
   DeuroFrankencoinReloadTime1799562000000,
   SparkSendWait1799573280000,
+  SparkLiveEvents1799573400000,
   DeuroFrankencoinBounds1799573500000,
   DeuroFrankencoinReloadId1799577000000,
   DeviceAccountIndexes1799578200000,

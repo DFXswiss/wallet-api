@@ -139,6 +139,7 @@ export const WalletErrors = {
   sparkIdentityProofInvalid: () => walletError(403, 'SparkIdentityProofInvalid'),
   sparkIdentityInUse: () => walletError(409, 'SparkIdentityInUse'),
   sparkSessionRequired: () => walletError(409, 'SparkSessionRequired'),
+  sparkRefreshRateLimited: (retryAfter: number) => walletError(429, 'SparkRefreshRateLimited', { retryAfter }),
   sparkRequestNotFound: () => walletError(404, 'SparkRequestNotFound'),
   sparkRequestClosed: () => walletError(409, 'SparkRequestClosed'),
   sparkRequestExpired: () => walletError(410, 'SparkRequestExpired'),

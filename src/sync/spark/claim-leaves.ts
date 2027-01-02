@@ -11,7 +11,9 @@ import { MAX_CONTEXT_TX_BYTES, SignLeaf } from './sign-context';
  * the device's login signature bought). No credential of its own, no login of its own, and nothing is written.
  *
  * The same reader answers whether a transfer waits for the wallet at all (`waiting`, `query_pending_transfers`): the
- * check that decides when a wallet is synced (`incoming-checks.ts`).
+ * check that decides when a wallet is synced (`incoming-checks.ts`). And it answers the wallet's balance
+ * (`balance`, `query_balance`), which the sync service stores right after an event (`operator-events.ts`), and its last
+ * transfers (`recent`, `query_all_transfers`), which tell what happened while no event could come.
  *
  * What comes back is data the device checks again: it rebuilds the refunds from these bytes and signs only hashes it
  * computed. A wrong answer, or a wrong reading of it, yields a refused signature. So nothing here is a security
@@ -75,12 +77,12 @@ const bytesField = (field: number, value: Buffer) =>
   Buffer.concat([varint(field * 8 + 2), varint(value.length), value]);
 
 /**
- * `spark.TransferFilter` for one transfer of the wallet: `sender_or_receiver_identity_public_key` (60), `transfer_ids`
+ * `spark.TransferFilter` for transfers of the wallet by their ids: `sender_or_receiver_identity_public_key` (60), `transfer_ids`
  * (3) and `network` (4), the filter of the SDK's own `query_transfer`.
  */
-export function transferFilter(identityPublicKey: string, transferId: string, network: number): Buffer {
+export function transferFilter(identityPublicKey: string, transferIds: readonly string[], network: number): Buffer {
   return Buffer.concat([
-    bytesField(3, Buffer.from(transferId, 'utf8')),
+    ...transferIds.map((id) => bytesField(3, Buffer.from(id, 'utf8'))),
     varint(4 * 8),
     varint(network),
     bytesField(60, Buffer.from(identityPublicKey, 'hex')),
@@ -280,18 +282,30 @@ export function transferLeaves(response: Buffer, transferId: string): Map<string
 }
 
 /** `spark.TransferType` of the leaves a service provider sends back in a swap: `COUNTER_SWAP` and `COUNTER_SWAP_V3`. */
-const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
+export const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
 
 /** How old a counter swap must be before the SDK's sync claims it (`COUNTER_SWAP_CLAIM_GRACE_PERIOD_SECS`). */
 export const COUNTER_SWAP_GRACE_SECONDS = 300;
 
-/** The ids of the transfers a sync would claim now, and whether the operators may hold more than the answer names. */
-export type WaitingTransfers = { ids: string[]; more: boolean };
+/** `spark.TransferStatus` of a transfer the receiver can claim and has not begun to (`SENDER_KEY_TWEAKED`). */
+export const TRANSFER_CLAIMABLE = 2;
+
+/**
+ * The ids of the transfers a sync would claim now, what each is worth in sats, those of them nobody has begun to claim
+ * (`TRANSFER_CLAIMABLE`), and whether the operators may hold more than the answer names.
+ */
+export type WaitingTransfers = {
+  ids: string[];
+  sats?: ReadonlyMap<string, number>;
+  claimable?: ReadonlySet<string>;
+  more: boolean;
+};
 
 /**
  * The transfers in a `spark.QueryTransfersResponse` a sync would claim at `nowMs`: `transfers` (1), of each `id` (1),
- * `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left out, as the SDK's sync leaves
- * it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be read.
+ * `status` (4), `total_value` (5), `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left
+ * out, as the SDK's sync leaves it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be
+ * read.
  */
 export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransfers | undefined {
   const answer = protoFields(response, undefined, { 1: 2 });
@@ -300,9 +314,11 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
   }
   const transfers = answer.get(1) ?? [];
   const ids: string[] = [];
+  const sats = new Map<string, number>();
+  const claimable = new Set<string>();
   for (const transfer of transfers) {
     const numbers = new Map<number, number>();
-    const fields = protoFields(transfer, numbers, { 1: 2, 8: 2, 10: 0 });
+    const fields = protoFields(transfer, numbers, { 1: 2, 4: 0, 5: 0, 8: 2, 10: 0 });
     const id = first(fields, 1)?.toString('utf8') ?? '';
     if (!TRANSFER_ID.test(id)) {
       return undefined;
@@ -318,8 +334,97 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
       }
     }
     ids.push(id);
+    sats.set(id, numbers.get(5) ?? 0);
+    if (numbers.get(4) === TRANSFER_CLAIMABLE) {
+      claimable.add(id);
+    }
   }
-  return { ids, more: transfers.length >= WAITING_PAGE };
+  return { ids, sats, claimable, more: transfers.length >= WAITING_PAGE };
+}
+
+/** A transfer as the operators name it. `type` and `status` are the numbers of `spark.TransferType` and `.TransferStatus`. */
+export type OperatorTransfer = {
+  id: string;
+  sats: number;
+  type: number;
+  status: number;
+  /** When the operators created the transfer, in milliseconds; null when they do not say. */
+  createdAt: number | null;
+};
+
+/**
+ * One `spark.Transfer`: `id` (1), `status` (4), `total_value` (5), `created_time` (8) and `type` (10). Undefined for
+ * bytes that are no such message.
+ */
+export function operatorTransfer(message: Buffer): OperatorTransfer | undefined {
+  const numbers = new Map<number, number>();
+  const fields = protoFields(message, numbers, { 1: 2, 4: 0, 5: 0, 8: 2, 10: 0 });
+  const id = first(fields, 1)?.toString('utf8');
+  if (!id) {
+    return undefined;
+  }
+  const created = new Map<number, number>();
+  const time = first(fields, 8);
+  const seconds = time && protoFields(time, created, { 1: 0, 2: 0 }) ? created.get(1) : undefined;
+  return {
+    id,
+    sats: numbers.get(5) ?? 0,
+    // A field that is 0 is left out of the message.
+    type: numbers.get(10) ?? 0,
+    status: numbers.get(4) ?? 0,
+    createdAt: seconds === undefined ? null : seconds * 1000 + Math.floor((created.get(2) ?? 0) / 1e6),
+  };
+}
+
+/** The most transfers one question about the last ones reads, the newest: with 48 leaves each they fit into an answer. */
+export const RECENT_PAGE = 20;
+
+/**
+ * `spark.TransferFilter` for the transfers of the wallet, sent and received, that were created after `sinceMs`:
+ * `sender_or_receiver_identity_public_key` (60), `network` (4), `created_after` (6), `limit` (40) and `types` (70):
+ * Lightning (0), cooperative exit (1), Spark (2) and deposit (3), so no leaf swap. The newest come first.
+ */
+export function recentFilter(identityPublicKey: string, sinceMs: number, network: number): Buffer {
+  return Buffer.concat([
+    varint(4 * 8),
+    varint(network),
+    bytesField(6, Buffer.concat([varint(8), varint(Math.max(0, Math.floor(sinceMs / 1000)))])),
+    varint(40 * 8),
+    varint(RECENT_PAGE),
+    bytesField(60, Buffer.from(identityPublicKey, 'hex')),
+    bytesField(70, Buffer.from([0, 1, 2, 3])),
+  ]);
+}
+
+/** A transfer of a wallet, and whether the wallet sent it. */
+export type RecentTransfer = OperatorTransfer & { sent: boolean };
+
+/**
+ * The transfers in a `spark.QueryTransfersResponse`, sent by the wallet when `sender_identity_public_key` (2) is its
+ * own. Undefined when the answer, or one transfer in it, cannot be read.
+ */
+export function recentTransfers(response: Buffer, identityPublicKey: string): RecentTransfer[] | undefined {
+  const transfers: RecentTransfer[] = [];
+  const answer = protoFields(response, undefined, { 1: 2 });
+  for (const message of answer?.get(1) ?? []) {
+    const transfer = operatorTransfer(message);
+    if (!transfer) {
+      return undefined;
+    }
+    transfers.push({ ...transfer, sent: first(protoFields(message), 2)?.toString('hex') === identityPublicKey });
+  }
+  return answer && transfers;
+}
+
+/** `spark.QueryBalanceRequest`: the wallet's `identity_public_key` (1) and `network` (2). */
+export function balanceRequest(identityPublicKey: string, network: number): Buffer {
+  return Buffer.concat([bytesField(1, Buffer.from(identityPublicKey, 'hex')), varint(2 * 8), varint(network)]);
+}
+
+/** `balance` (1) of a `spark.QueryBalanceResponse` in sats, 0 when the field is left out; undefined for no message. */
+export function balanceSats(response: Buffer): number | undefined {
+  const numbers = new Map<number, number>();
+  return protoFields(response, numbers, { 1: 0 }) && (numbers.get(1) ?? 0);
 }
 
 // --- The queries ----------------------------------------------------------------------------------------------------
@@ -344,6 +449,14 @@ export const WAITING_SESSION_MS = WAITING_QUERY_TIMEOUT_MS + 30_000;
 /** The paths of the calls, as gRPC names them. */
 export const QUERY_ALL_TRANSFERS_PATH = '/spark.SparkService/query_all_transfers';
 export const QUERY_PENDING_TRANSFERS_PATH = '/spark.SparkService/query_pending_transfers';
+export const QUERY_BALANCE_PATH = '/spark.SparkService/query_balance';
+
+/** The headers of every call to an operator, besides the operator session. */
+export const OPERATOR_HEADERS = {
+  'content-type': 'application/grpc-web+proto',
+  accept: 'application/grpc-web+proto',
+  'x-grpc-web': '1',
+} as const;
 
 /** The codes that say the operator refuses calls because there are too many: gRPC `RESOURCE_EXHAUSTED` and HTTP 429. */
 export const RATE_LIMIT_CODES: ReadonlySet<string> = new Set(['grpc-8', 'http-429']);
@@ -369,6 +482,22 @@ async function readAnswer(body: Response['body']): Promise<Buffer | undefined> {
   return Buffer.concat(chunks);
 }
 
+/**
+ * How long the storage may take to say whose session a claim call carries (`sessionOwner`). Nobody waits for it, but
+ * without a limit two of these reads could keep both connections of the storage (`CheckStorage`) for good.
+ */
+export const SESSION_OWNER_TIMEOUT_MS = 2_000;
+
+/** The answer of a session read, or `session-timeout` as soon as `signal` ends, also while the read has no turn yet. */
+export function sessionWithin<T>(signal: AbortSignal, read: Promise<T>): Promise<T> {
+  return Promise.race([
+    read,
+    new Promise<never>((_resolve, reject) =>
+      signal.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
+    ),
+  ]);
+}
+
 /** Where the operator sessions are read; `signal` ends a read early where the storage can do so (`CheckStorage`). */
 export type SessionStorage = {
   query<R extends QueryResultRow>(sql: string, params?: readonly unknown[], signal?: AbortSignal): Promise<R[]>;
@@ -388,17 +517,24 @@ export class OperatorClaimLeaves {
    * device signed the coordinator's login challenge. Undefined when there is none or it runs out within `validForMs`;
    * the SDK logs in again with its next call, and the claim is tried again with the next sync.
    */
-  private async sessionToken(
-    identityPublicKey: string,
-    validForMs: number,
-    signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  async sessionToken(identityPublicKey: string, validForMs: number, signal?: AbortSignal): Promise<string | undefined> {
     const [row] = await this.storage.query<{ token: string; expiration: string | number }>(
       `SELECT "token", "expiration" FROM "brz_sessions" WHERE "user_id" = $1 AND "service_identity_key" = $2`,
       [Buffer.from(identityPublicKey, 'hex'), Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
       signal,
     );
     return row && Number(row.expiration) * 1000 > this.now() + validForMs ? row.token : undefined;
+  }
+
+  /** The wallet whose operator session with the coordinator the SDK stored as `token`; undefined when there is none. */
+  async sessionOwner(token: string): Promise<string | undefined> {
+    const [row] = await this.storage.query<{ identity: string }>(
+      `SELECT encode("user_id", 'hex') AS "identity" FROM "brz_sessions"
+       WHERE "token" = $1 AND "service_identity_key" = $2`,
+      [token, Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
+      AbortSignal.timeout(SESSION_OWNER_TIMEOUT_MS),
+    );
+    return row?.identity;
   }
 
   /**
@@ -415,7 +551,7 @@ export class OperatorClaimLeaves {
     const { answer } = await this.ask(
       token,
       QUERY_ALL_TRANSFERS_PATH,
-      transferFilter(identityPublicKey, transferId, this.operators.network),
+      transferFilter(identityPublicKey, [transferId], this.operators.network),
       AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
     );
     return transferLeaves(answer, transferId);
@@ -428,12 +564,7 @@ export class OperatorClaimLeaves {
    */
   async waiting(identityPublicKey: string, signal: AbortSignal, admit: () => boolean): Promise<WaitingTransfers> {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
-    const token = await Promise.race([
-      this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited),
-      new Promise<never>((_resolve, reject) =>
-        limited.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
-      ),
-    ]);
+    const token = await sessionWithin(limited, this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited));
     if (token !== undefined && !admit()) {
       throw new ClaimLeavesError('held-back');
     }
@@ -449,6 +580,56 @@ export class OperatorClaimLeaves {
       throw new ClaimLeavesError('malformed');
     }
     return waiting;
+  }
+
+  /**
+   * The balance of the wallet as the coordinator answers it now: the leaves the wallet holds, without what still waits
+   * to be claimed and without what it is sending. One request, which signs nothing and asks no device. Throws
+   * `ClaimLeavesError` like `leaves`.
+   */
+  async balance(identityPublicKey: string, signal: AbortSignal): Promise<number> {
+    const message = balanceRequest(identityPublicKey, this.operators.network);
+    return this.question(identityPublicKey, QUERY_BALANCE_PATH, message, signal, balanceSats);
+  }
+
+  /**
+   * The newest transfers of the wallet created after `sinceMs`, sent and received, without leaf swaps, as the
+   * coordinator answers them now (`recentFilter`). One request like `balance`.
+   */
+  async recent(identityPublicKey: string, sinceMs: number, signal: AbortSignal): Promise<RecentTransfer[]> {
+    const message = recentFilter(identityPublicKey, sinceMs, this.operators.network);
+    return this.question(identityPublicKey, QUERY_ALL_TRANSFERS_PATH, message, signal, (answer) =>
+      recentTransfers(answer, identityPublicKey),
+    );
+  }
+
+  /**
+   * The transfers `ids` of the wallet as the coordinator answers them now, those it knows. One request like `balance`;
+   * at most `RECENT_PAGE` ids, so that they fit into an answer.
+   */
+  async named(identityPublicKey: string, ids: readonly string[], signal: AbortSignal): Promise<RecentTransfer[]> {
+    const message = transferFilter(identityPublicKey, ids, this.operators.network);
+    return this.question(identityPublicKey, QUERY_ALL_TRANSFERS_PATH, message, signal, (answer) =>
+      recentTransfers(answer, identityPublicKey),
+    );
+  }
+
+  /** Asks within the time limit, and reads the answer once the coordinator says that the call succeeded. */
+  private async question<T>(
+    identityPublicKey: string,
+    path: string,
+    message: Buffer,
+    signal: AbortSignal,
+    read: (answer: Buffer) => T | undefined,
+  ): Promise<T> {
+    const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
+    const token = await this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited);
+    const { answer, confirmed } = await this.ask(token, path, message, limited);
+    const value = confirmed ? read(answer) : undefined;
+    if (value === undefined) {
+      throw new ClaimLeavesError('malformed');
+    }
+    return value;
   }
 
   /**
@@ -468,12 +649,7 @@ export class OperatorClaimLeaves {
     try {
       response = await this.fetchImpl(`${this.operators.coordinator.address}${path}`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/grpc-web+proto',
-          accept: 'application/grpc-web+proto',
-          'x-grpc-web': '1',
-          authorization: token,
-        },
+        headers: { ...OPERATOR_HEADERS, authorization: token },
         body: new Uint8Array(grpcWebFrame(message)),
         redirect: 'error',
         signal,

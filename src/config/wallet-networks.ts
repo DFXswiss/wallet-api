@@ -116,7 +116,7 @@ export function addressNetworks(chain: WalletChainId, address: unknown): readonl
 }
 
 /** The networks the one Spark wallet serves: its balance (`Spark:BTC`) belongs to both. */
-const SPARK_WALLET_SHARED: readonly WalletNetwork[] = ['Spark', 'Lightning'];
+export const SPARK_WALLET_SHARED: readonly WalletNetwork[] = ['Spark', 'Lightning'];
 
 /**
  * The networks of a payment of the Spark wallet by the method the Breez SDK reported (`spark_payment.method`):

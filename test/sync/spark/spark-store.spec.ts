@@ -18,50 +18,139 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 5 });
     await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'unknown' });
     expect(db.calls.map((call) => call.params)).toEqual([
-      [ACCOUNT, 'ready', null, 5, true],
-      [ACCOUNT, 'failed', 'unknown', null, false],
+      [ACCOUNT, 'ready', null, 5, true, true, null, null],
+      [ACCOUNT, 'failed', 'unknown', null, false, true, null, null],
     ]);
   });
 
-  it.each([
-    ['none', [false, false], false],
-    ['the first', [true, false], true],
-    ['the last', [false, true], true],
-  ])('answers whether a payment is new or changed: %s of two', async (_which, answers, expected) => {
-    const rows = answers.map((changed) => [{ changed }]);
+  it('keeps the stored transfers that wait only for an open wallet whose state names neither them nor a balance', async () => {
+    const db = new RecordingDb();
+    const store = new SparkSyncStore(db);
+    await store.setWalletState(ACCOUNT, { status: 'connecting' });
+    await store.setWalletState(ACCOUNT, { status: 'ready', errorCode: 'claim-leaf-limit' });
+    await store.setWalletState(ACCOUNT, { status: 'ready', incoming: null });
+    await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 5, incoming: { count: 2, sats: 30 } });
+    await store.setWalletState(ACCOUNT, { status: 'closed' });
+    expect(db.calls.map((call) => call.params?.slice(5))).toEqual([
+      [false, null, null],
+      [false, null, null],
+      [true, null, null],
+      [true, 2, 30],
+      [true, null, null],
+    ]);
+  });
+
+  // What the statements do, and which of them notify, is checked in test/spark/spark-live-events.db-spec.ts.
+  it('writes what an event says: the transfers that wait, the balance, both after a claim, and a payment', async () => {
+    const db = new RecordingDb();
+    const store = new SparkSyncStore(db);
+    await store.setIncoming(ACCOUNT, { count: 2, sats: 30 });
+    await store.setIncoming(ACCOUNT, null);
+    await store.setBalance(ACCOUNT, 5);
+    await store.setClaimed(ACCOUNT, { count: 1, sats: 10 }, 25);
+    await store.setClaimed(ACCOUNT, null, 35);
+    const paidAt = new Date(0);
+    await store.announcePayment(ACCOUNT, { id: 'p', method: 'spark', status: 'pending', totalSats: 7, paidAt });
+    expect(db.calls.map((call) => call.params)).toEqual([
+      [ACCOUNT, 2, 30],
+      [ACCOUNT, null, null],
+      [ACCOUNT, 5],
+      [ACCOUNT, 1, 10, 25],
+      [ACCOUNT, null, null, 35],
+      [ACCOUNT, 'p', 'spark', 'pending', 7, paidAt],
+    ]);
+  });
+
+  it('reads the running refreshes and ends them', async () => {
+    const db = new RecordingDb((sql) => (sql.startsWith('SELECT') ? [{ id: 'f1', wallet_account_id: ACCOUNT }] : []));
+    const store = new SparkSyncStore(db);
+    await expect(store.runningRefreshes([ACCOUNT])).resolves.toEqual([{ id: 'f1', accountId: ACCOUNT }]);
+    await store.endRefresh('f1', null);
+    await store.endRefresh('f1', 'unknown');
+    await store.failRefresh(ACCOUNT, 'identity-in-use');
+    expect(db.calls.slice(1).map((call) => call.params?.slice(0, 2))).toEqual([
+      ['f1', null],
+      ['f1', 'unknown'],
+      [ACCOUNT, 'identity-in-use'],
+    ]);
+  });
+
+  it('answers whether a balance was raised, and when the time of the next running refresh is over', async () => {
+    const raised = [[{ raised: 1 }], []];
+    const ends = [[{ in_ms: '1500' }], [{ in_ms: null }], []];
+    const db = new RecordingDb(
+      (sql) => (sql.includes('AS "raised"') ? raised : sql.includes('AS "in_ms"') ? ends : []).shift() ?? [],
+    );
+    const store = new SparkSyncStore(db);
+    await expect(store.raiseBalance(ACCOUNT, 9)).resolves.toBe(true);
+    await expect(store.raiseBalance(ACCOUNT, 9)).resolves.toBe(false);
+    expect(db.calls[0]).toEqual({ sql: expect.stringContaining('"balance_sats" < $2'), params: [ACCOUNT, 9] });
+    await expect(store.expireRefreshes(60)).resolves.toBe(1500);
+    expect(db.calls.slice(2).map((call) => call.params)).toEqual([[90, 'timeout'], [60], [90]]);
+    await expect(store.expireRefreshes(60)).resolves.toBeNull();
+    await expect(store.expireRefreshes(60)).resolves.toBeNull();
+  });
+
+  it('raises a balance and stores what waits beside it in one statement, and answers whether it did', async () => {
+    const raised = [[{ raised: 1 }], []];
+    const db = new RecordingDb(() => raised.shift() ?? []);
+    const store = new SparkSyncStore(db);
+    await expect(store.raiseClaimed(ACCOUNT, { count: 1, sats: 40 }, 9)).resolves.toBe(true);
+    await expect(store.raiseClaimed(ACCOUNT, null, 9)).resolves.toBe(false);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining('"balance_sats" < $4'), params: [ACCOUNT, 1, 40, 9] },
+      { sql: expect.stringContaining('"incoming_count" = $2'), params: [ACCOUNT, null, null, 9] },
+    ]);
+  });
+
+  it('reads the last sync, none before the first one, and which payments are stored', async () => {
+    const rows = [[{ balance_sats: '2500', synced_ms: '1800000000000.5' }], [], [{ id: 'p1', status: 'pending' }]];
     const db = new RecordingDb(() => rows.shift() ?? []);
-    const payment = (id: string) => ({
-      id,
-      direction: 'receive' as const,
-      method: 'lightning',
-      status: 'completed' as const,
+    const store = new SparkSyncStore(db);
+    await expect(store.lastSync(ACCOUNT)).resolves.toEqual({ balanceSats: 2500, syncedAt: 1_800_000_000_000.5 });
+    await expect(store.lastSync(ACCOUNT)).resolves.toBeNull();
+    await expect(store.paymentStatuses(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Map([['p1', 'pending']]));
+    expect(db.calls.at(-1)?.params).toEqual([ACCOUNT, ['p1', 'p2']]);
+  });
+
+  // What the statement writes and answers is checked in test/spark/spark-live-events.db-spec.ts.
+  it('stores payments in one statement, each id once as it was listed last, and answers what changed', async () => {
+    const db = new RecordingDb(() => [
+      { id: 'p1', moved: true },
+      { id: 'p2', moved: false },
+    ]);
+    const payment = {
+      direction: 'send',
+      method: 'spark',
+      status: 'completed',
       amountSats: 1,
       feeSats: 0,
       paidAt: new Date(0),
-      details: {},
-    });
-    await expect(new SparkSyncStore(db).upsertPayments(ACCOUNT, [payment('p1'), payment('p2')])).resolves.toBe(
-      expected,
+      details: { type: 'spark' },
+    } as const;
+    const store = new SparkSyncStore(db);
+    await expect(
+      store.upsertPayments(ACCOUNT, [
+        { ...payment, id: 'p1', status: 'pending' },
+        { ...payment, id: 'p2' },
+        { ...payment, id: 'p1' },
+      ]),
+    ).resolves.toEqual(
+      new Map([
+        ['p1', true],
+        ['p2', false],
+      ]),
     );
-    expect(db.calls).toHaveLength(2);
-  });
-
-  it('upserts payments one by one', async () => {
-    const db = new RecordingDb();
-    const paidAt = new Date(0);
-    await new SparkSyncStore(db).upsertPayments(ACCOUNT, [
-      {
-        id: 'p',
-        direction: 'send',
-        method: 'spark',
-        status: 'completed',
-        amountSats: 1,
-        feeSats: 0,
-        paidAt,
-        details: { type: 'spark' },
-      },
+    expect(db.calls).toHaveLength(1);
+    const [account, listed] = db.calls[0].params as [string, string];
+    expect(account).toBe(ACCOUNT);
+    const row = { ...payment, paidAt: '1970-01-01T00:00:00.000Z' };
+    expect(JSON.parse(listed)).toEqual([
+      { ...row, id: 'p1' },
+      { ...row, id: 'p2' },
     ]);
-    expect(db.calls[0].params).toEqual([ACCOUNT, 'p', 'send', 'spark', 'completed', 1, 0, paidAt, '{"type":"spark"}']);
+    await expect(store.upsertPayments(ACCOUNT, [])).resolves.toEqual(new Map());
+    expect(db.calls).toHaveLength(1);
   });
 
   it('reads open receives and finishes them', async () => {
@@ -287,12 +376,26 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
   });
 
   it('answers the ids already stored with a final status, and those stored as pending', async () => {
-    const db = new RecordingDb(() => [{ id: 'p1' }]);
+    const paidAt = new Date(1_700_000_000_000);
+    const db = new RecordingDb(() => [{ id: 'p1', paid_at: paidAt, announced: true }]);
     const store = new SparkSyncStore(db);
     await expect(store.finalPaymentIds(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Set(['p1']));
     expect(db.calls[0].params).toEqual([ACCOUNT, ['p1', 'p2']]);
-    await expect(store.pendingPaymentIds(ACCOUNT)).resolves.toEqual(new Set(['p1']));
+    await expect(store.pendingPayments(ACCOUNT)).resolves.toEqual(
+      new Map([['p1', { paidAt: paidAt.getTime(), announced: true }]]),
+    );
     expect(db.calls[1]).toEqual({ sql: expect.stringContaining(`"status" = 'pending'`), params: [ACCOUNT] });
+  });
+
+  it('ends a pending payment, and says whether it still was one', async () => {
+    const db = new RecordingDb(() => [{ id: 'p1' }]);
+    await expect(new SparkSyncStore(db).endPayment(ACCOUNT, 'p1', 'failed')).resolves.toBe(true);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining(`"status" = 'pending' RETURNING`), params: [ACCOUNT, 'p1', 'failed'] },
+    ]);
+    await expect(new SparkSyncStore(new RecordingDb(() => [])).endPayment(ACCOUNT, 'p1', 'completed')).resolves.toBe(
+      false,
+    );
   });
 
   it('answers whether a payment is pending or a send has no certain outcome', async () => {

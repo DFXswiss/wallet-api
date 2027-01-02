@@ -176,10 +176,12 @@ transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareC
   sync service starts sync and claims itself, only while the device holds a live Spark session. So every sign request
   belongs to a job the sync service started and can name.
 - **Webhooks.** Breez can notify a server of incoming payments (`registerWebhook`). That would be inbound traffic to
-  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live). That
-  is a defect against the hard rule on events
-  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): an
-  incoming payment has to reach the sync service as an event, and polling may stay only as the safety net.
+  the sync service, not to wallet-api, and it is not used: while a device session is live, the sync service follows the
+  event stream of the operators, an outbound connection that names every transfer of the wallet
+  ([sync-service.md](sync-service.md), "Events of the operators"), and confirms it with `syncWallet`. So an incoming
+  payment reaches the sync service as an event, as the hard rule on events asks
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)), and
+  the periodic sync stays only as the safety net.
 
 The wallet's own Lightning address is described in [lightning-address.md](lightning-address.md).
 

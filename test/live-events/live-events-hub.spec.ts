@@ -25,6 +25,10 @@ type Switches = {
   features?: Parameters<typeof featuresWith>[0];
   ethereum?: boolean;
   evm?: boolean;
+  /** The networks Spark and Lightning, and the family spark. */
+  sparkNetwork?: boolean;
+  lightning?: boolean;
+  spark?: boolean;
   waystone?: boolean;
   environment?: string;
   source?: FakeConnectionSource;
@@ -33,9 +37,13 @@ type Switches = {
 
 function hubWith(switches: Switches = {}): LiveEventsHub {
   const { ethereum = true, evm = true, waystone = true, environment, source, states } = switches;
+  const { sparkNetwork = true, lightning = true, spark = true } = switches;
   const features = featuresWith(switches.features ?? {});
-  const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
-  const networks = networksWith({ Ethereum: ethereum, Waystone: waystone }, { families, features, environment });
+  const families = new WalletFamilies({ bitcoin: true, spark, evm });
+  const networks = networksWith(
+    { Ethereum: ethereum, Waystone: waystone, Spark: sparkNetwork, Lightning: lightning },
+    { families, features, environment },
+  );
   return new LiveEventsHub(features, networks, source ?? new FakeConnectionSource(), states ?? stateStore());
 }
 
@@ -206,7 +214,7 @@ describe('the live events hub', () => {
     expect(requests.stillOpen).toHaveBeenCalledTimes(2);
   });
 
-  it('merges the notifications of an account within the window into one changed, for its streams only', async () => {
+  it('joins the notifications of the window into one, for the streams of the account only', async () => {
     const hub = hubWith();
     const a1 = sink();
     const a2 = sink();
@@ -219,15 +227,63 @@ describe('the live events hub', () => {
     hub.notify(`${A}:chain`);
     expect(a1.changed).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
-    expect(a1.changed).toHaveBeenCalledWith(['chain', 'portfolio']);
-    expect(a2.changed).toHaveBeenCalledWith(['chain', 'portfolio']);
+    expect(a1.changed.mock.calls).toEqual([[['chain', 'portfolio']]]);
+    expect(a2.changed.mock.calls).toEqual([[['chain', 'portfolio']]]);
     expect(b.changed).not.toHaveBeenCalled();
+    // The next change waits for a window of its own, as the first one did.
+    hub.notify(`${A}:history`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
+    expect(a1.changed).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(a1.changed).toHaveBeenLastCalledWith(['history']);
+  });
 
-    // A notification after the window is a change of its own.
-    hub.notify(`${A}:fiat`);
+  // Regression: the second of two changes within 100 ms waited for the end of the window the first one had opened.
+  it('sends every spark at once, also those right after another, for the streams of the account only', () => {
+    const hub = hubWith();
+    const [a1, a2, b] = [sink(), sink(), sink()];
+    hub.add(A, a1);
+    hub.add(A, a2);
+    hub.add(B, b);
+    for (let sent = 1; sent <= 5; sent++) {
+      hub.notify(`${A}:spark`);
+      expect(a1.changed).toHaveBeenCalledTimes(sent);
+      expect(a2.changed).toHaveBeenCalledTimes(sent);
+    }
+    expect(new Set(a1.changed.mock.calls.map(([kinds]) => kinds.join()))).toEqual(new Set(['spark']));
+    expect(b.changed).not.toHaveBeenCalled();
+    // No timer stands between a change and the streams, and none follows it.
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('leaves the window of the other kinds as it is when spark comes, alone or with them', async () => {
+    const hub = hubWith();
+    const a = sink();
+    hub.add(A, a);
+    hub.notify(`${A}:portfolio`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs / 2);
+    hub.notify(`${A}:spark`);
+    hub.notify(`${A}:chain,spark`);
+    expect(a.changed.mock.calls).toEqual([[['spark']], [['spark']]]);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs / 2 - 1);
+    expect(a.changed).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(a.changed.mock.calls.slice(2)).toEqual([[['chain', 'portfolio']]]);
+    // No window is left open: nothing more follows. (The watch of the asset states keeps a timer of its own.)
     await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
-    expect(a1.changed).toHaveBeenLastCalledWith(['fiat']);
-    expect(a1.changed).toHaveBeenCalledTimes(2);
+    expect(a.changed).toHaveBeenCalledTimes(3);
+  });
+
+  it('goes on when the last stream of an account closes while it is told of a change', async () => {
+    const hub = hubWith();
+    const a = sink();
+    const remove = hub.add(A, a);
+    a.changed.mockImplementation(() => remove());
+    hub.notify(`${A}:chain,spark`);
+    expect(a.changed.mock.calls).toEqual([[['spark']]]);
+    expect(hub.open).toBe(0);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed).toHaveBeenCalledTimes(1);
   });
 
   it('merges the changes of all assets within the window into one event for every stream, each asset once', async () => {
@@ -338,6 +394,26 @@ describe('the live events hub', () => {
     expect(b.changed).not.toHaveBeenCalled();
   });
 
+  // Regression: with both networks off here and on in the sync service, a client was told to read routes that answer 403.
+  it.each<[string, Switches, boolean]>([
+    ['everything is on', {}, true],
+    ['only the network Spark is off', { sparkNetwork: false }, true],
+    ['only the network Lightning is off', { lightning: false }, true],
+    ['both networks are off', { sparkNetwork: false, lightning: false }, false],
+    ['the family spark is off', { spark: false }, false],
+  ])('passes spark on only while its routes answer: %s', async (_case, switches, passes) => {
+    const hub = hubWith(switches);
+    const a = sink();
+    hub.add(A, a);
+    const told = passes ? [[['spark']]] : [];
+    hub.notify(`${A}:spark`);
+    expect(a.changed.mock.calls).toEqual(told);
+    // Every other kind passes, also beside it.
+    hub.notify(`${A}:chain,spark,portfolio`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([...told, ...told, [['chain', 'portfolio']]]);
+  });
+
   it.each<[string, Switches, boolean]>([
     ['everything is on', {}, true],
     ['the feature is off', { features: { waystoneRegtest: false } }, false],
@@ -400,6 +476,7 @@ describe('the live events hub', () => {
     const a = sink();
     const remove = hub.add(A, a);
     hub.notify(`${A}:chain`);
+    hub.notify(`${A}:history`);
     remove();
     remove();
     expect(hub.open).toBe(0);
@@ -444,6 +521,7 @@ describe('the live events hub', () => {
     // A price stored while nobody listened may have a nearer limit: the times are read again.
     expect(states.read).toHaveBeenCalledTimes(2);
     hub.notify(`${B}:history`);
+    hub.notify(`${B}:chain`);
     hub.onModuleDestroy();
     expect(a.close).toHaveBeenCalled();
     expect(b.close).toHaveBeenCalled();

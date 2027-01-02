@@ -39,30 +39,35 @@ export const SYNCED_ASSETS_MAX = 100;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;
+ * - `spark`: the Spark wallet: its status, error code, balance or waiting transfers, a payment, a send, a receive, or
+ *   the status of a refresh (the triggers of the migration `1799573400000-SparkLiveEvents`);
  * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
- *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
- *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`), or what the contracts hold of its
- *   EVM address changed (the migration `1799561200000-DeuroFrankencoinAccount`). Its notifications name no other
- *   kind, because a process that does not know a kind ignores the whole payload;
+ *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended, which its
+ *   progress tells (the migration `1799555000000-DeuroFrankencoinReload`), or what the contracts hold of its EVM address
+ *   changed (the migration `1799561200000-DeuroFrankencoinAccount`);
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
- *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
+ *   `1799512000000-DfxSwap`);
  * - `evmHead`: an EVM network has another newest block or other fees, for every account: the confirmations of its
  *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
- *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
+ *   triggers of the migration `1799561300000-ContactLiveEvents`);
  * - `assetReload`: a reload of an asset by the account was accepted or has ended, which the route of the reload tells
- *   (the migration `1799561500000-AssetReload`). Its notifications name no other kind either;
+ *   (the migration `1799561500000-AssetReload`);
  * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
- *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). Its notifications name no other
- *   kind either. A changed balance itself is the kind `chain` or `portfolio`.
+ *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). A changed balance itself is the
+ *   kind `chain` or `portfolio`.
+ *
+ * The notifications of `spark`, of `deuroFrankencoin`, of `swapAssets`, of `contacts`, of `assetReload` and of
+ * `balanceReload` name no other kind, because a process that does not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
   'history',
   'fiat',
   'portfolio',
+  'spark',
   'deuroFrankencoin',
   'swapAssets',
   'evmHead',

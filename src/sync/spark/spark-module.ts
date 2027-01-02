@@ -15,8 +15,10 @@ import type { SyncLogger } from '../logger';
 import { PORTFOLIO_JOB } from '../portfolio/portfolio.module';
 import type { SyncModuleFactory } from '../sync-app';
 import { CheckStorage } from './check-storage';
-import { ClaimFetch, OperatorClaimLeaves, SessionStorage, claimOperators } from './claim-leaves';
+import { followClaimCalls } from './claim-calls';
+import { ClaimFetch, OperatorClaimLeaves, SessionStorage, WAITING_SESSION_MS, claimOperators } from './claim-leaves';
 import type { WaitingSource } from './incoming-checks';
+import { followEvents } from './operator-events';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
 import { LeafStore, PostgresLeafStore } from './sign-context';
@@ -26,7 +28,7 @@ import { SparkChainService } from './spark-chain-service';
 import { SparkLeafKeyStore, StoredLeafKeys } from './spark-leaf-key-store';
 import { readSparkSyncConfig } from './spark-config';
 import { SparkSyncStore } from './spark-store';
-import { ClaimLeafSource, SparkWallets } from './spark-wallets';
+import { ClaimLeafSource, OperatorEventSource, SparkWallets } from './spark-wallets';
 
 /**
  * Closed sign requests and leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`) are purged once an hour.
@@ -132,6 +134,35 @@ export function waitingSources(
 }
 
 /**
+ * Makes, like `waitingSources`, the source of the operators' events and of the quick answers that are stored around
+ * them; undefined for a configuration that names no coordinator it can ask.
+ */
+export function eventSources(
+  storage: SessionStorage,
+  claimFetch?: ClaimFetch,
+): (sdkConfig: unknown) => OperatorEventSource | undefined {
+  return (sdkConfig) => {
+    const operators = claimOperators(sdkConfig);
+    if (!operators) {
+      return undefined;
+    }
+    const source = new OperatorClaimLeaves(storage, operators, claimFetch);
+    return {
+      follow: followEvents(
+        operators,
+        (identity, signal) => source.sessionToken(identity, WAITING_SESSION_MS, signal),
+        claimFetch,
+      ),
+      balance: (identity, signal) => source.balance(identity, signal),
+      waiting: (identity, signal) => source.waiting(identity, signal, () => true),
+      recent: (identity, sinceMs, signal) => source.recent(identity, sinceMs, signal),
+      named: (identity, ids, signal) => source.named(identity, ids, signal),
+      claims: followClaimCalls(operators, (token) => source.sessionOwner(token)),
+    };
+  };
+}
+
+/**
  * Where the wallets read leaf data: the sources given in `deps`, else the SDK's leaf store in `storage` and, for a
  * claim, the coordinator of the operators the SDK instances are built with, asked with the operator session each
  * instance keeps in the same storage. Without either, no sign context is handed over (`sign-context`).
@@ -153,7 +184,8 @@ export function leafSources(
  * SDK never loaded) while the spark family of the environment is off (`src/config/environments/<env>.ts`).
  *
  * The jobs poll; a database listener wakes them when wallet-api writes: a session started or ended (`spark.sessions`),
- * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).
+ * a receive or send request, a signature or a refresh (`spark.requests`), and a sign answer (the waiting signer call).
+ * What happens at the operators comes as their events, one stream per open wallet (`operator-events.ts`).
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger, balanceReloads }) => {
@@ -202,6 +234,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       log,
       ...leafSources(deps, storage),
       waitingTransfers: checkStorage && waitingSources(checkStorage, deps.claimFetch),
+      operatorEvents: checkStorage && eventSources(checkStorage, deps.claimFetch),
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
@@ -214,6 +247,8 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       },
       balanceReloads: balanceReloads?.source('spark', () => trigger(SPARK_JOBS.sessions)),
     });
+    // Runs `spark.requests` the moment the time of a running refresh is over, so its end is a live event right then.
+    let refreshEnds: NodeJS.Timeout | undefined;
     const listener = new DatabaseListener(
       config.databaseUrl,
       log,
@@ -224,6 +259,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
     listener.on(SPARK_CHANNELS.session, () => trigger(SPARK_JOBS.sessions));
     listener.on(SPARK_CHANNELS.receive, () => trigger(SPARK_JOBS.requests));
     listener.on(SPARK_CHANNELS.send, () => trigger(SPARK_JOBS.requests));
+    listener.on(SPARK_CHANNELS.refresh, () => trigger(SPARK_JOBS.requests));
     listener.on(SPARK_CHANNELS.signAnswer, () => bridge.wake());
     return {
       jobs: [
@@ -239,6 +275,11 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
           run: async () => {
             await signRequests.expireOverdue();
             await store.expireRequests(spark.requestTimeoutMs);
+            const inMs = await store.expireRefreshes(spark.sessionLiveSeconds);
+            clearTimeout(refreshEnds);
+            if (inMs !== null) {
+              refreshEnds = setTimeout(() => trigger(SPARK_JOBS.requests), inMs).unref();
+            }
             await wallets.requests();
           },
         },
@@ -248,6 +289,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
           run: async () => {
             await signRequests.purge();
             await leafKeyStore.purge();
+            await store.purgeRefreshes();
           },
         },
         ...(addresses
@@ -260,6 +302,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       // An answer that comes in while the service stops starts no sync.
       stopping: () => wallets.stopChecks(),
       stop: async () => {
+        clearTimeout(refreshEnds);
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();

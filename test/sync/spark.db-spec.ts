@@ -129,17 +129,25 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     const final = { ...payment, status: 'completed' as const };
     const withFee = { ...final, feeSats: 2 };
     const described = { ...withFee, details: { ...payment.details, description: 'tea' } };
-    for (const version of [payment, final, withFee, described]) {
-      expect(await store.upsertPayments(ACCOUNT, [version])).toBe(true);
-      expect(await store.upsertPayments(ACCOUNT, [version])).toBe(false);
+    // Each changed payment with whether it is new or changed its status.
+    for (const [version, moved] of [
+      [payment, true],
+      [final, true],
+      [withFee, false],
+      [described, false],
+    ] as const) {
+      expect(await store.upsertPayments(ACCOUNT, [version])).toEqual(new Map([['changes', moved]]));
+      expect(await store.upsertPayments(ACCOUNT, [version])).toEqual(new Map());
     }
     // The order of the details means nothing.
     const reordered = { description: 'tea', invoice: 'lnbc1', type: 'lightning' };
-    expect(await store.upsertPayments(ACCOUNT, [{ ...described, details: reordered }])).toBe(false);
-    // One new payment among stored ones is enough; the same id of another account is a payment of its own.
-    expect(await store.upsertPayments(ACCOUNT, [described, { ...payment, id: 'another' }, described])).toBe(true);
-    expect(await store.upsertPayments(OTHER, [described])).toBe(true);
-    expect(await store.upsertPayments(ACCOUNT, [])).toBe(false);
+    expect(await store.upsertPayments(ACCOUNT, [{ ...described, details: reordered }])).toEqual(new Map());
+    // Only the new payment among stored ones; the same id of another account is a payment of its own.
+    expect(await store.upsertPayments(ACCOUNT, [described, { ...payment, id: 'another' }, described])).toEqual(
+      new Map([['another', true]]),
+    );
+    expect(await store.upsertPayments(OTHER, [described])).toEqual(new Map([['changes', true]]));
+    expect(await store.upsertPayments(ACCOUNT, [])).toEqual(new Map());
     await owner.query(`DELETE FROM spark_payment WHERE id IN ('changes', 'another')`);
   });
 
@@ -337,7 +345,9 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(byId[lost]).toMatchObject({ status: 'published', payment_id: 'transfer-lost', error_code: null });
     expect(byId[interrupted]).toMatchObject({ status: 'published', payment_id: 'ln-1' });
     expect(byId[notSent]).toMatchObject({ status: 'failed', error_code: 'payment-failed' });
-    expect(await store.pendingPaymentIds(ACCOUNT)).toEqual(new Set(['ln-1']));
+    expect(await store.pendingPayments(ACCOUNT)).toEqual(
+      new Map([['ln-1', { paidAt: expect.any(Number), announced: false }]]),
+    );
 
     // Open until the payment is final; a send whose publish runs or has an unknown outcome is open as well.
     expect(await store.unsettled(ACCOUNT)).toBe(true);
@@ -818,6 +828,7 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       );
       const sdk = {
         updateUserSettings: async () => undefined,
+        addEventListener: async () => 'listener',
         getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
         syncWallet: jest.fn(async () => ({})),
         listPayments: async () => ({ payments: [] }),

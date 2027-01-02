@@ -36,6 +36,9 @@ function setup(count = 1, checkIntervalMs = CHECK) {
   }));
   const syncing = new Set<CheckedWallet>();
   const queueSync = jest.fn((wallet: CheckedWallet) => void syncing.add(wallet));
+  /** The questions numbered so far, and the answers told with their numbers. */
+  const numbers = { last: 0 };
+  const answered = jest.fn();
   const checks = new IncomingChecks<CheckedWallet>({
     checkIntervalMs,
     syncIntervalMs: SYNC,
@@ -43,6 +46,8 @@ function setup(count = 1, checkIntervalMs = CHECK) {
     openWallets: () => open,
     syncing: (wallet) => syncing.has(wallet),
     queueSync,
+    asked: () => ++numbers.last,
+    answered,
     log,
     now: () => clock.now,
   });
@@ -78,7 +83,24 @@ function setup(count = 1, checkIntervalMs = CHECK) {
   /** One run of `spark.sync` for the wallet: whether it queues a sync. */
   const tick = (wallet: CheckedWallet = open[0]) => !checks.rests(wallet);
   const fails = (code: string) => source.mockRejectedValueOnce(new ClaimLeavesError(code));
-  return { clock, log, open, wallet: open[0], syncing, queueSync, checks, source, sent, stall, sync, run, tick, fails };
+  return {
+    clock,
+    log,
+    open,
+    wallet: open[0],
+    syncing,
+    queueSync,
+    numbers,
+    answered,
+    checks,
+    source,
+    sent,
+    stall,
+    sync,
+    run,
+    tick,
+    fails,
+  };
 }
 
 describe('IncomingChecks', () => {
@@ -156,6 +178,17 @@ describe('IncomingChecks', () => {
     read();
     await flush();
     expect(queueSync).toHaveBeenCalledTimes(1);
+  });
+
+  // An event or another question may name a transfer while the session is read: the answer knows it then.
+  it('numbers a question when its request is sent, not when its turn came', async () => {
+    const { wallet, stall, run, numbers, answered } = setup();
+    const release = stall();
+    await run();
+    const meanwhile = ++numbers.last;
+    release();
+    await flush();
+    expect(answered.mock.calls).toEqual([[wallet, NONE, meanwhile + 1]]);
   });
 
   describe('a transfer whose claim fails', () => {

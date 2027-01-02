@@ -63,15 +63,16 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `evmHead`,
-//   `contacts`, `assetReload`, `balanceReload`), fed by the database notifications of the triggers of the migrations
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `spark`, `deuroFrankencoin`, `swapAssets`,
+//   `evmHead`, `contacts`, `assetReload`, `balanceReload`), fed by the database notifications of the triggers of the
+//   migrations
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
 //   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`, `1799561500000-AssetReload`,
-//   `1799561600000-BalanceReload` and `1799580060000-EvmPayments` through one `LISTEN` connection of
-//   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
-//   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
-//   says; nobody receives them then.
+//   `1799561600000-BalanceReload`, `1799573400000-SparkLiveEvents` and `1799580060000-EvmPayments` through one `LISTEN`
+//   connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and
+//   the process does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever
+//   the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -176,8 +177,14 @@ export type WalletFeature = (typeof WALLET_FEATURES)[number];
  * - `contactEvents`: every change of the contact book is sent as the kind `contacts` of `GET /v1/wallet/events` (the
  *   migration `1799561300000-ContactLiveEvents`; README.md, "Live events"). A client that reads it as off has to read
  *   the contact book again by itself. The stream itself follows the switch `liveUpdates`.
+ * - `sparkRefresh`: `POST /v1/wallet/spark/refresh`, `refresh` and `wallet.incoming` of the Spark state, and the live
+ *   event kind `spark` (README.md, "Spark"). The route itself needs the wallet family `spark`.
  */
-export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true, contactEvents: true } as const);
+export const WALLET_FEATURE_SIGNALS = Object.freeze({
+  contacts: true,
+  contactEvents: true,
+  sparkRefresh: true,
+} as const);
 
 export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
 

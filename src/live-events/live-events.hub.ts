@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
-import { WalletNetworks } from '../config/wallet-networks';
+import { SPARK_WALLET_SHARED, WalletNetworks } from '../config/wallet-networks';
 import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 import { AssetStateStore } from '../prices/asset-states';
 import { AssetStateWatch } from './asset-state-watch';
@@ -21,7 +21,10 @@ export type LiveEventsLimits = {
   perAccount: number;
   /** Open streams of the process; a further one is refused with 503 `LiveEventsBusy`. */
   perProcess: number;
-  /** Notifications of one account within this window go out as one `changed`, those of all assets as one `assets`. */
+  /**
+   * Notifications of one account within this window go out as one `changed` (`LiveEventsHub`), those of all assets as
+   * one `assets`.
+   */
   coalesceMs: number;
 };
 
@@ -34,19 +37,27 @@ export const LIVE_EVENTS_LIMITS: LiveEventsLimits = { perAccount: 5, perProcess:
 /** Injection token of the limits; the tests set smaller ones. */
 export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
+/** The kinds that wait for the end of an account's window. */
+type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
+
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them, and a kind whose routes are switched off here reaches none; the notifications of one account within
- * `coalesceMs` are merged into one `changed` with the union of their kinds. A notification of an asset reaches every
- * open stream, because prices are the same for all: those within `coalesceMs` are merged into one `assets` that names
- * each asset once per change, built once for all streams. The same event tells of an answer that time alone changes
- * (`AssetStateWatch`), whose reads are per process, never per account or stream.
+ * all of them, and a kind whose routes are switched off here reaches none (`serves`: `deuroFrankencoin`, `evmHead` and
+ * `spark` have such switches). Those of one account within `coalesceMs` are merged into one `changed` with the union of
+ * their kinds. A notification of an asset reaches every open stream, because prices are the same for all: those within
+ * `coalesceMs` are merged into one `assets` that names each asset once per change, built once for all streams. The same
+ * event tells of an answer that time alone changes (`AssetStateWatch`), whose reads are per process, never per account
+ * or stream.
+ *
+ * The kind `spark` never waits: each of its notifications is a `changed` of its own, at once, and leaves the window of
+ * the other kinds as it is. What bounds their number is the database: a transaction sends one however many rows it
+ * changed, and a write that changes nothing the wallet shows sends none (migration `1799573400000-SparkLiveEvents`).
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly streams = new Map<string, LiveSink[]>();
-  private readonly pending = new Map<string, { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout }>();
+  private readonly pending = new Map<string, PendingChange>();
   private pendingAssets: { changes: Record<LiveAssetChange, Set<string>>; timer: NodeJS.Timeout } | undefined;
   private total = 0;
   private listener: LiveEventsListener | undefined;
@@ -171,6 +182,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
         return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
       case 'evmHead':
         return this.networks.anyEffective(EVM_NETWORK_IDS);
+      case 'spark':
+        // The Spark routes answer while the family is on and one of the two networks on the Spark wallet is.
+        return this.networks.anyEffective(SPARK_WALLET_SHARED);
       case 'chain':
         return accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
       default:
@@ -179,14 +193,21 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
+    if (kinds.includes('spark')) {
+      this.send(accountId, ['spark']);
+    }
+    const waits = kinds.filter((kind) => kind !== 'spark');
     const entry = this.pending.get(accountId);
     if (entry) {
-      kinds.forEach((kind) => entry.kinds.add(kind));
-      return;
+      waits.forEach((kind) => entry.kinds.add(kind));
+    } else if (waits.length > 0) {
+      const joined = new Set(waits);
+      const timer = setTimeout(() => {
+        this.pending.delete(accountId);
+        this.send(accountId, [...joined].sort());
+      }, this.limits.coalesceMs);
+      this.pending.set(accountId, { kinds: joined, timer });
     }
-    const pending = new Set(kinds);
-    const timer = setTimeout(() => this.flush(accountId, pending), this.limits.coalesceMs);
-    this.pending.set(accountId, { kinds: pending, timer });
   }
 
   /** Queues a change for the event `assets`: one the database told of, or one `AssetStateWatch` found. */
@@ -207,11 +228,10 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     this.pendingAssets.changes[change].add(asset);
   }
 
-  private flush(accountId: string, pending: Set<LiveEventKind>): void {
-    this.pending.delete(accountId);
-    const kinds = [...pending].sort();
-    // A pending change exists only while the account has a stream: the removal of its last stream drops it.
-    (this.streams.get(accountId) as LiveSink[]).forEach((sink) => sink.changed(kinds));
+  private send(accountId: string, kinds: LiveEventKind[]): void {
+    // A sink that closes while it is written to changes the list, so a copy is walked. The last one of the account may
+    // have closed that way: then nobody is left to tell.
+    [...(this.streams.get(accountId) ?? [])].forEach((sink) => sink.changed(kinds));
   }
 
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */
