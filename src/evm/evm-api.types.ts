@@ -154,6 +154,11 @@ export type EvmPayment = {
   expiresAt: string;
   hash: Hex | null;
   confirmations: number;
+  /**
+   * Only on a payment that pays an OpenCryptoPay payment, and on the cancellation that takes it back: that payment
+   * (README.md, "OpenCryptoPay"). Absent for every other one.
+   */
+  openCryptoPayId?: string;
 };
 
 /** The answer of `confirm/begin`; `kind` tells the two forms apart. */

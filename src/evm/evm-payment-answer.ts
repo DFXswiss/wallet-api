@@ -85,5 +85,7 @@ export function paymentAnswer(row: EvmPaymentRow, network: EvmNetwork, chainId: 
     expiresAt: new Date(row.expiresAt).toISOString(),
     hash: row.hash,
     confirmations: row.confirmations,
+    // As the Bitcoin account names it (`openCryptoPayOf` of bitcoin-send.service.ts): only where it belongs to one.
+    ...(row.openCryptoPayOf ? { openCryptoPayId: row.openCryptoPayOf } : {}),
   };
 }

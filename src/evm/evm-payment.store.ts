@@ -86,6 +86,11 @@ export type EvmPaymentRow = {
   same: EvmVersion[];
   /** The OpenCryptoPay payment it pays (README.md, "OpenCryptoPay"); null or absent for every other payment. */
   openCryptoPayId?: string | null;
+  /**
+   * What the answer names as `openCryptoPayId`: the OpenCryptoPay payment this payment pays, or whose payment this
+   * version takes back (the cancellation of it); null or absent for every other payment.
+   */
+  openCryptoPayOf?: string | null;
   /** Set for the payment the provider of that link broadcasts: until when it may be handed over. */
   handoverUntil?: Date | null;
   /**
@@ -163,6 +168,8 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
         )
     ), '[]'::jsonb) ELSE '[]'::jsonb END AS "same",
     p."open_crypto_pay_id" AS "openCryptoPayId", p."handover_until" AS "handoverUntil",
+    coalesce(p."open_crypto_pay_id", (SELECT r."open_crypto_pay_id" FROM "evm_prepared_payment" r
+      WHERE r."id" = p."replaces_id")) AS "openCryptoPayOf",
     (SELECT jsonb_build_object('recoverable', coalesce(${evmRecoverableAtSql('f')} <= clock_timestamp(), false))
      FROM "evm_outgoing_transaction" f
      WHERE f."prepare_id" = coalesce(p."replaces_id", p."id") AND f."handover_until" IS NOT NULL) AS "handover"

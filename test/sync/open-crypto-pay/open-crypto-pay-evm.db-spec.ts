@@ -200,7 +200,14 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
         state: 'queued',
         speedUp: { possible: false, reason: 'SpeedUpNotPossible' },
         cancel: { possible: false, reason: 'PaymentNotCancellable' },
+        openCryptoPayId: paid.id,
       });
+      // The account names the payment of the link, so a device finds it again after a reload; no other payment has one.
+      expect(paid.prepared.openCryptoPayId).toBe(paid.id);
+      expect(await own.payments.outgoing(own.account, NETWORK)).toMatchObject([
+        { prepareId: paid.prepareId, openCryptoPayId: paid.id },
+      ]);
+      expect(await ordinary(await wallet())).not.toHaveProperty('openCryptoPayId');
       // A repeat answers the stored payment.
       expect(await paid.submit()).toMatchObject({ httpStatus: 202, body: { state: 'queued', hash: paid.hash } });
       expect(await source.query(`SELECT 1 FROM "evm_outgoing_transaction"`)).toHaveLength(1);
@@ -558,6 +565,16 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       expect(cancel.signing.transaction.nonce).toBe(paid.prepared.signing.transaction.nonce);
       const raw = signPayment(own.key, cancel);
       await own.payments.submit(own.account, NETWORK, { prepareId, transaction: raw }, 'session');
+      // The cancellation names the payment of the link it takes back, as the payment itself does.
+      expect(cancel.openCryptoPayId).toBe(paid.id);
+      expect(
+        (await own.payments.outgoing(own.account, NETWORK)).map((each) => [each.prepareId, each.openCryptoPayId]),
+      ).toEqual(
+        expect.arrayContaining([
+          [paid.prepareId, paid.id],
+          [prepareId, paid.id],
+        ]),
+      );
       // The cancellation is an ordinary version: the broadcaster sends it, and only it.
       expect(await row({ prepareId })).toMatchObject({ handover_until: null, open_crypto_pay_id: null });
       await makeDue();

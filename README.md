@@ -1720,7 +1720,9 @@ A prepared Bitcoin payment is confirmed with the passkey and released through th
 (`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`; the network is the `blockchain` of
 the prepared payment). A prepared payment of an EVM network is read, confirmed and released through the routes of that
 family (`GET /v1/wallet/evm/:network/payments/:prepareId`, `POST …/prepare/:prepareId/confirm/begin` and `…/cancel`;
-section "Sending on an EVM network"), with the `network` of the `evm` block.
+section "Sending on an EVM network"), with the `network` of the `evm` block. Each answer of such a payment, and of the
+cancellation that takes it back, names this payment as `openCryptoPayId`, also in `outgoing` of the account
+(`GET /v1/wallet/evm/:network/account`), as the outgoing transactions of the Bitcoin account do.
 
 **The payment.** `id`, `status`, `errorCode`, `link`, `merchant` (`displayName`, `recipientName`), `description`,
 `requested` (`currency`, `amount`), `quote` (`id`, `expiresAt`), `methods` (`id`, `family`, `network`, `assetId`,
@@ -2562,9 +2564,12 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 - `outgoing` are the signed payments of the account on this network, each as `GET payments/:prepareId` answers it (section
   "Sending on an EVM network"): first those that are `queued` or `broadcast`, then those that ended in the last 7 days,
   each newest first, together at most 50. A speed-up and a cancellation are rows of their own. `balances` and `outgoing`
-  are of one moment.
-- `unresolved` is true while a payment of the account is `queued`: nobody knows yet whether the network took it, and
-  `prepare` refuses a new one.
+  are of one moment. A payment that pays an OpenCryptoPay payment, and the cancellation that takes it back, has
+  `openCryptoPayId` (a UUID, the `:id` of `GET /v1/wallet/open-crypto-pay/payments/:id`), as an outgoing transaction of
+  the Bitcoin account has; every other payment has no such field. So a device that was reloaded finds an unfinished
+  payment of a link again here and stores nothing for it.
+- `unresolved` is true while a payment of the account is `queued`, or was handed to the provider of an OpenCryptoPay
+  link and is in no block yet: nobody knows yet whether the network took it, and `prepare` refuses a new one.
 
 **Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
 address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the

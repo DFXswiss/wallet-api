@@ -274,6 +274,28 @@ describe('submitting the payment of an OpenCryptoPay link on an EVM network', ()
     expect(inside.queue).not.toHaveBeenCalled();
   });
 
+  // After a reload the device finds the payment of a link again through the account, as on Bitcoin.
+  it('names the OpenCryptoPay payment on the payment and on its cancellation, and on no other payment', async () => {
+    const answerOf = async (stored: EvmPaymentRow) =>
+      paymentsWith(stored).payments.payment(ACCOUNT, 'Base', ID) as Promise<Record<string, unknown>>;
+    expect((await answerOf(row({ openCryptoPayOf: PAYMENT }))).openCryptoPayId).toBe(PAYMENT);
+    const cancel = row({ kind: 'cancel', replacesId: ID, openCryptoPayId: null, handoverUntil: null });
+    expect((await answerOf({ ...cancel, openCryptoPayOf: PAYMENT })).openCryptoPayId).toBe(PAYMENT);
+    for (const none of [null, undefined]) {
+      const plain = row({ openCryptoPayId: null, handoverUntil: null, openCryptoPayOf: none });
+      expect(await answerOf(plain)).not.toHaveProperty('openCryptoPayId');
+    }
+  });
+
+  it('reads that payment with the payment: its own, else the one of the payment it replaces', () => {
+    const db = { query: jest.fn(async (_sql: string) => []) };
+    void new EvmPaymentStore(db as never).outgoing(ACCOUNT, 'Base');
+    expect(db.query.mock.calls[0][0].replace(/\s+/g, ' ')).toContain(
+      'coalesce(p."open_crypto_pay_id", (SELECT r."open_crypto_pay_id" FROM "evm_prepared_payment" r ' +
+        'WHERE r."id" = p."replaces_id")) AS "openCryptoPayOf"',
+    );
+  });
+
   it('takes only the payment that pays exactly what the link asks for now', async () => {
     const stored = row();
     const dto = { prepareId: ID, transaction: signed(stored) };
