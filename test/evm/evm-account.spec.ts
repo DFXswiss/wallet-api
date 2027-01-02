@@ -69,6 +69,8 @@ async function withApp(
     query: jest.Mock;
     requireAccountId: jest.Mock;
     reloaded: jest.Mock;
+    /** What ran in a transaction of its own, in order: its statements, and the reads of the payments. */
+    inSnapshot: string[];
   }) => Promise<void>,
 ) {
   const families = options.families ?? allFamiliesOn();
@@ -84,6 +86,22 @@ async function withApp(
     const { movements = [] } = options;
     return (movements.length === 0 ? [{ id: null }] : movements).map((movement) => ({ ...state, ...movement }));
   });
+  const inSnapshot: string[] = [];
+  const runner = {
+    connect: async () => undefined as void,
+    release: async () => void inSnapshot.push('released'),
+    query: async (sql: string, params: unknown[]) => {
+      const isRead = params !== undefined;
+      inSnapshot.push(isRead ? 'address' : sql);
+      return isRead ? query(sql, params) : undefined;
+    },
+  };
+  const ofPayments =
+    <T>(name: string, answer: T) =>
+    async (_account: string, _network: string, db: unknown) => {
+      inSnapshot.push(db === runner ? name : `${name} outside`);
+      return answer;
+    };
   const requireAccountId = jest.fn(async () => options.accountId ?? PRF_ACCOUNT);
   const reloaded = jest.fn(async () => undefined);
   const moduleRef = await Test.createTestingModule({
@@ -92,12 +110,15 @@ async function withApp(
       { provide: WalletFamilies, useValue: families },
       { provide: WalletNetworks, useValue: networksWith(options.off, { families }) },
       { provide: SessionAccountService, useValue: { requireAccountId } },
-      { provide: DataSource, useValue: { query } },
+      { provide: DataSource, useValue: { query, createQueryRunner: () => runner } },
       { provide: ConfigService, useValue: { get: () => options.environment ?? 'dev' } },
       options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { reloaded } },
       {
         provide: EvmPayments,
-        useValue: { outgoing: async () => options.outgoing ?? [], unresolved: async () => options.unresolved ?? false },
+        useValue: {
+          outgoing: ofPayments('outgoing', options.outgoing ?? []),
+          unresolved: ofPayments('unresolved', options.unresolved ?? false),
+        },
       },
       EvmReadStore,
       EvmAccountService,
@@ -114,6 +135,7 @@ async function withApp(
       query,
       requireAccountId,
       reloaded,
+      inSnapshot,
       get: async (path, session = true) => {
         const headers: Record<string, string> = session ? { authorization: 'Bearer token' } : {};
         const response = await fetch(`${baseUrl}/v1/wallet/evm/${path}`, { headers });
@@ -153,6 +175,18 @@ describe('GET /v1/wallet/evm/:network/account', () => {
       });
       expect(query.mock.calls).toEqual([[expect.stringContaining('"evm_balance"'), [accountId, 'Base']]]);
       expect(reloaded.mock.calls).toEqual([[accountId]]);
+    });
+  });
+
+  it('reads the balances and the payments in one snapshot, and gives its connection back also without an address', async () => {
+    const start = 'START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY';
+    await withApp({}, async ({ get, inSnapshot }) => {
+      await get('Base/account');
+      expect(inSnapshot).toEqual([start, 'address', 'outgoing', 'unresolved', 'COMMIT', 'released']);
+    });
+    await withApp({ state: null }, async ({ get, inSnapshot }) => {
+      await get('Base/account');
+      expect(inSnapshot).toEqual([start, 'address', 'ROLLBACK', 'released']);
     });
   });
 

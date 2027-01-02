@@ -328,7 +328,7 @@ export function evmModule(
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
       const jobs: SyncJob[] = [head, changes, addresses, index, history, estimates, broadcast, follow, ...frankencoin];
       const wakes = [estimatesWake, broadcastWake, followWake];
-      const flights = [broadcast.flights, follow.flights, follow.nonces.flights];
+      const flights = [estimates.flights, broadcast.flights, follow.flights, follow.nonces.flights];
       return { guard, confirm, heads, contractState, wakes, flights, jobs };
     });
     return {
