@@ -3766,10 +3766,12 @@ async function storeReloads(dataSource: DataSource, account: string): Promise<vo
        SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
       [account],
     );
+    const ended = `wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'`;
+    // An ended reload of the prices has a result in the same row (`CHK_asset_price_reload_end`).
+    const result = table === 'asset_price_reload' ? `, result = CASE WHEN ${ended} THEN 'unchanged' END` : '';
     await dataSource.query(
       `UPDATE ${table} SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
-         done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
-           THEN clock_timestamp() END`,
+         done_at = CASE WHEN ${ended} THEN clock_timestamp() END${result}`,
       [account],
     );
     await dataSource.query(`ANALYZE ${table}`);
