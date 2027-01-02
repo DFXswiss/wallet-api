@@ -294,7 +294,9 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
   10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
   the first head, which is stored only together with it. The newest one of confirmed depth
-  always stays, so a reorg has a block to end at also after the first run and after a long stop. While
+  always stays, so a reorg has a block to end at also after the first run and after a long stop. The newest one of
+  confirmed depth below that one stays too, or the lowest there is: after a stop the first of the two is the last head of
+  before, and a reorg can have replaced it. While
   `unlinked_height` is set none is removed, whatever its age: the one removed could be the last that is on the chain, and
   a reorg would have no block to end at. Only the head job writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas

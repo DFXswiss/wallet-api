@@ -140,7 +140,8 @@ export class EvmStore {
   /**
    * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
    * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. That one counts
-   * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before.
+   * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before. After a stop it
+   * is the last head of before, so the newest one of confirmed depth below it stays as well, or the lowest there is.
    */
   async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
@@ -151,13 +152,19 @@ export class EvmStore {
            ) AS "followed"
          FROM "evm_block"
          WHERE "network_id" = $1 AND "created_at" < now() - make_interval(mins => ${DENSE_MINUTES})
+       ), confirmed AS (
+         SELECT max("height") AS "height" FROM "evm_block" WHERE "network_id" = $1
+           AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
+       ), below AS (
+         SELECT coalesce(
+           (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
+              AND "height" <= (SELECT "height" FROM confirmed) - $3::bigint),
+           (SELECT min("height") FROM "evm_block" WHERE "network_id" = $1)
+         ) AS "height"
        )
-       DELETE FROM "evm_block" b USING aged
+       DELETE FROM "evm_block" b USING aged, confirmed, below
        WHERE b."network_id" = $1 AND b."height" = aged."height" AND (aged."expired" OR aged."followed")
-         AND b."height" < (
-           SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
-             AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
-         )`,
+         AND b."height" < confirmed."height" AND b."height" <> below."height"`,
       [network, CHECKPOINT_HOURS, confirmations],
     );
   }
