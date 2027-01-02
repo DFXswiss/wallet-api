@@ -2,6 +2,7 @@ import { REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
+import { REPLACED_HASH, finishReorgs, recordReorg, unfinishedReorg } from './deuro-frankencoin-reorgs';
 import { rollBackAccounts } from './evm-ledger-store';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
@@ -15,6 +16,12 @@ const CHECKPOINT_HOURS = 24;
  */
 const DENSE_MINUTES = 10;
 const THIN_SECONDS = 15;
+
+/**
+ * SQL: not the checkpoint the state of the contracts of `dEUROFrankencoin` is known by (`isContractStateValid`): while they
+ * are not read again, wallet-api answers that state with its age, however old it is.
+ */
+const NOT_OF_CONTRACTS = `AND NOT EXISTS (SELECT 1 FROM "frankencoin_state" f WHERE f."height" = b."height")`;
 
 type CheckpointRow = { height: string; hash: Hex };
 
@@ -81,7 +88,13 @@ export class EvmStore {
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
    * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
    * null for a block it only told. `unlinkedTo` is the lowest checkpoint that is not compared with the chain of this head
-   * yet (`unlinkedHeight`); null when none is left.
+   * yet (`unlinkedHeight`); null when none is left. `isProven` is false when the hashes did not lead from this head down to
+   * the checkpoint at `forkHeight`: on Ethereum no state of `dEUROFrankencoin` stays known then (`recordReorg`).
+   *
+   * A reorg of Ethereum is recorded in a short transaction before that (`recordReorg`), so what it took back of
+   * `dEUROFrankencoin` is not answered while the account data of all addresses is taken back. When the process ends in
+   * between, the checkpoint it left above the fork lets the next head find the same reorg, and the record says how deep it
+   * went. Both are done with this transaction.
    */
   async saveHead(
     network: EvmNetworkId,
@@ -92,8 +105,12 @@ export class EvmStore {
       anchor: EvmBlock | null;
       checkedAt?: string | null;
       unlinkedTo?: number | null;
+      isProven?: boolean;
     },
   ): Promise<void> {
+    if (network === 'Ethereum' && change.forkHeight !== null) {
+      await recordReorg(this.db, change.forkHeight, change.isProven ?? true);
+    }
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
         // Waits first for everyone who holds the head (`lockHead`), and deletes in a statement of its own: one that waited
@@ -107,7 +124,20 @@ export class EvmStore {
           network,
           change.forkHeight,
         ]);
-        await rollBackAccounts(tx, network, change.forkHeight);
+      }
+      let forkHeight = change.forkHeight;
+      let unfinished: number | null = null;
+      if (network === 'Ethereum') {
+        await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "hash" = $1`, [REPLACED_HASH]);
+        unfinished = await unfinishedReorg(tx);
+        // A recorded one includes the one of this head.
+        forkHeight = unfinished ?? forkHeight;
+      }
+      if (forkHeight !== null) {
+        await rollBackAccounts(tx, network, forkHeight);
+      }
+      if (unfinished !== null) {
+        await finishReorgs(tx);
       }
       for (const block of change.anchor === null ? [head] : [change.anchor, head]) {
         await tx.query(
@@ -142,6 +172,7 @@ export class EvmStore {
    * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop. That one counts
    * only when it is on the chain itself, so the caller has compared every checkpoint by the hashes before. After a stop it
    * is the last head of before, so the newest one of confirmed depth below it stays as well, or the lowest there is.
+   * On Ethereum so does that of the stored contract state.
    */
   async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
@@ -164,7 +195,8 @@ export class EvmStore {
        )
        DELETE FROM "evm_block" b USING aged, confirmed, below
        WHERE b."network_id" = $1 AND b."height" = aged."height" AND (aged."expired" OR aged."followed")
-         AND b."height" < confirmed."height" AND b."height" <> below."height"`,
+         AND b."height" < confirmed."height" AND b."height" <> below."height"
+         ${network === 'Ethereum' ? NOT_OF_CONTRACTS : ''}`,
       [network, CHECKPOINT_HOURS, confirmations],
     );
   }

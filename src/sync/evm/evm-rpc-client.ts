@@ -54,8 +54,8 @@ export type EvmRpcOptions = {
   key?: string;
   use: ComputeUse;
   budget: ComputeBudget;
-  /** Counts each request against a cap of its own at the moment it is sent, and refuses it by throwing. */
-  charge?: () => void;
+  /** Counts each request, with its compute units, against a cap of its own at the moment it is sent, and refuses it by throwing. */
+  charge?: (units: number) => void;
   /** Told the compute units of every request that was sent, and of every event that came. */
   onUnits?: (units: number) => void;
   fetchImpl?: FetchLike;

@@ -2,6 +2,7 @@ import { Client, Pool } from 'pg';
 import { Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import {
   ASSETS_SYNCED,
   LIVE_EVENTS_CHANNEL,
@@ -1454,7 +1455,13 @@ describe('price tables (step 4)', () => {
       await source.query(`INSERT INTO "price_quote" VALUES
         ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '115 seconds')`);
       const states = new AssetStateStore(source);
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+      const hub = new LiveEventsHub(
+        featuresWith({}),
+        networksWith(),
+        poolConnectionSource(source),
+        new LiveEventAccounts(source),
+        states,
+      );
       const service = new AssetPriceService(new PriceStore(source));
       const events: string[] = [];
       try {
@@ -1487,7 +1494,13 @@ describe('price tables (step 4)', () => {
         ('UNI', 'chf', 1, now() - interval '10 minutes', now() - interval '115 seconds')`);
       const states = new AssetStateStore(source);
       const read = jest.spyOn(states, 'read');
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+      const hub = new LiveEventsHub(
+        featuresWith({}),
+        networksWith(),
+        poolConnectionSource(source),
+        new LiveEventAccounts(source),
+        states,
+      );
       const events: string[] = [];
       try {
         hub.onModuleInit();
@@ -1849,7 +1862,13 @@ describe('price tables (step 4)', () => {
 
     it('reaches every open stream through the listener of the process', async () => {
       const states = new AssetStateStore(source);
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+      const hub = new LiveEventsHub(
+        featuresWith({}),
+        networksWith(),
+        poolConnectionSource(source),
+        new LiveEventAccounts(source),
+        states,
+      );
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening);
@@ -1873,7 +1892,13 @@ describe('price tables (step 4)', () => {
       await source.query(`UPDATE "price_quote" SET "source_time" = now() - interval '10 minutes',
         "synced_at" = now() - CASE WHEN "asset" = 'ETH' THEN interval '115 seconds' ELSE interval '0' END`);
       const states = new AssetStateStore(source);
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+      const hub = new LiveEventsHub(
+        featuresWith({}),
+        networksWith(),
+        poolConnectionSource(source),
+        new LiveEventAccounts(source),
+        states,
+      );
       try {
         const arrived = new Promise<unknown>((resolve) => {
           hub.add('account-a', { ready: jest.fn(), changed: jest.fn(), assets: resolve, close: jest.fn() });

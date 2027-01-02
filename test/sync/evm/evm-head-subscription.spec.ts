@@ -10,6 +10,7 @@ const NETWORK = { network: 'Base' };
 const block = (height: number, fork = 0) => ({
   height,
   hash: `0x${fork}${height.toString(16).padStart(63, '0')}` as Hex,
+  parentHash: `0x${fork}${(height - 1).toString(16).padStart(63, '0')}` as Hex,
   time: new Date(height * 1000),
 });
 

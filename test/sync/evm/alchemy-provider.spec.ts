@@ -150,7 +150,7 @@ describe('the Alchemy client against the simulator', () => {
     expect(read.transactions).toContain(call);
   });
 
-  it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash', async (id) => {
+  it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash and that of its parent', async (id) => {
     const rpc = provider(id);
     const told: EvmBlock[] = [];
     let open = false;
@@ -166,6 +166,7 @@ describe('the Alchemy client against the simulator', () => {
     simulator.chain(id).mine(2);
     await pollUntil(() => told.length === 2);
     expect(told).toEqual([await rpc.block(height(id) - 1), await rpc.block('latest')]);
+    expect(told[1].parentHash).toBe(told[0].hash);
     close();
     await pollUntil(() => simulator.connections(id) === 0);
   });
@@ -322,6 +323,28 @@ describe('the Alchemy client against the simulator', () => {
       }),
     ).rejects.toThrow('from the index');
     expect(simulator.requests).toHaveLength(requests);
+  });
+
+  it('reads which addresses the events of a block name, of the asked contracts alone', async () => {
+    const rpc = provider('Ethereum');
+    const chain = simulator.chain('Ethereum');
+    const [usdc, usdt] = tokensOf('Ethereum');
+    chain.deposit(ALICE.address, usdc, 5n);
+    chain.deposit(BOB.address, usdt, 5n);
+    chain.mine();
+    const hash = hashAt('Ethereum', height('Ethereum'));
+    const named = await rpc.eventAddresses([usdc], hash);
+    expect(named).toEqual(expect.arrayContaining([FAUCET, ALICE.address]));
+    expect(named).not.toContain(BOB.address);
+    expect(simulator.requests.at(-1)).toMatchObject({
+      method: 'eth_getLogs',
+      params: [{ address: [usdc], blockHash: hash }],
+    });
+    chain.mine();
+    expect(await rpc.eventAddresses([usdc], hashAt('Ethereum', height('Ethereum')))).toEqual([]);
+    // A node without the block never answers that nothing happened in it.
+    chain.reorg(1);
+    await expect(rpc.eventAddresses([usdc], `0x${'ab'.repeat(32)}`)).rejects.toThrow(EvmBlockUnknown);
   });
 
   it('reads the old history from the index, newest first, in pages, and only the asked tokens', async () => {
@@ -533,6 +556,23 @@ describe('the Alchemy client with answers of its own', () => {
     } as unknown as EvmRpcClient;
     return new AlchemyProvider(EVM_NETWORKS[id], rpc);
   }
+
+  it('finds an address in a topic and in the data of an event, and takes nothing of a removed one', async () => {
+    const word = (hex: string) => hex.padStart(64, '0');
+    const [inTopic, inData, removed] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
+    const event = `0x${word('1')}`;
+    const amount = 'f'.repeat(64);
+    const logs = [
+      { topics: [event, `0x${word(inTopic)}`], data: `0x${amount}` },
+      { topics: [event], data: `0x${word(inData)}${amount}`, removed: false },
+      { topics: [event, `0x${word(inTopic)}`], data: '0x' },
+      { topics: [event, `0x${word(removed)}`], data: '0x', removed: true },
+    ];
+    const provider = answering('Ethereum', [{ result: logs }, { result: [{ topics: [event, '0x1'], data: '0x' }] }]);
+    expect(await provider.eventAddresses([], `0x${word('2')}`)).toEqual([`0x${inTopic}`, `0x${inData}`]);
+    await expect(provider.eventAddresses([], `0x${word('2')}`)).rejects.toThrow('malformed answer');
+  });
+
   const failing = (message: string) => answering('Ethereum', [{ error: { code: -32000, message } }]);
 
   it.each([
@@ -604,6 +644,7 @@ describe('the Alchemy client with answers of its own', () => {
     [-32000, 'hash is not currently canonical', true],
     [-32000, 'hash 0xab is not canonical', true],
     [-32001, 'block not found: hash 0xab', true],
+    [-32000, 'unknown block', true],
     [-32000, 'internal error', false],
     [-32000, 'missing trie node', false],
     [-32000, 'state of block 0xab not found', false],

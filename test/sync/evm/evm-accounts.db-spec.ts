@@ -4,7 +4,7 @@ import { PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import type { Hex } from '../../../src/evm/evm-hex';
-import { EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EvmReadStore } from '../../../src/evm/evm-read.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
@@ -14,6 +14,8 @@ import {
   EvmAccounts1799541600000,
 } from '../../../src/migrations/1799541600000-EvmAccounts';
 import { EvmLiveHeads1799557300000 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
+import { DeuroFrankencoinBounds1799573500000 } from '../../../src/migrations/1799573500000-DeuroFrankencoinBounds';
+import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { MAX_RECEIPTS } from '../../../src/sync/evm/evm-addresses.job';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
@@ -1387,7 +1389,14 @@ describe('the account data of an EVM network', () => {
     net.chain.mine(2_500);
     await net.round();
     expect((await net.balances(address))['Ethereum:ETH']).toBe(net.chain.balance(address, null).toString());
-    expect(await net.state(address)).toMatchObject({ history_done_at: null, history_from: String(explained - 50) });
+    // After so many blocks nothing proves the last checkpoint, so it goes on from the newest one of confirmed depth.
+    const [{ height }] = await source.query(
+      `SELECT max("height") AS "height" FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" <= $1`,
+      [explained],
+    );
+    const valid = Number(height);
+    expect(valid).toBeLessThanOrEqual(explained - EVM_NETWORKS.Ethereum.confirmations);
+    expect(await net.state(address)).toMatchObject({ history_done_at: null, history_from: String(valid - 50) });
     const asked = started.simulator.requests.length;
     await net.settle();
     await net.expectExact(address);
@@ -1397,7 +1406,7 @@ describe('the account data of an EVM network', () => {
       .slice(asked)
       .filter(({ method }) => method === 'alchemy_getAssetTransfers')
       .map(({ params }) => Number((params[0] as { fromBlock: string }).fromBlock));
-    expect(from.every((height) => height === explained - 50)).toBe(true);
+    expect(from.every((first) => first === valid - 50)).toBe(true);
     expect(from.length).toBeGreaterThan(0);
   });
 
@@ -1416,14 +1425,17 @@ describe('the account data of an EVM network', () => {
       const net = network('Ethereum');
       await net.round();
       expect((await net.balances(key.address))['Ethereum:ETH']).toBe(chain.balance(key.address, null).toString());
-      expect(await net.ledger(key.address)).toHaveLength(4);
+      // Beyond 400 blocks nothing proves the last checkpoint: the newest of the four is taken back and read again below.
+      expect(await net.ledger(key.address)).toHaveLength(blocks > 400 ? 3 : 4);
       expect((await net.state(key.address)).history_done_at).toBeNull();
       expect(net.jobs.state.histories).toBe(1);
       await net.jobs.history.run();
       expect((await net.ledger(key.address)).slice(4).map(({ kind }) => kind)).toEqual(['fee', 'native', 'native']);
       await net.expectExact(key.address);
 
-      // An internal transfer among such blocks that the index does not name: one load, one last look, then it stays open.
+      // An internal transfer among blocks nobody read, on a proven chain, that the index does not name: one load, one
+      // last look, then it stays open.
+      const gap = Math.min(blocks, 400);
       const silent = network('Ethereum', {
         wrap: (provider): EvmProvider =>
           Object.assign(Object.create(provider), {
@@ -1437,7 +1449,7 @@ describe('the account data of an EVM network', () => {
       chain.deposit(key.address, null, 13n, { internal: true });
       const asked = indexed();
       for (let count = 0; count < 5; count += 1) {
-        chain.mine(blocks);
+        chain.mine(gap);
         await setDue(key.address);
         await silent.round();
         await silent.jobs.history.run();
@@ -1674,7 +1686,9 @@ describe('the account data of an EVM network', () => {
       expect(await afterHead()).toEqual(chainOf(first, second));
       net.chain.reorg(1);
       const reorg = await notified(() => net.jobs.head.run());
-      expect(reorg.filter((payload) => payload !== '*:evmHead')).toEqual(chainOf(first, second));
+      // Every open app hears that what the contracts hold of an address is taken back.
+      const others = reorg.filter((payload) => payload !== '*:evmHead');
+      expect(others).toEqual(['*:deuroFrankencoin', ...chainOf(first, second)]);
       net.chain.mine(1);
       await setDue(key.address);
       expect(await afterHead()).toEqual(chainOf(first, second));
@@ -1848,8 +1862,21 @@ describe('the account data of an EVM network', () => {
         accounts.push(id);
       }
       const migration = new EvmAccounts1799541600000();
-      // It adds columns and a trigger to these tables: it goes before them and comes back after them.
-      const later = new EvmLiveHeads1799557300000();
+      // They add columns, indexes and triggers to these tables: they go before them and come back after them.
+      const later = [
+        new EvmLiveHeads1799557300000(),
+        new DeuroFrankencoinBounds1799573500000(),
+        new DeuroFrankencoinShares1799579400000(),
+      ];
+      /** What belongs to the addresses of the accounts: every trigger and every index. */
+      const parts = () =>
+        source.query(
+          `SELECT pg_get_triggerdef("oid") AS "part" FROM pg_trigger
+           WHERE NOT tgisinternal AND tgrelid = '"evm_account_address"'::regclass
+           UNION ALL SELECT "indexdef" FROM pg_indexes WHERE "tablename" = 'evm_account_address' ORDER BY 1`,
+        );
+      const before = await parts();
+      expect(JSON.stringify(before)).toContain('evm_account_address_registered');
       const runner = source.createQueryRunner();
       const named = async (catalog: string, column: string) =>
         (
@@ -1858,7 +1885,9 @@ describe('the account data of an EVM network', () => {
           )
         ).map((row: { name: string }) => row.name);
       try {
-        await later.down(runner);
+        for (const each of [...later].reverse()) {
+          await each.down(runner);
+        }
         await migration.down(runner);
         for (const table of ['evm_account_address', ...EVM_ACCOUNT_CHAIN_TABLES]) {
           expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
@@ -1867,10 +1896,13 @@ describe('the account data of an EVM network', () => {
         await migration.up(runner);
         expect(await named('pg_proc', 'proname')).toEqual([...EVM_LIVE_FUNCTIONS].sort());
         expect(await named('pg_trigger', 'tgname')).toEqual(EVM_LIVE_TRIGGERS.map(({ name }) => name).sort());
-        await later.up(runner);
+        for (const each of later) {
+          await each.up(runner);
+        }
       } finally {
         await runner.release();
       }
+      expect(await parts()).toEqual(before);
       expect(await source.query('SELECT "wallet_account_id", "address" FROM "evm_account_address"')).toEqual([
         { wallet_account_id: accounts[0], address: checksummed.toLowerCase() },
       ]);

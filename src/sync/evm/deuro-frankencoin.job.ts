@@ -9,7 +9,8 @@ import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { ContractState, DeuroFrankencoinStore, FrankencoinState } from './deuro-frankencoin-store';
-import type { EvmProvider } from './evm-provider';
+import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
+import { EvmBlock, EvmBlockUnknown, EvmProvider } from './evm-provider';
 
 /** The safety net alone: every stored head starts a run. */
 export const STATE_INTERVAL_MS = 60_000;
@@ -57,11 +58,12 @@ const CALLS: readonly MulticallCall[] = [
 ];
 
 /**
- * Reads the whole state at one block, with one call of Multicall3. Anything missing or malformed is an error, and so is a
- * price that is not the one this service computes from the same reserve: its quotes would be wrong then.
+ * Reads the whole state at this block, by its hash, with one call of Multicall3. Anything missing or malformed is an
+ * error, and so is a price that is not the one this service computes from the same reserve: its quotes would be wrong
+ * then.
  */
-export async function readContractState(provider: Pick<EvmProvider, 'read'>): Promise<ContractState> {
-  const { result, block } = await provider.read(MULTICALL3, encodeAggregate3(CALLS));
+export async function readContractState(provider: Pick<EvmProvider, 'read'>, block: EvmBlock): Promise<ContractState> {
+  const { result } = await provider.read(MULTICALL3, encodeAggregate3(CALLS), block);
   const answers = decodeAggregate3(result);
   if (answers.length !== CALLS.length) {
     throw new Error('the contract state is incomplete');
@@ -90,7 +92,7 @@ export async function readContractState(provider: Pick<EvmProvider, 'read'>): Pr
 
 export type DeuroFrankencoinDependencies = {
   provider: Pick<EvmProvider, 'read'>;
-  store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReloads' | 'completeReloads'>;
+  store: Pick<DeuroFrankencoinStore, 'head' | 'save' | 'pendingReloads' | 'completeReloads'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
   /**
@@ -100,18 +102,22 @@ export type DeuroFrankencoinDependencies = {
   onStored?(blockTime: Date, state?: FrankencoinState): void;
   log: Pick<SyncLogger, 'warn'>;
   /**
-   * Takes the reloads a run could end, for what else has to be read for them: whoever takes them ends them with
-   * `endReloads`. The run does not wait for it. Without it the run ends them itself.
+   * Takes the reloads a run could end, with the block it compared the state at, for what else has to be read for them:
+   * whoever takes them ends them with `endReloads`, and only while the state of that block holds. The run does not wait
+   * for it. Without it the run ends them itself.
    */
-  onCompared?(reloads: readonly string[]): void;
+  onCompared?(reloads: readonly string[], block: EvmBlock): void;
   now?: () => number;
+  wait?: (ms: number) => Promise<void>;
 };
 
 /**
  * Keeps the contract state of the feature `dEUROFrankencoin` that belongs to no account (docs/sync-service.md, "EVM
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
  * stored a head (`headStored`) and when an account asked for a reload (`reloadRequested`): each tells whether the caller
- * has to trigger the runner, which starts the run at once or as soon as the current one ends. Every good run whose block
+ * has to trigger the runner, which starts the run at once or as soon as the current one ends. It reads at the stored head,
+ * by its hash, and stores only while that block is on the chain, so no node can answer from a chain a reorg replaced.
+ * Every good run whose block
  * is not older than the stored one ends the reloads whose last request it found at its start, whatever started it, or
  * hands them over (`onCompared`).
  *
@@ -244,7 +250,7 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { confirmChain, provider, store, onStored, onCompared } = this.deps;
+    const { confirmChain, store, onStored, onCompared } = this.deps;
     for (let left = this.untilTurn(); left > 0; left = this.untilTurn()) {
       await this.wait(left);
     }
@@ -255,8 +261,12 @@ export class DeuroFrankencoinJob implements SyncJob {
     // `confirmChain` asks the provider as well while the chain id is not confirmed.
     this.readAt = performance.now();
     await confirmChain();
-    const state = await readContractState(provider);
-    const stored = await store.save(state);
+    const state = await this.readAtHead();
+    const stored = state && (await store.save(state));
+    if (stored === null) {
+      // No head is stored yet, or a reorg came during the read. The next head starts a run, which also ends the reloads.
+      return {};
+    }
     // An older block changes nothing (`DeuroFrankencoinStore.save`): the stored state is then not the one read here.
     onStored?.(stored.time, state.block.height >= stored.height ? state.frankencoin : undefined);
     this.judgeHead(stored.height, heads, asked);
@@ -269,15 +279,37 @@ export class DeuroFrankencoinJob implements SyncJob {
       throw found.reason;
     }
     const reloads = found.value;
-    // A node that is behind the stored block compared nothing new: the reload waits for a run that does.
+    // A head below the stored block compared nothing new: the reload waits for a run that does.
     if (reloads.length > 0 && state.block.height >= stored.height) {
       if (onCompared) {
-        onCompared(reloads);
+        onCompared(reloads, state.block);
       } else {
         await this.endReloads(reloads);
       }
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
+  }
+
+  /**
+   * The state at the stored head, null before the first one. A node that does not have the block yet, or no longer after
+   * a reorg, is asked again after a moment, at the head that is stored then.
+   */
+  private async readAtHead(): Promise<ContractState | null> {
+    const { provider, store } = this.deps;
+    for (let attempt = 0; ; attempt += 1) {
+      const head = await store.head();
+      if (head === null) {
+        return null;
+      }
+      try {
+        return await readContractState(provider, head);
+      } catch (error) {
+        if (!(error instanceof EvmBlockUnknown) || attempt === NODE_BEHIND_PAUSES_MS.length) {
+          throw error;
+        }
+      }
+      await (this.deps.wait ?? pause)(NODE_BEHIND_PAUSES_MS[attempt]);
+    }
   }
 
   /**

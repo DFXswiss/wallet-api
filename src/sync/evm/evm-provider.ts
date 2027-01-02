@@ -53,6 +53,8 @@ export interface EvmProvider {
   nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
+  /** Every address the events of these contracts name in the block of this hash, and maybe words that only look like one. */
+  eventAddresses(contracts: readonly Hex[], blockHash: Hex): Promise<Hex[]>;
   /** Transfers of one address from the provider's index, for any range, newest first, in pages. */
   indexedTransfers(query: IndexedTransferQuery): Promise<{ transfers: EvmIndexedTransfer[]; next: string | null }>;
   /** A transaction the node knows, in a block or waiting for one; null when it knows none. */

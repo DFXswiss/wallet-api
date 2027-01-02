@@ -1,10 +1,12 @@
-import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
 import { EVM_NETWORK_IDS } from '../evm/evm-networks';
+import type { Hex } from '../evm/evm-hex';
 import { AssetStateStore } from '../prices/asset-states';
 import { AssetStateWatch } from './asset-state-watch';
+import { LiveEventAccounts } from './live-event-accounts';
 import {
   EVERY_ACCOUNT,
   LiveAssetChange,
@@ -31,17 +33,20 @@ export type LiveEventsLimits = {
  */
 export const LIVE_EVENTS_LIMITS: LiveEventsLimits = { perAccount: 5, perProcess: 2_000, coalesceMs: 100 };
 
+/** Changed addresses one statement looks up the accounts of (`LiveEventAccounts`). */
+export const ADDRESSES_PER_LOOK = 1_000;
+
 /** Injection token of the limits; the tests set smaller ones. */
 export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them, and a kind whose routes are switched off here reaches none; the notifications of one account within
- * `coalesceMs` are merged into one `changed` with the union of their kinds. A notification of an asset reaches every
- * open stream, because prices are the same for all: those within `coalesceMs` are merged into one `assets` that names
- * each asset once per change, built once for all streams. The same event tells of an answer that time alone changes
- * (`AssetStateWatch`), whose reads are per process, never per account or stream.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of an address those
+ * of the accounts that have it, one of `EVERY_ACCOUNT` all of them, and a kind whose routes are switched off here reaches
+ * none; the notifications of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * A notification of an asset reaches every open stream, because prices are the same for all: those within `coalesceMs`
+ * are merged into one `assets` that names each asset once per change, built once for all streams. The same event tells
+ * of an answer that time alone changes (`AssetStateWatch`), whose reads are per process, never per account or stream.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -49,6 +54,10 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly pending = new Map<string, { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout }>();
   private pendingAssets: { changes: Record<LiveAssetChange, Set<string>>; timer: NodeJS.Timeout } | undefined;
   private total = 0;
+  private readonly log = new Logger(LiveEventsHub.name);
+  /** The addresses that changed and whose accounts are still to be looked up, each with its kinds. */
+  private readonly changedAddresses = new Map<Hex, readonly LiveEventKind[]>();
+  private lookingUp = false;
   private listener: LiveEventsListener | undefined;
   /** Tells what time alone changes in the prices, only while a stream is open. */
   private readonly states: AssetStateWatch;
@@ -57,6 +66,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     private readonly features: WalletFeatures,
     private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
+    private readonly accounts: LiveEventAccounts,
     states: AssetStateStore,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
   ) {
@@ -148,6 +158,15 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     if (!notification) {
       return;
     }
+    if ('address' in notification) {
+      const { address, kinds } = notification;
+      // Without a stream there is nobody to tell: a stream that opens now reads what is stored already.
+      if (this.total > 0 && kinds.every((kind) => this.serves(kind, address))) {
+        this.changedAddresses.set(address, kinds);
+        void this.lookUp();
+      }
+      return;
+    }
     const { accountId } = notification;
     const kinds = notification.kinds.filter((kind) => this.serves(kind, accountId));
     if (kinds.length === 0) {
@@ -158,6 +177,41 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     } else if (this.streams.has(accountId)) {
       this.queue(accountId, kinds);
     }
+  }
+
+  /**
+   * Tells the accounts of the changed addresses, one look at the database at a time for up to `ADDRESSES_PER_LOOK` of those
+   * that came meanwhile. Each look begins after the notification, so after the commit of the change: an account it does not
+   * find registers the address later, and its registration tells it.
+   */
+  private async lookUp(): Promise<void> {
+    if (this.lookingUp) {
+      return;
+    }
+    this.lookingUp = true;
+    while (this.changedAddresses.size > 0) {
+      const changed = [...this.changedAddresses].slice(0, ADDRESSES_PER_LOOK);
+      changed.forEach(([address]) => this.changedAddresses.delete(address));
+      const accountIds = await this.accountsOf(changed.map(([address]) => address));
+      const kinds = [...new Set(changed.flatMap(([, kinds]) => kinds))];
+      accountIds.filter((id) => this.streams.has(id)).forEach((id) => this.queue(id, kinds));
+    }
+    this.lookingUp = false;
+  }
+
+  /**
+   * The accounts with an open stream that have one of these addresses. A look that fails is made once more; when that fails
+   * too, each of them can be meant: they all hear the kinds, as of a change that belongs to no account, and no more.
+   */
+  private async accountsOf(addresses: readonly Hex[]): Promise<string[]> {
+    for (let look = 1; look <= 2; look += 1) {
+      try {
+        return await this.accounts.having(addresses, this.accountIds());
+      } catch (error) {
+        this.log.warn(`accounts of changed addresses not found, look ${look} of 2: ${(error as Error).message}`);
+      }
+    }
+    return this.accountIds();
   }
 
   /**

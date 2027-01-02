@@ -22,9 +22,10 @@ import type { WalletFamily } from './wallet-families';
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
-//   `GET /v1/wallet/deuro-frankencoin/exchange/quote`, `GET /v1/wallet/deuro-frankencoin/savings/rates`, and `POST` and
-//   `GET /v1/wallet/deuro-frankencoin/reload` (README.md, "Exchange of ZCHF, FPS and WFPS", "dEURO savings" and "Reload
-//   of the contract state"), the kind `deuroFrankencoin` of the live events, and the sync job of the contract state. It
+//   `GET /v1/wallet/deuro-frankencoin/exchange/quote`, `GET /v1/wallet/deuro-frankencoin/savings/rates`,
+//   `GET /v1/wallet/deuro-frankencoin/account`, and `POST` and `GET /v1/wallet/deuro-frankencoin/reload` (README.md,
+//   "Exchange of ZCHF, FPS and WFPS", "dEURO savings", "dEURO savings, FPS and WFPS of the account" and "Reload of the
+//   contract state"), the kind `deuroFrankencoin` of the live events, and the sync job of the contract state. It
 //   takes effect only together with the wallet family `evm`: while the family is off, the switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").
@@ -68,7 +69,8 @@ import type { WalletFamily } from './wallet-families';
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
 //   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`, `1799561500000-AssetReload`,
-//   `1799561600000-BalanceReload` and `1799580060000-EvmPayments` through one `LISTEN` connection of
+//   `1799561600000-BalanceReload`, `1799579400000-DeuroFrankencoinShares` and `1799580060000-EvmPayments` through one
+//   `LISTEN` connection of
 //   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
 //   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
 //   says; nobody receives them then.

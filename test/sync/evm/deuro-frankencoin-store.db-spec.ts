@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
 import { RELOAD_TIME, reloadTimeOf } from '../../../src/deuro-frankencoin/reload-key';
 import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
+import type { Hex } from '../../../src/evm/evm-hex';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   CONTRACT_STATE_FUNCTION,
@@ -27,21 +28,30 @@ import {
   RELOAD_NAMED_CHANNEL,
   RELOAD_NAMED_FUNCTION,
 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
+import {
+  CONTRACT_BLOCK_FUNCTION,
+  CONTRACT_KNOWN_FUNCTION,
+  DeuroFrankencoinShares1799579400000,
+} from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
-import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
-import { DeuroFrankencoinJob } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { ContractState, DeuroFrankencoinStore, StoredBlock } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { DeuroFrankencoinJob, readContractState } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
+import { EvmBlock, EvmBlockUnknown } from '../../../src/sync/evm/evm-provider';
+import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { startSimulator } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
 const LARGEST = 2n ** 256n - 1n;
+const hashOf = (value: number): Hex => `0x${value.toString(16).padStart(64, '0')}`;
 
 /** A state whose values all tell its height. */
 const stateAt = (height: number, value = BigInt(height)): ContractState => {
   const savings = { currentRatePpm: 70_000n, nextRatePpm: 0n, nextChange: 2n ** 40n - 1n, currentTicks: value };
   return {
-    block: { height, time: new Date(height * 12_000) },
+    block: { height, hash: hashOf(height), time: new Date(height * 12_000) },
     frankencoin: { equity: value, totalSupply: value, price: value },
     savings: [
       { version: 'v2', ...savings, applyChangeFails: true, deuroEquity: value },
@@ -59,11 +69,43 @@ describe('the tables of dEUROFrankencoin', () => {
   beforeAll(async () => {
     source = await freshSchema();
     db = syncDatabase();
-    store = new DeuroFrankencoinStore(db);
+    store = new StoreOnChain(db);
     reader = new ContractStateStore(source);
   });
 
-  beforeEach(() => source.query('TRUNCATE "frankencoin_state", "deuro_savings_state"'));
+  /** Makes the block of each state one of the chain the head job knows before it stores it. */
+  class StoreOnChain extends DeuroFrankencoinStore {
+    async save(state: ContractState) {
+      await source.query(
+        `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
+         ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
+        [state.block.height, state.block.hash],
+      );
+      return super.save(state);
+    }
+  }
+
+  beforeEach(() =>
+    source.query(
+      'TRUNCATE "frankencoin_state", "deuro_savings_state", "evm_block", "evm_chain_head", "deuro_frankencoin_reorg"',
+    ),
+  );
+
+  /** How a wallet-sync of before stores a state: of whatever block a node answered, which it does not look up. */
+  async function saveBefore(height: number, value = 1, on: Queryable = db): Promise<void> {
+    await on.query(
+      `INSERT INTO "frankencoin_state" VALUES (1, $1, $1, $1, $2, now())
+       ON CONFLICT ("id") DO UPDATE SET "equity" = EXCLUDED."equity", "height" = EXCLUDED."height"
+       WHERE "frankencoin_state"."height" <= EXCLUDED."height"`,
+      [value, height],
+    );
+    await on.query(
+      `INSERT INTO "deuro_savings_state" SELECT v, 1, 1, 1, false, 1, 1, $1::bigint, now() FROM unnest(ARRAY['v2', 'v3']) v
+       ON CONFLICT ("version") DO UPDATE SET "height" = EXCLUDED."height"
+       WHERE "deuro_savings_state"."height" <= EXCLUDED."height"`,
+      [height],
+    );
+  }
 
   afterAll(async () => {
     await db?.close();
@@ -85,6 +127,7 @@ describe('the tables of dEUROFrankencoin', () => {
     }
   }
 
+  const storedAt = (height: number): StoredBlock => ({ height, time: stateAt(height).block.time });
   const heights = async () => {
     const [{ block }, rates] = [await reader.equity(), await reader.savingsRates()];
     return [block.height, ...rates.map((rate) => rate.block.height)];
@@ -106,15 +149,157 @@ describe('the tables of dEUROFrankencoin', () => {
   });
 
   it('take a newer state and the same block again, and keep theirs against an older one', async () => {
-    expect(await store.save(stateAt(100))).toEqual(stateAt(100).block);
-    expect(await store.save(stateAt(101))).toEqual(stateAt(101).block);
+    expect(await store.save(stateAt(100))).toEqual(storedAt(100));
+    expect(await store.save(stateAt(101))).toEqual(storedAt(101));
     expect(await heights()).toEqual([101, 101, 101]);
-    // A node that is behind: the answer is the block that stays stored.
-    expect(await store.save(stateAt(99))).toEqual(stateAt(101).block);
+    // An older block of the chain: the answer is the one that stays stored.
+    expect(await store.save(stateAt(99))).toEqual(storedAt(101));
     expect(await heights()).toEqual([101, 101, 101]);
     // Another block of the same height, after a reorg.
     await store.save(stateAt(101, 7n));
     expect((await reader.equity()).state).toEqual({ equity: 7n, totalSupply: 7n });
+  });
+
+  it('go with the block a reorg replaced, and take the state of a shorter chain then, but none read before', async () => {
+    const own = new DeuroFrankencoinStore(db);
+    const head = (block: EvmBlock, forkHeight: number | null = null) =>
+      new EvmStore(db).saveHead('Ethereum', 900_000_001n, block, { forkHeight, anchor: null });
+    expect(await own.head()).toBeNull();
+    expect(await own.save(stateAt(103))).toBeNull();
+    await head(stateAt(100).block);
+    await head(stateAt(103).block);
+    expect(await own.head()).toEqual(stateAt(103).block);
+    expect(await own.save(stateAt(103))).toEqual(storedAt(103));
+    // A reorg of later blocks, and one of another network, change nothing.
+    await rollBackAccounts(db, 'Ethereum', 103);
+    await rollBackAccounts(db, 'Base', 100);
+    expect(await heights()).toEqual([103, 103, 103]);
+
+    const other = { ...stateAt(101).block, hash: hashOf(7) };
+    await head(other, 100);
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+    // A read that began before the reorg ends after it.
+    expect(await own.save(stateAt(103))).toBeNull();
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+    expect(await own.save({ ...stateAt(101, 7n), block: other })).toEqual(storedAt(101));
+    expect(await heights()).toEqual([101, 101, 101]);
+    expect((await reader.equity()).state.equity).toBe(7n);
+  });
+
+  /** What is stored and what wallet-api answers of it. */
+  const unknownAt = async (height: number) => {
+    expect(
+      await source.query(`SELECT "height"::integer AS "h", "block_hash" AS "hash" FROM "frankencoin_state"`),
+    ).toEqual([{ h: height, hash: null }]);
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+  };
+
+  it.each([
+    ['above every block of the chain', 105],
+    ['at a block between', 102],
+    ['at the same height', 101],
+  ])('are no answer once a wallet-sync of before wrote over them %s, until the next read', async (_case, height) => {
+    await store.save(stateAt(101));
+    await store.save({ ...stateAt(101), block: stateAt(101).block });
+    expect(await heights()).toEqual([101, 101, 101]);
+    await saveBefore(height);
+    await unknownAt(height);
+    // Whatever its height, it gives way, also to a lower block of the chain.
+    expect(await store.save(stateAt(100))).toEqual(storedAt(100));
+    expect(await heights()).toEqual([100, 100, 100]);
+  });
+
+  it('are known only by a writer that held the block: no other value of the hash stays', async () => {
+    await store.save(stateAt(101));
+    for (const given of [`"block_hash"`, `'${hashOf(101)}'`, 'NULL']) {
+      await source.query(`UPDATE "frankencoin_state" SET "block_hash" = ${given}`);
+      await source.query(`UPDATE "deuro_savings_state" SET "block_hash" = ${given}`);
+      await unknownAt(101);
+    }
+    await store.save(stateAt(101));
+    expect(await heights()).toEqual([101, 101, 101]);
+    // Its checkpoint decides too, also when a wallet-sync of before replaces it and removes no state.
+    await source.query(`UPDATE "evm_block" SET "hash" = $1`, [hashOf(7)]);
+    expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+  });
+
+  it('are read by wallet-api with the rights of its role', async () => {
+    await store.save(stateAt(101));
+    const api = SyncDatabase.connect(
+      testDatabaseUrl(),
+      new MemoryLogger(),
+      (config) => new Pool({ ...config, options: `-c role=${API_ROLE}` }),
+    );
+    try {
+      const own = new ContractStateStore(api);
+      expect((await own.equity()).block.height).toBe(101);
+      expect(await own.savingsRates()).toHaveLength(2);
+    } finally {
+      await api.close();
+    }
+  });
+
+  /**
+   * The provider has many nodes. After the reorg one of them is still on the replaced chain: without a hash it answers
+   * the state of its own newest block, and for the new head it says that it has no such block.
+   */
+  it('are read on the chain of the stored head alone, whichever chain a node is on', async () => {
+    const { simulator, provider } = await startSimulator();
+    try {
+      const [chain, ethereum] = [simulator.chain('Ethereum'), provider('Ethereum')];
+      const heads = new EvmStore(db);
+      const fork = chain.height();
+      await heads.saveHead('Ethereum', 1n, await ethereum.block(fork), { forkHeight: null, anchor: null });
+      chain.mine(3);
+      const replaced = await ethereum.block('latest');
+      const before = await readContractState(ethereum, replaced);
+      await heads.saveHead('Ethereum', 1n, replaced, { forkHeight: null, anchor: null });
+      let behind = 0;
+      const asked: (EvmBlock | undefined)[] = [];
+      const own = new DeuroFrankencoinStore(db);
+      const save = jest.spyOn(own, 'save');
+      const job = new DeuroFrankencoinJob({
+        provider: {
+          read: async (contract, data, block) => {
+            asked.push(block);
+            if (behind > 0 && block?.hash !== replaced.hash) {
+              behind -= 1;
+              throw new EvmBlockUnknown('no such block');
+            }
+            return ethereum.read(contract, data, block);
+          },
+        },
+        store: own,
+        confirmChain: async () => undefined,
+        log: new MemoryLogger(),
+        wait: async () => undefined,
+      });
+      await job.run();
+      expect(await heights()).toEqual(Array(3).fill(fork + 3));
+
+      chain.reorg(3);
+      const canonical = await ethereum.block(fork + 2);
+      await heads.saveHead('Ethereum', 1n, canonical, { forkHeight: fork, anchor: null });
+      asked.length = 0;
+      // No node on the new chain answers: nothing is stored.
+      behind = Infinity;
+      await expect(job.run()).rejects.toThrow('no such block');
+      expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+      // Nor is what was read before the reorg and ends only now.
+      expect(await own.save(before)).toBeNull();
+      // A wallet-sync of before takes the answer of that node. The run that reaches the new chain replaces it, though its
+      // block is the lower one.
+      await saveBefore(fork + 3);
+      await unknownAt(fork + 3);
+      behind = 2;
+      save.mockClear();
+      await job.run();
+      expect(await heights()).toEqual(Array(3).fill(fork + 2));
+      expect(save.mock.calls.map(([{ block }]) => block.hash)).toEqual([canonical.hash]);
+      expect(new Set(asked.map((block) => block?.hash))).toEqual(new Set([canonical.hash]));
+    } finally {
+      await simulator.close();
+    }
   });
 
   it('keep the whole state when a part of the next one is refused', async () => {
@@ -185,7 +370,7 @@ describe('the tables of dEUROFrankencoin', () => {
     /** The state of a block of `ageMs` ago; its values are the same at every height. */
     const aged = (height: number, ageMs: number): ContractState => ({
       ...stateAt(height, 5n),
-      block: { height, time: new Date(Date.now() - ageMs) },
+      block: { height, hash: hashOf(height), time: new Date(Date.now() - ageMs) },
     });
     const withSavings = (state: ContractState, changes: Partial<ContractState['savings'][number]>): ContractState => ({
       ...state,
@@ -218,6 +403,105 @@ describe('the tables of dEUROFrankencoin', () => {
       expect(await sent(aged(2, 80_000))).toEqual([]);
       expect(await sent(aged(3, 0))).toEqual([EVENT]);
       expect(await sent(aged(4, 0))).toEqual([]);
+    });
+
+    /** A wallet-sync of before writes between both parts, and no later run reads anything that would tell of it. */
+    it('of a state that a reorg takes back, and again of one that only its second part finds', async () => {
+      const heads = new EvmStore(db);
+      for (const height of [100, 103]) {
+        await heads.saveHead('Ethereum', 1n, aged(height, 0).block, { forkHeight: null, anchor: null });
+      }
+      await store.save(aged(103, 0));
+      let parts = 0;
+      const between = Object.assign(Object.create(db) as SyncDatabase, {
+        transaction: async <T>(work: (tx: Queryable) => Promise<T>) => {
+          parts += 1;
+          if (parts === 2) {
+            await db.transaction((tx) => saveBefore(103, 1, tx));
+            // It is stored and no answer.
+            expect(await source.query(`SELECT "height" FROM "frankencoin_state"`)).toEqual([{ height: '103' }]);
+            expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+            // Nor is one at the last valid block: it does not say which block it was read at.
+            await source.query('TRUNCATE "frankencoin_state", "deuro_savings_state"');
+            await db.transaction((tx) => saveBefore(100, 1, tx));
+            await unknownAt(100);
+            await db.transaction((tx) => saveBefore(103, 1, tx));
+          }
+          return db.transaction(work);
+        },
+      });
+      const head = { ...aged(102, 0).block, hash: hashOf(7) };
+      const reorg = (on: SyncDatabase) => () =>
+        new EvmStore(on).saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
+      const heard = (await during(reorg(between))).filter((event) => event === EVENT);
+      // The record of the reorg, the two first writes between, and the removal with the second part.
+      expect([heard, await reader.equity()]).toEqual([[EVENT, EVENT, EVENT, EVENT], null]);
+      // A reorg that finds no state in its second part tells nobody again.
+      expect((await during(reorg(db))).filter((event) => event === EVENT)).toEqual([EVENT]);
+    });
+
+    it('of a state a wallet-sync of before wrote over, and of the same values once they are an answer again', async () => {
+      await store.save(aged(101, 0));
+      const over = () => db.transaction((tx) => saveBefore(101, 5, tx));
+      expect(await during(over)).toEqual([EVENT]);
+      // It writes again: there was no answer before either.
+      expect(await during(over)).toEqual([]);
+      expect(await sent(aged(101, 0))).toEqual([EVENT]);
+      expect(await sent(aged(102, 0))).toEqual([]);
+    });
+
+    /** The store in a transaction that lets the other connection act right before its first row is written. */
+    const storeAfter = (before: () => Promise<unknown>) => {
+      let isFirst = true;
+      const own = Object.assign(Object.create(db) as SyncDatabase, {
+        transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
+          db.transaction((tx) =>
+            work({
+              query: async <R>(sql: string, params?: readonly unknown[]) => {
+                if (isFirst && sql.startsWith('INSERT INTO "frankencoin_state"')) {
+                  isFirst = false;
+                  await before();
+                }
+                return tx.query<R>(sql, params);
+              },
+            }),
+          ),
+      });
+      return new DeuroFrankencoinStore(own);
+    };
+    const over = () => db.transaction((tx) => saveBefore(101, 5, tx));
+    /** The same write, which commits only once the one of this version waits for it. */
+    async function overOnceAwaited(): Promise<void> {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      await saveBefore(101, 5, { query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as Queryable);
+      void pollUntil(async () => {
+        const [{ found }] = await source.query(
+          `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT "granted" AND "pid" <> pg_backend_pid()) AS "found"`,
+        );
+        return found;
+      })
+        .then(() => runner.commitTransaction())
+        .finally(() => runner.release());
+    }
+
+    it.each([
+      ['commits after the write of this version began', over],
+      ['is open until that one waits for it', overOnceAwaited],
+    ])('of both, unknown and the same values again, when a write of before %s', async (_case, before) => {
+      await store.save(aged(101, 0));
+      const own = storeAfter(before);
+      expect(await during(() => own.save(aged(101, 0)))).toEqual([EVENT, EVENT]);
+      expect((await reader.equity()).state.equity).toBe(5n);
+      expect(await reader.savingsRates()).toHaveLength(2);
+    });
+
+    it('of the same values of a lower block when a wallet-sync of before took the higher one back meanwhile', async () => {
+      await store.save(aged(101, 0));
+      await store.save(aged(103, 0));
+      const own = storeAfter(() => source.query(`DELETE FROM "evm_block" WHERE "height" > 101`));
+      expect(await during(() => own.save(aged(101, 0)))).toEqual([EVENT]);
+      expect(await heights()).toEqual([101, 101, 101]);
     });
 
     it('of nothing when the write is rolled back', async () => {
@@ -819,9 +1103,9 @@ describe('the tables of dEUROFrankencoin', () => {
         let duringRead = async (): Promise<void> => undefined;
         const job = new DeuroFrankencoinJob({
           provider: {
-            read: async (contract, data) => {
+            read: async (contract, data, block) => {
               await duringRead();
-              return ethereum.read(contract, data);
+              return ethereum.read(contract, data, block);
             },
           },
           store,
@@ -831,6 +1115,8 @@ describe('the tables of dEUROFrankencoin', () => {
         /** The run of a new head, which stores the state of its block. */
         const runForHead = async () => {
           chain.mine();
+          const head = await ethereum.block('latest');
+          await new EvmStore(sync).saveHead('Ethereum', 1n, head, { forkHeight: null, anchor: null });
           job.headStored(chain.height());
           await job.run();
           expect((await reader.equity()).block.height).toBe(chain.height());
@@ -859,7 +1145,7 @@ describe('the tables of dEUROFrankencoin', () => {
           expect(await store.pendingReloads()).toEqual([named, named]);
           // The run of the next head ends both, and only the two accounts are told.
           duringRead = async () => undefined;
-          const told = (await during(runForHead)).filter((event) => event !== EVENT);
+          const told = (await during(runForHead)).filter((event) => !event.startsWith('*:'));
           expect(told.sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)].sort());
           expect(await store.pendingReloads()).toEqual([]);
           expect(log.entries).toEqual([]);
@@ -897,6 +1183,8 @@ describe('the tables of dEUROFrankencoin', () => {
     it('through a function neither role may call', async () => {
       for (const role of [API_ROLE, SYNC_ROLE]) {
         expect(await asRole(role, `SELECT "${CONTRACT_STATE_FUNCTION}"()`)).toContain('permission denied');
+        expect(await asRole(role, `SELECT "${CONTRACT_BLOCK_FUNCTION}"()`)).toContain('permission denied');
+        expect(await asRole(role, `SELECT "${CONTRACT_KNOWN_FUNCTION}"()`)).toContain('permission denied');
       }
       // The trigger itself needs no right of the writer.
       const write = `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 1, now())`;
@@ -906,8 +1194,20 @@ describe('the tables of dEUROFrankencoin', () => {
 
   it('go with the migration and come back', async () => {
     const migration = new DeuroFrankencoinState1799553700000();
+    // It adds a column and triggers to these tables: it goes before them and comes back after them.
+    const shares = new DeuroFrankencoinShares1799579400000();
     const runner = source.createQueryRunner();
     try {
+      await shares.down(runner);
+      // Without the column the same service stores on, and nothing of it is known once the column is there.
+      await store.save(stateAt(3));
+      await store.save(stateAt(2));
+      expect(await runner.query('SELECT "height" FROM "frankencoin_state"')).toEqual([{ height: '3' }]);
+      await shares.up(runner);
+      await unknownAt(3);
+      await store.save(stateAt(2));
+      expect(await heights()).toEqual([2, 2, 2]);
+      await shares.down(runner);
       await migration.down(runner);
       for (const table of DEURO_FRANKENCOIN_TABLES) {
         expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
@@ -915,6 +1215,7 @@ describe('the tables of dEUROFrankencoin', () => {
       const functions = await runner.query('SELECT to_regproc($1) AS "fn"', [CONTRACT_STATE_FUNCTION]);
       expect(functions).toEqual([{ fn: null }]);
       await migration.up(runner);
+      await shares.up(runner);
       await store.save(stateAt(1));
       expect(await heights()).toEqual([1, 1, 1]);
     } finally {

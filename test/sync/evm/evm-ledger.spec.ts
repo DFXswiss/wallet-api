@@ -13,7 +13,7 @@ import {
   tokenMovement,
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
-import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import { rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
 import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import {
   PAYMENT_BLOCK_COLUMNS,
@@ -325,33 +325,6 @@ describe('the statements of the account data', () => {
       ],
       [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40, isChanged: false, lookMs: 0 }],
     ]);
-  });
-
-  it('take the states per address back in a reorg of Ethereum, each once and in the order of the addresses', async () => {
-    const address = (index: number) => `0x${index.toString(16).padStart(40, '0')}`;
-    // Newer states have the smaller addresses: the order they are read in is not the one they are written in.
-    const states = Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => ({
-      height: String(51 + index),
-      address: address(STATES_ABOVE_PAGE - index),
-    }));
-    const db = new RecordingDb((sql, [height]) =>
-      sql.startsWith('SELECT')
-        ? states
-            .filter((state) => Number(state.height) > Number(height) - (height === '51' ? 1 : 0))
-            .slice(0, STATES_ABOVE_PAGE)
-        : [],
-    );
-    await rollBackAccounts(db, 'Ethereum', 50);
-    const calls = db.calls.filter(({ sql }) => sql.includes('"deuro_frankencoin_account"'));
-    const [reads, writes] = ['SELECT', 'UPDATE'].map((verb) => calls.filter(({ sql }) => sql.startsWith(verb)));
-    const last = states[STATES_ABOVE_PAGE - 1];
-    expect(reads.map(({ params }) => params)).toEqual([
-      ['51', ''],
-      [last.height, last.address],
-    ]);
-    const written = writes.map(({ params }) => params[0] as string[]);
-    expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
-    expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
   });
 
   it('keep an address due while a token could not be read, and do not call it explained', async () => {

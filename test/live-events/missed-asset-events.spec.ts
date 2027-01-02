@@ -5,7 +5,7 @@ import { AssetRows } from '../../src/prices/asset-states';
 import { QUOTE_FRESH_MS } from '../../src/prices/price-periods';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
-import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures';
+import { FakeConnectionSource, NO_ACCOUNTS, priced, stateStore } from './live-events.fixtures';
 
 const NOW = 1_800_000_000_000;
 /** The first ms at which a market price is stale by its sync time. */
@@ -48,7 +48,7 @@ describe('a notification of a stored price that never reaches the hub', () => {
     stored = [priced('ETH', NOW), priced('GRT', NOW), priced('UNI', NOW + 30_000)];
     source = new FakeConnectionSource();
     states = stateStore(stored);
-    hub = new LiveEventsHub(featuresWith({}), networksWith(), source, states);
+    hub = new LiveEventsHub(featuresWith({}), networksWith(), source, NO_ACCOUNTS, states);
     hub.onModuleInit();
     await jest.advanceTimersByTimeAsync(0);
     remove = open();

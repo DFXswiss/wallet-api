@@ -218,6 +218,20 @@ const passphraseSlot = (id: string) => ({
 
 /** The key of the EVM address every account of the cases has, and a payment of it per session, each with its own nonce. */
 const EVM_KEY = new TestKey(11);
+/** The address the case of the address route registers for the test account in the place of that one. */
+const NEW_EVM_ADDRESS = `0x${'ab'.repeat(20)}`;
+/** The hash of the block the state of the contracts of dEUROFrankencoin and of each address is stored at. */
+const CONTRACTS_BLOCK_HASH = `0x${'de'.repeat(32)}`;
+/** What `storeDeuroFrankencoinAccounts` stores of each address: FPS and WFPS, and its savings in each contract. */
+const STORED_SHARES = '2000000000000000000';
+const STORED_SAVINGS = '24998243000000000000';
+const STORED_ACCOUNT = {
+  savings: [
+    { version: 'v2', saved: STORED_SAVINGS, rate: { ratePpm: 100_000 } },
+    { version: 'v3', saved: STORED_SAVINGS, rate: { ratePpm: 70_000 } },
+  ],
+  shares: { fps: STORED_SHARES, wfps: STORED_SHARES },
+};
 const EVM_RECIPIENT = `0x${'c4'.repeat(20)}` as const;
 /** Above every nonce of the payments `storeEvmHistory` stores for the address. */
 const EVM_NONCE = 100_000;
@@ -283,10 +297,15 @@ type Case = {
   waystoneShared?: boolean;
   /** Checks what the request stored, for a case whose answer alone does not show that it did its whole work. */
   stored?: () => Promise<void>;
+  /** What the answer has to hold, for a case whose status alone does not show that it read what is stored for it. */
+  answers?: object;
 };
 
 type Context = {
   submitBody: () => unknown;
+  /** The body that registers the EVM address of the test account, which has none then: the request writes its row. */
+  newAddressBody: () => Promise<unknown>;
+  addressIsStored: () => Promise<void>;
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
   revokeBody: (confirmLast: boolean) => Promise<unknown>;
@@ -671,7 +690,8 @@ function cases(context: Context): Case[] {
       method: 'PUT',
       path: '/v1/wallet/addresses',
       session: true,
-      json: { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` },
+      json: () => context.newAddressBody(),
+      stored: () => context.addressIsStored(),
     },
     {
       route: 'PUT /v1/wallet/addresses',
@@ -1966,6 +1986,8 @@ function cases(context: Context): Case[] {
       [
         ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
         ['GET', 'savings/rates', 200],
+        // An address with a position in both contracts, among those of 100,000 others.
+        ['GET', 'account', 200],
         ['POST', 'reload', 202],
         ['GET', 'reload', 200],
       ] as const
@@ -1978,7 +2000,12 @@ function cases(context: Context): Case[] {
         session: true,
       } as const;
       return [
-        { ...request, label: `dEURO and Frankencoin ${method} ${name}`, status },
+        {
+          ...request,
+          label: `dEURO and Frankencoin ${method} ${name}`,
+          status,
+          ...(name === 'account' ? { answers: STORED_ACCOUNT } : {}),
+        },
         {
           ...request,
           label: `dEURO and Frankencoin ${method} ${name} while the dEUROFrankencoin feature is off`,
@@ -2540,6 +2567,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     );
   const context = (): Context => ({
     submitBody: () => submitBody,
+    newAddressBody: async () => {
+      await app.get(DataSource).query('DELETE FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
+      return { chain: 'ethereum', address: NEW_EVM_ADDRESS };
+    },
+    addressIsStored: async () => {
+      const rows = await app
+        .get(DataSource)
+        .query('SELECT address FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
+      expect(rows).toEqual([{ address: NEW_EVM_ADDRESS }]);
+    },
     registerBody: async () => {
       const begin = await post('/v1/wallet/register/begin', {});
       return {
@@ -2853,14 +2890,17 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     );
     // The contract state of dEUROFrankencoin as the sync service writes it: about that of Ethereum mainnet.
     await dataSource.query(
-      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time)
-       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now())`,
+      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time, block_hash)
+       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now(),
+         'locked:${CONTRACTS_BLOCK_HASH}')`,
     );
     await dataSource.query(
       `INSERT INTO deuro_savings_state (version, current_rate_ppm, next_rate_ppm, next_change, apply_change_fails,
-         current_ticks, deuro_equity, height, block_time)
-       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now()),
-              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now())`,
+         current_ticks, deuro_equity, height, block_time, block_hash)
+       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now(),
+                'locked:${CONTRACTS_BLOCK_HASH}'),
+              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now(),
+                'locked:${CONTRACTS_BLOCK_HASH}')`,
     );
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
@@ -2884,11 +2924,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       })
     ).token;
     await storeEvmHistory(dataSource);
+    await storeDeuroFrankencoinAccounts(dataSource);
     keeperToken = await registerPasskey(keeper);
     await storeKeeperRows(dataSource, keeper.credentialId);
     await post('/v1/wallet/waystone/regtest/live/address', KEEPER_WAYSTONE, keeperToken);
     guard.take();
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await app?.close();
@@ -2920,7 +2961,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         ? jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== off)
         : undefined;
       const backToIsolated = entry.waystoneShared ? await runWaystoneShared(app) : undefined;
-      let answer: { status: number; code?: string };
+      let answer: Awaited<ReturnType<typeof call>>;
       try {
         answer = await call(entry, json);
       } finally {
@@ -2951,6 +2992,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       }
       // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
       expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
+      if (entry.answers) {
+        expect(JSON.parse(answer.text)).toMatchObject(entry.answers);
+      }
       await entry.stored?.();
     },
     // Long enough for a case that first stores the rows of many accounts.
@@ -3113,7 +3157,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     return session === true ? token : tokens[session];
   }
 
-  async function call(entry: Case, json: unknown): Promise<{ status: number; code?: string }> {
+  async function call(entry: Case, json: unknown): Promise<{ status: number; code?: string; text: string }> {
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
@@ -3150,7 +3194,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         code = undefined;
       }
     }
-    return { status: response.status, code };
+    return { status: response.status, code, text };
   }
 
   async function post(path: string, json: unknown, session?: string, status = 200): Promise<any> {
@@ -3493,14 +3537,56 @@ async function storeEvmPayment(
 }
 
 /**
+ * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory, of the one the test account has once the
+ * case of the address route ran (NEW_EVM_ADDRESS), and of 100,000 others (docs/evm-foundation.md, section 6), each of an
+ * account of its own, as the sync service stores it: a position in both savings contracts, FPS and WFPS.
+ */
+async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
+  const height = 26744281;
+  const hash = CONTRACTS_BLOCK_HASH;
+  const addresses = `SELECT unnest(ARRAY['${EVM_KEY.address}', '${NEW_EVM_ADDRESS}']) AS address
+    UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`;
+  await dataSource.query(`INSERT INTO evm_block (network_id, height, hash) VALUES ('Ethereum', $1, $2)`, [
+    height,
+    hash,
+  ]);
+  await dataSource.query(
+    `INSERT INTO wallet_account (id) SELECT md5('address' || n)::uuid FROM generate_series(1, 100000) n`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_account_address (wallet_account_id, address)
+     SELECT md5('address' || n)::uuid, '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`,
+  );
+  await dataSource.query(
+    `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
+       holding_duration, height, block_hash, block_time, fps_balance, wfps_balance, balances_hash)
+     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now(), ${STORED_SHARES}, ${STORED_SHARES}, $2
+     FROM (${addresses}) a`,
+    [height, hash],
+  );
+  await dataSource.query(
+    `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
+       non_compounding)
+     SELECT address, version, ${STORED_SAVINGS}, 2034723120000, 27687076085544140, 0, false
+     FROM (${addresses}) a, unnest(ARRAY['v2', 'v3']) version`,
+  );
+  await dataSource.query(
+    'ANALYZE wallet_account, evm_account_address, deuro_frankencoin_account, deuro_savings_account',
+  );
+}
+
+/**
  * Renews, before each case, what the service refuses once it is too old: the chain tip, the state of the Waystone node
- * and the head and fees of the EVM networks (one minute), which the sync service confirms all the time, and the last use
- * of the sessions (15 minutes, asked by `GET /v1/wallet/seed`), which the app signals. So no case fails because the
- * cases before it ran slowly. It stores no new row: a case that needs a missing one still finds none.
+ * and of the contracts of dEUROFrankencoin and the head and fees of the EVM networks (one minute), which the sync service
+ * confirms all the time, and the last use of the sessions (15 minutes, asked by `GET /v1/wallet/seed`), which the app
+ * signals. So no case fails because the cases before it ran slowly. It stores no new row: a case that needs a missing one
+ * still finds none.
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
+  await dataSource.query(`UPDATE frankencoin_state SET block_time = now(), block_hash = 'locked:' || block_hash`);
+  await dataSource.query(`UPDATE deuro_savings_state SET block_time = now(), block_hash = 'locked:' || block_hash`);
   await dataSource.query(`UPDATE evm_chain_head SET synced_at = now()`);
   await dataSource.query(`UPDATE evm_fee SET synced_at = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);

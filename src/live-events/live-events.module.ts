@@ -6,6 +6,7 @@ import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { EvmAddressRequests } from '../evm/evm-address-requests';
 import { PricesModule } from '../prices/prices.module';
 import { LiveAddressRequests } from './live-address-requests';
+import { LiveEventAccounts } from './live-event-accounts';
 import { LiveEventsController } from './live-events.controller';
 import { LiveEventsHub } from './live-events.hub';
 import { LiveConnectionSource, poolConnectionSource } from './live-events.listener';
@@ -21,6 +22,7 @@ import { LiveConnectionSource, poolConnectionSource } from './live-events.listen
   controllers: [LiveEventsController],
   providers: [
     { provide: LiveConnectionSource, useFactory: poolConnectionSource, inject: [DataSource] },
+    LiveEventAccounts,
     LiveEventsHub,
     EvmAddressRequests,
     LiveAddressRequests,

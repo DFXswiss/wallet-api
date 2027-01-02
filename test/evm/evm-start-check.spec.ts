@@ -1,3 +1,4 @@
+import type { EvmSimulator } from '../../simulators/evm/server';
 import type { WalletEnvironment } from '../../src/config/environment';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
@@ -161,6 +162,20 @@ const chainIdIs =
   async (_url, init) =>
     new Response(JSON.stringify({ jsonrpc: '2.0', id: requestId(init), result: `0x${id.toString(16)}` }));
 const requestId = (init: RequestInit): number => JSON.parse(String(init.body)).id;
+
+/** A database that has stored the newest block of this chain, knows it as a checkpoint and has no address. */
+const atHeadOf = (chain: ReturnType<EvmSimulator['chain']>) => {
+  const { height, hash, time } = chain.block(chain.height());
+  return (sql: string): unknown[] => {
+    if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+      return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
+    }
+    if (sql.startsWith('WITH page')) {
+      return [{ addresses: [], last: null }];
+    }
+    return sql.includes('FROM "evm_block"') && sql.includes('FOR SHARE') ? [{}] : [];
+  };
+};
 
 /** How many subscriptions to new blocks have opened so far. Each one wakes the head job of its network as it opens. */
 const openings = (log: MemoryLogger) =>
@@ -713,12 +728,15 @@ describe('the start check with the wallet family evm on', () => {
     const isState = (call: { sql: string }) =>
       /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload|deuro_(frankencoin|savings)_account)"/.test(
         call.sql,
-      );
+        // The pruning of the checkpoints of Ethereum keeps the one of a stored state, whether the feature is on or off.
+      ) && !call.sql.startsWith('WITH aged');
     try {
-      const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
+      const stored = atHeadOf(simulator.chain('Ethereum'));
+      const begin = () => start('stg', variables, undefined, stored);
+      const on = await switchedOn('stg', begin, only('Ethereum'), true);
       try {
         const jobs = on.running.runner.health().map((job) => job.job);
-        const frankencoin = ['', '-accounts', '-accounts-closed', '-accounts-reload'].map(
+        const frankencoin = ['', '-accounts', '-accounts-changed', '-accounts-closed', '-accounts-reload'].map(
           (part) => `evm.Ethereum.deuro-frankencoin${part}`,
         );
         expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), ...frankencoin]);
@@ -826,7 +844,8 @@ describe('the start check with the wallet family evm on', () => {
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const networks = { ...allNetworks(false), Ethereum: true };
     const name = 'evm.Ethereum.deuro-frankencoin';
-    const on = await switchedOn('stg', () => start('stg', variables), networks, true);
+    const stored = atHeadOf(simulator.chain('Ethereum'));
+    const on = await switchedOn('stg', () => start('stg', variables, undefined, stored), networks, true);
     try {
       const [listener] = on.listeners;
       expect(listener.url).toBe('postgres://sync@db/wallet');

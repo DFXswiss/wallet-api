@@ -70,12 +70,16 @@ function topicAddresses(topic: unknown): Hex[] | undefined {
 
 function getLogs(chain: SimulatedChain, filter: Json): Json[] {
   const contracts = [filter.address].flat().map(parseAddress);
-  const from = topicAddresses(filter.topics[1]);
-  const to = topicAddresses(filter.topics[2]);
+  const from = topicAddresses(filter.topics?.[1]);
+  const to = topicAddresses(filter.topics?.[2]);
   [...(from ?? []), ...(to ?? [])].forEach((address) => chain.seed(address));
-  const first = Number(parseQuantity(filter.fromBlock));
+  // One block by its hash, which has to be on the chain, or a range of heights.
+  const [first, last] =
+    filter.blockHash === undefined
+      ? [filter.fromBlock, filter.toBlock].map((height) => Number(parseQuantity(height)))
+      : [heightOf(chain, filter), heightOf(chain, filter)];
   return chain
-    .minedUntil(Math.min(chain.height(), Number(parseQuantity(filter.toBlock))))
+    .minedUntil(Math.min(chain.height(), last))
     .filter((transaction) => transaction.height >= first)
     .flatMap((transaction) =>
       tokenMovements(transaction)

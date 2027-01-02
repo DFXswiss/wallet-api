@@ -27,6 +27,8 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
   head: (EvmBlock & { syncedAt: Date }) | null = null;
   fees: (EvmFeeData & { transferL1Fee: bigint }) | null = null;
   changes: { forkHeight: number | null; anchor: EvmBlock | null }[] = [];
+  /** For each stored head whether the hashes lead down to the block its reorg ends at. */
+  proven: boolean[] = [];
   /** For each stored head the time after which the provider was asked for it, null for one it only told. */
   checked: (string | null)[] = [];
   /** A user asked, and no head answers that yet. */
@@ -64,8 +66,9 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
     _network: string,
     chainId: bigint,
     head: EvmBlock,
-    { checkedAt, unlinkedTo, ...change }: Parameters<EvmStore['saveHead']>[3],
+    { checkedAt, unlinkedTo, isProven, ...change }: Parameters<EvmStore['saveHead']>[3],
   ) {
+    this.proven.push(isProven);
     expect(chainId).toBe(NETWORK.simulatedChainId);
     this.unlinked = unlinkedTo ?? null;
     this.changes.push(change);
@@ -1180,6 +1183,228 @@ describe('the head job of an EVM network', () => {
       expect(store.blocks.has(top - 4)).toBe(true);
       isOnChain();
       expect(await store.unlinkedHeight()).toBeNull();
+    });
+  });
+
+  describe('a told block after a reorg, while a node still answers the blocks it replaced', () => {
+    let fork: number;
+    let waited: number[];
+    /** The blocks a node that is behind answers for their heights, and how often it names one of them by its header. */
+    let replaced: Map<number, EvmBlock>;
+    let answers: number;
+
+    /** Stores a head, then `lost` more blocks each as a head; a reorg replaces them, and `gap` blocks follow. */
+    async function reorgBelowTold(lost: number, gap: number): Promise<EvmBlock> {
+      await job.run();
+      fork = chain().height();
+      replaced = new Map();
+      for (let count = 0; count < lost; count += 1) {
+        chain().mine(1);
+        await job.run();
+        replaced.set(chain().height(), await provider.block('latest'));
+      }
+      chain().reorg(lost);
+      chain().mine(gap);
+      waited = [];
+      return provider.block('latest');
+    }
+
+    const behind = (): EvmProvider =>
+      Object.assign(Object.create(provider), {
+        block: async (at: 'latest' | number) => (answers > 0 && replaced.get(at as number)) || provider.block(at),
+        header: async (at: number) => (replaced.has(at) && answers-- > 0 ? replaced.get(at) : provider.header(at)),
+      });
+
+    const run = (told: EvmBlock) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: behind(),
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { ...NOTIFIED, take: () => told, found: jest.fn(), askAgain: jest.fn() },
+        metrics,
+        log,
+        now: () => now,
+        wait: async (ms) => void waited.push(ms),
+      }).run();
+
+    it('ends at the newest checkpoint that holds when the node names the new blocks', async () => {
+      const told = await reorgBelowTold(3, 1);
+      answers = 0;
+      await run(told);
+      expect(store.changes.at(-1)).toEqual({ forkHeight: fork, anchor: null });
+      expect([...store.blocks.keys()]).toEqual([fork - 30, fork, fork + 4]);
+      expect(waited).toEqual([]);
+    });
+
+    it('asks again when the blocks between are the replaced ones, and rolls back once the node caught up', async () => {
+      const told = await reorgBelowTold(3, 0);
+      // The newest checkpoint is two blocks below the told one, so one block is between them.
+      store.blocks.delete(fork + 3);
+      store.blocks.delete(fork + 2);
+      answers = 2;
+      await run(told);
+      expect(waited).toEqual([100, 250]);
+      expect(store.changes.at(-1)).toEqual({ forkHeight: fork, anchor: null });
+      expect([...store.blocks.keys()]).toEqual([fork - 30, fork, fork + 3]);
+    });
+
+    it('does not store the told block on top of a checkpoint while the blocks between stay the replaced ones', async () => {
+      const told = await reorgBelowTold(3, 0);
+      store.blocks.delete(fork + 3);
+      store.blocks.delete(fork + 2);
+      const before = new Map(store.blocks);
+      answers = Infinity;
+      await run(told);
+      expect(waited).toEqual([100, 250, 500]);
+      expect(store.blocks).toEqual(before);
+      expect(log.messages('warn')).toEqual(['evm told head not stored']);
+    });
+  });
+
+  describe('on Ethereum, whose chain is proven for 400 blocks', () => {
+    const ETHEREUM = EVM_NETWORKS.Ethereum;
+    const ethereum = () => simulator.chain('Ethereum');
+    const hashOf = (height: number) => ethereum().block(height).hash;
+    let own: MemoryStore;
+    let source: EvmProvider;
+    /** The heights the provider was asked for, and the blocks a node on a replaced chain still answers for theirs. */
+    let asked: number[];
+    let replaced: Map<number, EvmBlock>;
+
+    /** The last stored head is `gap` blocks below the newest one, with a checkpoint at each of these depths below it. */
+    async function stopped(gap: number, depths: readonly number[]): Promise<number> {
+      ethereum().mine(20);
+      const last = ethereum().height();
+      for (const depth of [0, ...depths]) {
+        own.blocks.set(last - depth, hashOf(last - depth));
+      }
+      own.head = { ...(await source.block(last)), syncedAt: new Date() };
+      ethereum().mine(gap);
+      return last;
+    }
+    const run = () =>
+      new EvmHeadJob({
+        network: ETHEREUM,
+        chainId: NETWORK.simulatedChainId,
+        provider: Object.assign(Object.create(source), {
+          block: async (at: 'latest' | number) => {
+            if (at !== 'latest') {
+              asked.push(at);
+            }
+            return replaced.get(at as number) ?? source.block(at);
+          },
+          header: async (at: number) => {
+            asked.push(at);
+            return replaced.get(at) ?? source.header(at);
+          },
+        }),
+        store: Object.assign(Object.create(own), { pruneCheckpoints: async () => undefined }) as EvmStore,
+        confirmChain: async () => undefined,
+        metrics,
+        log,
+        now: () => Date.now(),
+      }).run();
+
+    beforeEach(async () => {
+      const started = await startSimulator();
+      await simulator.close();
+      simulator = started.simulator;
+      source = started.provider('Ethereum');
+      own = new MemoryStore(() => Date.now());
+      [asked, replaced] = [[], new Map()];
+    });
+
+    it.each([41, 100, 400])('keeps what is stored after %i blocks, each proven by the one above it', async (gap) => {
+      const last = await stopped(gap, [15]);
+      await run();
+      expect(own.changes).toEqual([{ forkHeight: null, anchor: null }]);
+      // The head names its own parent, so that one costs no request.
+      expect(asked.filter((at) => at > last)).toEqual(
+        Array.from({ length: gap - 1 }, (_, below) => last + gap - 1 - below),
+      );
+    });
+
+    it.each([1, 41, 400])(
+      'finds a reorg below %i blocks although a node still answers the replaced one',
+      async (gap) => {
+        ethereum().mine(20);
+        const last = ethereum().height();
+        const old = await source.block(last);
+        for (const depth of [0, 3, 15]) {
+          own.blocks.set(last - depth, hashOf(last - depth));
+        }
+        own.head = { ...old, syncedAt: new Date() };
+        ethereum().reorg(1);
+        ethereum().mine(gap);
+        replaced.set(last, old);
+        expect((await source.block(last)).hash).not.toBe(old.hash);
+        await run();
+        // That node proves nothing below it either, so the end is the newest checkpoint of confirmed depth.
+        expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - 15, anchor: null }], [false]]);
+        expect(log.messages('warn')).toEqual(['evm reorg']);
+      },
+    );
+
+    it('stores no head while a node does not answer the blocks between', async () => {
+      const last = await stopped(100, [15]);
+      replaced.set(last + 30, { ...(await source.block(last + 30)), hash: `0x${'ab'.repeat(32)}` });
+      await run();
+      expect(own.changes).toEqual([]);
+      replaced.clear();
+      await run();
+      expect(own.changes).toEqual([{ forkHeight: null, anchor: null }]);
+    });
+
+    it.each<[string, number[], number]>([
+      ['of confirmed depth', [3, 12, 15], 12],
+      ['that is the oldest one', [3], 3],
+    ])('goes back to the newest checkpoint %s after more than 400 blocks', async (_case, depths, depth) => {
+      const last = await stopped(401, depths);
+      // The answer for the height agrees with the last checkpoint, and proves nothing.
+      expect((await source.block(last)).hash).toBe(own.blocks.get(last));
+      await run();
+      expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - depth, anchor: null }], [false]]);
+      expect(log.entries).toEqual([
+        {
+          level: 'warn',
+          message: 'evm checkpoint not proven',
+          fields: { network: 'Ethereum', from: last, fork: last - depth },
+        },
+      ]);
+      expect(metrics.render()).not.toContain('wallet_sync_evm_reorgs_total');
+      expect(asked.length).toBeLessThan(10);
+    });
+
+    it.each<[string, number[], number]>([
+      ['of confirmed depth', [3, 12, 15], 12],
+      ['that is the oldest one', [3], 3],
+    ])(
+      'never counts the checkpoint %s as proven after more than 400 blocks when a reorg took it and a node hides that',
+      async (_case, depths, depth) => {
+        ethereum().mine(20);
+        const last = ethereum().height();
+        for (const each of [0, ...depths]) {
+          const block = await source.block(last - each);
+          own.blocks.set(block.height, block.hash);
+          replaced.set(block.height, block);
+        }
+        own.head = { ...(await source.block(last)), syncedAt: new Date() };
+        ethereum().reorg(depth + 1);
+        ethereum().mine(401);
+        expect((await source.block(last - depth)).hash).not.toBe(own.blocks.get(last - depth));
+        await run();
+        expect([own.changes[0], own.proven[0]]).toEqual([{ forkHeight: last - depth, anchor: null }, false]);
+      },
+    );
+
+    it('counts the end of a reorg as proven when the hashes lead there', async () => {
+      const last = await stopped(0, [3, 15]);
+      ethereum().reorg(2);
+      ethereum().mine(5);
+      await run();
+      expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - 3, anchor: null }], [true]]);
     });
   });
 

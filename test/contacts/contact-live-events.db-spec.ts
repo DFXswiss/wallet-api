@@ -5,6 +5,7 @@ import { MAINNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { ContactsLimiter } from '../../src/contacts/contacts.limiter';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
+import { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveSink } from '../../src/live-events/live-events.stream';
@@ -247,8 +248,13 @@ describe('the live event of the contact book on Postgres', () => {
   it('reaches the streams of the account, and no other, through the process listener', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const states = new AssetStateStore(source);
-    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+    const hub = new LiveEventsHub(
+      featuresWith({}),
+      networksWith(),
+      poolConnectionSource(source),
+      new LiveEventAccounts(source),
+      new AssetStateStore(source),
+    );
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).

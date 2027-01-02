@@ -13,6 +13,16 @@ export const ACCOUNTS_INTERVAL_MS = 60_000;
 export const ADDRESSES_PER_READ = 40;
 /** Reads of one job that are in flight at once. */
 export const READS_AT_ONCE = 4;
+/**
+ * The newest blocks whose events are read for the addresses they name. What an older one changed is left to the round,
+ * which reads each open wallet in its turn.
+ */
+export const CHANGED_BLOCKS = 5;
+/**
+ * Addresses the job of what a block changed keeps for its next run at most, as many as the open wallets the cap is made
+ * for. Beyond it the ones named the longest ago are left to the round, which reads every open wallet in its turn.
+ */
+export const CHANGED_MAX = 4_000;
 /** Pages of `closedAddresses` a run looks through at most while it finds no full batch. */
 export const CLOSED_PAGES_PER_RUN = 10;
 
@@ -20,8 +30,13 @@ const ADDRESSES_AT_ONCE = ADDRESSES_PER_READ * READS_AT_ONCE;
 
 type ContractName = keyof typeof CONTRACTS;
 
+/** The balances: a contract that does not answer leaves its own unknown, and nothing else. */
+const BALANCE_READS = 2;
+
 /** What is asked of each address, in this order; a second argument is the contract that may take the tokens. */
 const READS: readonly (readonly [ContractName, ContractView, ContractName?])[] = [
+  ['fps', VIEWS.balanceOf],
+  ['wfps', VIEWS.balanceOf],
   ['zchf', VIEWS.allowance, 'fps'],
   ['fps', VIEWS.allowance, 'wfps'],
   ['deuro', VIEWS.allowance, 'savingsV3'],
@@ -40,7 +55,7 @@ const NOBODY: Hex = `0x${'0'.repeat(40)}`;
 
 /**
  * These calls without the address, which is the first argument of each: what comes before its word and what after it.
- * Made once, because the selector of a call is a hash and a read makes 440 calls.
+ * Made once, because the selector of a call is a hash and a read makes 520 calls.
  */
 const CALLS = READS.map(([contract, view, spender]) => {
   const data = encodeCall(view, spender ? [NOBODY, CONTRACTS[spender].address] : [NOBODY]);
@@ -54,21 +69,33 @@ const callsOf = (address: Hex) => {
   return CALLS.map(({ target, selector, rest }) => ({ target, data: `${selector}${word}${rest}` as Hex }));
 };
 
-/** The state of one address, or null when a call failed or its answer is malformed: nothing of it is stored then. */
-function stateOf(address: Hex, answers: readonly MulticallResult[]): AccountState | null {
-  if (answers.some(({ success }) => !success)) {
+/** The values of one answer, or null when the call failed or the answer is malformed. */
+function valuesOf({ outputs }: ContractView, { success, data }: MulticallResult): AbiValue[] | null {
+  if (!success) {
     return null;
   }
-  let values: AbiValue[];
   try {
-    values = READS.flatMap(([, view], index) => decodeValues(view.outputs, answers[index].data));
+    return decodeValues(outputs, data);
   } catch {
     return null;
   }
+}
+
+/** The state of one address, or null when anything but a balance is missing: nothing of it is stored then. */
+function stateOf(address: Hex, answers: readonly MulticallResult[]): AccountState | null {
+  const all = READS.map(([, view], index) => valuesOf(view, answers[index]));
+  const [fps, wfps] = all.slice(0, BALANCE_READS).map((balance) => (balance ? (balance[0] as bigint) : null));
+  const others = all.slice(BALANCE_READS);
+  if (others.includes(null)) {
+    return null;
+  }
+  const values = others.flat();
   const [zchfAllowance, fpsAllowance, deuroAllowance] = values as bigint[];
   const [savedV2, ticksV2, interestV2, savedV3, ticksV3, interestV3, claimableInterest] = values.slice(5) as bigint[];
   return {
     address,
+    fps,
+    wfps,
     zchfAllowance,
     fpsAllowance,
     deuroAllowance,
@@ -119,8 +146,9 @@ export type AccountStatesDependencies = EvmAccountDependencies & { states: Deuro
 type ReadPart = { asked: readonly Hex[]; stored: readonly Hex[] };
 
 /**
- * What the three jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
- * (docs/sync-service.md, "EVM networks"): the allowances, whether and since when FPS can be redeemed, and the savings.
+ * What the four jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
+ * (docs/sync-service.md, "EVM networks"): FPS and WFPS, the allowances, whether and since when FPS can be redeemed, and
+ * the savings.
  * Everything is read at the stored head, by its hash, and stored only while that block is on the chain. Each job has a
  * run of its own, so none waits for the reads of another one.
  */
@@ -151,6 +179,11 @@ abstract class AccountStatesJob<T extends AccountStatesDependencies> implements 
     for (let at = 0; at < addresses.length; at += ADDRESSES_PER_READ) {
       parts.push(this.readPart(head, addresses.slice(at, at + ADDRESSES_PER_READ)).then(onPart));
     }
+    await this.allOrFailure(head, parts);
+  }
+
+  /** Waits for all of these requests at this head, and fails only then when one of them did. */
+  protected async allOrFailure(head: EvmBlock, parts: readonly Promise<void>[]): Promise<void> {
     const over = await Promise.allSettled(parts);
     const failed = over.find((part): part is PromiseRejectedResult => part.status === 'rejected');
     if (failed === undefined) {
@@ -188,8 +221,91 @@ function* first<T>(all: Iterable<T>, count: number): Iterable<T> {
   }
 }
 
+/** Whose events name an address when its balances, its holding time or its savings change. */
+const CHANGED_BY = (['fps', 'wfps', 'savingsV2', 'savingsV3'] as const).map(
+  (name) => CONTRACTS[name].address.toLowerCase() as Hex,
+);
+
 /**
- * Reads the open wallets with each head. A stored head and an address that is new, opened or asked for start a run
+ * Reads the open wallets a new block changed something of, with that block: the events of FPS, WFPS and the two savings
+ * contracts name them. It has a run and a part of the cap of its own, so none of them waits for its turn in the round of
+ * all open wallets (`DeuroFrankencoinAccountsJob`), however many are open. A stored head starts it.
+ *
+ * Every address an event names is looked up in the database, and only those of open wallets are read. What a run could not
+ * read stays in memory, up to `CHANGED_MAX` addresses, and comes first in the next one; a block whose events could not be read is asked for again while it
+ * is one of the newest. After a start, a gap or a reorg, the events of the newest `CHANGED_BLOCKS` blocks are read, as far
+ * as the parent hashes are known: the head job learns them for every block between two heads (`EvmParents`). The
+ * round reads every open wallet as well, so an address that is missed here is behind by its turn and no more.
+ */
+export class DeuroFrankencoinChangedAccountsJob extends AccountStatesJob<AccountStatesDependencies> {
+  /** The blocks whose events were read. */
+  private noted = new Set<Hex>();
+  /** The addresses they named that were not looked at since, the longest ago first. */
+  private readonly waiting = new Set<Hex>();
+
+  constructor(deps: AccountStatesDependencies) {
+    super(deps, '-changed');
+  }
+
+  run(): Promise<void> {
+    return untilStopped(this.deps, async () => {
+      const head = await this.head();
+      if (head === null) {
+        return;
+      }
+      await this.noteEvents(head);
+      const all = [...this.waiting];
+      // What is due of each page waits for that of the next one, so every read of the run but its last one is full.
+      const due: Hex[] = [];
+      for (let at = 0; at < all.length; at += ADDRESSES_AT_ONCE) {
+        const page = all.slice(at, at + ADDRESSES_AT_ONCE);
+        const found = new Set((await this.deps.states.openDue(head, page)).due);
+        page.filter((address) => !found.has(address)).forEach((address) => this.waiting.delete(address));
+        due.push(...found);
+        if (due.length >= ADDRESSES_AT_ONCE) {
+          await this.readChanged(head, due.splice(0, ADDRESSES_AT_ONCE));
+        }
+      }
+      await this.readChanged(head, due);
+    });
+  }
+
+  private readChanged(head: EvmBlock, addresses: readonly Hex[]): Promise<void> {
+    return this.read(head, addresses, ({ asked }) => asked.forEach((address) => this.waiting.delete(address)));
+  }
+
+  private async noteEvents(head: EvmBlock): Promise<void> {
+    // Only what the other jobs have learned of the chain: a block asked for here would be a request beside the cap.
+    const hashes = new Set(this.deps.blocks.knownHashes(head, CHANGED_BLOCKS));
+    this.noted = new Set([...this.noted].filter((hash) => hashes.has(hash)));
+    const open = [...hashes].filter((hash) => !this.noted.has(hash));
+    await this.allOrFailure(
+      head,
+      open.map(async (hash) => {
+        const named = await this.deps.provider.eventAddresses(CHANGED_BY, hash);
+        this.keep(named);
+        this.noted.add(hash);
+      }),
+    );
+  }
+
+  /** Keeps these addresses for the reads, and leaves what is too much to the round. */
+  private keep(named: readonly Hex[]): void {
+    for (const address of named) {
+      // Named again it moves to the end.
+      this.waiting.delete(address);
+      this.waiting.add(address);
+    }
+    const left = [...first(this.waiting, Math.max(0, this.waiting.size - CHANGED_MAX))];
+    if (left.length > 0) {
+      left.forEach((address) => this.waiting.delete(address));
+      this.deps.log.warn('evm changed accounts left to the round', { job: this.name, addresses: left.length });
+    }
+  }
+}
+
+/**
+ * Reads the open wallets in a round, as many with each head as the cap allows. A stored head and an address that is new, opened or asked for start a run
  * (`eventRaised`). The job keeps in memory whose turn it is: first the wallets that opened since the last run, then those
  * whose turn was the longest ago. So a run that ends early leaves the ones that had theirs last, and no wallet is left out
  * for long. An address that could not be read had its turn like any other: it holds up none, and comes round again with
@@ -320,33 +436,40 @@ export class DeuroFrankencoinClosedAccountsJob extends AccountStatesJob<
   }
 }
 
+export type ReloadsDependencies = AccountStatesDependencies & {
+  /** Ends these reloads, whose contract state was compared at this block, as far as everything read for them holds. */
+  endReloads(keys: readonly string[], block: EvmBlock): Promise<void>;
+};
+
 /**
  * Reads the addresses of the accounts that asked for a reload, whether their wallet is open or not. The job of the
- * contract state hands the reloads over once it compared its own part (`compared`). One ends when the state of its
- * address was stored by this job; an account without an address waits for nothing. `endReloads` has the last word: it ends
- * none whose state is too old or was taken back by a reorg at the moment it writes (`completeReloads`). What does not end
- * stays pending in the database, and the next run of the contract state hands it over again.
+ * contract state hands the reloads over once it compared its own part (`compared`), with the block it did that at. One can
+ * end when the state of its address was stored by this job; an account without an address waits for no read. `endReloads`
+ * has the last word: it ends none while the state of the contracts or that of the address is too old or was taken back by
+ * a reorg at the moment it writes (`completeReloads`). What does not end stays pending in the database, and the next run
+ * of the contract state hands it over again.
  */
-export class DeuroFrankencoinReloadsJob extends AccountStatesJob<
-  AccountStatesDependencies & { endReloads(keys: readonly string[]): Promise<void> }
-> {
-  private readonly waiting = new Set<string>();
+export class DeuroFrankencoinReloadsJob extends AccountStatesJob<ReloadsDependencies> {
+  private handedOver: { keys: readonly string[]; block: EvmBlock } | null = null;
 
-  constructor(deps: AccountStatesDependencies & { endReloads(keys: readonly string[]): Promise<void> }) {
+  constructor(deps: ReloadsDependencies) {
     super(deps, '-reload');
   }
 
-  /** The contract state was compared for these reloads. The caller triggers the run. */
-  compared(keys: readonly string[]): void {
-    keys.forEach((key) => this.waiting.add(key));
+  /**
+   * The contract state was compared for these reloads at this block. Each comparison hands over all that are pending, so
+   * it takes the place of one no run has taken yet. The caller triggers the run.
+   */
+  compared(keys: readonly string[], block: EvmBlock): void {
+    this.handedOver = { keys, block };
   }
 
   async run(): Promise<void> {
-    const keys = [...this.waiting];
-    this.waiting.clear();
-    if (keys.length === 0) {
+    if (this.handedOver === null) {
       return;
     }
+    const { keys, block } = this.handedOver;
+    this.handedOver = null;
     const asked = await this.deps.states.reloads(keys);
     const read = new Set<Hex>();
     const addresses = new Set(asked.flatMap(({ address }) => address ?? []));
@@ -356,7 +479,7 @@ export class DeuroFrankencoinReloadsJob extends AccountStatesJob<
       // Also after a failure: what was read before it is done.
       const over = asked.filter(({ address }) => address === null || read.has(address)).map(({ key }) => key);
       if (over.length > 0) {
-        await this.deps.endReloads(over);
+        await this.deps.endReloads(over, block);
       }
     }
   }

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import type { LiveConnection, LiveConnectionSource } from '../../src/live-events/live-events.listener';
 import type { AssetRows, AssetStateStore } from '../../src/prices/asset-states';
 import { pollUntil } from '../support/poll';
@@ -61,6 +62,9 @@ export class FakeConnectionSource implements LiveConnectionSource {
     return this.clients[this.clients.length - 1];
   }
 }
+
+/** The accounts of changed addresses where a test names no address: none. */
+export const NO_ACCOUNTS = { having: async () => [] } as unknown as LiveEventAccounts;
 
 /** The store of the asset prices with these rows; without any, time changes nothing. */
 export const stateStore = (rows: AssetRows[] = []) =>

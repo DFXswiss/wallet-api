@@ -10,8 +10,8 @@ import {
   encodeWord,
   selectorOf,
 } from '../../../src/evm/evm-abi';
-import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
-import type { ContractState } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { EvmBlock, EvmBlockUnknown, EvmProvider } from '../../../src/sync/evm/evm-provider';
+import type { ContractState, StoredBlock } from '../../../src/sync/evm/deuro-frankencoin-store';
 import {
   ANNOUNCED_MAX,
   DeuroFrankencoinJob,
@@ -45,7 +45,11 @@ const ANSWERS: readonly Answer[] = [
 const at = (index: number, answer: Answer) => ANSWERS.map((value, i) => (i === index ? answer : value));
 
 /** No account asked for a reload. */
-const NO_RELOAD = { pendingReloads: async (): Promise<string[]> => [], completeReloads: jest.fn() };
+const NO_RELOAD = {
+  head: async (): Promise<EvmBlock> => BLOCK,
+  pendingReloads: async (): Promise<string[]> => [],
+  completeReloads: jest.fn(),
+};
 
 /** A provider whose calls answer these values. */
 function answering(answers: readonly Answer[]) {
@@ -61,7 +65,7 @@ describe('the contract state of dEUROFrankencoin', () => {
   it('is read with one call, the simulated changes of the rate after everything else', async () => {
     const provider = answering(ANSWERS);
     const deuroEquity = 82144488975368048719314n;
-    expect(await readContractState(provider)).toEqual({
+    expect(await readContractState(provider, BLOCK)).toEqual({
       block: BLOCK,
       frankencoin: {
         equity: 3749470758246899516121859n,
@@ -90,8 +94,8 @@ describe('the contract state of dEUROFrankencoin', () => {
       ],
     });
     expect(provider.read).toHaveBeenCalledTimes(1);
-    const [contract, data] = provider.read.mock.calls[0] as unknown as Parameters<EvmProvider['read']>;
-    expect(contract).toBe(MULTICALL3);
+    const [contract, data, at] = provider.read.mock.calls[0] as unknown as Parameters<EvmProvider['read']>;
+    expect([contract, at]).toEqual([MULTICALL3, BLOCK]);
     const applyChange = selectorOf('applyChange()');
     expect(decodeAggregate3Calls(data).slice(-2)).toEqual([
       { target: CONTRACTS.savingsV2.address.toLowerCase(), data: applyChange },
@@ -109,7 +113,7 @@ describe('the contract state of dEUROFrankencoin', () => {
     answers.splice(9, 2, next, from);
     // An answer of `applyChange` has no value; what it holds is not read.
     answers[13] = applied;
-    const { savings } = await readContractState(answering(answers));
+    const { savings } = await readContractState(answering(answers), BLOCK);
     expect(savings[1]).toMatchObject({ version: 'v3', nextRatePpm: next, applyChangeFails });
   });
 
@@ -124,7 +128,7 @@ describe('the contract state of dEUROFrankencoin', () => {
     const [save, completeReloads] = [jest.fn(), jest.fn()];
     const job = new DeuroFrankencoinJob({
       provider: answering(answers),
-      store: { save, pendingReloads: async () => ['1'], completeReloads },
+      store: { ...NO_RELOAD, save, pendingReloads: async () => ['1'], completeReloads },
       confirmChain: async () => undefined,
       log: new MemoryLogger(),
     });
@@ -132,10 +136,70 @@ describe('the contract state of dEUROFrankencoin', () => {
     expect(save).not.toHaveBeenCalled();
     expect(completeReloads).not.toHaveBeenCalled();
   });
+
+  describe('is read at the hash of the stored head', () => {
+    const OTHER: EvmBlock = { ...BLOCK, hash: `0x${'cd'.repeat(32)}` };
+    let heads: (EvmBlock | null)[];
+    let asked: unknown[];
+    let waited: number[];
+    let saved: ContractState[];
+    /** Runs the job with a provider whose node does not have the block for so many calls. */
+    const run = (behind: number) => {
+      const provider = answering(ANSWERS);
+      const read: EvmProvider['read'] = async (_contract, _data, at) => {
+        asked.push(at);
+        if (asked.length <= behind) {
+          throw new EvmBlockUnknown('no such block');
+        }
+        return provider.read();
+      };
+      return new DeuroFrankencoinJob({
+        provider: { read },
+        store: {
+          ...NO_RELOAD,
+          // Each look finds the next one, and the last one stays.
+          head: async () => (heads.length > 1 ? heads.shift() : heads[0]),
+          save: async (state) => {
+            saved.push(state);
+            return state.block;
+          },
+        },
+        confirmChain: async () => undefined,
+        log: new MemoryLogger(),
+        now: () => TIME * 1000,
+        wait: async (ms) => void waited.push(ms),
+      }).run();
+    };
+
+    beforeEach(() => {
+      [heads, asked, waited, saved] = [[BLOCK], [], [], []];
+    });
+
+    it('and not at all before one is stored', async () => {
+      heads = [null];
+      expect(await run(0)).toEqual({});
+      expect([asked, saved]).toEqual([[], []]);
+    });
+
+    it('again after a moment from a node without it, and then at the head a reorg stored meanwhile', async () => {
+      heads = [BLOCK, BLOCK, OTHER];
+      expect(await run(2)).toEqual({ lagSeconds: 0 });
+      expect([asked, waited]).toEqual([
+        [BLOCK, BLOCK, OTHER],
+        [100, 250],
+      ]);
+      expect(saved).toMatchObject([{ block: OTHER }]);
+    });
+
+    it('and is an error when no node has it in the end', async () => {
+      await expect(run(Infinity)).rejects.toThrow('no such block');
+      expect([asked.length, waited, saved]).toEqual([4, [100, 250, 500], []]);
+    });
+  });
 });
 
 describe('the runs of the job of dEUROFrankencoin', () => {
-  let stored: ContractState['block'];
+  let stored: StoredBlock;
   let now: number;
   let log: MemoryLogger;
   let job: DeuroFrankencoinJob;
@@ -168,6 +232,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     job = new DeuroFrankencoinJob({
       provider: answering(ANSWERS),
       store: {
+        head: async () => BLOCK,
         save: async () => {
           duringSave();
           return stored;
@@ -197,6 +262,19 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     await expect(job.run()).rejects.toThrow('Ethereum: the stored contract state is stale');
     stored = { height: 101, time: new Date(now) };
     expect(await job.run()).toEqual({ lagSeconds: 0 });
+  });
+
+  it('store nothing and end no reload when a reorg came during the read, until the run of its head', async () => {
+    const { height, time } = stored;
+    ask('1', '1');
+    stored = null;
+    expect(await job.run()).toEqual({});
+    expect(completed).toEqual([]);
+    stored = { height, time };
+    job.headStored(height);
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+    expect(completed).toEqual([['1']]);
+    expect(log.entries).toEqual([]);
   });
 
   it('report a newer block that no stored head announced, as a missed event', async () => {
@@ -611,7 +689,11 @@ describe('the runs of the job of dEUROFrankencoin', () => {
 
     beforeEach(() => {
       handed = [];
-      job['deps'].onCompared = (keys) => void handed.push([...keys]);
+      job['deps'].onCompared = (keys, block) => {
+        // Always with the block the state was compared at, its hash included.
+        expect(block).toEqual(BLOCK);
+        handed.push([...keys]);
+      };
     });
 
     it('end without waiting for what is read for them, and end none themselves', async () => {
@@ -717,10 +799,11 @@ describe('the reads of the chain that events start', () => {
         read: async () => {
           begun.push(elapsed());
           await new Promise((resolve) => setTimeout(resolve, duration));
-          return { ...(await answering(ANSWERS).read()), block: { ...BLOCK, height } };
+          return answering(ANSWERS).read();
         },
       },
       store: {
+        head: async () => ({ ...BLOCK, height }),
         save: async (state) => state.block,
         pendingReloads: async () => {
           if (queued > 0) {
@@ -1001,6 +1084,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
       provider,
       store: {
         ...NO_RELOAD,
+        head: () => provider.block('latest'),
         save: async (state) => {
           saved.push(state);
           return state.block;
@@ -1054,7 +1138,8 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
   it('answers them on Ethereum only', async () => {
     const started = await startSimulator();
     try {
-      await expect(readContractState(started.provider('Base'))).rejects.toThrow();
+      const base = started.provider('Base');
+      await expect(readContractState(base, await base.block('latest'))).rejects.toThrow();
     } finally {
       await started.simulator.close();
     }

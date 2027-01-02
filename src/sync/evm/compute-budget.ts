@@ -174,7 +174,12 @@ export class ComputeBudget {
    * counts the request against a narrower cap of its caller in the same step, after the wait; when it throws, nothing is
    * taken.
    */
-  async take(network: EvmNetworkId, cost: ComputeCost, use: ComputeUse, charge?: () => void): Promise<void> {
+  async take(
+    network: EvmNetworkId,
+    cost: ComputeCost,
+    use: ComputeUse,
+    charge?: (units: number) => void,
+  ): Promise<void> {
     const deadline = this.now() + MAX_WAIT_MS;
     for (;;) {
       const now = this.now();
@@ -187,7 +192,7 @@ export class ComputeBudget {
       }
       const wait = this.second.waitFor(cost.throughput, SHARES[use], now);
       if (wait === 0) {
-        charge?.();
+        charge?.(cost.units);
         minute.take(cost.units, now);
         this.second.take(cost.throughput, now);
         return;

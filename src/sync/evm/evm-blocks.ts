@@ -57,6 +57,22 @@ export class EvmBlocks {
     return linked;
   }
 
+  /**
+   * The hashes of the newest blocks from this head down, at most `count`, as far as any job has learned the parents. It
+   * asks the provider for nothing: fewer when a parent is not known yet.
+   */
+  knownHashes(head: Pick<EvmBlock, 'height' | 'hash'>, count: number): Hex[] {
+    const hashes = [head.hash];
+    while (hashes.length < Math.min(count, head.height + 1)) {
+      const parent = this.parents.parentOf(hashes.at(-1));
+      if (parent === undefined) {
+        break;
+      }
+      hashes.push(parent);
+    }
+    return hashes;
+  }
+
   /** Only an answer is kept: what failed is asked for again the next time. */
   private at(height: number): Promise<EvmBlockTransactions | null> {
     let block = this.blocks.get(height);

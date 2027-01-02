@@ -1,6 +1,7 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable } from '../database';
+import { removeContractStates } from './deuro-frankencoin-reorgs';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
 import { rollBackPayments } from './evm-payment-versions';
 
@@ -113,9 +114,8 @@ const ROLL_BACK_ROWS = 2_000;
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
  * next run of `changes` reads the new blocks. What those blocks said of the payments of this wallet, and the nonces the
- * chain counted there, is taken back by {@link rollBackPayments}. What the contracts of `dEUROFrankencoin` held of an
- * address above the block has the height 0 from then on, so it is read again, also when the new chain is shorter; the
- * values stay until then.
+ * chain counted there, is taken back by {@link rollBackPayments}. What the contracts of `dEUROFrankencoin` hold of an
+ * address is taken back before, by the record of the reorg alone (`recordReorg`).
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
@@ -159,41 +159,9 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
   }
   await rollBackPayments(tx, network, forkHeight);
   if (network === 'Ethereum') {
-    await rollBackStates(tx, forkHeight);
-  }
-}
-
-/** States above a block one statement reads from their index. */
-export const STATES_ABOVE_PAGE = 10_000;
-
-/**
- * Sets the height of the states above this block to 0. First it reads which ones they are, page by page from the index
- * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
- * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
- * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.)
- */
-async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
-  const above: string[] = [];
-  let last = { height: String(forkHeight + 1), address: '' };
-  let rows: (typeof last)[];
-  do {
-    rows = await tx.query(
-      `SELECT "height", "address" FROM "deuro_frankencoin_account" WHERE ("height", "address") > ($1::bigint, $2::text)
-       ORDER BY "height", "address" LIMIT ${STATES_ABOVE_PAGE}`,
-      [last.height, last.address],
-    );
-    rows.forEach(({ address }) => above.push(address));
-    last = rows.at(-1);
-  } while (rows.length === STATES_ABOVE_PAGE);
-  above.sort();
-  for (let at = 0; at < above.length; at += ROLL_BACK_ROWS) {
-    await tx.query(
-      `UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" IN (
-         SELECT "address" FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[])
-         ORDER BY "address" FOR UPDATE
-       )`,
-      [above.slice(at, at + ROLL_BACK_ROWS)],
-    );
+    // They are gone since the record of the reorg (`recordReorg`), but for one a wallet-sync of before wrote since then: it
+    // holds no checkpoint while there is none. The open apps are told of that one as well.
+    await removeContractStates(tx, forkHeight);
   }
 }
 

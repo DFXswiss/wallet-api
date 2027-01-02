@@ -115,7 +115,8 @@ export const CONTRACT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time:
 const NOTHING = [0n];
 /**
  * Views of an address on Ethereum, by contract and signature, with the words of their answer. Every address is one without
- * a position: ZCHF lets FPS take any amount, as the real one does, and FPS that never moved may be redeemed.
+ * a position: ZCHF lets FPS take any amount, as the real one does, and FPS that never moved may be redeemed. The balances
+ * are none of these views: the chain answers them from its blocks, as for every token.
  */
 export const ACCOUNT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time: number) => readonly bigint[]>>>> = {
   // ZCHF
@@ -126,6 +127,8 @@ export const ACCOUNT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time: 
     'canRedeem(address)': () => [1n],
     'holdingDuration(address)': (time) => [BigInt(time)],
   },
+  // WFPS
+  '0x5052d3cc819f53116641e89b96ff4cd1ee80b182': {},
   // dEURO
   '0xba3f535bbcccca2a154b573ca6c5a49baae0a3ea': { 'allowance(address,address)': () => NOTHING },
   // The former savings contract of dEURO and the current one

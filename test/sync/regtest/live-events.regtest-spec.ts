@@ -12,6 +12,7 @@ import { WalletFeatureGuard } from '../../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
 import { LiveAddressRequests } from '../../../src/live-events/live-address-requests';
+import { LiveEventAccounts } from '../../../src/live-events/live-event-accounts';
 import { LiveEventsController } from '../../../src/live-events/live-events.controller';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { LiveConnectionSource, poolConnectionSource } from '../../../src/live-events/live-events.listener';
@@ -94,6 +95,7 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
         { provide: DataSource, useValue: source },
         { provide: LiveConnectionSource, useFactory: poolConnectionSource, inject: [DataSource] },
         AssetStateStore,
+        LiveEventAccounts,
         LiveEventsHub,
         { provide: LiveAddressRequests, useValue: { opened: () => undefined } },
         SessionGuard,

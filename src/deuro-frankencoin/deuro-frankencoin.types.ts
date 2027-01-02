@@ -1,5 +1,5 @@
 import { ExchangeRoute } from './exchange-quote';
-import { PendingRateChange, SavingsAction, SavingsVersion } from './savings';
+import { SavingsAction, SavingsVersion } from './savings';
 import { FlowView } from './transaction-flow';
 
 /**
@@ -9,27 +9,10 @@ import { FlowView } from './transaction-flow';
  */
 export type TokenAmount = string;
 
-/** What the address may sell, beside the quote of an exchange, which is the same for every address. */
-export interface RedeemableAnswer {
-  /** Whether the FPS of the address can be sold now, and from when otherwise. */
-  redeemable: boolean;
-  redeemableFrom: string | null;
+/** What an exchange does to the holding time of the address, beside its quote, which is the same for every address. */
+export interface RedeemableAfterAnswer {
   /** From when the FPS can be sold once this exchange has brought them in; null when it brings in none or at once. */
   redeemableFromAfter: string | null;
-  readAt: string;
-}
-
-export interface SavingsPositionAnswer {
-  version: SavingsVersion;
-  saved: TokenAmount;
-  /** Interest the contract would pay now, settled or not. */
-  interest: TokenAmount;
-  /** Interest the equity of dEURO does not cover. */
-  uncoveredInterest: TokenAmount;
-  ratePpm: number;
-  pendingRateChange: (Omit<PendingRateChange, 'from'> & { from: string }) | null;
-  /** What the client offers for this position. */
-  actions: readonly SavingsAction[];
   readAt: string;
 }
 
