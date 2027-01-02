@@ -125,7 +125,11 @@ export class ContractPriceStore {
    *   have the same source time, that of the market price.
    * - `older`: the answer of the contract that is stored is of a later block, so the stored state went back.
    *
-   * The same block again changes nothing in `price_contract_quote` and is `stored`: its market price may be newer.
+   * `stored` says that the row of `price_contract_quote` now is the answer of `contract`, so the prices derived from it
+   * and the answer they are shown with are written together or not at all. The state that is stored is the one the EVM
+   * job holds for the current block, so an answer of the same block time with another price replaces the stored one: a
+   * block that took the place of another with the same time. The same answer again is `stored` and changes nothing
+   * there: its market price may be newer.
    */
   async accept(tx: Queryable, contract: ContractPrice): Promise<ContractWrite> {
     await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [CONTRACT_PRICE_ADVISORY_LOCK]);
@@ -134,22 +138,24 @@ export class ContractPriceStore {
       return 'replaced';
     }
     const { asset, price, time } = contract;
-    const [{ older }]: { older: boolean }[] = await tx.query(
+    const [{ same }]: { same: boolean }[] = await tx.query(
       `WITH "written" AS (
          INSERT INTO "price_contract_quote" AS c ("price_asset", "price", "source_time", "synced_at", "simulated")
          VALUES ($1, $2::numeric, least($3::timestamptz, now()), now(), $4)
          ON CONFLICT ("price_asset") DO UPDATE SET "price" = EXCLUDED."price", "source_time" = EXCLUDED."source_time",
            "synced_at" = EXCLUDED."synced_at", "simulated" = EXCLUDED."simulated"
-         WHERE c."source_time" < EXCLUDED."source_time"
+         WHERE c."source_time" < EXCLUDED."source_time" OR (c."source_time" = EXCLUDED."source_time"
+           AND (c."price" <> EXCLUDED."price" OR c."simulated" <> EXCLUDED."simulated"))
          RETURNING 1
        )
-       SELECT NOT EXISTS (SELECT 1 FROM "written") AND EXISTS (
+       SELECT EXISTS (SELECT 1 FROM "written") OR EXISTS (
          SELECT 1 FROM "price_contract_quote" AS c
-         WHERE c."price_asset" = $1 AND c."source_time" > least($3::timestamptz, now())
-       ) AS "older"`,
+         WHERE c."price_asset" = $1 AND c."source_time" = least($3::timestamptz, now())
+           AND c."price" = $2::numeric AND c."simulated" = $4
+       ) AS "same"`,
       [asset, price, time, this.simulated],
     );
-    return older ? 'older' : 'stored';
+    return same ? 'stored' : 'older';
   }
 }
 

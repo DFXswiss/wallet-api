@@ -167,7 +167,9 @@ describe('the job of the reloads', () => {
     expect(await reload(eth('1'), eth('2'))).toEqual([['1', '2', 'changed', null]]);
     expect(asked()).toEqual([QUOTES_ASKED, CHART_ASKED]);
     const quotes = (['chf', 'eur', 'usd'] as const).map((currency) => ({ currency, price: price[currency] }));
-    expect(writer.saveQuotes.mock.calls).toEqual([[[{ asset: 'ETH', quotes, sourceTime: new Date(NOW) }]]]);
+    // Stored with the time the shared answer was read at.
+    const read = { sourceTime: new Date(NOW), readAt: new Date(NOW) };
+    expect(writer.saveQuotes.mock.calls).toEqual([[[{ asset: 'ETH', quotes, ...read }]]]);
     // The price of FPS follows the market prices.
     expect(stored.mock.calls).toEqual([[new Date(NOW + 1)]]);
     expect(writer.dropOtherSource.mock.calls).toEqual([['ETH', 'chf', '1d']]);
@@ -278,6 +280,18 @@ describe('the job of the reloads', () => {
     expect(ended).toHaveLength(6);
     expect(asked().filter((url) => url === QUOTES_ASKED)).toHaveLength(1);
     expect(asked()).toHaveLength(7);
+  });
+
+  it('stores every asset of the shared answer with the time it was read at, however late its turn comes', async () => {
+    const ahead = { ...price, last_updated_at: NOW_S + 3600 };
+    const { reload, writer, pass } = setup({ quotes: () => ({ ...QUOTES, ethereum: ahead }) });
+    // Each asset that waits for its turn is stored some seconds after the one before it.
+    writer.saveQuotes.mockImplementation(async () => new Date(pass(5000)));
+    await reload(btc('1'), eth('2'), eth('3', { priceAsset: 'ZCHF' }));
+    const stored = (writer.saveQuotes.mock.calls as unknown as [[{ asset: string; readAt: Date }]][]).map(
+      ([[{ asset, readAt }]]) => [asset, readAt],
+    );
+    expect(stored).toEqual(['btc', 'ETH', 'ZCHF'].map((asset) => [asset, new Date(NOW)]));
   });
 
   it.each<[string, Setup, string, string]>([
@@ -488,9 +502,12 @@ describe('the requests in the database', () => {
 
 describe('the prices module', () => {
   /** The module on `environment` with one pending reload of ETH, whose end `ended` has. */
-  async function start(environment: string, env: Record<string, string> = {}) {
+  async function start(environment: string, env: Record<string, string> = {}, schema = { migrated: true }) {
     const ended: unknown[] = [];
     const db = new RecordingDb((sql, params) => {
+      if (sql.includes('pg_attribute')) {
+        return schema.migrated ? [{}] : [];
+      }
       if (sql.includes('UPDATE "asset_reload"')) {
         ended.push(params);
         return (params[0] as string[]).map((key) => ({ key }));
@@ -527,8 +544,25 @@ describe('the prices module', () => {
     } as unknown as SyncContext;
     const module = await pricesModuleWith(listenClient)(value);
     const job = module.jobs.find(({ name }) => name === PRICE_RELOAD_JOB);
-    return { module, job, listen, listenClient, trigger, log, ended };
+    return { module, job, listen, listenClient, trigger, log, ended, db };
   }
+
+  it.each([
+    ['prd', ENV],
+    ['dev', {}],
+    ['loc', {}],
+  ])('reads and ends no reload on %s before the migration of the asset prices ran', async (environment, env) => {
+    const schema = { migrated: false };
+    const { job, ended, db, log } = await start(environment, env, schema);
+    await expect(job.run()).resolves.toEqual({ partial: true });
+    await expect(job.run()).resolves.toEqual({ partial: true });
+    expect(db.calls.every((call) => call.sql.includes('pg_attribute'))).toBe(true);
+    expect(log.messages('warn').filter((message) => message.includes('waits for the migration'))).toHaveLength(1);
+    // The next run after it, without a restart.
+    schema.migrated = true;
+    await job.run();
+    expect(ended).toHaveLength(1);
+  });
 
   it.each([
     ['prd', ENV],

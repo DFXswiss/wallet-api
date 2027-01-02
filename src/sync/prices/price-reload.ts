@@ -45,8 +45,14 @@ export type PendingReload = {
 
 type Outcome = { result: AssetReloadResult; reason: AssetReloadReason | null };
 
-/** What the reloads of one run share: the one request for the current prices, once a reload of the run sent it. */
-type Run = { quotes: Promise<unknown> | null };
+/** An answer of the source for the current prices, with the time it was read at. */
+type QuotesAnswer = { body: unknown; readAt: Date };
+
+/**
+ * What the reloads of one run share: the one request for the current prices, once a reload of the run sent it. Its
+ * answer keeps its read time, so a reload that waited in the queue stores its price for the time the answer was read.
+ */
+type Run = { quotes: Promise<QuotesAnswer> | null };
 
 const KEY = assetReloadKey('r');
 
@@ -254,15 +260,15 @@ export class PriceReloadJob implements SyncJob {
     run: Run,
   ): Promise<void> {
     run.quotes ??= this.askQuotes(sources);
-    const body = await run.quotes;
+    const { body, readAt } = await run.quotes;
     const parsed = await failingAs('source_failed', async () =>
-      parseSimplePrice(body, marketId, asset !== PRICE_ASSET, this.now()),
+      parseSimplePrice(body, marketId, asset !== PRICE_ASSET, readAt.getTime()),
     );
     if (parsed) {
       const { quotes, sourceTime } = parsed;
       const { writer } = this.deps.source;
-      // The answer was read for the requests of this run, so its write renews the sync time the routes judge by.
-      const syncedAt = await failingAs('not_stored', () => writer.saveQuotes([{ asset, quotes, sourceTime }]));
+      // The answer was read for the requests of this run: its read time is the sync time the routes judge by.
+      const syncedAt = await failingAs('not_stored', () => writer.saveQuotes([{ asset, quotes, sourceTime, readAt }]));
       if (asset !== PRICE_ASSET) {
         this.deps.stored?.(syncedAt);
       }
@@ -278,7 +284,7 @@ export class PriceReloadJob implements SyncJob {
    * read before stands in, neither that of an earlier run nor that of the quote job. After a failure of the source the
    * next run asks again at once.
    */
-  private async askQuotes(sources: readonly PriceSource[]): Promise<unknown> {
+  private async askQuotes(sources: readonly PriceSource[]): Promise<QuotesAnswer> {
     const { source } = this.deps;
     const at = this.now();
     if (at - this.quotesAt < SOURCE_CACHE_MS) {
@@ -294,7 +300,7 @@ export class PriceReloadJob implements SyncJob {
       ),
     );
     this.quotesAt = at;
-    return body;
+    return { body, readAt: new Date(this.now()) };
   }
 
   /**

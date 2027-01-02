@@ -89,6 +89,14 @@ networks"). The job `price-contracts` derives the price from that row, without a
   time as the newer ones, that of the market price, so the source time alone would not keep them out. It stores nothing;
   the event of what replaced its inputs starts the run that derives from them. Nor is anything stored once the stored
   state is of an earlier block than the answer in `price_contract_quote`.
+- The two are accepted or refused together. `frankencoin_state` holds the state of the current block, so an answer with
+  the block time of the stored one and another price is a block that took the place of another: it replaces the stored
+  answer, and the derived prices with it, in either direction. `price_contract_quote` has no block number; the stored
+  state decides which block counts. The same answer again changes nothing there and only renews the derived prices.
+- The price route reads the listing, the prices and the answer of the contract in one statement
+  (`PriceStore.current`), the history its points and the current price in one read snapshot, and the watch of the live
+  events its three statements in one as well. So no answer shows the prices of one answer of the contract beside
+  another one, whenever the sync service commits.
 - The history begins with the first derived price, in every period: no source has an earlier one. After a stop it goes on
   with the next price, and the gap stays.
 - WFPS wraps FPS one to one, which its contract guarantees in both directions (README.md, "Exchange of ZCHF, FPS and
@@ -143,6 +151,18 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
   one stored. `price-reload` logs `price reload event missed` for a request it ends although no notification named it; a
   request from before the listener connected is caught up and not logged.
 
+**Before the migrations.** The sync service runs no migration and can start before wallet-api has run
+`1799535000000-AssetPrice` and `1799561500000-AssetReload`. It asks the catalog for a column of each (`PriceSchema`:
+`price_point.simulated`, `asset_reload.request_id`), with every run until they are there and never after that. Until
+then:
+
+- `price-quotes` and `price-history-<period>` keep the prices of Bitcoin as the build before did: the request names
+  Bitcoin alone, and no statement names a table or column the migrations add (a point is written without its mark).
+- `price-quotes-assets`, `price-history-assets`, `price-contracts`, `price-reload` and `price-simulated-marks` read and
+  write nothing. Each logs once `price job waits for the migration of the asset prices` and ends its runs as `partial`,
+  which is no success in `sync_job_state`. None of them is part of `/health`.
+- The first run after the migrations does its work: no restart is needed.
+
 Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
 | Answer of the source                                  | Bitcoin      | Another asset                                     |
@@ -168,11 +188,20 @@ that of Bitcoin included. So is one whose time lies before the first block of Bi
 hour ahead of the clock; a time less far ahead is taken as now. The time of the request never stands in for a missing
 one: it would make an old price look current, and `stale` and `outdated` below would never show.
 
-"Now" is the time of the first write of such an answer, once. `price_quote` keeps the source time the answer named and
-the time it was stored for (`ahead_source_time`, `ahead_stored_time`), and the same answer gets that time again whenever
-it is written again: by the next run of the job while the source has nothing newer, by a reload, or by a second instance.
-Taken as the now of each write, it would count as newer than a price stored between two of its writes, replace that one
-and leave a tick of its own in `price_tick`.
+"Now" is the time the answer was read at, which the job notes when the source answers and hands to the writer with every
+price of that answer (`AssetQuotes.readAt`): `price-quotes` for Bitcoin, the same time for the other assets that
+`price-quotes-assets` stores later, and `price-reload` for every asset of the one answer its run shares. A source time
+ahead of the read time is stored as the read time. So the time a price is stored for follows from the answer and its
+read alone: it is the same whenever and however often the answer is written, and in whatever order two answers are
+written the one with the newer time is the current price. An asset that waited for its turn does not replace a price
+read after it whose source time is newer than that read, and an answer written again leaves no second tick in
+`price_tick`. The read time is also the `synced_at` of the rows, and a later write of an earlier read does not move it
+back. A read time ahead of the database's clock counts as that clock's now.
+
+- Two reads of the same answer that is still ahead of the clock have two read times, so the later one is the newer
+  price, with the same value. That is one more tick per read while the source names such a time.
+- The read time is the clock of the sync service, at most the clock of the database. A sync service whose clock is
+  behind stores its prices as that much older, and they turn `stale` that much earlier.
 
 A point of a history is malformed without a positive finite price, or with a time out of the same range, for example one
 in seconds instead of milliseconds. Its place would be 1970, and `all` would keep it for good.
@@ -321,6 +350,10 @@ that brings everything missed in between.
     `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
     compares with the state told before. When the first read after the start fails, or prices are stored during it, the
     process cannot know what the apps have read, and names every asset once.
+  - The stream sends `ready` without waiting for the first read of the watch, so an app may read an answer before the
+    watch knows any. The first read therefore compares with the start of the watch, not with itself: an answer that
+    time alone changed between the start and that read, for example a price an app read as `known` that crossed its
+    limit meanwhile, is named in an event then.
   - Its reads would also repair a notification that was lost. Every read, whatever started it, compares the rows of each
     asset with the read before. When those of an asset differ and no notification named that asset, nor does within a
     second, it logs `asset price event missed` with the assets, at most ten by name. Neither a notification of another

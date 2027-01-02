@@ -77,13 +77,13 @@ describe('ContractPriceStore', () => {
   describe('accepting what was derived', () => {
     const none = { currency: null, rate: null, source_time: null, synced_at: null };
     const known: ContractPrice = { asset: 'FPS', price: EXACT, time: ago(MINUTE), rates: [] };
-    /** Accepts `contract` in a transaction that reads `rows` as the stored state, and `older` from the write. */
-    const accept = (simulated: boolean, rows: unknown[], contract = known, older = false) => {
+    /** Accepts `contract` in a transaction that reads `rows` as the stored state, and `same` from the write. */
+    const accept = (simulated: boolean, rows: unknown[], contract = known, same = true) => {
       const tx = new RecordingDb((sql) => {
         if (sql.includes('FROM "frankencoin_state"')) {
           return rows;
         }
-        return sql.includes('INSERT INTO "price_contract_quote"') ? [{ older }] : [];
+        return sql.includes('INSERT INTO "price_contract_quote"') ? [{ same }] : [];
       });
       return { tx, answer: new ContractPriceStore(new RecordingDb(), simulated).accept(tx, contract) };
     };
@@ -98,7 +98,9 @@ describe('ContractPriceStore', () => {
         ['FPS', EXACT, ago(MINUTE), simulated],
       ]);
       expect(tx.calls[0].sql).toContain('pg_advisory_xact_lock');
-      expect(tx.calls[2].sql).toContain('WHERE c."source_time" < EXCLUDED."source_time"');
+      // A later block replaces the stored answer, and so does another answer of the same block time.
+      expect(tx.calls[2].sql).toContain('WHERE c."source_time" < EXCLUDED."source_time" OR (c."source_time" =');
+      expect(tx.calls[2].sql).toContain('c."price" <> EXCLUDED."price" OR c."simulated" <> EXCLUDED."simulated"');
     });
 
     it.each<[string, unknown[]]>([
@@ -125,7 +127,7 @@ describe('ContractPriceStore', () => {
     });
 
     it('says when the stored answer of the contract is of a later block than the state', async () => {
-      await expect(accept(false, [{ ...state, ...none }], known, true).answer).resolves.toBe('older');
+      await expect(accept(false, [{ ...state, ...none }], known, false).answer).resolves.toBe('older');
     });
   });
 });
@@ -283,7 +285,11 @@ describe('the contract prices in the sync service', () => {
         return [{ now: time }];
       }
       if (sql.includes('INSERT INTO "price_contract_quote"')) {
-        return [{ older: false }];
+        return [{ same: true }];
+      }
+      if (sql.includes('pg_attribute')) {
+        // The migrations of the asset prices have run.
+        return [{}];
       }
       return sql.includes('FROM "price_source"')
         ? [{ asset: 'ZCHF', market_id: 'frankencoin', simulated_usd: 1.25 }]
@@ -314,7 +320,7 @@ describe('the contract prices in the sync service', () => {
     await run('price-quotes');
     expect(trigger).not.toHaveBeenCalledWith(CONTRACT_PRICE_JOB, expect.anything());
     await run('price-quotes-assets');
-    // Told by the time of the write, which is the sync time of the rows.
+    // Told by the time the answer was read at, which is the sync time of the rows.
     expect(trigger).toHaveBeenLastCalledWith(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: time.getTime() });
     await run(CONTRACT_PRICE_JOB);
     expect(getJson).toHaveBeenCalledTimes(1);
@@ -341,10 +347,10 @@ describe('the contract prices in the sync service', () => {
     const writer = new PriceWriter(Object.assign(db, { transaction }) as never);
     const quotes = [{ currency: 'chf' as const, price: 1350 }];
     await writer.saveQuotes([{ asset: 'FPS', quotes, sourceTime: ago(MINUTE) }], ago(5_000));
-    const [, , quote, , , points] = db.calls;
+    const [, quote, , , points] = db.calls;
     expect(quote.sql).toContain('EXCLUDED."source_time" >= "price_quote"."source_time"');
-    expect(quote.sql).toContain('least(now(), $7::timestamptz)');
-    expect(quote.params).toEqual([['FPS'], ['chf'], [1350], [ago(MINUTE)], false, [null], ago(5_000)]);
+    expect(quote.sql).toContain('least(now(), $6::timestamptz)');
+    expect(quote.params).toEqual([['FPS'], ['chf'], [1350], [ago(MINUTE)], false, ago(5_000)]);
     expect(points.sql).toContain('least(now(), $7::timestamptz)');
     expect(points.sql).toContain('"price" = EXCLUDED."price"');
     expect(points.params).toEqual([

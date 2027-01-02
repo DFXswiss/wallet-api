@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { Queryable } from '../database/read-snapshot';
+import { Queryable, inSnapshot } from '../database/read-snapshot';
 import { PRICE_ASSET, PriceCurrency, PricePeriod } from './price-periods';
 
 export type PriceQuoteRow = {
@@ -42,6 +42,12 @@ export type PriceSourceRow = {
 /** The newest answer of a price contract, as an exact decimal in its quote asset. */
 export type ContractQuoteRow = { price: string; sourceTime: Date; simulated: boolean };
 
+/** The stored rows the answer of the current price of one asset rests on. */
+export type PriceRows = { listed: PriceSourceRow; quotes: PriceQuoteRow[]; contract: ContractQuoteRow | null };
+
+/** SQL of a time as whole milliseconds since 1970, which JSON carries exactly; the driver reads a time the same way. */
+const MS = (column: string) => `floor(extract(epoch FROM ${column}) * 1000)::bigint`;
+
 /**
  * Reads the prices that the sync service keeps in `price_quote` and `price_point` (docs/sync-migration-plan.md, step
  * 4) and `price_contract_quote`, and the list of the priced assets, `price_source`. The endpoints only read these
@@ -69,13 +75,65 @@ export class PriceStore {
       : null;
   }
 
-  /** The newest answer of the price contract of `priceAsset`, or null while none is stored. */
-  async contractQuote(priceAsset: string): Promise<ContractQuoteRow | null> {
-    const [row]: { price: string; source_time: Date; simulated: boolean }[] = await this.dataSource.query(
-      `SELECT "price"::text AS "price", "source_time", "simulated" FROM "price_contract_quote" WHERE "price_asset" = $1`,
-      [priceAsset],
+  /**
+   * Everything the answer of the current price of `asset` rests on, or null when the asset is not listed: how it is
+   * listed, its prices, and the newest answer of its price contract. One statement reads them, so they are of one
+   * committed state: the sync service stores the answer of a contract and the prices derived from it in one
+   * transaction, and a read of the two by two statements could show the prices of one answer beside another answer.
+   */
+  async current(asset: string): Promise<PriceRows | null> {
+    type Quote = { currency: string; price: number; sourceMs: number; syncedMs: number; simulated: boolean };
+    const [row]: {
+      price_asset: string | null;
+      source: PriceSourceRow['source'];
+      quote_asset: string | null;
+      test_value: boolean;
+      quotes: Quote[];
+      contract: { price: string; sourceMs: number; simulated: boolean } | null;
+    }[] = await this.dataSource.query(
+      `SELECT s."price_asset", s."source", s."quote_asset", s."test_value",
+         (SELECT coalesce(json_agg(json_build_object('currency', q."currency", 'price', q."price",
+              'sourceMs', ${MS('q."source_time"')}, 'syncedMs', ${MS('q."synced_at"')}, 'simulated', q."simulated")
+              ORDER BY q."currency"), '[]'::json)
+            FROM "price_quote" AS q WHERE q."asset" = s."price_asset") AS "quotes",
+         (SELECT json_build_object('price', c."price"::text, 'sourceMs', ${MS('c."source_time"')},
+              'simulated', c."simulated")
+            FROM "price_contract_quote" AS c WHERE c."price_asset" = s."price_asset") AS "contract"
+       FROM "price_source" AS s WHERE s."asset" = $1`,
+      [asset],
     );
-    return row ? { price: row.price, sourceTime: new Date(row.source_time), simulated: row.simulated } : null;
+    if (!row) {
+      return null;
+    }
+    const { contract } = row;
+    return {
+      listed: {
+        priceAsset: row.price_asset,
+        source: row.source,
+        quoteAsset: row.quote_asset,
+        testValue: row.test_value,
+      },
+      quotes: row.quotes.map((quote) => ({
+        currency: quote.currency,
+        price: Number(quote.price),
+        sourceTime: new Date(Number(quote.sourceMs)),
+        syncedAt: new Date(Number(quote.syncedMs)),
+        simulated: quote.simulated,
+      })),
+      contract: contract && {
+        price: contract.price,
+        sourceTime: new Date(Number(contract.sourceMs)),
+        simulated: contract.simulated,
+      },
+    };
+  }
+
+  /**
+   * `read` with a store whose reads all see one committed state (`inSnapshot`): for an answer that rests on more than
+   * one statement.
+   */
+  snapshot<T>(read: (store: PriceStore) => Promise<T>): Promise<T> {
+    return inSnapshot(this.dataSource, (db) => read(new PriceStore(db)));
   }
 
   async quotes(priceAsset: string = PRICE_ASSET): Promise<PriceQuoteRow[]> {

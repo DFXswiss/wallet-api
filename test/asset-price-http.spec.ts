@@ -61,7 +61,7 @@ describe('asset price routes over HTTP', () => {
       cacheControl: 'no-cache',
       body: { asset: 'ETH', state: 'known', chf: null, usd: 3000, syncedAt: time.toISOString() },
     });
-    expect(store.source).toHaveBeenCalledWith('ETH');
+    expect(store.current).toHaveBeenCalledWith('ETH');
   });
 
   it('answers an unknown price with no-cache, also for the key of a test asset', async () => {
@@ -74,7 +74,7 @@ describe('asset price routes over HTTP', () => {
         body: { asset: 'test:BTC', state: 'unknown', reason: 'not_synced', chf: null, eur: null, usd: null },
       });
     }
-    expect(store.source).toHaveBeenLastCalledWith('test:BTC');
+    expect(store.current).toHaveBeenLastCalledWith('test:BTC');
   });
 
   it('answers a known history with no-cache and without a Last-Modified', async () => {

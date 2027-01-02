@@ -33,8 +33,10 @@ import {
   missingPoints,
   seriesHoles,
 } from './price-series';
+import { PriceSchema, afterMigration } from './price-schema';
 import {
   PriceSimulator,
+  SIMULATED_BITCOIN_ONLY,
   SIMULATED_PRICE_CONFIG,
   SIMULATED_PRICE_ENVIRONMENTS,
   simulatedPrice,
@@ -93,6 +95,11 @@ export type PriceJobTools = {
   answered?(body: unknown): void;
   /** Whether the service is stopping: the history of the other assets then ends its run. */
   stopping?(): boolean;
+  /**
+   * Whether the migrations of the asset prices have run (`PriceSchema.reloads`); absent where they always have. Until
+   * then the jobs of Bitcoin work as before them, and those of the other assets wait (`afterMigration`).
+   */
+  migrated?(): Promise<boolean>;
   now?: () => number;
 };
 
@@ -107,8 +114,8 @@ type AssetJobContext = {
   assets(): Promise<PriceSource[]>;
 };
 
-/** An answer of the quote job, for the prices of the assets but Bitcoin in it. */
-type QuoteAnswer = { body: unknown; assets: readonly PriceSource[] };
+/** An answer of the quote job, for the prices of the assets but Bitcoin in it, and when it was read. */
+type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; readAt: Date };
 
 /** The event of an answer, told by its number. */
 export const QUOTE_ANSWER_EVENT = 'answer';
@@ -134,8 +141,13 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
  */
 export function priceJobs(config: PriceSyncConfig, client: Client, writer: Writer, tools: PriceJobTools): SyncJob[] {
   const now = tools.now ?? Date.now;
+  const migrated = tools.migrated ?? (async () => true);
+  // Before the migration there is no list of the assets: Bitcoin is asked for alone, as before it.
   const assets = async () =>
-    servesEveryCoin(config) ? (await writer.sources()).filter((source) => source.asset !== PRICE_ASSET) : [];
+    servesEveryCoin(config) && (await migrated())
+      ? (await writer.sources()).filter((source) => source.asset !== PRICE_ASSET)
+      : [];
+  const waiting = (job: SyncJob) => (tools.migrated ? afterMigration(job, migrated, tools.log) : job);
   const context: AssetJobContext = { config, client, writer, tools, now, assets };
   const assetQuotes = assetQuoteJob(context);
   const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS);
@@ -151,18 +163,21 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       });
       const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
       const body = await askQuotes({ config, client }, marketIds);
+      // The read time of every price of the answer, also of those the job of the other assets stores later.
+      const readAt = new Date(now());
       tools.answered?.(body);
       try {
-        const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, now());
+        const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, readAt.getTime());
         if (!parsed) {
           throw new Error('malformed price answer');
         }
-        // The writer takes a source time ahead of the database's clock as its now.
-        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: parsed.quotes, sourceTime: parsed.sourceTime }]);
-        return { lagSeconds: lag(now(), Math.min(parsed.sourceTime.getTime(), now()) / 1000) };
+        const { quotes: prices, sourceTime } = parsed;
+        // The writer takes a source time ahead of the read time as that time.
+        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt }]);
+        return { lagSeconds: lag(now(), Math.min(sourceTime.getTime(), readAt.getTime()) / 1000) };
       } finally {
         // Not awaited, and also without a price of Bitcoin.
-        assetQuotes.take({ body, assets: others });
+        assetQuotes.take({ body, assets: others, readAt });
       }
     },
   };
@@ -213,7 +228,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       return stalest < Infinity ? { lagSeconds: lag(now(), stalest) } : {};
     },
   }));
-  return [quotes, ...history, assetQuotes.job, assetHistoryJob(context)];
+  return [quotes, ...history, waiting(assetQuotes.job), waiting(assetHistoryJob(context))];
 }
 
 /**
@@ -244,7 +259,7 @@ function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
  * could store none of the prices it got fails. An answer whose own start never came was left to the interval, the safety
  * net, or to the start of another one: the run that stores it logs that the event was missed.
  */
-function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
+function assetQuoteJob({ writer, tools }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
   let waiting: (QuoteAnswer & { id: number }) | null = null;
   let taken = 0;
   // The answers the job was started for, but those before the last one it took up.
@@ -308,18 +323,19 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (!waiting) {
         return;
       }
-      const { id, body, assets } = waiting;
+      const { id, body, assets, readAt } = waiting;
       waiting = null;
       const troubles = new Map<string, string>();
       const prices: AssetQuotes[] = [];
       for (const { asset, marketId } of assets) {
         try {
-          const parsed = parseSimplePrice(body, marketId, true, now());
+          // Judged and stored by the time the answer was read, not by the time this run got to it.
+          const parsed = parseSimplePrice(body, marketId, true, readAt.getTime());
           if (!parsed) {
             troubles.set(asset, 'the price source has no price');
             continue;
           }
-          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime });
+          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime, readAt });
           if (parsed.missing.length > 0) {
             troubles.set(asset, `the price source has no price in ${parsed.missing.join(', ')}`);
           }
@@ -503,7 +519,10 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
       }
     };
     let isStopping = false;
-    const tools = { log, retry, stopping: () => isStopping };
+    // The sync service runs no migrations and can start before wallet-api has run those of the asset prices.
+    const schema = new PriceSchema(db);
+    const migrated = () => schema.reloads();
+    const tools = { log, retry, stopping: () => isStopping, migrated };
     const reloadJob = (source: PriceReloadDependencies['source'], stored?: PriceJobTools['stored']) =>
       new PriceReloadJob({ reloads: new PriceReloadStore(db), source, log, stored, stopping: tools.stopping });
     const moduleOf = (jobs: readonly SyncJob[], reload: PriceReloadJob): SyncModule => {
@@ -513,7 +532,7 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
         () => trigger(PRICE_RELOAD_JOB),
       );
       return {
-        jobs: [...jobs, reload],
+        jobs: [...jobs, afterMigration(reload, migrated, log)],
         start: async () => listener.start(),
         stopping: () => {
           isStopping = true;
@@ -525,24 +544,27 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
     const isChainSimulated = config.environment !== 'prd';
     const contracts = {
       store: new ContractPriceStore(db, isChainSimulated),
-      writer: new PriceWriter(db, isChainSimulated),
+      writer: new PriceWriter(db, isChainSimulated, schema),
     };
     if (prices) {
-      const writer = new PriceWriter(db);
+      const writer = new PriceWriter(db, false, schema);
       const client = new HttpJsonClient();
       const stored = (syncedAt: Date) =>
         trigger(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
       const reload = reloadJob({ config: prices, client, writer, budget: reloadBudget(writer), contracts }, stored);
       const jobs = priceJobs(prices, client, writer, { ...tools, stored, budget: historyBudget(writer) });
-      return moduleOf([...jobs, contractPriceJob(contracts.store, contracts.writer, log)], reload);
+      const derived = afterMigration(contractPriceJob(contracts.store, contracts.writer, log), migrated, log);
+      return moduleOf([...jobs, derived], reload);
     }
     if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
       log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-      const writer = new PriceWriter(db, true);
-      const source = { config: SIMULATED_PRICE_CONFIG, client: new PriceSimulator(() => writer.sources()) };
+      const writer = new PriceWriter(db, true, schema);
+      // Until `price_source` is there the simulator knows Bitcoin alone, the one coin that is asked for then.
+      const coins = async () => ((await migrated()) ? writer.sources() : SIMULATED_BITCOIN_ONLY);
+      const source = { config: SIMULATED_PRICE_CONFIG, client: new PriceSimulator(coins) };
       const jobs = priceJobs(source.config, source.client, writer, { ...tools, budget: UNLIMITED });
       const reload = reloadJob({ ...source, writer, budget: UNLIMITED_RELOADS, contracts });
-      return moduleOf([...jobs, simulatedMarksJob(writer)], reload);
+      return moduleOf([...jobs, afterMigration(simulatedMarksJob(writer), migrated, log)], reload);
     }
     log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
     return moduleOf([], reloadJob(null));

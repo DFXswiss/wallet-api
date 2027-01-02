@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { Queryable } from '../database/read-snapshot';
+import { Queryable, inSnapshot } from '../database/read-snapshot';
 import { historyBasis, priceAnswer, syncLimitOf, wholePeriodFrom } from './asset-price.service';
 import {
   PERIOD_FRESH_MS,
@@ -106,8 +106,8 @@ export function changedStates(before: AnswerStates, now: AnswerStates): StateCha
 }
 
 /**
- * Reads the rows of every listed asset at once, from the database only: three statements, whatever the number of
- * accounts. Of a series it reads the two ends by the primary key, and all points only for Bitcoin, the one asset whose
+ * Reads the rows of every listed asset at once, from the database only: three statements in one read snapshot, whatever
+ * the number of accounts. Of a series it reads the two ends by the primary key, and all points only for Bitcoin, the one asset whose
  * series may hold simulated beside real points (docs/asset-prices.md, "Simulator"). The same rows always come in the same
  * order, so two reads can be compared.
  */
@@ -115,7 +115,12 @@ export function changedStates(before: AnswerStates, now: AnswerStates): StateCha
 export class AssetStateStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
-  async read(): Promise<AssetRows[]> {
+  /** In one snapshot: the three statements see one committed state, so the rows of an asset belong together. */
+  read(): Promise<AssetRows[]> {
+    return inSnapshot(this.dataSource, (db) => this.readWith(db));
+  }
+
+  private async readWith(db: Queryable): Promise<AssetRows[]> {
     const listed: {
       asset: string;
       price_asset: string;
@@ -125,7 +130,7 @@ export class AssetStateStore {
       contract_price: string | null;
       contract_time: Date;
       contract_simulated: boolean;
-    }[] = await this.dataSource.query(
+    }[] = await db.query(
       `SELECT s."asset", s."price_asset", s."source", s."quote_asset", s."test_value",
          c."price"::text AS "contract_price", c."source_time" AS "contract_time", c."simulated" AS "contract_simulated"
        FROM "price_source" AS s LEFT JOIN "price_contract_quote" AS c ON c."price_asset" = s."price_asset"
@@ -138,7 +143,7 @@ export class AssetStateStore {
       source_time: Date;
       synced_at: Date;
       simulated: boolean;
-    }[] = await this.dataSource.query(
+    }[] = await db.query(
       `SELECT "asset", "currency", "price", "source_time", "synced_at", "simulated" FROM "price_quote"
        WHERE "asset" IN (SELECT "price_asset" FROM "price_source") ORDER BY "asset", "currency"`,
     );
@@ -151,7 +156,7 @@ export class AssetStateStore {
       synced_at: Date;
       some_simulated: boolean;
       all_simulated: boolean;
-    }[] = await this.dataSource.query(
+    }[] = await db.query(
       `SELECT k."asset", c."currency", r."resolution", extract(epoch FROM o."time")::bigint AS "oldest",
          extract(epoch FROM n."time")::bigint AS "newest", n."synced_at",
          coalesce(b."some", n."simulated") AS "some_simulated", coalesce(b."all", n."simulated") AS "all_simulated"

@@ -37,14 +37,16 @@ export class AssetPriceService {
   /**
    * The current price of one unit of `asset` in every currency. Every code that needs a current price of an asset reads
    * it here. The current price of a real asset is `unknown` while only a simulated one is stored: an amount could be
-   * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed.
+   * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed. The prices and the answer of the
+   * contract they are derived from are read as one state of the database (`PriceStore.current`): the answer never
+   * shows the prices of one answer of the contract beside another.
    */
   async current(asset: string, now: number = Date.now()): Promise<AssetPriceDto> {
-    const listed = await this.listed(asset);
-    const { priceAsset, source } = listed;
-    const rows = priceAsset === null ? [] : await this.store.quotes(priceAsset);
-    const contract = priceAsset !== null && source === 'contract' ? await this.store.contractQuote(priceAsset) : null;
-    return priceAnswer(asset, listed, rows, contract, now);
+    const rows = ASSET_KEY.test(asset) ? await this.store.current(asset) : null;
+    if (!rows) {
+      throw walletError(404, 'AssetNotFound');
+    }
+    return priceAnswer(asset, rows.listed, rows.quotes, rows.contract, now);
   }
 
   /**
@@ -64,14 +66,19 @@ export class AssetPriceService {
   ): Promise<AssetPriceHistoryDto> {
     const currency = parseCurrency(rawCurrency);
     const period = parsePeriod(rawPeriod);
-    const { priceAsset, source, testValue } = await this.listed(asset);
+    // The points and the current price they are judged with are of one state of the database.
+    const { listed, series, quote } = await this.store.snapshot(async (store) => {
+      const found = await this.listed(asset, store);
+      const points = found.priceAsset === null ? null : await store.series(currency, period, found.priceAsset);
+      const quotes = found.priceAsset === null || points === null ? [] : await store.quotes(found.priceAsset);
+      return { listed: found, series: points, quote: quotes.find((row) => row.currency === currency) };
+    });
+    const { priceAsset, source, testValue } = listed;
     const base = { asset, currency, period, source, testValue };
-    const series = priceAsset === null ? null : await this.store.series(currency, period, priceAsset);
     if (priceAsset === null || series === null) {
       const reason = priceAsset === null ? 'no_source' : 'not_synced';
       return { ...base, state: 'unknown', reason, points: [], change: null, simulated: false };
     }
-    const quote = (await this.store.quotes(priceAsset)).find((row) => row.currency === currency);
     const newest = series.points[series.points.length - 1].time;
     const { simulated, hasChange, sourceTime } = historyBasis({ ...series, newest }, quote);
     const stale =
@@ -88,8 +95,8 @@ export class AssetPriceService {
   }
 
   /** How `asset` is listed for prices, or 404 `AssetNotFound`. */
-  async listed(asset: string): Promise<PriceSourceRow> {
-    const listed = ASSET_KEY.test(asset) ? await this.store.source(asset) : null;
+  async listed(asset: string, store: Pick<PriceStore, 'source'> = this.store): Promise<PriceSourceRow> {
+    const listed = ASSET_KEY.test(asset) ? await store.source(asset) : null;
     if (!listed) {
       throw walletError(404, 'AssetNotFound');
     }

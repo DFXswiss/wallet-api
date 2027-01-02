@@ -71,6 +71,8 @@ export class AssetStateWatch {
   private told: AnswerStates | null = null;
   /** The apps may have read an answer before the first states were read, and it may have changed since. */
   private unsure = false;
+  /** When the watch was started: from then on an app may have read an answer. */
+  private startedAt = 0;
   /** The rows of each asset in the last read, as text. */
   private stored: ReadonlyMap<string, string> | null = null;
   /** The assets that were announced since the last successful read began, or `EVERY_ASSET`. */
@@ -89,9 +91,15 @@ export class AssetStateWatch {
     this.retryMs = options.minRetryMs;
   }
 
-  /** Starts with the first open stream, whose client reads every answer it shows after `ready`. */
+  /**
+   * Starts with the first open stream, whose client reads every answer it shows after `ready`, which the stream sends
+   * without waiting for the first read here. So the first read does not take what it finds as what the apps know: an
+   * instant that passed between this start and that read changed an answer an app may have read before it, and the
+   * read tells of it (`read`).
+   */
   start(): void {
     this.running = true;
+    this.startedAt = Date.now();
     this.told = null;
     this.unsure = false;
     this.stored = null;
@@ -152,6 +160,9 @@ export class AssetStateWatch {
         } else if (this.unsure) {
           const all = assets.map(({ asset }) => asset);
           this.deliver({ price: all, history: all });
+        } else {
+          // The first states: an app read its answers since the start, so what time alone changed since then is told.
+          this.deliver(changedStates(answerStates(assets, this.startedAt), states));
         }
         this.told = states;
         this.compare(assets, named);

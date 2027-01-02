@@ -332,13 +332,19 @@ Every current price of Bitcoin is also kept for good in `price_tick`, one row pe
 asset the first price of each hour): CoinGecko's
 `last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
 a price without it is malformed, and so is one with a time before 2009 or more than an hour ahead. Any other source time
-ahead of the database's clock is taken as its now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
+ahead of the time its answer was read at is taken as that time, whenever the price is written, so no price is stored for
+a time it was not yet known at (asset-prices.md, "Sync jobs"). With the proxy's 60 s cache that is about one row a minute
 per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 
 `price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
-only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`.
+only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`,
+which is the time the answer was read at and never moves back.
+
+The service can start before the migrations of the asset prices have run. The jobs of Bitcoin then write as before
+them, and every other job of this table waits without a read or a write and ends its runs as `partial`, until the
+catalog shows the migrations (asset-prices.md, "Sync jobs", "Before the migrations").
 A series point at a source time it already holds keeps its price, so a current price fetched again for a source time
 already stored changes none of them.
 
