@@ -9,8 +9,8 @@ import { HealthServer } from '../../../src/sync/health-server';
 import { JobRunner } from '../../../src/sync/job-runner';
 import { JobStateStore } from '../../../src/sync/job-state.store';
 import { SyncMetrics } from '../../../src/sync/metrics';
-import { WaystoneGrantWake } from '../../../src/sync/waystone/waystone-grant-wake';
-import { WAYSTONE_INTERVAL_MS } from '../../../src/sync/waystone/waystone-job';
+import { KEEP_BLOCKS } from '../../../src/sync/waystone/waystone-chain';
+import { WAYSTONE_INTERVAL_MS, WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import {
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
@@ -22,13 +22,12 @@ import {
   postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
 import {
-  KEEP_BLOCKS,
   MAX_BLOCKS_PER_RUN,
   NO_SHARED_FAUCET,
   SCAN_ATTEMPTS,
   SCAN_CHUNK,
   SharedJobBounds,
-  WAYSTONE_RUN_LIMIT_MS,
+  UTXO_SHARE,
   WAYSTONE_SHARED_JOB,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
@@ -40,6 +39,7 @@ import {
 import { STATEMENT_LIMIT_MS } from '../../../src/sync/waystone/waystone-statements';
 import { UTXO_WRITE_BATCH, storeUtxos } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
@@ -49,14 +49,16 @@ import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { pollUntil } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { networksWith } from '../../wallet-networks.fixtures';
+import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { waystoneRows } from '../support/waystone-rows';
+import { MOCK_COOKIE, MockRpcError, REGTEST_GENESIS_HASH, WaystoneNodeMock } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
-const LIVE = liveOutput('secp521r1', fromHex(`01${'23'.repeat(65)}`));
+const LIVE = liveOutput(fromHex(TRIPLE_KEY));
 const SCRIPT = toHex(LIVE.scriptPubKey);
 
 function roleUrl(role: string): string {
@@ -91,8 +93,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
 
   beforeEach(async () => {
     await owner.query(
-      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_chain_block", "sync_job_state"
-         CASCADE`,
+      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_chain_block", "waystone_incoming",
+         "waystone_grant", "sync_job_state" CASCADE`,
     );
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
     node = new WaystoneNodeMock();
@@ -143,29 +145,142 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       [payment(n), account],
     );
     await owner.query(
-      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "created_at")
-       VALUES ($1, $1, $2, $3, $4, $5)`,
+      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "created_at",
+         "rules_version") VALUES ($1, $1, $2, $3, $4, $5, 3)`,
       [payment(n), account, txidOf(n), hexOf(n), createdAt],
     );
   }
 
-  it('checks the node first: regtest and patched, else unavailable with nothing else asked', async () => {
+  it('checks the node first: regtest, the rules version, the genesis block, else unavailable', async () => {
+    const mismatch = async (reason: string) => {
+      await run();
+      expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason }]);
+    };
     node.chain = 'main';
-    await run();
+    await mismatch('node chain is main, not regtest');
     node.chain = 'regtest';
-    node.patched = 'true';
-    await run();
+    node.rules = { waystone_rules_version: true };
+    await mismatch('node does not enforce Waystone rules version 3');
     expect(node.methods()).toEqual(['getblockchaininfo', 'getblockchaininfo']);
-    expect(await nodeState()).toEqual([
-      { status: 'unavailable', height: null, reason: 'node is not the patched Waystone regtest node' },
-    ]);
+    node.rules = { waystone_rules_version: 3 };
+    node.genesis = REGTEST_GENESIS_HASH;
+    await mismatch(`node chain has the genesis block ${REGTEST_GENESIS_HASH}, another network`);
+    expect(node.methods().slice(2)).toEqual(['getblockchaininfo', 'getblockhash']);
     node.handlers.getblockchaininfo = () => {
       throw new MockRpcError('Loading block index');
     };
-    await run();
-    expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason: 'Loading block index' }]);
+    await mismatch('Loading block index');
     expect(queue.requests).toEqual([]);
-    expect(log.messages('warn')).toEqual(Array(3).fill('waystone shared node unavailable'));
+    expect(log.messages('warn')).toEqual(Array(4).fill('waystone shared node unavailable'));
+  });
+
+  describe('the rules generations (README.md, "Rules generations")', () => {
+    /**
+     * What the earlier generation left behind after the migration: scanned blocks far above the new chain and one at a
+     * height the new chain has too, a payment and a grant confirmed in them, one of each that ended, and their outputs.
+     */
+    async function earlierRows(): Promise<void> {
+      await owner.query(
+        `INSERT INTO "waystone_chain_block" ("height", "hash") VALUES (100, 'old100'), (499, 'old499'), (500, 'old500')`,
+      );
+      for (const n of [11, 12]) {
+        await storePayment(n);
+      }
+      await owner.query(
+        `UPDATE "waystone_payment" SET "rules_version" = 2, "status" = 'confirmed', "block_hash" = 'old500',
+           "height" = 500, "submitted_at" = now(), "submit_count" = 1, "attempt_height" = 498 WHERE "id" = $1`,
+        [payment(11)],
+      );
+      await owner.query(
+        `UPDATE "waystone_payment" SET "rules_version" = 2, "status" = 'rejected', "reason" = 'ended' WHERE "id" = $1`,
+        [payment(12)],
+      );
+      await owner.query(
+        `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "status", "txid",
+           "signed_tx", "block_hash", "height", "attempt_height") VALUES
+           (gen_random_uuid(), $1, 'a1', 's1', 'confirmed', 'g1', '02', 'old499', 499, 490),
+           (gen_random_uuid(), NULL, 'a2', 's2', 'failed', 'g2', '02', NULL, NULL, 490)`,
+        [ACCOUNT],
+      );
+      await owner.query(`INSERT INTO "waystone_utxo" VALUES ('g1', 0, $1, 10000, 499, false)`, [SCRIPT]);
+      await owner.query(`INSERT INTO "waystone_incoming" VALUES ('g1', 0, $1, 10000, 'old499', 499)`, [SCRIPT]);
+    }
+
+    /** A wallet of this generation with an open payment and a block it has seen. */
+    async function currentRows(): Promise<void> {
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
+        [ACCOUNT, LIVE.address, SCRIPT],
+      );
+      await storePayment(1);
+      await owner.query(`INSERT INTO "waystone_chain_block" ("height", "hash", "rules_version") VALUES (7, 'n7', 3)`);
+      await owner.query(`INSERT INTO "waystone_utxo" VALUES ('u1', 0, $1, 5, 7, false, 3)`, [SCRIPT]);
+    }
+
+    it('reports the node of the earlier generation as unavailable and changes no stored row', async () => {
+      await earlierRows();
+      await currentRows();
+      const before = await waystoneRows(owner);
+      node.asEarlierGeneration();
+      await run();
+      await run();
+      expect(await nodeState()).toEqual([
+        { status: 'unavailable', height: null, reason: 'node does not enforce Waystone rules version 3' },
+      ]);
+      // Neither a block nor an output of the node was read, nothing went to the producer.
+      expect(node.methods()).toEqual(['getblockchaininfo', 'getblockchaininfo']);
+      expect(queue.requests).toEqual([]);
+      expect(await waystoneRows(owner)).toEqual(before);
+    });
+
+    it('never queues or submits a row of the earlier chain when the new one starts at a lower height', async () => {
+      await earlierRows();
+      const before = await waystoneRows(owner, 2);
+      // The new chain has other blocks at the same heights and passes the height of the earlier one later.
+      await run();
+      for (let n = 0; n < 5; n++) {
+        node.mineTxids([]);
+        await run();
+      }
+      node.height = 600;
+      for (let n = 0; n < 12; n++) {
+        await run();
+      }
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 600, reason: null }]);
+      expect(await waystoneRows(owner, 2)).toEqual(before);
+      expect(queue.requests).toEqual([]);
+      expect(log.messages('warn')).toEqual([]);
+      const scanned = (await waystoneRows(owner, 3)).waystone_chain_block as { height: number }[];
+      expect(scanned.map((block) => block.height).sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 501 }, (_, index) => 100 + index),
+      );
+    });
+
+    it('leaves a payment an earlier image still queues alone, also when its txid is in a block', async () => {
+      await run();
+      await storePayment(1);
+      await owner.query(`UPDATE "waystone_payment" SET "rules_version" = 2, "attempt_height" = 3`);
+      const before = await waystoneRows(owner, 2);
+      node.mineTxids([txidOf(1)]);
+      await run();
+      expect(queue.requests).toEqual([]);
+      expect(await waystoneRows(owner, 2)).toEqual(before);
+    });
+
+    it('replaces the outputs of this generation only', async () => {
+      await earlierRows();
+      await currentRows();
+      await run();
+      const rows = async () =>
+        ((await waystoneRows(owner)).waystone_utxo as { txid: string; rules_version: number }[]).map((row) => [
+          row.txid,
+          row.rules_version,
+        ]);
+      // The node has no output for the address: the one of this generation is gone, the earlier one stays.
+      expect(await rows()).toEqual([['g1', 2]]);
+    });
   });
 
   it('starts at the tip, never mines, and calls only the read methods of the shared mode', async () => {
@@ -183,15 +298,99 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     );
     expect(
       WAYSTONE_NODE_METHODS.filter((method) => !(WAYSTONE_SHARED_NODE_METHODS as readonly string[]).includes(method)),
-    ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction']);
+    ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction', 'getrpcinfo']);
     expect(used.has('generatetoaddress') || used.has('generateblock')).toBe(false);
+  });
+
+  it('starts its first scan at the tip for an attempt there, and after the genesis block for one without a hash', async () => {
+    await storePayment(1);
+    await owner.query(`UPDATE "waystone_payment" SET "attempt_height" = 100, "attempt_hash" = $1`, [
+      node.blockHash(100),
+    ]);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([100]);
+    await owner.query(`TRUNCATE "waystone_chain_block"`);
+    await owner.query(`UPDATE "waystone_payment" SET "attempt_hash" = NULL`);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual(
+      Array.from({ length: MAX_BLOCKS_PER_RUN }, (_, n) => n + 1),
+    );
+  });
+
+  it('says on the event path what a run found, and starts the next one for blocks beyond its bound', async () => {
+    const trigger = jest.fn();
+    const wake = new WaystoneWake(trigger, log);
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+      Date.now,
+      null,
+      false,
+      {},
+      wake,
+    );
+    await job.run();
+    await storePayment(1);
+    wake.work(`payment:${payment(1)}`);
+    await job.run();
+    expect(queue.submitted()).toEqual([hexOf(1)]);
+    expect(log.messages('warn')).toEqual([]);
+    // Nothing announced the second payment and the blocks: the interval found them.
+    await storePayment(2);
+    for (let n = 0; n <= MAX_BLOCKS_PER_RUN; n++) {
+      node.mineTxids([]);
+    }
+    const missed = (kind: string) => ({
+      level: 'warn',
+      message: 'waystone event path failed: the interval found what no event announced',
+      fields: { found: [kind] },
+    });
+    const warnings = () => log.entries.filter((entry) => entry.level === 'warn');
+    await job.run();
+    // Behind the tip the run cannot tell yet whether an event of a higher block covers the ones it read.
+    expect(warnings()).toEqual([missed('payment')]);
+    expect(trigger).toHaveBeenCalledTimes(2);
+    await job.run();
+    // The run that reaches the tip judges the blocks of both.
+    expect(warnings()).toEqual([missed('payment'), missed('block')]);
+    expect((await blocks()).at(-1)?.height).toBe(node.height);
+    expect(trigger).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes only the outputs that changed', async () => {
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
+      [ACCOUNT, LIVE.address, SCRIPT],
+    );
+    const [u1, u2, u3] = ['1', '2', '3'].map((digit) => digit.repeat(64));
+    const output = (txid: string, amount: number) => ({
+      txid,
+      vout: 0,
+      scriptPubKey: SCRIPT,
+      amount,
+      height: 90,
+      coinbase: false,
+    });
+    const rows = () =>
+      owner.query(`SELECT "txid", "amount_sats", "xmin"::text AS "written" FROM "waystone_utxo" ORDER BY "txid"`);
+    node.unspents = [output(u1, 0.5), output(u2, 0.25)];
+    await run();
+    const [first, second] = await rows();
+    expect([first.amount_sats, second.amount_sats]).toEqual(['50000000', '25000000']);
+    node.unspents = [output(u1, 0.5), output(u3, 0.125)];
+    await run();
+    expect(await rows()).toEqual([first, { txid: u3, amount_sats: '12500000', written: expect.any(String) }]);
   });
 
   it('fails queued faucet requests: the shared network has no faucet', async () => {
     await owner.query(
-      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address") VALUES
-         ('00000000-0000-4000-8000-00000000f001', $1, 'bcrt1z'),
-         ('00000000-0000-4000-8000-00000000f002', $1, 'bcrt1z')`,
+      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "rules_version") VALUES
+         ('00000000-0000-4000-8000-00000000f001', $1, 'bcrt1z', 3),
+         ('00000000-0000-4000-8000-00000000f002', $1, 'bcrt1z', 3)`,
       [ACCOUNT],
     );
     await owner.query(
@@ -281,7 +480,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     queue.reject.set(hexOf(2), 'block-script-verify-flag-failed (Invalid Schnorr signature)');
     await storePayment(1, '2026-12-18T10:00:00Z');
     await storePayment(2, '2026-12-18T10:00:01Z');
-    // A later status answer without a reason.
+    // A later status answer without a reason says nothing: the payment stays queued.
     queue.answer = (method, path) =>
       method === 'GET' && path.endsWith(txidOf(3))
         ? { status: 200, body: JSON.stringify({ txid: txidOf(3), status: 'rejected' }) }
@@ -292,7 +491,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect((await payments()).map((row: any) => [row.status, row.reason])).toEqual([
       ['rejected', 'bad-txns-inputs-missingorspent'],
       ['rejected', 'block-script-verify-flag-failed (Invalid Schnorr signature)'],
-      ['rejected', 'rejected by the block producer'],
+      ['queued', null],
     ]);
   });
 
@@ -353,13 +552,25 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect((await payments()).map((row: any) => row.submit_count)).toEqual([1, 1]);
   });
 
-  it('answers a submission rejected without a reason with a reason of its own', async () => {
+  it.each([
+    ['a rejection without a reason', 202, { txid: txidOf(1), status: 'rejected' }],
+    ['a refusal with an empty code', 400, { error: '' }],
+  ])('keeps a submission queued after %s, hands on the others, and submits it again', async (_case, status, body) => {
     await run();
     await storePayment(1);
-    queue.answer = (method) =>
-      method === 'POST' ? { status: 202, body: JSON.stringify({ txid: txidOf(1), status: 'rejected' }) } : undefined;
+    await storePayment(2, '2026-12-18T10:00:01Z');
+    let asked = 0;
+    queue.answer = () => (asked++ === 0 ? { status, body: JSON.stringify(body) } : undefined);
     await run();
-    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason: 'rejected by the block producer' });
+    const state = async () => (await payments()).map((row: any) => [row.status, row.submit_count, row.reason]);
+    expect(await state()).toEqual([
+      ['queued', 0, null],
+      ['queued', 1, null],
+    ]);
+    expect(log.messages('warn')).toEqual(['waystone submission queue gave no clear answer: stays queued']);
+    await run();
+    expect(await state()).toEqual(Array(2).fill(['queued', 1, null]));
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(2), hexOf(1)]);
   });
 
   it('never rejects while blocks are still to be read, and catches up in bounded steps', async () => {
@@ -371,7 +582,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       node.mineTxids([]);
     }
     const hash = node.mineTxids([txidOf(1)]);
-    queue.entries.get(txidOf(1))!.status = 'rejected';
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
     await run();
     expect((await blocks()).at(-1)?.height).toBe(100 + MAX_BLOCKS_PER_RUN);
     expect((await payments())[0]).toMatchObject({ status: 'queued' });
@@ -386,11 +597,64 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   it('starts the first scan at the earliest submission, not at the tip', async () => {
     await storePayment(1);
     await owner.query(
-      `UPDATE "waystone_payment" SET "attempt_height" = 95, "submit_count" = 1, "submitted_at" = now()`,
+      `UPDATE "waystone_payment" SET "attempt_height" = 95, "attempt_hash" = $1, "submit_count" = 1,
+         "submitted_at" = now()`,
+      [node.blockHash(95)],
     );
     queue.txids.set(hexOf(1), txidOf(1));
     await run();
     expect((await blocks()).map((block) => block.height)).toEqual([96, 97, 98, 99, 100]);
+  });
+
+  it('starts it on the shared part of the chains when the block of the submission left the best one', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    const attempt = () => owner.query(`SELECT "attempt_height", "attempt_hash" FROM "waystone_payment"`);
+    const recorded = [{ attempt_height: 100, attempt_hash: node.blockHash(100) }];
+    expect(await attempt()).toEqual(recorded);
+    // A restart without scanned blocks; meanwhile the chain ended at 98 and grew again, with the payment in 99.
+    await owner.query(`DELETE FROM "waystone_chain_block"`);
+    node.invalidate(99);
+    const hash = node.mineTxids([txidOf(1)]);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([99, 100, 101]);
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 99 });
+    expect(await attempt()).toEqual(recorded);
+  });
+
+  it('scans nothing when the chain changed after the start of the scan was looked up, and then finds the payment', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    await owner.query(`DELETE FROM "waystone_chain_block"`);
+    node.mineTxids([]);
+    const { getblockhash } = node.handlers;
+    // The last shared block is 100 when the node is asked for it; right after that another chain holds the payment in 99.
+    node.handlers.getblockhash = (params) => {
+      const hash = getblockhash(params);
+      if (params[0] === 100) {
+        node.handlers.getblockhash = getblockhash;
+        node.invalidate(99);
+        node.mineTxids([txidOf(1)]);
+        node.mineTxids([]);
+        node.mineTxids([]);
+      }
+      return hash;
+    };
+    await run();
+    expect(await blocks()).toEqual([]);
+    expect(await nodeState()).toEqual([
+      {
+        status: 'unavailable',
+        height: 100,
+        reason: 'the chain of the node changed before its first block was read',
+      },
+    ]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(99), height: 99 });
   });
 
   it('queues a payment again when its block leaves the best chain, and confirms it in the new block', async () => {
@@ -413,6 +677,25 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     const again = node.mineTxids([txidOf(1)]);
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: again, height: 104 });
+  });
+
+  it('confirms a payment the queue refused on another chain once a block of the best chain holds it', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    node.mineTxids([txidOf(1)]);
+    await run();
+    // Its block leaves the chain, and on the other one the queue refuses it.
+    node.invalidate(101);
+    node.mineTxids([]);
+    const reason = 'bad-txns-inputs-missingorspent';
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'rejected', reason });
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason });
+    const hash = node.mineTxids(['other', txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', reason: null, block_hash: hash, height: 102 });
+    expect(log.messages('warn').at(-1)).toBe('waystone shared chain holds refused payments after all: confirmed');
   });
 
   it('follows a node whose chain got shorter, and a reorg below every scanned block', async () => {
@@ -460,10 +743,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   });
 
   it('forgets scanned blocks older than the reorg window', async () => {
-    await owner.query(`INSERT INTO "waystone_chain_block" ("height", "hash") VALUES (5, 'old'), ($1, $2)`, [
-      1199,
-      node.blockHash(1199),
-    ]);
+    await owner.query(
+      `INSERT INTO "waystone_chain_block" ("height", "hash", "rules_version") VALUES (5, 'old', 3), ($1, $2, 3)`,
+      [1199, node.blockHash(1199)],
+    );
     node.height = 1200;
     await run();
     expect((await blocks()).map((block) => block.height)).toEqual([1199, 1200]);
@@ -474,12 +757,14 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     await run();
     await storePayment(1);
     node.mineTxids([]);
+    const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = () => {
       throw new MockRpcError('Unable to read the coins');
     };
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     await run();
@@ -487,22 +772,23 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     // The submission went out, but its record was rolled back: the next run sends the identical hex once more.
     expect((await payments())[0]).toMatchObject({ submit_count: 0 });
     expect((await blocks()).map((block) => block.height)).toEqual([100]);
-    node.handlers.scantxoutset = () => ({
-      success: true,
-      unspents: [{ txid: 'aa', vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101 }],
-    });
+    node.handlers.scantxoutset = scan;
+    node.unspents = [
+      { txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101, coinbase: false },
+    ];
     await run();
     expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
     expect(queue.entries.size).toBe(1);
     expect(await owner.query(`SELECT "txid", "amount_sats", "coinbase" FROM "waystone_utxo"`)).toEqual([
-      { txid: 'aa', amount_sats: '50000000', coinbase: false },
+      { txid: 'aa'.repeat(32), amount_sats: '50000000', coinbase: false },
     ]);
     expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
   });
 
   it('records an unreachable node in the middle of a run as unavailable', async () => {
     await run();
-    node.handlers.getblockcount = () => {
+    node.mineTxids([]);
+    node.handlers.getblock = () => {
       throw new Error('crash');
     };
     await run();
@@ -542,6 +828,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       scriptPubKey: scriptOf(n),
       amount: 0.0001,
       height,
+      coinbase: false,
     });
     const scans = () =>
       node.calls
@@ -575,10 +862,6 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       for (let n = 1; n <= count; n++) {
         await address(n);
       }
-      node.handlers.scantxoutset = ([, descriptors]) => {
-        const asked = new Set((descriptors as { desc: string }[]).map((entry) => entry.desc.slice(4, -1)));
-        return { success: true, unspents: node.unspents.filter((output) => asked.has(output.scriptPubKey)) };
-      };
     }
 
     const busy = () => {
@@ -593,6 +876,68 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(SCAN_CHUNK).toBe(10_000);
     });
 
+    it('takes the answers of one tip only, and begins again when it moves between two calls', async () => {
+      await addresses(3);
+      const scan = node.handlers.scantxoutset;
+      node.handlers.scantxoutset = (params) => {
+        const answer = scan(params);
+        if (scans().length === 1) {
+          // The output of the third address is paid in a block that comes between the two calls.
+          node.unspents = [...node.unspents.slice(0, 2), unspent(3, 101)];
+          node.mineTxids([]);
+        }
+        return answer;
+      };
+      await jobWith({ scanChunk: 2 }).run();
+      const [first, second] = [[scriptOf(1), scriptOf(2)], [scriptOf(3)]];
+      expect(scans()).toEqual([first, second, first, second]);
+      expect(await storedNumbers()).toEqual([1, 2, 3]);
+      // All of them are those of the block the node names with the last answer.
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
+    });
+
+    it('leaves them as they are when the tip moves between the calls every time', async () => {
+      await addresses(3);
+      const scan = node.handlers.scantxoutset;
+      node.handlers.scantxoutset = (params) => {
+        node.mineTxids([]);
+        return scan(params);
+      };
+      await expect(jobWith({ scanChunk: 2 }).run()).rejects.toThrow(
+        `${NOT_READ}: the tip of the node moves between the scans of one run`,
+      );
+      expect(scans()).toHaveLength(2 * SCAN_ATTEMPTS);
+      expect(await storedNumbers()).toEqual([]);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: null, reason: null }]);
+    });
+
+    it('proves them over several runs when one has no time for all, and then stores them', async () => {
+      await addresses(25);
+      // Each in a block of its own, 10 to 34.
+      node.unspents = Array.from({ length: 25 }, (_, n) => unspent(n + 1, 10 + n));
+      let time = 0;
+      const job = jobWith({ clock: () => time });
+      const read: number[] = [];
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
+        const block = getblock(params) as { height: number };
+        if (block.height < 100) {
+          read.push(block.height);
+          // 20 of them in the 40.5 s after which the scans and their proof end.
+          time += 2_000;
+        }
+        return block;
+      };
+      await expect(job.run()).rejects.toThrow(`${NOT_READ}: node unreachable: ${RUN_TIME_USED_UP}`);
+      expect(read.splice(0)).toHaveLength(21);
+      expect(await storedNumbers()).toEqual([]);
+      await job.run();
+      // What was proven at the tip lasts: the first ones are not read again.
+      expect(read).toEqual(Array.from({ length: 15 }, (_, n) => 20 + n));
+      expect(await storedNumbers()).toHaveLength(25);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    });
+
     it('writes only the ones that changed', async () => {
       await addresses(4);
       node.unspents = [1, 2, 3].map((n) => unspent(n));
@@ -601,7 +946,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect([...first.keys()].sort()).toEqual([1, 2, 3]);
       await run();
       expect(await stored()).toEqual(first);
-      // The second one moved to another block, the third is spent, the fourth is new.
+      // A reorg moved the second one to another block, the third is spent, the fourth is new.
+      node.invalidate(95);
+      Array.from({ length: 6 }, () => node.mineTxids([]));
       node.unspents = [unspent(1), unspent(2, 95), unspent(4)];
       await run();
       const then = await stored();
@@ -610,6 +957,60 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(then.get(2)).not.toBe(first.get(2));
       const heights = await owner.query(`SELECT "height" FROM "waystone_utxo" ORDER BY "script_pubkey"`);
       expect(heights).toEqual([{ height: 90 }, { height: 95 }, { height: 90 }]);
+    });
+
+    it('stores the ones of a new address at its event, between two full runs, and touches no other', async () => {
+      await addresses(2);
+      const wake = new WaystoneWake(() => undefined, log);
+      const job = waystoneSharedJob(
+        db,
+        new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+        new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+        log,
+        Date.now,
+        null,
+        false,
+        {},
+        wake,
+      );
+      try {
+        await job.run();
+        const before = await stored();
+        expect([...before.keys()].sort()).toEqual([1, 2]);
+        await owner.query(`TRUNCATE "waystone_live_address"`);
+        await owner.query(`DELETE FROM "wallet_account" WHERE "id" <> $1`, [ACCOUNT]);
+        await addresses(3);
+        node.unspents = [1, 2, 3].map((n) => unspent(n));
+        const asked = scans().length;
+        wake.work(`address:${scriptOf(3)}`);
+        await job.run();
+        expect(scans().slice(asked)).toEqual([[scriptOf(3)]]);
+        const then = await stored();
+        expect([...then.keys()].sort()).toEqual([1, 2, 3]);
+        expect([then.get(1), then.get(2)]).toEqual([before.get(1), before.get(2)]);
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+      } finally {
+        wake.stop();
+      }
+    });
+
+    it('replaces only the ones of the scripts it is given', async () => {
+      const utxo = (n: number, height = 90) => ({
+        txid: String(n).padStart(64, 'a'),
+        vout: 0,
+        scriptPubKey: scriptOf(n),
+        amountSats: 1_000,
+        height,
+        coinbase: false,
+      });
+      const store = (...args: [ReturnType<typeof utxo>[], string[]?]) =>
+        db.transaction((tx) => storeUtxos(tx, ...args));
+      await store([utxo(1), utxo(2), utxo(3)]);
+      await store([utxo(2, 91)], [scriptOf(2), scriptOf(3)]);
+      expect(await owner.query(`SELECT "script_pubkey", "height" FROM "waystone_utxo" ORDER BY 1`)).toEqual([
+        { script_pubkey: scriptOf(1), height: 90 },
+        { script_pubkey: scriptOf(2), height: 91 },
+      ]);
     });
 
     it('writes more of them than one statement takes', async () => {
@@ -675,11 +1076,13 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(await storedNumbers()).toEqual([1]);
       expect((await blocks()).at(-1)?.height).toBe(101);
       expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
-      expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
+      // The height stays the one the stored outputs were read at.
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
       expect(log.messages('warn')).toEqual(['waystone shared scan left out: the node is busy or slow']);
       node.handlers.scantxoutset = scan;
       await job.run();
       expect(await storedNumbers()).toEqual([]);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
     });
 
     it('does not wait for a busy node when less than the pause is left', async () => {
@@ -1042,9 +1445,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       const onlyOne = (config: PoolConfig) => new Pool({ ...config, max: 1 });
       const narrow = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger(), onlyOne);
       try {
-        // All of the time is left for the first call, 300 ms of it for the next one, which never ends by itself.
-        const clock = () => (node.methods().length === 0 ? 0 : WAYSTONE_RUN_LIMIT_MS - 300);
-        node.dripping.add('getblockcount');
+        // All of the time is left for the first call, 300 ms of it for the one that never ends by itself.
+        const clock = () => (node.methods().length === 0 ? 0 : WAYSTONE_RUN_LIMIT_MS * UTXO_SHARE - 300);
+        node.dripping.add('getblock');
         await expect(bounded(WAYSTONE_RUN_LIMIT_MS, clock, narrow).run()).rejects.toThrow(
           'node unreachable: the node did not answer in time',
         );
@@ -1072,17 +1475,19 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       // A live address, whose outputs the end of a run asks the node for.
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-           "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+           "leaf_script", "control_block", "key_version", "rules_version")
+           VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
         [ACCOUNT, LIVE.address, SCRIPT],
       );
       let time = 0;
       const job = bounded(45_000, () => time);
-      node.handlers.getblockcount = () => {
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
         time += 45_000;
-        return 100;
+        return getblock(params);
       };
       await expect(job.run()).rejects.toThrow(RUN_TIME_USED_UP);
-      expect(node.methods()).toEqual(['getblockchaininfo', 'getblockcount']);
+      expect(node.methods()).toEqual(['getblockchaininfo', 'getblockhash', 'getblock']);
       expect(await nodeState()).toEqual([{ status: 'ok', height: null, reason: null }]);
       expect(await blocks()).toEqual([]);
     });
@@ -1121,15 +1526,17 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       }
       const hash = node.mineTxids([txidOf(1)]);
       const getblock = node.handlers.getblock;
-      // 10 s for each block: three begin within the first 22.5 s.
+      // 10 s for each block: that of the tip, then two of the scan begin within the first 22.5 s.
       node.handlers.getblock = (params) => {
         time += 10_000;
         return getblock(params);
       };
       await job.run();
-      expect((await blocks()).at(-1)?.height).toBe(103);
+      expect((await blocks()).at(-1)?.height).toBe(102);
       expect(log.messages('warn')).toEqual(['waystone shared scan stopped early: the node is slow']);
       expect(await nodeState()).toEqual([{ status: 'ok', height: 105, reason: null }]);
+      await job.run();
+      expect((await blocks()).at(-1)?.height).toBe(104);
       await job.run();
       expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 105 });
     });
@@ -1167,7 +1574,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       await storePayment(1);
       // No success of the job: the run did nothing.
       expect(await run()).toEqual({ partial: true });
-      expect(node.methods()).toEqual(['getblockchaininfo']);
+      expect(node.methods()).toEqual(['getblockchaininfo', 'getblockhash']);
       expect(queue.requests).toEqual([]);
       expect(await nodeState()).toEqual([]);
       expect(log.messages('info')).toEqual(['waystone shared run skipped: another run holds the lock']);
@@ -1251,6 +1658,40 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(queue.submitted()).toEqual(Array.from({ length: SHARED_SUBMIT_BATCH }, (_, i) => hexOf(i + 1)));
   });
 
+  it('asks again first for a payment the queue gave no clear answer for, before all the queue has', async () => {
+    await run();
+    for (let n = 1; n <= SHARED_SUBMIT_BATCH; n++) {
+      await storePayment(n, `2026-12-18T10:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    await storePayment(99, '2026-12-18T11:00:00Z');
+    queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+    await run();
+    queue.answer = undefined;
+    expect(queue.entries.has(txidOf(99))).toBe(false);
+    await run();
+    expect(queue.entries.has(txidOf(99))).toBe(true);
+  });
+
+  it('keeps slots for the payments the queue has while the first submissions of others stay unclear', async () => {
+    await run();
+    await storePayment(1, '2026-12-18T10:00:00Z');
+    await run();
+    queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+    for (let n = 2; n <= SHARED_SUBMIT_BATCH + 2; n++) {
+      await storePayment(n, `2026-12-18T11:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    queue.requests.splice(0);
+    await run();
+    expect(queue.requests.map((request) => request.method).sort()).toEqual([
+      'GET',
+      ...Array(SHARED_SUBMIT_BATCH).fill('POST'),
+    ]);
+    // They take turns: the first of those never submitted, then the first of the others.
+    expect(queue.requests[1].path).toBe(`/v1/submit/${txidOf(1)}`);
+  });
+
   it('never lets payments stuck as mined outside the best chain hold back a newer payment', async () => {
     await run();
     const stuck = SHARED_SUBMIT_BATCH + 2;
@@ -1311,8 +1752,17 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       connect: async () => Promise.reject(new Error('database gone')),
       end: async () => undefined,
     });
-    const answer = (result: unknown) => async () => ({ status: 200, body: JSON.stringify({ result }) });
-    for (const result of [{ chain: 'main' }, { chain: 'regtest', blocks: 1, waystone_experimental: true }]) {
+    const answer = (info: unknown) => async (_port: number, _auth: string, body: string) => ({
+      status: 200,
+      body: JSON.stringify({
+        id: JSON.parse(body).id,
+        result: JSON.parse(body).method === 'getblockhash' ? node.genesis : info,
+      }),
+    });
+    for (const result of [
+      { chain: 'main' },
+      { chain: 'regtest', blocks: 1, bestblockhash: node.blockHash(1), waystone_rules_version: 3 },
+    ]) {
       const job = waystoneSharedJob(
         failing,
         new WaystoneNodeClient(0, '/c', answer(result), async () => 'a:b'),

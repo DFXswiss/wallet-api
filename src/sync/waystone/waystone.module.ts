@@ -4,17 +4,31 @@ import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { SHARED_ENVIRONMENTS, WAYSTONE_WORK_CHANNEL, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
+import {
+  DEFAULT_LISTEN_OPTIONS,
+  DatabaseListener,
+  ListenClientFactory,
+  ListenOptions,
+  pgListenClient,
+} from '../database-listener';
 import { SyncDatabase } from '../database';
-import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
+import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import type { SyncModuleFactory } from '../sync-app';
+import type { SyncModule, SyncModuleFactory } from '../sync-app';
+import { WaystoneBlockWatch } from './waystone-block-watch';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
-import { WaystoneGrantWake } from './waystone-grant-wake';
 import { WAYSTONE_INTERVAL_MS, waystoneJob } from './waystone-job';
-import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
-import { WAYSTONE_SHARED_JOB, waystoneSharedJob } from './waystone-shared-job';
-import { WaystoneSyncStore } from './waystone-store';
-import { HttpCall, WaystoneSubmitClient } from './waystone-submit-client';
+import {
+  NODE_TIMEOUT_MS,
+  PostJson,
+  WAYSTONE_NODE_METHODS,
+  WAYSTONE_SHARED_NODE_METHODS,
+  WaystoneNodeClient,
+} from './waystone-node-client';
+import { waystoneSharedJob } from './waystone-shared-job';
+import { waystoneTransactions } from './waystone-store';
+import { HttpCall, SUBMIT_TIMEOUT_MS, WaystoneSubmitClient } from './waystone-submit-client';
+import { WAKE_DISTANCE_MS, WakePace, WaystoneWake } from './waystone-wake';
 
 export type WaystoneModuleDependencies = {
   /** `waystoneRegtest` of the environment; tests pass their own, production reads the config. */
@@ -31,12 +45,13 @@ export type WaystoneModuleDependencies = {
    * it (`createWalletNetworks`); tests pass their own, production reads the config.
    */
   networkEnabled?: (environment: WalletEnvironment) => boolean;
-  /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
+  /** The time limit of a run of either mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
   /** The database of the job of the shared mode; tests pass their own, production has a pool of one connection. */
   connect?: (url: string, log: SyncLogger) => SyncDatabase;
-  /** The connection that listens for new welcome grants (`WAYSTONE_WORK_CHANNEL`). */
+  /** The connection that listens for the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`). */
   listenClient?: ListenClientFactory;
+  listenOptions?: ListenOptions;
 };
 
 /**
@@ -85,8 +100,11 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
  * - `shared`: on every environment; the read-only job of the shared test network, with
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
- *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`. While it can sign welcome grants (the switch on and a reserve key), it listens
- *   on `WAYSTONE_WORK_CHANNEL`, so the registration that creates a grant wakes it at once.
+ *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
+ *
+ * Either job is woken by the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`) and by every new tip of its node
+ * (`WaystoneBlockWatch`), both from the start of the module to its stop; the interval is the safety net beside them.
+ * Each names what it announces: the work by its kind and id, the tip by its hash.
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
@@ -95,6 +113,48 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
   const networkEnabled =
     deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
   return ({ env, config, db, metrics, log, trigger }) => {
+    /** Ends the open calls of the clients once the service stops, so a running job never holds the stop up. */
+    const stopping = new AbortController();
+    /** The module of a job with its two sources of events; `close` ends what belongs to the job alone. */
+    const withEvents = (
+      node: WaystoneNodeClient,
+      jobOf: (wake: WaystoneWake) => SyncJob,
+      pace: WakePace = {},
+      close: () => Promise<void> = async () => undefined,
+    ): SyncModule => {
+      const wake = new WaystoneWake(() => trigger(job.name), log, pace);
+      const job = jobOf(wake);
+      const listener = new DatabaseListener(
+        config.databaseUrl,
+        log,
+        metrics,
+        deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
+        deps.listenClient ?? pgListenClient,
+      );
+      // A new connection is told by the listener itself. Its call of the handler without a payload says the same again.
+      listener.onListening = () => wake.connected();
+      listener.on(WAYSTONE_WORK_CHANNEL, (payload) => (payload === undefined ? undefined : wake.work(payload)));
+      const blocks = new WaystoneBlockWatch(node, (tip) => (tip ? wake.block(tip.hash) : wake.wake()), log);
+      /** The watch first, so it takes the end of its call for its stop and not for a lost node. */
+      const end = (): Promise<void> => {
+        wake.stop();
+        const watched = blocks.stop();
+        stopping.abort();
+        return watched;
+      };
+      return {
+        jobs: [job],
+        start: async () => {
+          listener.start();
+          blocks.start();
+        },
+        stopping: () => void end(),
+        stop: async () => {
+          await Promise.all([listener.stop(), end()]);
+          await close();
+        },
+      };
+    };
     // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
     if (!enabled(switchesOf(config))) {
       return { jobs: [] };
@@ -107,6 +167,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       return { jobs: [] };
     }
     const live = readWaystoneLiveConfig((name) => env[name]);
+    const bounds = { limitMs: deps.runLimitMs };
     if (live.mode === null) {
       log.warn(
         live.modeUnset
@@ -133,37 +194,26 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         deps.readCookie,
         NODE_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
+        stopping.signal,
       );
-      const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
+      const queue = new WaystoneSubmitClient(
+        live.submit.port,
+        live.submit.tokenPath,
+        deps.call,
+        deps.readToken,
+        SUBMIT_TIMEOUT_MS,
+        stopping.signal,
+      );
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      const bounds = { limitMs: deps.runLimitMs };
       // A connection of its own: a run holds it while it waits for the node and the queue, never one the other jobs share.
       const own = (deps.connect ?? connectShared)(config.databaseUrl, log);
-      const wake = new WaystoneGrantWake(() => trigger(WAYSTONE_SHARED_JOB), log);
-      const jobs = [waystoneSharedJob(own, node, queue, log, Date.now, reserve, grantsOn, bounds, wake)];
-      if (!reserve) {
-        return { jobs, stop: () => own.close() };
-      }
-      const listener = new DatabaseListener(
-        config.databaseUrl,
-        log,
-        metrics,
-        DEFAULT_LISTEN_OPTIONS,
-        deps.listenClient,
+      return withEvents(
+        node,
+        (wake) => waystoneSharedJob(own, node, queue, log, Date.now, reserve, grantsOn, bounds, wake),
+        { distanceMs: WAKE_DISTANCE_MS },
+        () => own.close(),
       );
-      listener.on(WAYSTONE_WORK_CHANNEL, () => wake.wake());
-      return {
-        jobs,
-        start: async () => {
-          listener.start();
-        },
-        stop: async () => {
-          await listener.stop();
-          wake.stop();
-          await own.close();
-        },
-      };
     }
     if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {
       log.warn('waystone regtest node not synced: the isolated mode runs only on dev and loc');
@@ -175,7 +225,15 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       );
       return { jobs: [] };
     }
-    const node = new WaystoneNodeClient(live.node.port, live.node.cookiePath, deps.post, deps.readCookie);
-    return { jobs: [waystoneJob(new WaystoneSyncStore(db), node, log)] };
+    const node = new WaystoneNodeClient(
+      live.node.port,
+      live.node.cookiePath,
+      deps.post,
+      deps.readCookie,
+      NODE_TIMEOUT_MS,
+      WAYSTONE_NODE_METHODS,
+      stopping.signal,
+    );
+    return withEvents(node, (wake) => waystoneJob(waystoneTransactions(db), node, log, wake, bounds));
   };
 }

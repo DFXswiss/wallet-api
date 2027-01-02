@@ -11,6 +11,7 @@ import {
   SUBMIT_ANSWER_LIMIT_BYTES,
   SubmitBusyError,
   SubmitRefusedError,
+  SubmitUnclearError,
   SubmitUnreachableError,
   retryAfterSeconds,
   WaystoneSubmitClient,
@@ -158,12 +159,35 @@ describe('the client of the submission queue of the shared Waystone network', ()
     ],
     [400, JSON.stringify({ error: 'invalid-hex' }), 'submission refused: invalid-hex'],
     [413, JSON.stringify({ error: 'too-large' }), 'submission refused: too-large'],
-    [400, 'bad', 'submission refused: HTTP 400'],
-    [400, 'null', 'submission refused: HTTP 400'],
   ])('reports a refusal of the transaction itself (%i %s) as SubmitRefusedError', async (status, body, message) => {
     queue.answer = () => ({ status, body });
     const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
     expect([error instanceof SubmitRefusedError, error.message]).toEqual([true, message]);
+  });
+
+  it.each([
+    [400, 'bad'],
+    [400, 'null'],
+    [400, '{}'],
+    [413, '{"error":5,"reason":"too large"}'],
+    [400, '{"error":""}'],
+    [413, '{"error":""}'],
+    [400, '{"error":" ","reason":"TX decode failed"}'],
+    [400, '{"error":"node-unavailable"}'],
+    [400, '{"error":"Invalid-Hex"}'],
+  ])('takes %i %s for no refusal of the queue: the transaction stays queued', async (status, body) => {
+    queue.answer = () => ({ status, body });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
+    expect([error instanceof SubmitUnclearError, error.message]).toEqual([
+      true,
+      `submission queue answered HTTP ${status}`,
+    ]);
+  });
+
+  it('names a 429 without a code by its status', async () => {
+    queue.answer = () => ({ status: 429, body: 'wait' });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).status('ab'.repeat(32)));
+    expect([error instanceof SubmitBusyError, error.message]).toEqual([true, 'submission queue busy: HTTP 429']);
   });
 
   it('reports 503 to a submission as an unreachable queue, not as a refusal', async () => {
@@ -213,16 +237,31 @@ describe('the client of the submission queue of the shared Waystone network', ()
   it('takes 200 for a submission as well, and ignores a reason, block hash and height of the wrong type', async () => {
     queue.answer = () => ({
       status: 200,
-      body: JSON.stringify({ txid: 'ab'.repeat(32), status: 'rejected', reason: 5, blockhash: 1, height: 'x' }),
+      body: JSON.stringify({ txid: 'ab'.repeat(32), status: 'queued', reason: 5, blockhash: 1, height: 'x' }),
     });
     const client = new WaystoneSubmitClient(port, '/t', undefined, token);
     expect(await client.submit('ab'.repeat(32), '02')).toEqual({
       txid: 'ab'.repeat(32),
-      status: 'rejected',
+      status: 'queued',
       reason: null,
       blockhash: null,
       height: null,
     });
+  });
+
+  it.each([undefined, null, 5, '', ' '])('takes a rejection with the reason %j for no clear answer', async (reason) => {
+    queue.answer = () => ({
+      status: 200,
+      body: JSON.stringify({ txid: 'ab'.repeat(32), status: 'rejected', reason }),
+    });
+    const client = new WaystoneSubmitClient(port, '/t', undefined, token);
+    for (const call of [() => client.submit('ab'.repeat(32), '02'), () => client.status('ab'.repeat(32))]) {
+      const error = await failure(call());
+      expect([error instanceof SubmitUnclearError, error.message]).toEqual([
+        true,
+        'submission queue rejected the transaction without a reason',
+      ]);
+    }
   });
 
   it('reports a closed port and a timeout as SubmitUnreachableError', async () => {

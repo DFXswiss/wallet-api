@@ -50,7 +50,8 @@ describe('DatabaseListener', () => {
     client.emit('notification', { channel: 'lookup' });
     client.emit('notification', { channel: 'unknown', payload: 'x' });
     expect(outgoing).toEqual([undefined, 'Bitcoin']);
-    expect(lookups).toEqual([undefined, undefined]);
+    // Without a payload the listener itself called, after its connect; a notification always has one.
+    expect(lookups).toEqual([undefined, '']);
     await instance.stop();
     expect(client.ended).toBe(true);
     expect(instance.listening).toBe(false);

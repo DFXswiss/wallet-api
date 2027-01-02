@@ -2,20 +2,18 @@
  * The shared mode of the live Waystone path against a real patched node (README.md, "Live regtest path"; mode
  * `shared`). Run by hand, like the other regtest tests (`npm run test:sync:regtest`), with:
  *
- * - `WAYSTONE_BITCOIND`: `bitcoind` of Bitcoin Core 31.3 with `waystone-experimental-v31.3.patch` of DFXswiss/packages
- *   (`WAYSTONE_HARNESS=1 bash packages/waystone/harness/regtest-node/run.sh build`); the parts with stable wallets need
- *   the patch that enforces the triple key (DFXswiss/packages#392, `waystone_triple`);
- * - `WAYSTONE_WALLET_BUNDLE`: `@dfx.swiss/wallet` as one CommonJS file, for example
- *   `echo "export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet'; export {
- *   generateMnemonic } from '@scure/bip39'; export { wordlist } from '@scure/bip39/wordlists/english';" > entry.mjs &&
- *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with
- *   `@dfx.swiss/wallet` installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of
- *   the workspace, then `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
- *   the parts with stable wallets need `WaystoneTripleWallet` (DFXswiss/packages#392, release 1.2.0-beta.8): the
- *   shared mode takes only the triple key (README.md, "Triple key");
+ * - `WAYSTONE_BITCOIND`: `bitcoind` of Bitcoin Core 31.3 with `waystone-experimental-v31.3.patch` of
+ *   waystoneinfo/waystone.info (`WAYSTONE_HARNESS=1 bash harness/regtest-node/run.sh build`), the node that enforces
+ *   rules version 3 of the standard (https://waystone.info/standard/);
+ * - `WAYSTONE_WALLET_BUNDLE`: `@dfx.swiss/wallet` of the same generation as one CommonJS file, for example
+ *   `echo "export { WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet'; export { generateMnemonic } from
+ *   '@scure/bip39'; export { wordlist } from '@scure/bip39/wordlists/english';" > entry.mjs && npx esbuild entry.mjs
+ *   --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with `@dfx.swiss/wallet`
+ *   installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of the workspace, then
+ *   `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
  * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
- * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
- *   `@noble/hashes` and `@noble/curves` installed next to it) for the second part, against the real producer queue.
+ * - optionally `WAYSTONE_SITE`: `harness/site/bin/site.mjs` of waystoneinfo/waystone.info (with `@noble/hashes` and
+ *   `@noble/curves`, bundled as one file) for the second part, against the real producer queue.
  *
  * The node plays the shared network: one regtest node with `-waystoneexperimental=1` and, as on the shared network, a
  * login of its own for the sync service, limited by `rpcwhitelist` to the read methods of the shared mode. The test
@@ -42,17 +40,20 @@ import { pollUntil, testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import type { SyncJob } from '../../../src/sync/job-runner';
+import { BLOCK_WATCH_OPTIONS, WaystoneBlockWatch } from '../../../src/sync/waystone/waystone-block-watch';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
-import { BURN_ADDRESS, TRIPLE_KEY_TYPE, tripleVsize } from '../../../src/waystone/live/live-keys';
-import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
+import { BURN_ADDRESS, TRIPLE_KEY_TYPE, tripleVsize, txidOf } from '../../../src/waystone/live/live-keys';
+import { fromHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import { WAYSTONE_RULES_VERSION } from '../../../src/waystone/drafts';
 import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
+import { TRIPLE_SIG, signedTransaction } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
@@ -75,6 +76,36 @@ if (process.env.WAYSTONE_REGTEST_REQUIRED === '1') {
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000c501';
 const EXPLORER = 'https://waystone.info/';
+/** The fee wallet-api prepares for one input with change (README.md, "The key"). */
+const FEE = tripleVsize(1, 2);
+/** Wallets of their own seeds (BIP-39 test vectors), opened as the app opens them. */
+const MNEMONICS = {
+  a: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+  b: 'legal winner thank year wave sausage worth useful legal winner thank yellow',
+  c: 'letter advice cage absurd amount doctor acoustic avoid letter advice cage above',
+};
+
+/**
+ * The wallet of the app for `account`, straight on the service without the gate of the shared mode: its address is
+ * disposable there, so its payments need no confirmation, and another wallet of the account replaces it.
+ */
+function directWallet(service: WaystoneLiveService, account: string, mnemonic: string): Promise<any> {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { WaystoneTripleWallet, KeyRing } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
+  return WaystoneTripleWallet.open({
+    api: {
+      waystoneLiveAddress: (request: any) => service.registerAddress(account, request),
+      waystoneLiveAccount: () => service.account(account, EXPLORER, 'shared'),
+      waystoneLivePrepare: (request: any) => service.prepare(account, request),
+      waystoneLiveSubmit: (request: any) => service.submit(account, request),
+    },
+    keys: KeyRing.fromMnemonic(mnemonic, { bitcoinNetwork: 'testnet4' }),
+    env: 'dev',
+    regtestEnvs: ['dev'],
+    config: { features: { waystoneRegtest: true } },
+    confirmPayment: async () => undefined,
+  });
+}
 
 function roleUrl(role: string): string {
   const url = new URL(testDatabaseUrl());
@@ -97,13 +128,17 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).u
  * One run of the sync job, after which the node state it wrote does not age: wallet-api takes a state older than 60 s
  * for an unavailable node, and how long the test takes until its next call is no part of it (A38). A time in the
  * future counts as no check, so the state is not set ahead: from the first run on it is written again every 10 s with
- * the time of the database, as long as the connection of the test is open.
+ * the time of the database, as long as the connection of the test is open. Both times stay equal, as a check of this
+ * rules generation writes them.
  */
 const runOf = (job: SyncJob, owner: DataSource) => {
   let keep: NodeJS.Timeout | undefined;
   const checkedNow = async (): Promise<void> => {
     if (!owner.isInitialized) return clearInterval(keep);
-    await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = clock_timestamp()`);
+    await owner.query(
+      `UPDATE "waystone_node_state" SET ("checked_at", "rules_checked_at") =
+         (SELECT "now"."at", "now"."at" FROM (SELECT clock_timestamp() AS "at") AS "now")`,
+    );
   };
   return async (): Promise<void> => {
     await job.run();
@@ -296,25 +331,6 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
   let run: () => Promise<unknown>;
   const evidence: Record<string, unknown> = {};
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { WaystoneLiveWallet } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
-
-  const walletApi = (account: string) => ({
-    waystoneLiveAddress: (request: any) => service.registerAddress(account, request),
-    waystoneLiveFaucet: () => service.requestFaucet(account),
-    waystoneLiveAccount: () => service.account(account, EXPLORER, 'shared'),
-    waystoneLivePrepare: (request: any) => service.prepare(account, request),
-    waystoneLiveSubmit: (request: any) => service.submit(account, request),
-  });
-  const newWallet = (account: string, keyType: string) =>
-    new WaystoneLiveWallet({
-      api: walletApi(account),
-      env: 'dev',
-      regtestEnvs: ['dev'],
-      config: { features: { waystoneRegtest: true } },
-      keyType,
-    });
-
   const payments = () =>
     owner.query(
       `SELECT "txid", "status", "block_hash", "height", "submit_count" FROM "waystone_payment" ORDER BY "created_at"`,
@@ -364,12 +380,13 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     for (const method of ['generatetoaddress', 'generateblock', 'sendrawtransaction', 'getrawtransaction']) {
       await expect(node.asSync(method)).rejects.toThrow(/HTTP 403/);
     }
-    expect((await node.rpc('getblockchaininfo')).waystone_experimental).toBe(true);
+    const info = await node.rpc('getblockchaininfo');
+    expect([info.chain, info.waystone_rules_version]).toEqual(['regtest', WAYSTONE_RULES_VERSION]);
   });
 
   it('funds the wallet with one producer coinbase, relays a published wallet spend through the queue, and confirms it by its block', async () => {
-    const wallet = newWallet(ACCOUNT, 'secp521r1');
-    const other = newWallet(ACCOUNT, 'secp256k1+secp521r1');
+    const wallet = await directWallet(service, ACCOUNT, MNEMONICS.a);
+    const other = await directWallet(service, ACCOUNT, MNEMONICS.b);
     // The operator: one coinbase to the wallet's address, matured by the producer's blocks to the burn address.
     await node.rpc('generatetoaddress', 1, BURN_ADDRESS);
     await run();
@@ -411,7 +428,7 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
       { txid: sent.txid, status: 'confirmed', block_hash: block, height: 103, submit_count: 1 },
     ]);
     const after = await wallet.account();
-    expect(after.utxos.map((utxo: any) => utxo.amountSats)).toEqual([5_000_000_000 - 100_000 - 1000]);
+    expect(after.utxos.map((utxo: any) => utxo.amountSats)).toEqual([5_000_000_000 - 100_000 - FEE]);
     evidence.confirmed = { txid: sent.txid, block, height: 103 };
   });
 
@@ -436,8 +453,53 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     evidence.reorg = { invalidated: confirmed.block_hash, reconfirmed: block, posts: producer.posts.length };
   });
 
+  it('announces every change of the tip: a block, a shorter chain without a new block, a replaced block', async () => {
+    const client = new WaystoneNodeClient(
+      node.port,
+      node.syncLoginPath,
+      undefined,
+      undefined,
+      TEST_TIMEOUT_MS,
+      WAYSTONE_SHARED_NODE_METHODS,
+    );
+    /** The tip of each answer, in the order the node gave them. */
+    const tips: string[] = [];
+    const announced = jest.fn();
+    const watched = {
+      waitForTipChange: async (known: string | undefined, waitMs: number, signal?: AbortSignal) => {
+        const next = await client.waitForTipChange(known, waitMs, signal);
+        tips.push(next.hash);
+        return next;
+      },
+    };
+    // A wait longer than the test: only a change of the tip ends it.
+    const waitMs = 2 * TEST_TIMEOUT_MS;
+    const watch = new WaystoneBlockWatch(watched, announced, new MemoryLogger(), { ...BLOCK_WATCH_OPTIONS, waitMs });
+    const seen = async (hash: string) => {
+      await pollUntil(() => tips.at(-1) === hash);
+      expect(announced).toHaveBeenCalledTimes(tips.length);
+    };
+    const before = await node.rpc<string>('getbestblockhash');
+    const height = await tip();
+    watch.start();
+    try {
+      await seen(before);
+      const [block] = await node.rpc<string[]>('generatetoaddress', 1, BURN_ADDRESS);
+      await seen(block);
+      await node.rpc('invalidateblock', block);
+      expect(await tip()).toBe(height);
+      await seen(before);
+      const { hash } = await node.rpc<{ hash: string }>('generateblock', 'raw(51)', []);
+      expect([hash === block, await tip()]).toEqual([false, height + 1]);
+      await seen(hash);
+      expect(tips).toEqual([before, block, before, hash]);
+    } finally {
+      await watch.stop();
+    }
+  });
+
   it('catches up in bounded steps and confirms a payment deep in the new blocks', async () => {
-    const wallet = newWallet(ACCOUNT, 'secp521r1');
+    const wallet = await directWallet(service, ACCOUNT, MNEMONICS.c);
     await wallet.address();
     // The first wallet's change is not this key's: fund the new key with one more producer coinbase.
     await node.rpc('generatetoaddress', 1, wallet.ownAddress);
@@ -486,7 +548,7 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
       const before = producer.posts.length;
       await job.run();
       expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
-        { status: 'unavailable', reason: 'node is not the patched Waystone regtest node' },
+        { status: 'unavailable', reason: `node does not enforce Waystone rules version ${WAYSTONE_RULES_VERSION}` },
       ]);
       expect(producer.posts.length).toBe(before);
     } finally {
@@ -498,9 +560,8 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
 });
 
 /**
- * The welcome grant and a transfer between two stable wallets of the triple key (README.md, "Welcome grant" and "Triple
- * key"), with `WaystoneTripleWallet` and `KeyRing` of `@dfx.swiss/wallet` from `WAYSTONE_WALLET_BUNDLE` (built from
- * DFXswiss/packages with `export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';`, see
+ * The welcome grant and a transfer between two stable wallets (README.md, "Welcome grant" and "The key"), with `WaystoneTripleWallet` and `KeyRing` of `@dfx.swiss/wallet` from `WAYSTONE_WALLET_BUNDLE` (built from
+ * DFXswiss/packages with `export { WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';`, see
  * the header), against
  * the patched node, the stand-in of the producer's queue, and wallet-api over HTTP (AppModule with a software passkey,
  * the real `TransactionConfirmations` and the shared mode). The operator's reserve is a test key of this test only,
@@ -513,11 +574,6 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
   const RESERVE = GrantReserve.fromHex('03'.repeat(32));
   const FUNDER_KEY = Uint8Array.from(Buffer.from('04'.repeat(32), 'hex'));
   const FUNDER = btc.p2wpkh(secp256k1.getPublicKey(FUNDER_KEY, true), REGTEST_PARAMS);
-  // Two wallets of their own seeds (BIP-39 test vectors), opened as the app opens them.
-  const MNEMONICS = {
-    a: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
-    b: 'legal winner thank year wave sausage worth useful legal winner thank yellow',
-  };
   let node: Node;
   let producer: Producer;
   let owner: DataSource;
@@ -530,8 +586,6 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
 
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { WaystoneTripleWallet, KeyRing } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
-  // The fee wallet-api prepares for one triple input with change (README.md, "Triple key").
-  const FEE = tripleVsize(1, 2);
 
   async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {
     const response = await fetch(`${baseUrl}/v1/${path}`, {
@@ -728,7 +782,7 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
     expect(a.wallet.ownAddress).not.toBe(b.wallet.ownAddress);
     expect(a.wallet.keyType).toBe(TRIPLE_KEY_TYPE);
     expect(await owner.query(`SELECT DISTINCT "key_type", "control_block" FROM "waystone_live_address"`)).toEqual([
-      { key_type: TRIPLE_KEY_TYPE, control_block: 'c3' },
+      { key_type: TRIPLE_KEY_TYPE, control_block: 'c2' },
     ]);
     expect((await grants()).map((grant) => grant.wallet_account_id).sort()).toEqual([a.accountId, b.accountId].sort());
 
@@ -764,7 +818,7 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
     expect((await b.wallet.account()).balanceSats).toBe(10_000);
 
     // A pays B 3000 (fee FEE, the exact size of one triple input), confirmed with the passkey of A; then B pays A 2000
-    // (fee FEE): the node judged all three signatures of each input.
+    // (fee FEE): wallet-api and the node judged all three signatures of each input.
     const ab = await a.wallet.send({ destination: b.wallet.ownAddress, amountSats: 3000 });
     expect(a.begins).toEqual([{ prepareId: expect.any(String), txid: ab.txid }]);
     await until('A to B confirmed', async () => (await a.wallet.account()).payments[0]?.status === 'confirmed');
@@ -809,26 +863,13 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
   });
 });
 
-/** The prepared transaction with one witness per input, serialized with the segwit marker. */
-function withWitnesses(unsignedTx: string, witness: (index: number) => string[]): string {
-  const raw = fromHex(unsignedTx);
-  const tx = parseTransaction(raw);
-  const witnesses = tx.inputs.map((_, index) => {
-    const items = witness(index).map(fromHex);
-    return concatBytes(compactSize(items.length), ...items.flatMap((item) => [compactSize(item.length), item]));
-  });
-  return toHex(
-    concatBytes(raw.slice(0, 4), new Uint8Array([0x00, 0x01]), raw.slice(4, -4), ...witnesses, raw.slice(-4)),
-  );
-}
-
 const describeWithProducer =
   process.env.WAYSTONE_BITCOIND && process.env.WAYSTONE_WALLET_BUNDLE && process.env.WAYSTONE_SITE
     ? describe
     : describe.skip;
 
 /**
- * The producer login's methods, exactly the pinned producer's own list (DFXswiss/packages lib/network.mjs,
+ * The producer login's methods, exactly the pinned producer's own list (waystoneinfo/waystone.info lib/network.mjs,
  * RPC_WHITELIST.producer): getblockhash and getblock find a block whose `generateblock` or `generatetoaddress` answer
  * the producer's own limit cut off on a slow node; without them it gets 403 and never mines again.
  */
@@ -837,12 +878,12 @@ const PRODUCER_RPC_WHITELIST =
   'getblockchaininfo,getblockhash,getblock,generatetoaddress,generateblock,decoderawtransaction';
 
 /**
- * The same against the producer of DFXswiss/packages (`WAYSTONE_SITE`: its `bin/site.mjs` at the pinned release, with
+ * The same against the producer of waystoneinfo/waystone.info (`WAYSTONE_SITE`: its `bin/site.mjs` at the pin, with
  * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its six methods, its private
  * submission queue with a bearer token from `site.mjs submit-token`, one block per second, and the operator's funding
  * with `site.mjs fund`.
  */
-describeWithProducer('the shared Waystone mode against the producer queue of DFXswiss/packages', () => {
+describeWithProducer('the shared Waystone mode against the producer queue of waystoneinfo/waystone.info', () => {
   const site = process.env.WAYSTONE_SITE as string;
   let node: Node;
   let producerProcess: ChildProcess;
@@ -857,24 +898,10 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
   let run: () => Promise<unknown>;
   const evidence: Record<string, unknown> = {};
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { WaystoneLiveWallet } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
-  const wallet = () =>
-    new WaystoneLiveWallet({
-      api: {
-        waystoneLiveAddress: (request: any) => service.registerAddress(ACCOUNT, request),
-        waystoneLiveFaucet: () => service.requestFaucet(ACCOUNT),
-        waystoneLiveAccount: () => service.account(ACCOUNT, EXPLORER, 'shared'),
-        waystoneLivePrepare: (request: any) => service.prepare(ACCOUNT, request),
-        waystoneLiveSubmit: (request: any) => service.submit(ACCOUNT, request),
-      },
-      env: 'dev',
-      regtestEnvs: ['dev'],
-      config: { features: { waystoneRegtest: true } },
-      keyType: 'secp521r1',
-    });
   const siteCommand = (args: string[], env: Record<string, string> = {}) =>
     spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+  /** What `site.mjs fund` asks the node with: the producer's login and the port of the node. */
+  const fundEnv = () => ({ PRODUCER_DIR: producerDir, WAYSTONE_RPC_PORT: String(node.port) });
   const payment = async (txid: string) =>
     (
       (await owner.query(
@@ -971,11 +998,11 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
   });
 
   it('funds by the operator, submits the wallet spend to the queue, confirms it by its block, and takes a rejection as final', async () => {
-    const own = wallet();
+    const own = await directWallet(service, ACCOUNT, MNEMONICS.a);
     await runUntil('the node', async () => (await node.rpc<number>('getblockcount')) > 0);
     await own.address();
     // The operator funds the address with one producer coinbase; the operator's harness matures it.
-    expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
+    expect(siteCommand(['fund', own.ownAddress], fundEnv()).status).toBe(0);
     let funding: { blockhash: string; height: number } | undefined;
     // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
     const fundingWait = testEnded();
@@ -1010,15 +1037,27 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     expect(await node.rpc('getblockhash', confirmed.height)).toBe(confirmed.block_hash);
     evidence.confirmed = { txid: sent.txid, block: confirmed.block_hash, height: confirmed.height, queue: record };
 
-    // A payment with a signature that does not verify: the queue's node refuses it alone, and the queue rejects it
-    // for good; wallet-api records the reason.
-    const prepared = await service.prepare(ACCOUNT, { destination: BURN_ADDRESS, amountSats: 5000 });
-    const forged = withWitnesses(prepared.unsignedTx, (index) => [
-      'ab'.repeat(132),
+    // A payment with signatures that do not verify: wallet-api refuses it and queues nothing.
+    const prepared = await service.prepare(ACCOUNT, {
+      destination: BURN_ADDRESS,
+      amountSats: 5000,
+    });
+    const signedTx = signedTransaction(prepared.unsignedTx, (index) => [
+      TRIPLE_SIG,
       prepared.inputs[index].leafScript,
       prepared.inputs[index].controlBlock,
     ]);
-    const bad = await service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: forged });
+    await expect(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx })).rejects.toMatchObject({
+      response: { code: 'WaystoneWitnessInvalid' },
+    });
+    // Stored all the same, past that check, the queue's node refuses it alone, and the queue rejects it for good;
+    // wallet-api records the reason.
+    const bad = { txid: txidOf(parseTransaction(fromHex(prepared.unsignedTx))) };
+    await owner.query(
+      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "rules_version")
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5)`,
+      [prepared.prepareId, ACCOUNT, bad.txid, signedTx, WAYSTONE_RULES_VERSION],
+    );
     await runUntil('the rejection', async () => (await payment(bad.txid)).status === 'rejected');
     const rejected = await payment(bad.txid);
     expect(rejected.reason).toMatch(/script-verify|Invalid|signature/i);
@@ -1042,30 +1081,29 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
 });
 
 /**
- * The acceptance of the welcome grant against the real producer of DFXswiss/packages (`WAYSTONE_SITE`, its
+ * The acceptance of the welcome grant against the real producer of waystoneinfo/waystone.info (`WAYSTONE_SITE`, its
  * `bin/site.mjs`: its own node login limited to its six methods, its private submission queue with a bearer token from
  * `site.mjs submit-token`, one block per second, and the operator's funding with `site.mjs fund`), with two published
- * `WaystoneTripleWallet`s (the triple key, README.md "Triple key") over wallet-api's HTTP routes and the real passkey
+ * `WaystoneTripleWallet`s (README.md, "The key") over wallet-api's HTTP routes and the real passkey
  * confirmation:
  *
  * - the operator reserve is a fresh key of this run, funded once by the producer (`site.mjs fund`, one coinbase),
  *   matured by the harness; the sync job signs the grants from it, the producer's queue takes them;
  * - two new wallets of fresh seeds register their stable address, one of them twice: 10000 sats exactly once each;
- * - A pays B 3000, B pays A 2000, each with the fee of one triple input (1670 sats) and the established confirmation;
+ * - A pays B 3000, B pays A 2000, each with the fee of one input (1670 sats) and the established confirmation;
  * - replays change nothing: the same registration, the same submit with the same confirmation (409), the identical hex
  *   to the producer's queue again (its record, no second transaction);
  * - every amount is read from the node's blocks of the best chain. Only public test values are printed: heights,
  *   txids, fees and balances.
  */
 describeWithProducer(
-  'the welcome grant and a transfer between two stable wallets through the producer of DFXswiss/packages',
+  'the welcome grant and a transfer between two stable wallets through the producer of waystoneinfo/waystone.info',
   () => {
     const site = process.env.WAYSTONE_SITE as string;
     const ORIGIN = 'http://localhost:3000';
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const bundle = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
     const { WaystoneTripleWallet, KeyRing, generateMnemonic, wordlist } = bundle;
-    const FEE = tripleVsize(1, 2);
     let node: Node;
     let producerProcess: ChildProcess;
     let producerDir: string;
@@ -1083,6 +1121,8 @@ describeWithProducer(
 
     const siteCommand = (args: string[], env: Record<string, string> = {}) =>
       spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+    /** What `site.mjs fund` asks the node with: the producer's login and the port of the node. */
+    const fundEnv = () => ({ PRODUCER_DIR: producerDir, WAYSTONE_RPC_PORT: String(node.port) });
 
     /**
      * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
@@ -1318,7 +1358,7 @@ describeWithProducer(
     it('pays each new wallet 10000 exactly once from a reserve the producer funded, and moves 3000 and 2000 between them', async () => {
       await runUntil('the node', async () => (await node.rpc<number>('getblockcount')) > 0);
       // The operator funds the fresh reserve with one producer coinbase; the operator's harness matures it.
-      expect(siteCommand(['fund', reserve.address], { PRODUCER_DIR: producerDir }).status).toBe(0);
+      expect(siteCommand(['fund', reserve.address], fundEnv()).status).toBe(0);
       let funding: { height: number } | undefined;
       // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
       const fundingWait = testEnded();
