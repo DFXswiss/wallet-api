@@ -5,6 +5,9 @@
  */
 import { recoverableAtSql } from '../bitcoin/bitcoin-send.store';
 import type { BitcoinOutgoingStatus } from '../bitcoin/bitcoin-submit.dto';
+import type { Hex } from '../evm/evm-hex';
+import type { EvmOutgoingState } from '../evm/evm-payment-states';
+import { evmRecoverableAtSql } from '../evm/evm-payment.store';
 import type { LnurlFailure } from '../lnurl/lnurl-offer';
 import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799552160000-OpenCryptoPay';
 import type { OpenCryptoPayActivation, OpenCryptoPayFailure, OpenCryptoPayOffer, SeenOffer } from './open-crypto-pay';
@@ -26,6 +29,16 @@ export type HandoverState = {
   recoverableAt: Date | null;
 };
 
+/** The payment of an EVM network handed to the provider for a payment: the newest one. */
+export type EvmHandoverState = {
+  status: EvmOutgoingState;
+  hash: Hex;
+  /** Whether the provider may have it: false until the first hand-over began. */
+  sent: boolean;
+  /** From when on its nonce may be taken back ({@link evmRecoverableAtSql}); null while it may not be. */
+  recoverableAt: Date | null;
+};
+
 export type OpenCryptoPayRow = {
   id: string;
   link: string;
@@ -43,6 +56,13 @@ export type OpenCryptoPayRow = {
   createdAt: Date;
   updatedAt: Date;
   handover: HandoverState | null;
+  /** Absent where not read: a row built by hand, as in a test of another way of paying. */
+  evmHandover?: EvmHandoverState | null;
+  /**
+   * The prepared payment of the EVM network (`GET /v1/wallet/evm/:network/payments/:prepareId`): the one that was handed
+   * over, else the newest one that can still be signed; null without either.
+   */
+  evmPrepareId?: string | null;
   /** The outcome (`sparkSendOutcomeSql`) of the payment's Spark send: the one that pays, else the newest; or null. */
   sendStatus: string | null;
   /** The lookup that send was made from: `lookupId`, or a renewal of it. */
@@ -73,10 +93,23 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
     p."offer", p."selected_method" AS "selectedMethod", p."lookup_id" AS "lookupId",
     l."error_code" AS "lookupError", p."activation_method" AS "activationMethod", p."activation_error" AS "activationError", p."activation",
     p."created_at" AS "createdAt",
-    GREATEST(p."updated_at", l."resolved_at", h."updated_at", s."updated_at") AS "updatedAt",
+    GREATEST(p."updated_at", l."resolved_at", h."updated_at", s."updated_at", e."updated_at") AS "updatedAt",
     h."status" AS "handoverStatus", h."txid" AS "handoverTxid", h."handover_sent_at" IS NOT NULL AS "handoverSent",
-    h."recoverableAt", s."status" AS "sendStatus", s."lookup_id" AS "sendLookupId"
+    h."recoverableAt", s."status" AS "sendStatus", s."lookup_id" AS "sendLookupId",
+    e."status" AS "evmStatus", e."hash" AS "evmHash", e."handover_sent_at" IS NOT NULL AS "evmSent",
+    e."recoverableAt" AS "evmRecoverableAt", COALESCE(e."prepare_id", ep."id") AS "evmPrepareId"
   FROM "open_crypto_pay_payment" p
+  LEFT JOIN LATERAL (
+    SELECT o."status", o."hash", o."handover_sent_at", o."updated_at", o."prepare_id",
+      ${evmRecoverableAtSql('o')} AS "recoverableAt"
+    FROM "evm_outgoing_transaction" o
+    WHERE o."open_crypto_pay_id" = p."id" AND o."handover_until" IS NOT NULL
+    ORDER BY o."created_at" DESC, o."id" DESC LIMIT 1) e ON true
+  LEFT JOIN LATERAL (
+    SELECT q."id" FROM "evm_prepared_payment" q
+    WHERE q."open_crypto_pay_id" = p."id" AND q."handover_until" IS NOT NULL AND q."submitted_at" IS NULL
+      AND q."expires_at" > clock_timestamp()
+    ORDER BY q."created_at" DESC, q."id" DESC LIMIT 1) ep ON true
   LEFT JOIN "lnurl_lookup" l ON l."id" = p."lookup_id" AND l."wallet_account_id" = p."wallet_account_id"
   LEFT JOIN LATERAL (
     SELECT o."status", o."txid", o."handover_sent_at", o."updated_at", ${recoverableAtSql('o')} AS "recoverableAt"
@@ -93,9 +126,14 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
       r."created_at" DESC, r."id" DESC LIMIT 1) s ON true`;
 
 export function toOpenCryptoPayRow(row: any): OpenCryptoPayRow {
-  const { handoverStatus, handoverTxid, handoverSent, recoverableAt, ...payment } = row;
+  const { handoverStatus, handoverTxid, handoverSent, recoverableAt, ...rest } = row;
+  const { evmStatus, evmHash, evmSent, evmRecoverableAt, evmPrepareId, ...payment } = rest;
   return {
     ...payment,
+    evmHandover: evmStatus
+      ? { status: evmStatus, hash: evmHash, sent: evmSent === true, recoverableAt: evmRecoverableAt ?? null }
+      : null,
+    evmPrepareId: evmPrepareId ?? null,
     handover: handoverStatus
       ? {
           status: handoverStatus,
@@ -164,6 +202,8 @@ export class OpenCryptoPayStore {
            AND p."selected_method" IS NOT DISTINCT FROM $3::text
            AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
                            WHERE o."open_crypto_pay_id" = p."id" AND o."handover_until" IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM "evm_outgoing_transaction" e
+                           WHERE e."open_crypto_pay_id" = p."id" AND e."handover_until" IS NOT NULL)
          RETURNING p."id"
        )
        SELECT chosen."id", pg_notify($6, chosen."id"::text) IS NULL AS "notified" FROM chosen`,

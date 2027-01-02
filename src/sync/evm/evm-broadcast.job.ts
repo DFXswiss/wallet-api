@@ -74,6 +74,11 @@ export class EvmBroadcastJob implements SyncJob {
   /** Starts what is due and ends; a flight that lands starts it again. */
   async run(): Promise<JobResult | void> {
     const { network, store, isConfirmed, wake } = this.deps;
+    // Whatever the chain says: what its provider never got before the quote ran out reserves nothing anymore.
+    const expired = await store.expireHandovers(network.id);
+    if (expired > 0) {
+      this.report.count('handoverExpired', expired);
+    }
     if (!isConfirmed()) {
       // The confirmation of the chain starts it again.
       return;

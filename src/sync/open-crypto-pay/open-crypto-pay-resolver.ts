@@ -2,14 +2,22 @@ import { BITCOIN_NETWORKS, readDestination } from '../../bitcoin/bitcoin-network
 import { MAX_FEE_RATE_SAT_PER_VB } from '../../bitcoin/fee-estimates';
 import { lnurlOrigin } from '../../config/lnurl-hosts';
 import { isBip21, parseBip21 } from '../../destination/bip21';
+import type { Hex } from '../../evm/evm-hex';
+import type { EvmNetworkId } from '../../evm/evm-networks';
 import { dfxCallbackPath } from '../../lnurl/lnurl-target';
+import { parseEvmPaymentUri } from '../../open-crypto-pay/evm-payment-uri';
 import {
+  MAX_EVM_MIN_GAS_PRICE,
   OPEN_CRYPTO_PAY_METHODS,
   OfferedMethod,
   OpenCryptoPayActivation,
+  OpenCryptoPayBitcoinActivation,
+  OpenCryptoPayEvmActivation,
+  OpenCryptoPayEvmAsset,
   OpenCryptoPayFailure,
   OpenCryptoPayMethod,
   OpenCryptoPayOffer,
+  evmMethod,
   transactionUrl,
 } from '../../open-crypto-pay/open-crypto-pay';
 import { LnurlRequestError } from '../lnurl/lnurl-client';
@@ -35,6 +43,28 @@ const DFX_REFUSED_BEFORE_BROADCAST = [
   /^Method \S+ is not offered$/,
   /^Method \S+ is not offered by quote \S+$/,
   /^Failed to handle hex payment \S+: Fee \S+ lower than min fee \S+$/,
+];
+
+/**
+ * The messages of the provider's 400 that prove a transaction of an EVM network was not broadcast (DFXswiss/backend,
+ * `PaymentQuoteService.executeHexPayment` and `doEvmHexPayment`), beside Bitcoin's above and for the same reasons. The
+ * first four are thrown while the quote is still unclaimed. The others are the checks of the delivery that claimed the
+ * quote, each made before that delivery records the hash and sends: the quote's own address and amount, the lowest price
+ * per gas, the chain id, and the recipient and amount of the transaction (`HEX validation failed: …`).
+ *
+ * Everything else may come after a broadcast, or with the transaction public all the same: a hash another quote holds
+ * (`… already assigned to another quote`), a transaction that is in a block and reverted, one that could not be checked,
+ * and the refusal of the provider's node, whose text is the node's own. A 404 proves nothing either, as for Bitcoin.
+ */
+export const DFX_EVM_REFUSED_BEFORE_BROADCAST: readonly RegExp[] = [
+  /^Invalid transaction hex$/,
+  /^HEX validation failed: transaction is not signed$/,
+  /^Method \S+ is not offered$/,
+  /^Method \S+ is not offered by quote \S+$/,
+  /^Failed to handle hex payment \S+: Quote \S+: No \S+ payment address$/,
+  /^Failed to handle hex payment \S+: Quote \S+: No transfer amount for \S+ hex payment$/,
+  /^Failed to handle hex payment \S+: Fee \S+ lower than min fee \S+$/,
+  /^Failed to handle hex payment \S+: HEX validation failed: \S.*$/,
 ];
 
 const DECIMAL = /^(\d{1,15})(?:\.(\d{1,18}))?$/;
@@ -100,12 +130,23 @@ function offeredMethod(method: OpenCryptoPayMethod, transferAmounts: unknown[]):
     const amount = isRecord(asset) ? baseUnits(asset.amount, method.decimals) : undefined;
     if (amount !== undefined) {
       const minFee = typeof entry.minFee === 'number' ? Math.max(entry.minFee, 0) : 0;
-      const payable = minFee <= MAX_FEE_RATE_SAT_PER_VB;
+      // For an EVM network the lowest fee is a price per gas in wei; `NaN` is no price either.
+      const payable = minFee <= (method.family === 'evm' ? MAX_EVM_MIN_GAS_PRICE : MAX_FEE_RATE_SAT_PER_VB);
       return {
         id: method.id,
         amount,
         minFeeRate: payable ? minFee : 0,
         available: entry.available === true && payable,
+        ...(method.family === 'evm'
+          ? {
+              evm: {
+                network: method.network as EvmNetworkId,
+                symbol: method.symbol,
+                decimals: method.decimals,
+                contract: method.contract ?? null,
+              },
+            }
+          : {}),
       };
     }
   }
@@ -130,7 +171,12 @@ function isoTime(value: unknown): Date {
   return time && !Number.isNaN(time.getTime()) ? time : fail('malformedAnswer');
 }
 
-function readOffer(link: URL, answer: unknown, now: number): OpenCryptoPayOffer {
+function readOffer(
+  link: URL,
+  answer: unknown,
+  now: number,
+  evmAssets: readonly OpenCryptoPayEvmAsset[],
+): OpenCryptoPayOffer {
   if (!isRecord(answer) || answer.tag !== 'payRequest') {
     fail('malformedAnswer');
   }
@@ -153,7 +199,8 @@ function readOffer(link: URL, answer: unknown, now: number): OpenCryptoPayOffer 
     fail('expired');
   }
   const paymentId = text(quote.payment);
-  const methods = OPEN_CRYPTO_PAY_METHODS.flatMap((method) => {
+  // An EVM way is one of an asset of the registry on a network that pays a link here; any other way of the link is left out.
+  const methods = [...OPEN_CRYPTO_PAY_METHODS, ...evmAssets.map(evmMethod)].flatMap((method) => {
     const offered = offeredMethod(method, transferAmounts);
     // A lookup gets an invoice only for the payment the user saw (`seenPaymentId`): without one it always ends `expired`.
     const payable = method.flow !== 'lnurlLookup' || paymentId !== undefined;
@@ -181,10 +228,19 @@ function readOffer(link: URL, answer: unknown, now: number): OpenCryptoPayOffer 
   };
 }
 
-/** Reads a link: the merchant, the amount, the quote and the ways of paying this wallet serves. */
-export function resolveOffer(getJson: LnurlGetJson, link: URL, now: number): Promise<Resolved<OpenCryptoPayOffer>> {
+/**
+ * Reads a link: the merchant, the amount, the quote and the ways of paying this wallet serves. `evmAssets` are the
+ * assets of the registry on the EVM networks that pay a link in this environment (`openCryptoPayEvmNetworks`); none while
+ * the family `evm` or its networks are off, and then no EVM way is offered.
+ */
+export function resolveOffer(
+  getJson: LnurlGetJson,
+  link: URL,
+  now: number,
+  evmAssets: readonly OpenCryptoPayEvmAsset[] = [],
+): Promise<Resolved<OpenCryptoPayOffer>> {
   return attempt(
-    async () => readOffer(link, await getJson(link), now),
+    async () => readOffer(link, await getJson(link), now, evmAssets),
     (error) => {
       if (error.status === 409) {
         return 'alreadyPaid';
@@ -215,7 +271,7 @@ function readActivation(
   offered: OfferedMethod,
   answer: unknown,
   now: number,
-): OpenCryptoPayActivation {
+): OpenCryptoPayBitcoinActivation {
   if (!isRecord(answer) || answer.blockchain !== method.method) {
     fail('malformedAnswer');
   }
@@ -235,17 +291,79 @@ function readActivation(
   return { address: destination.address, amountSats: uri.amountSats, expiresAt: expiresAt.toISOString() };
 }
 
-/** Asks the provider where the chosen way pays to; the provider answers a repeat for the same quote the same. */
+/** What an activation of an EVM way is checked against beside the offer. */
+export type EvmActivationChecks = {
+  /** The chain id a payment of the wallet is signed for on the network of the way in this environment (`evmChainId`). */
+  chainId: bigint;
+  /** Every contract of the registry on that network, in lower case: what is sent to one of them is lost. */
+  contracts: readonly Hex[];
+};
+
+/**
+ * The recipient and amount of a payment on an EVM network, read from the provider's `ethereum:` URI
+ * (`parseEvmPaymentUri`, which reads the two forms the provider writes and nothing else). Checked against the offer and
+ * the registry, never taken on trust: the network is the one of the way, the chain id the one the wallet signs for, the
+ * form and the contract those of the asset (the coin of the network has no contract, a token exactly its own), the
+ * recipient no contract of the registry, and the amount exactly the one the user was offered. Anything else is a refusal
+ * stored for the payment, never a guess: `malformedAnswer`, or `amountMismatch` for another amount. No payer data goes out.
+ */
+function readEvmActivation(
+  method: OpenCryptoPayMethod,
+  offered: OfferedMethod,
+  answer: unknown,
+  now: number,
+  checks: EvmActivationChecks,
+): OpenCryptoPayEvmActivation {
+  if (!isRecord(answer) || answer.blockchain !== method.method) {
+    fail('malformedAnswer');
+  }
+  const uri = typeof answer.uri === 'string' ? parseEvmPaymentUri(answer.uri) : undefined;
+  const contract = method.contract ?? null;
+  if (!uri || uri.chainId !== checks.chainId || (uri.kind === 'token' ? uri.contract : null) !== contract) {
+    fail('malformedAnswer');
+  }
+  if (checks.contracts.includes(uri.recipient)) {
+    fail('malformedAnswer');
+  }
+  if (uri.amount !== offered.amount) {
+    fail('amountMismatch');
+  }
+  const expiresAt = isoTime(answer.expiryDate);
+  if (expiresAt.getTime() <= now) {
+    fail('expired');
+  }
+  return {
+    evm: {
+      network: method.network as EvmNetworkId,
+      chainId: Number(uri.chainId),
+      assetId: method.assetId,
+      contract,
+    },
+    address: uri.recipient,
+    amount: uri.amount,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+/**
+ * Asks the provider where the chosen way pays to; the provider answers a repeat for the same quote the same. A way of an
+ * EVM network needs `evm`: without it nothing is asked and the way ends `noMethod`.
+ */
 export function activate(
   getJson: LnurlGetJson,
   offer: OpenCryptoPayOffer,
   method: OpenCryptoPayMethod,
   now: number,
+  evm?: EvmActivationChecks,
 ): Promise<Resolved<OpenCryptoPayActivation>> {
   return attempt(
     async () => {
       const offered = offer.methods.find(({ id }) => id === method.id) ?? fail('noMethod');
-      return readActivation(method, offered, await getJson(callbackUrl(offer, method)), now);
+      if (method.family !== 'evm') {
+        return readActivation(method, offered, await getJson(callbackUrl(offer, method)), now);
+      }
+      const checks = evm ?? fail('noMethod');
+      return readEvmActivation(method, offered, await getJson(callbackUrl(offer, method)), now, checks);
     },
     (error) => (error.status === 409 ? 'alreadyPaid' : 'refused'),
   );
@@ -263,14 +381,18 @@ export type HandoverOutcome =
 
 /**
  * Hands the signed transaction to the provider, which broadcasts it. `first` when no earlier request may have delivered
- * it: only then a refusal can prove that nothing was sent, and only one of {@link DFX_REFUSED_BEFORE_BROADCAST} does.
+ * it: only then a refusal can prove that nothing was sent, and only one of `refusals` does: Bitcoin's
+ * ({@link DFX_REFUSED_BEFORE_BROADCAST}) unless the caller names those of an EVM network
+ * ({@link DFX_EVM_REFUSED_BEFORE_BROADCAST}). The provider answers the hash of the transaction it took: for an EVM
+ * network that is the claim of the quote, whatever its node said of the broadcast, so from then on the chain decides.
  */
 export async function handOver(
   send: (url: URL) => Promise<unknown>,
   offer: Pick<OpenCryptoPayOffer, 'callback' | 'quoteId'>,
-  method: OpenCryptoPayMethod,
+  method: Pick<OpenCryptoPayMethod, 'method'>,
   transaction: { txid: string; rawHex: string },
   first: boolean,
+  refusals: readonly RegExp[] = DFX_REFUSED_BEFORE_BROADCAST,
 ): Promise<HandoverOutcome> {
   const url = transactionUrl(offer.callback);
   url.searchParams.set('quote', offer.quoteId);
@@ -291,7 +413,7 @@ export async function handOver(
       return { kind: 'notSent', error: error.message };
     }
     const refused = error.answerMessage ?? '';
-    if (first && error.status === 400 && DFX_REFUSED_BEFORE_BROADCAST.some((message) => message.test(refused))) {
+    if (first && error.status === 400 && refusals.some((message) => message.test(refused))) {
       return { kind: 'rejected', error: refused.slice(0, 500) };
     }
     return { kind: 'unknown', error: error.message };

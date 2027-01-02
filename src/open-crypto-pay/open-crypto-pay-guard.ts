@@ -32,21 +32,23 @@ export async function lockOpenCryptoPay(tx: Runner, accountId: string): Promise<
 }
 
 /**
- * Whether a Bitcoin payment handed to the provider stands against paying `key` again: one of the same link whose outcome
- * is not known, or one of the same payment that was accepted or is in a block, however long ago. A refused or recovered
- * one does not.
+ * Whether a payment handed to the provider, on Bitcoin or an EVM network, stands against paying `key` again: one of the
+ * same link whose outcome is not known, or one of the same payment that was accepted or is in a block, however long ago.
+ * A refused, recovered or reverted one does not: it paid nothing.
  *
  * A paid payment stands without a time limit: the provider ends a payment for one payer only at the completion status the
  * merchant configured (DFXswiss/backend, `minCompletionStatus`) and offers it with new quotes until then, and its offer
  * does not say whether a payment is one for several payers (mode `Multiple`).
  */
 export async function handoverPays(tx: Runner, accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
-  const [row] = await tx.query(
-    `SELECT EXISTS (
-       SELECT 1 FROM "btc_outgoing_transaction" o JOIN "open_crypto_pay_payment" p ON p."id" = o."open_crypto_pay_id"
+  // The same rule for both outboxes: their states of a payment that is on its way or paid have the same names.
+  const stands = (outbox: string) => `EXISTS (
+       SELECT 1 FROM "${outbox}" o JOIN "open_crypto_pay_payment" p ON p."id" = o."open_crypto_pay_id"
        WHERE o."wallet_account_id" = $1::uuid AND o."handover_until" IS NOT NULL
          AND ((o."status" = 'queued' AND p."link" = $2)
-           OR (o."status" IN ('queued', 'broadcast', 'confirmed') AND p."offer"->>'paymentId' = $3))) AS "pays"`,
+           OR (o."status" IN ('queued', 'broadcast', 'confirmed') AND p."offer"->>'paymentId' = $3)))`;
+  const [row] = await tx.query(
+    `SELECT ${stands('btc_outgoing_transaction')} OR ${stands('evm_outgoing_transaction')} AS "pays"`,
     [accountId, key.link, key.paymentId],
   );
   return row.pays === true;

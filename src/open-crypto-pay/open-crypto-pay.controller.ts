@@ -3,6 +3,7 @@ import {
   CanActivate,
   Controller,
   Get,
+  Header,
   HttpCode,
   Injectable,
   Optional,
@@ -21,6 +22,7 @@ import {
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiGoneResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -36,9 +38,13 @@ import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { WalletNetworks } from '../config/wallet-networks';
 import { HistoryIds } from '../dfx-history/history-ids';
+import type { EvmPayment } from '../evm/evm-api.types';
+import { EvmSubmitRequestDto } from '../evm/evm-payment.dto';
 import { openCryptoPayBitcoin, openCryptoPayMethods } from './open-crypto-pay';
 import {
   CreateOpenCryptoPayDto,
+  OpenCryptoPayEvmPaymentDto,
+  OpenCryptoPayEvmPrepareRequestDto,
   OpenCryptoPayPaymentDto,
   OpenCryptoPayPrepareRequestDto,
   OpenCryptoPayPrepareResponseDto,
@@ -73,31 +79,39 @@ export class OpenCryptoPayLimiter {
 }
 
 /**
- * Refuses the routes before the session is checked while nothing can pay a link: 403 `WalletFamilyDisabled` while both
- * families are off, 403 `WalletNetworkDisabled` while both networks are switched off.
+ * Refuses the routes before the session is checked while nothing can pay a link: 403 `WalletFamilyDisabled` while every
+ * family that pays one is off, 403 `WalletNetworkDisabled` while every such network is switched off. The networks are
+ * Lightning, Bitcoin and the EVM networks that pay a link in this environment (`OpenCryptoPayService.evmNetworks`).
  */
 @Injectable()
 export class OpenCryptoPayNetworksGuard implements CanActivate {
-  constructor(private readonly networks: WalletNetworks) {}
+  constructor(
+    private readonly networks: WalletNetworks,
+    private readonly payments: OpenCryptoPayService,
+  ) {}
 
   canActivate(): true {
     const bitcoin = openCryptoPayBitcoin((network) => this.networks.isEffective(network));
-    this.networks.assertServed(openCryptoPayMethods(bitcoin).map(({ network }) => network));
+    this.networks.assertServed([
+      ...openCryptoPayMethods(bitcoin).map(({ network }) => network),
+      ...this.payments.evmNetworks,
+    ]);
     return true;
   }
 }
 
 /**
  * OpenCryptoPay (README.md, "OpenCryptoPay"). Guard order: the feature and the networks (403), the session (401), the
- * body (400), the budget (429). The Bitcoin routes below `payments/:id` share the budgets of the Bitcoin routes.
+ * body (400), the budget (429). The routes that prepare and submit a payment below `payments/:id` share the budgets of
+ * the Bitcoin routes, as the routes of the EVM networks do.
  */
 @ApiTags('open-crypto-pay')
 @ApiBearerAuth()
 @ApiForbiddenResponse({
   type: WalletErrorResponseDto,
   description:
-    'WalletFeatureDisabled while openCryptoPay is off, WalletFamilyDisabled while spark and bitcoin are off, ' +
-    'WalletNetworkDisabled while Lightning and Bitcoin are off.',
+    'WalletFeatureDisabled while openCryptoPay is off, WalletFamilyDisabled while every family that pays a link is off ' +
+    '(spark, bitcoin, and evm where its networks pay one), WalletNetworkDisabled while each of their networks is off.',
 })
 @RequireWalletFeature('openCryptoPay')
 @UseGuards(WalletFeatureGuard, OpenCryptoPayNetworksGuard, SessionGuard)
@@ -240,6 +254,62 @@ export class OpenCryptoPayController {
       accountId,
       this.payments.submitRecovery(accountId, id, dto, request.walletSessionKey),
     );
+  }
+
+  /**
+   * Prepares the payment of the chosen way on an EVM network; the sync service estimates it. The answer is the payment
+   * of `POST /v1/wallet/evm/:network/prepare`, and it is read, confirmed and released with the routes of that family.
+   */
+  @Post(':id/evm/prepare')
+  @HttpCode(202)
+  @Header('Cache-Control', 'no-store')
+  @ApiAcceptedResponse({ type: OpenCryptoPayEvmPaymentDto, description: 'The payment, `estimating`.' })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description:
+      'OpenCryptoPayNotReady, OpenCryptoPayUnresolved, OpenCryptoPayMethodUnavailable, and the codes of the EVM prepare.',
+  })
+  @ApiGoneResponse({ type: WalletErrorResponseDto, description: 'OpenCryptoPayExpired.' })
+  prepareEvm(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: OpenCryptoPayEvmPrepareRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<EvmPayment & { paymentId: string }> {
+    this.prepares.take(request.walletAccountId as string);
+    return this.payments
+      .prepareEvm(request.walletAccountId as string, id, dto.fee)
+      .catch((error: unknown) => retryLater(response, error));
+  }
+
+  /**
+   * Stores the signed transaction of `evm/prepare` for the provider. 202 while its outcome is not known (`queued`), else
+   * 200 with the state of the payment; the body is that of `POST /v1/wallet/evm/:network/submit`.
+   */
+  @Post(':id/evm/submit')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ type: OpenCryptoPayEvmPaymentDto, description: 'The state of a payment that is sent or has ended.' })
+  @ApiAcceptedResponse({ type: OpenCryptoPayEvmPaymentDto, description: '`queued`: the sync service hands it over.' })
+  @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: 'PrepareNotFound.' })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description: 'OpenCryptoPayNotReady, OpenCryptoPayUnresolved, and the codes of the EVM submit.',
+  })
+  @ApiGoneResponse({ type: WalletErrorResponseDto, description: 'OpenCryptoPayExpired, PrepareExpired.' })
+  async submitEvm(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: EvmSubmitRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<EvmPayment & { paymentId: string }> {
+    const accountId = request.walletAccountId as string;
+    this.submits.take(accountId);
+    const { httpStatus, body } = await this.payments
+      .submitEvm(accountId, id, dto, request.walletSessionKey)
+      .catch((error: unknown) => retryLater(response, error));
+    response.status(httpStatus);
+    return body;
   }
 
   /** The answer of a submit: always 202, as the outcome is the provider's or the chain's, with the history id. */

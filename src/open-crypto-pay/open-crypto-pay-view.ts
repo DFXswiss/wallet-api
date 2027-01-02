@@ -1,15 +1,19 @@
 import type { WalletNetwork } from '../config/wallet-networks';
+import { checksumAddress } from '../evm/evm-address';
 import type { LnurlFailure } from '../lnurl/lnurl-offer';
 import {
   BITCOIN_METHOD_ID,
   HANDOVER_MARGIN_MS,
   LIGHTNING_METHOD_ID,
+  OpenCryptoPayEvmActivation,
   OpenCryptoPayFailure,
+  isBitcoinActivation,
+  isEvmActivation,
   offerChanged,
+  offeredWay,
   openCryptoPayBitcoin,
-  openCryptoPayMethod,
 } from './open-crypto-pay';
-import type { OpenCryptoPayRow } from './open-crypto-pay.store';
+import type { EvmHandoverState, OpenCryptoPayRow } from './open-crypto-pay.store';
 
 export const OPEN_CRYPTO_PAY_STATUSES = [
   /** The sync service reads the link. */
@@ -81,6 +85,29 @@ function handoverState({ status, sent }: NonNullable<OpenCryptoPayRow['handover'
   }
 }
 
+/**
+ * The state of a payment from the transaction of an EVM network that was signed for its provider. A nonce is used only
+ * once, so beside Bitcoin's outcomes there is the transaction in a block that moved nothing (`failed` with `reverted`:
+ * its fee is paid, the merchant got nothing), and `recovered` also stands for a nonce another transaction used.
+ */
+function evmHandoverState({ status, sent }: EvmHandoverState): OpenCryptoPayState {
+  switch (status) {
+    case 'queued':
+      return state('submitted');
+    case 'broadcast':
+      return state('accepted');
+    case 'confirmed':
+      return state('confirmed');
+    case 'reverted':
+      return failure('reverted');
+    case 'replaced':
+      return state('recovered');
+    default:
+      // `rejected`: refused by the provider, or never handed over before the quote ran out.
+      return state('rejected', sent ? 'refused' : 'expired');
+  }
+}
+
 /** When the payment runs out: the end of the quote, or of the activation of the chosen way when that is earlier. */
 export function paymentExpiresAt(row: OpenCryptoPayRow): Date | null {
   if (!row.offer) {
@@ -128,6 +155,9 @@ export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayS
   if (row.handover) {
     return handoverState(row.handover);
   }
+  if (row.evmHandover) {
+    return evmHandoverState(row.evmHandover);
+  }
   if (row.offerStatus === 'pending') {
     return state('resolving');
   }
@@ -152,7 +182,7 @@ export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayS
 
 export type OpenCryptoPayMethodView = {
   id: string;
-  family: 'spark' | 'bitcoin';
+  family: 'spark' | 'bitcoin' | 'evm';
   network: string;
   assetId: string;
   symbol: string;
@@ -164,12 +194,13 @@ export type OpenCryptoPayMethodView = {
 
 /**
  * The ways of paying a link offers and this wallet serves. One of a network that is off, or one the provider cannot take
- * now, is named with the reason, so the client can say why it cannot be chosen.
+ * now, is named with the reason, so the client can say why it cannot be chosen. A way of an EVM network is one the link
+ * offered while the wallet served the network; it stays in the list with `networkOff` when the network is off now.
  */
 function methodViews(row: OpenCryptoPayRow, networkOn: (network: WalletNetwork) => boolean): OpenCryptoPayMethodView[] {
   const bitcoin = openCryptoPayBitcoin(networkOn);
   return (row.offer?.methods ?? []).flatMap((offered) => {
-    const method = openCryptoPayMethod(offered.id, bitcoin);
+    const method = offeredWay(offered, bitcoin);
     if (!method) {
       return [];
     }
@@ -194,10 +225,39 @@ function iso(date: Date | null): string | null {
   return date ? new Date(date).toISOString() : null;
 }
 
+/**
+ * What the payment says of its way on an EVM network: where it pays to, as the sync service read and checked it, and
+ * what became of the transaction that was signed for it. Amounts are decimal strings in the smallest unit.
+ */
+function evmView(row: OpenCryptoPayRow, activation: OpenCryptoPayEvmActivation) {
+  const { evm, address, amount } = activation;
+  const handover = row.evmHandover ?? null;
+  const minGasPrice = row.offer?.methods.find(({ id }) => id === evm.assetId)?.minFeeRate ?? 0;
+  return {
+    network: evm.network,
+    chainId: evm.chainId,
+    assetId: evm.assetId,
+    contract: evm.contract === null ? null : checksumAddress(evm.contract),
+    recipient: checksumAddress(address),
+    amount,
+    minGasPrice: BigInt(Math.ceil(minGasPrice)).toString(),
+    prepareId: row.evmPrepareId ?? null,
+    state: handover?.status ?? null,
+    hash: handover?.hash ?? null,
+    outcomeUnknown: handover?.status === 'queued' && handover.sent,
+    recoverableAt: iso(handover?.recoverableAt ?? null),
+  };
+}
+
 /** A payment as the routes answer it. */
 export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (network: WalletNetwork) => boolean) {
-  const { offer, handover, activation } = row;
+  const { offer, handover } = row;
+  const activation = isBitcoinActivation(row.activation) ? row.activation : null;
   const showBitcoin = activation !== null && (row.selectedMethod === BITCOIN_METHOD_ID || handover !== null);
+  // The activation is that of the way it was made for; it is shown while that way is chosen, or was paid with.
+  const evm = isEvmActivation(row.activation) ? row.activation : null;
+  const showEvm =
+    evm !== null && (row.activationMethod === row.selectedMethod || (row.evmHandover ?? null) !== null);
   // Kept when another way is chosen; shown then only when its send is the one that pays.
   const sendStands = row.sendStatus === 'completed' || SEND_UNRESOLVED.has(row.sendStatus as string);
   const showLightning = row.lookupId !== null && (row.selectedMethod === LIGHTNING_METHOD_ID || sendStands);
@@ -227,6 +287,7 @@ export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (netw
           recoverableAt: iso(handover?.recoverableAt ?? null),
         }
       : null,
+    evm: showEvm ? evmView(row, evm) : null,
     createdAt: iso(row.createdAt) as string,
     updatedAt: iso(row.updatedAt) as string,
   };

@@ -80,7 +80,7 @@ export function paymentAnswer(row: EvmPaymentRow, network: EvmNetwork, chainId: 
       : null,
     fee:
       ceiling === null ? null : { assetId: nativeAssetOf(network), ceiling: ceiling.toString(), l1DataFee: row.l1Fee },
-    ...possibleOf(row.versions, row.status === 'rejected'),
+    ...possibleOf(row.versions, row.status === 'rejected', row.handover ?? null),
     refusal: row.refusal,
     expiresAt: new Date(row.expiresAt).toISOString(),
     hash: row.hash,

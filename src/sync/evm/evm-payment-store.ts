@@ -104,6 +104,15 @@ const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."n
 const IS_AWAITED = `"expires_at" > clock_timestamp()
   AND "created_at" > clock_timestamp() - make_interval(secs => ${ESTIMATE_SECONDS})`;
 const UPDATED = `"updated_at" = greatest("updated_at", clock_timestamp())`;
+/**
+ * SQL: the row is none the provider of an OpenCryptoPay link broadcasts. The one condition of everything that hands the
+ * bytes of a payment to a node: the take, the note of a start, the second send of a lost one, and the wake-up for them.
+ */
+export const HANDOVER_EXCLUDED = `"handover_until" IS NULL`;
+/** The `last_error` of an OpenCryptoPay payment that was never handed to its provider before the quote ran out. */
+export const EVM_HANDOVER_EXPIRED_ERROR = 'not handed over before the quote ran out';
+/** Payments one run ends because their quote ran out; the next run goes on with the rest. */
+const EXPIRE_HANDOVERS = 100;
 const inMs = (param: string) => `clock_timestamp() + ${param}::float * interval '1 millisecond'`;
 
 /**
@@ -204,6 +213,10 @@ export class EvmPaymentSyncStore {
    * those before. `backoffMs` is the pause after the first attempt; it doubles up to `maxBackoffMs`. One somebody writes
    * at this moment is left for the next run: what is written can be its end. One that was lost ({@link sendAgain}) is
    * taken once, and is no attempt: whoever follows it asks again when it stays lost. Never one of `busy`.
+   *
+   * Never the payment of an OpenCryptoPay link (`handover_until`, migration 1799583000000-OpenCryptoPayEvm): its provider
+   * broadcasts it, and this service hands it to no node, whatever made it due: a restart, a retry, or the roll-back of a
+   * reorganization, which makes every queued version due again ({@link HANDOVER_EXCLUDED}).
    */
   async takeQueued(
     network: EvmNetworkId,
@@ -218,7 +231,7 @@ export class EvmPaymentSyncStore {
        WHERE "id" = (
          SELECT "id" FROM "evm_outgoing_transaction" o
          WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_attempt_at" <= clock_timestamp()
-           AND NOT (o."id" = ANY($4::bigint[]))
+           AND o.${HANDOVER_EXCLUDED} AND NOT (o."id" = ANY($4::bigint[]))
          ORDER BY o."next_attempt_at", o."id" LIMIT 1 FOR UPDATE SKIP LOCKED
        ) RETURNING "id"::text AS "id", "attempts" - CASE WHEN "status" = 'queued' THEN 1 ELSE 0 END AS "attempts"`,
       [network, backoffMs, maxBackoffMs, busy],
@@ -230,13 +243,49 @@ export class EvmPaymentSyncStore {
     return { ...row, attempts: taken.attempts };
   }
 
-  /** No node knows a sent payment anymore: its bytes are due to be handed out again. Not one that got a block meanwhile. */
+  /**
+   * No node knows a sent payment anymore: its bytes are due to be handed out again. Not one that got a block meanwhile,
+   * and never one its provider broadcasts ({@link HANDOVER_EXCLUDED}).
+   */
   async sendAgain({ id }: Pick<EvmOutgoing, 'id'>): Promise<void> {
     await this.db.query(
       `UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = clock_timestamp(), ${UPDATED}
-       WHERE "id" = $1 AND "status" = 'broadcast' AND "height" IS NULL`,
+       WHERE "id" = $1 AND "status" = 'broadcast' AND "height" IS NULL AND ${HANDOVER_EXCLUDED}`,
       [id],
     );
+  }
+
+  /**
+   * Ends the payments of an OpenCryptoPay link that were never handed to the provider before their quote ran out
+   * (`handover_until`): nobody has the transaction, so it is refused and what it reserves is free. One that was handed
+   * over stays, whatever the provider answered: the chain or the cancellation of the user ends it. Here and not in the
+   * hand-over job, so it ends also while the feature is off. Answers how many ended.
+   */
+  expireHandovers(network: EvmNetworkId): Promise<number> {
+    return this.db.transaction(async (tx) => {
+      // Locked against the hand-over job, which records a hand-over in the row before its request.
+      const rows = await tx.query<EvmVersionOf>(
+        `SELECT "id"::text AS "id", "from", "nonce"::text AS "nonce" FROM "evm_outgoing_transaction"
+         WHERE "network_id" = $1 AND "status" = 'queued' AND "handover_until" <= clock_timestamp()
+           AND "handover_sent_at" IS NULL
+         ORDER BY "id" LIMIT ${EXPIRE_HANDOVERS} FOR UPDATE SKIP LOCKED`,
+        [network],
+      );
+      if (rows.length === 0) {
+        return 0;
+      }
+      const ids = rows.map(({ id }) => id);
+      const ended = await changeVersions(tx, network, rows, (versions) => ({
+        versions: ids.reduce((now, id) => afterEvent(now, { type: 'refused', id }), versions),
+        due: KEPT,
+      }));
+      await tx.query(
+        `UPDATE "evm_outgoing_transaction" SET "last_error" = $2, "handover_attempt_at" = NULL, ${UPDATED}
+         WHERE "id" = ANY($1::bigint[]) AND "status" = 'rejected'`,
+        [ids, EVM_HANDOVER_EXPIRED_ERROR],
+      );
+      return ended;
+    });
   }
 
   /** What the broadcaster may do with a version by now, seen with every other version of its payment. */
@@ -258,11 +307,13 @@ export class EvmPaymentSyncStore {
         return null;
       }
       const { sends, sendingMs } = versions.find(({ id }) => id === payment.id);
-      await tx.query(
-        `UPDATE "evm_outgoing_transaction" SET "sends" = $2, "sending_until" = ${inMs('$3')}, ${UPDATED} WHERE "id" = $1`,
+      // The last guard of all: a payment its provider broadcasts notes no start, and without a start nothing goes out.
+      const noted = await tx.query(
+        `UPDATE "evm_outgoing_transaction" SET "sends" = $2, "sending_until" = ${inMs('$3')}, ${UPDATED}
+         WHERE "id" = $1 AND ${HANDOVER_EXCLUDED} RETURNING "id"`,
         [payment.id, sends + 1, SENDING_MS],
       );
-      return { number: sends + 1, isAlone: sendingMs === 0 };
+      return noted.length === 0 ? null : { number: sends + 1, isAlone: sendingMs === 0 };
     });
   }
 
@@ -640,7 +691,8 @@ export class EvmPaymentSyncStore {
            AS "oldestSeconds",
          (extract(epoch FROM min("next_attempt_at") FILTER (WHERE NOT ("id" = ANY($2::bigint[]))) - clock_timestamp())
            * 1000)::float AS "nextMs"
-       FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "next_attempt_at" IS NOT NULL`,
+       FROM "evm_outgoing_transaction"
+       WHERE "network_id" = $1 AND "next_attempt_at" IS NOT NULL AND ${HANDOVER_EXCLUDED}`,
       [network, busy],
     );
     return row;
