@@ -306,8 +306,8 @@ locally:
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
-  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  its node, and the migrations `1799240000000-WaystoneRegtest` and `1799561961000-WaystoneRulesVersion`),
+  of the destination check (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
   `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and

@@ -25,19 +25,18 @@ type Switches = {
   features?: Parameters<typeof featuresWith>[0];
   ethereum?: boolean;
   evm?: boolean;
+  waystone?: boolean;
+  environment?: string;
   source?: FakeConnectionSource;
   states?: ReturnType<typeof stateStore>;
 };
 
-function hubWith({ features = {}, ethereum = true, evm = true, source, states }: Switches = {}): LiveEventsHub {
+function hubWith(switches: Switches = {}): LiveEventsHub {
+  const { ethereum = true, evm = true, waystone = true, environment, source, states } = switches;
+  const features = featuresWith(switches.features ?? {});
   const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
-  const networks = networksWith({ Ethereum: ethereum }, { families });
-  return new LiveEventsHub(
-    featuresWith(features),
-    networks,
-    source ?? new FakeConnectionSource(),
-    states ?? stateStore(),
-  );
+  const networks = networksWith({ Ethereum: ethereum, Waystone: waystone }, { families, features, environment });
+  return new LiveEventsHub(features, networks, source ?? new FakeConnectionSource(), states ?? stateStore());
 }
 
 describe('the channel payload', () => {
@@ -53,6 +52,13 @@ describe('the channel payload', () => {
     // The same kind for one account: its reload was asked for or has ended.
     expect(parseLiveNotification(`${A}:deuroFrankencoin`)).toEqual({ accountId: A, kinds: ['deuroFrankencoin'] });
     expect(parseLiveNotification('*:evmHead')).toEqual({ accountId: '*', kinds: ['evmHead'] });
+  });
+
+  it('reads the return or the loss of the Waystone node, which concerns every account', () => {
+    expect(parseLiveNotification('*:chain')).toEqual({ accountId: '*', kinds: ['chain'] });
+  });
+
+  it('reads a change of the swap assets, which concerns every account', () => {
     expect(parseLiveNotification('*:swapAssets')).toEqual({ accountId: '*', kinds: ['swapAssets'] });
   });
 
@@ -72,11 +78,17 @@ describe('the channel payload', () => {
     }
   });
 
-  it.each(['chain', 'history', 'fiat', 'portfolio', 'contacts', 'balanceReload'])(
+  it.each(['history', 'fiat', 'portfolio', 'contacts', 'balanceReload'])(
     'takes %s for one account only, never for all',
     (kind) => {
       expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
-      for (const list of [kind, `deuroFrankencoin,${kind}`, `${kind},deuroFrankencoin`, `${kind},${kind}`]) {
+      for (const list of [
+        kind,
+        `chain,${kind}`,
+        `deuroFrankencoin,${kind}`,
+        `${kind},deuroFrankencoin`,
+        `${kind},${kind}`,
+      ]) {
         expect(parseLiveNotification(`*:${list}`)).toBeUndefined();
       }
     },
@@ -255,6 +267,19 @@ describe('the live events hub', () => {
     expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
   });
 
+  it('hands the return of the Waystone node to every open stream as `chain`, and nothing else of it', async () => {
+    const hub = hubWith();
+    const [a, b] = [sink(), sink()];
+    hub.add(A, a);
+    hub.add(B, b);
+    hub.notify('*:chain');
+    // One account also hears of its own output in the same moment: still one event.
+    hub.notify(`${A}:chain`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([[['chain']]]);
+    expect(b.changed.mock.calls).toEqual([[['chain']]]);
+  });
+
   it('tells every stream of the account that asked for a reload, and no other account', async () => {
     const hub = hubWith();
     const [a1, a2, b] = [sink(), sink(), sink()];
@@ -295,6 +320,32 @@ describe('the live events hub', () => {
     const others = ['fiat', 'history', 'portfolio'];
     expect(a.changed.mock.calls).toEqual([[['chain', ...(passes ? ['deuroFrankencoin'] : []), ...others]]]);
     expect(b.changed).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Switches, boolean]>([
+    ['everything is on', {}, true],
+    ['the feature is off', { features: { waystoneRegtest: false } }, false],
+    ['the network Waystone is off', { waystone: false }, false],
+    ['the environment has no such network', { environment: 'staging' }, false],
+  ])('passes the state of the Waystone node on only while its routes answer: %s', async (_case, switches, passes) => {
+    const hub = hubWith(switches);
+    const [a, b] = [sink(), sink()];
+    hub.add(A, a);
+    hub.add(B, b);
+    hub.notify('*:chain');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    for (const { changed } of [a, b]) {
+      expect(changed.mock.calls).toEqual(passes ? [[['chain']]] : []);
+      changed.mockClear();
+    }
+    // The other kind of `*` beside it, and a change on a chain of one account, pass in both positions.
+    hub.notify('*:chain,deuroFrankencoin');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(b.changed.mock.calls).toEqual([[[...(passes ? ['chain'] : []), 'deuroFrankencoin']]]);
+    a.changed.mockClear();
+    hub.notify(`${A}:chain`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([[['chain']]]);
   });
 
   it.each<[string, Switches, boolean]>([

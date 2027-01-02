@@ -6,11 +6,12 @@ import {
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
-import { SCAN_CHUNK, WAYSTONE_RUN_LIMIT_MS, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
+import { WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
+import { SCAN_CHUNK, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
-import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { MOCK_COOKIE, WaystoneNodeMock, inputOf, scanOf } from '../support/waystone-node-mock';
 
 /**
  * A run of the shared job with many live addresses, each with one output (docs/sync-service.md, "Shared mode",
@@ -67,27 +68,59 @@ describe('the shared Waystone job at volume (Postgres)', () => {
       );
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-           "leaf_script", "control_block", "key_version")
-         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'secp521r1', 'aa', 'address-' || n,
-             '5220' || lpad(n::text, 64, '0'), 'bb', 'cc', 161
+           "leaf_script", "control_block", "key_version", "rules_version")
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'secp256k1+secp521r1+shrincs', 'aa', 'address-' || n,
+             '5220' || lpad(n::text, 64, '0'), 'bb', 'cc', 67, 3
            FROM generate_series(1, $1::int) n`,
         [accounts],
       );
       const port = await node.listen();
-      /** The addresses whose output was spent and paid again. */
+      /** The addresses whose output was spent and paid again, in a block of its own. */
       let moved = 0;
+      /** The output of an address: in one of 90 blocks, so the proof reads them as it does on a real chain. */
+      const outputOf = (n: number, again: boolean) => ({
+        txid: `${again ? 'b' : 'a'}${String(n).padStart(63, '0')}`,
+        vout: 0,
+        scriptPubKey: `5220${String(n).padStart(64, '0')}`,
+        amount: 0.0001,
+        height: again ? 95 : 1 + (n % 90),
+        coinbase: false,
+      });
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
+        const block = getblock(params) as { height: number; tx: unknown[] };
+        const paid = [];
+        if (block.height <= 90) {
+          for (let n = block.height - 1 || 90; n <= accounts; n += 90) {
+            paid.push(outputOf(n, false));
+          }
+        } else if (block.height === 95) {
+          for (let n = 1; n <= moved; n++) {
+            paid.push(outputOf(n, true));
+          }
+        }
+        const tx = [
+          ...block.tx,
+          ...paid.map(({ txid, amount, scriptPubKey }) => ({
+            txid,
+            vin: [inputOf(txid)],
+            vout: [{ n: 0, value: amount, scriptPubKey: { hex: scriptPubKey } }],
+            fee: 0,
+          })),
+        ];
+        return { ...block, nTx: tx.length, tx };
+      };
       node.handlers.scantxoutset = ([, descriptors]) => ({
         success: true,
-        unspents: (descriptors as { desc: string }[]).map(({ desc }) => {
-          const n = Number(desc.slice('raw(5220'.length, -1));
-          return {
-            txid: `${n <= moved ? 'b' : 'a'}${String(n).padStart(63, '0')}`,
-            vout: 0,
-            scriptPubKey: desc.slice('raw('.length, -1),
-            amount: 0.0001,
-            height: 90,
-          };
-        }),
+        height: node.height,
+        bestblock: node.blockHash(node.height),
+        ...scanOf(
+          (descriptors as { desc: string }[]).map(({ desc }) => {
+            const n = Number(desc.slice('raw(5220'.length, -1));
+            const output = outputOf(n, n <= moved);
+            return { ...output, blockhash: node.blockHash(output.height) };
+          }),
+        ),
       });
       const job = waystoneSharedJob(
         db,

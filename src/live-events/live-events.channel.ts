@@ -30,7 +30,10 @@ export const SYNCED_ASSETS_MAX = 100;
 /**
  * What changed, as the client reloads it:
  * - `chain`: a transaction of an address of the account was seen, confirmed, replaced or dropped, a balance changed,
- *   an address finished its sync, or an outgoing payment was queued or changed its status;
+ *   an address finished its sync, or an outgoing payment was queued or changed its status; for an account with a live
+ *   Waystone address also what `GET /v1/wallet/waystone/regtest/live/account` answers changed: the address, a payment, the
+ *   welcome grant, a faucet request, an output, or the state or the height of the node (the triggers of the migration
+ *   `1799561961000-WaystoneRulesVersion`); for every account when that node became usable or stopped being it;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;
@@ -69,8 +72,11 @@ export const LIVE_EVENT_KINDS = [
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
-/** The kinds a change that belongs to no account may name: only what is the same for every account. */
-const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets', 'evmHead'];
+/**
+ * The kinds a change that belongs to no account may name: only what is the same for every account. For `chain` that is
+ * whether the Waystone node can be used; it also reaches a wallet that could not register its address meanwhile.
+ */
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets', 'evmHead', 'chain'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -110,7 +116,7 @@ export function parseSyncedAssets(payload: string | undefined): string[] | undef
 
 /**
  * Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored, and so
- * is the whole payload of `*` when it names a kind that belongs to an account.
+ * is the whole payload of `*` when it names a kind outside `GLOBAL_KINDS`.
  */
 export function parseLiveNotification(payload: string | undefined): LiveNotification | undefined {
   const [accountId, list, ...extra] = (payload ?? '').split(':');
