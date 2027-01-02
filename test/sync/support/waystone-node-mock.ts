@@ -76,6 +76,8 @@ export class WaystoneNodeMock {
   readonly txids = new Map<string, string>();
   /** The transactions besides the coinbase of each block `generateblock` mined, by block hash. */
   readonly blocks = new Map<string, string[]>();
+  /** The inputs of a mined transaction by its txid; one that is not here spends an output nothing else spends. */
+  readonly inputs = new Map<string, { txid: string; vout: number }[]>();
   /** Methods whose answer goes on forever, one space every 5 ms: a node that is slow but never silent. */
   readonly dripping = new Set<string>();
   /** The subsidy of a coinbase in BTC (0 once regtest halved it away). */
@@ -105,7 +107,7 @@ export class WaystoneNodeMock {
         },
         ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
           txid,
-          vin: [inputOf(txid)],
+          vin: this.inputs.get(txid) ?? [inputOf(txid)],
           vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
           fee: 0,
         })),

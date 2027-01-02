@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { AnswerTooLargeError } from './waystone-answer';
-import { AnswerLateError, WaystoneStopped, loopbackCall } from './waystone-http';
+import { AnswerLateError, WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -81,6 +81,8 @@ export type NodeTransaction = {
   coinbase: boolean;
   /** What it pays the miner, as the node worked it out from the outputs it spends; null where the node does not say. */
   feeSats: number | null;
+  /** The outputs it spends, each as `<txid>:<vout>`; none of a coinbase. */
+  spends: string[];
   vout: { valueSats: number; script: string }[];
 };
 
@@ -167,6 +169,8 @@ export const NODE_ANSWER_LIMIT_BYTES = 32 * 1024 * 1024;
  */
 export const SCAN_ANSWER_LIMIT_BYTES = 16 * 1024 * 1024;
 
+const NODE_LATE = 'the node did not answer in time';
+
 export const postJson = (
   port: number,
   auth: string,
@@ -182,7 +186,7 @@ export const postJson = (
     headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
     body,
     timeoutMs,
-    late: 'the node did not answer in time',
+    late: NODE_LATE,
     maxBytes,
     signal,
   });
@@ -314,9 +318,9 @@ export class WaystoneNodeClient {
   /**
    * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
    * begins. One that this ends fails as `RunOverError`, with nothing left without asking the node; one that its own
-   * limit ends as `NodeLateError`.
+   * limit ends as `NodeLateError`. `end` ends the calls of this client as the stop of the service does.
    */
-  within(remainingMs: () => number): WaystoneNodeClient {
+  within(remainingMs: () => number, end?: AbortSignal): WaystoneNodeClient {
     return new WaystoneNodeClient(
       this.port,
       this.cookiePath,
@@ -324,7 +328,7 @@ export class WaystoneNodeClient {
       this.readCookie,
       this.timeoutMs,
       this.methods,
-      this.stop,
+      end && this.stop ? AbortSignal.any([this.stop, end]) : (end ?? this.stop),
       remainingMs,
     );
   }
@@ -368,10 +372,11 @@ export class WaystoneNodeClient {
         isUnique(block.tx.map(({ txid }) => txid)) &&
         isUnique(block.tx.slice(1).flatMap(({ vin }) => vin.map((input) => `${input.txid}:${input.vout}`))),
     );
-    const transaction = ({ txid, fee, vout }: TransactionAnswer, index: number): NodeTransaction => ({
+    const transaction = ({ txid, fee, vin, vout }: TransactionAnswer, index: number): NodeTransaction => ({
       txid,
       coinbase: index === 0,
       feeSats: fee ?? null,
+      spends: index === 0 ? [] : vin.map((input) => `${input.txid}:${input.vout}`),
       vout: vout.map(({ value, scriptPubKey }) => ({ valueSats: value as number, script: scriptPubKey.hex })),
     });
     return { hash, height: at, previousblockhash, tx: tx.map(transaction) };
@@ -483,7 +488,6 @@ export class WaystoneNodeClient {
     let answer: { status: number; body: string };
     let Late = NodeLateError;
     try {
-      const auth = (await this.readCookie(this.cookiePath)).trim();
       const remainingMs = this.remainingMs();
       const timeoutMs = Math.min(this.timeoutMs, remainingMs);
       if (remainingMs <= this.timeoutMs) {
@@ -492,14 +496,12 @@ export class WaystoneNodeClient {
       if (timeoutMs <= 0) {
         throw new AnswerLateError(RUN_TIME_USED_UP);
       }
-      answer = await this.post(
-        this.port,
-        auth,
-        JSON.stringify({ jsonrpc: '1.0', id, method, params }),
-        timeoutMs,
-        signal,
-        maxBytes,
-      );
+      // The limit and the signal hold for the login file as well: a read that hangs holds no run.
+      answer = await boundedCall({ timeoutMs, late: NODE_LATE, signal }, async (bounded) => {
+        const auth = (await this.readCookie(this.cookiePath)).trim();
+        const body = JSON.stringify({ jsonrpc: '1.0', id, method, params });
+        return this.post(this.port, auth, body, timeoutMs, bounded, maxBytes);
+      });
     } catch (error) {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();

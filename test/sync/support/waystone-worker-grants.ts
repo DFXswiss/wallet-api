@@ -1,3 +1,5 @@
+import { ADDRESS_SCAN_FUNCTIONS } from '../../../src/migrations/1799561400000-WaystoneAddressScan';
+
 /**
  * The least rights of the isolated shared Waystone worker's own database role, for the least-privilege test
  * (`test/sync/waystone/waystone-grant.db-spec.ts`; docs/sync-service.md, "Welcome grant", "Isolated worker"): a role
@@ -15,10 +17,10 @@
  * addresses ended, `recordUtxoScan`): its statements need no `UPDATE` of `job`, but the worker's existing role already
  * holds `SELECT`, `INSERT` and `UPDATE` of all six columns, so the test grants exactly that, as the role has it.
  *
- * The proof that a scan read a live address and the notifications of the open wallets need no right here: the job calls
- * the two functions of the migration `1799561400000-WaystoneAddressScan`, which every role of the schema may execute and
- * which run with the rights of their owner, and the rest are triggers. The role reads no proof, no registration and no
- * account of an address.
+ * The proof that a scan read a live address and the notifications of the open wallets need no right on a table: the job
+ * calls the three functions of the migration `1799561400000-WaystoneAddressScan`, which run with the rights of their owner
+ * and need only `EXECUTE` (`1799578260000-WaystoneScanRights`), and the rest are triggers. The role reads no proof, no
+ * registration and no account of an address.
  */
 export function waystoneWorkerGrants(role: string): string[] {
   const to = `TO "${role}"`;
@@ -102,5 +104,11 @@ export function waystoneWorkerGrants(role: string): string[] {
     )}) ON "waystone_grant" ${to}`,
     `GRANT SELECT (${columns('grant_id', 'txid', 'vout')}), INSERT (${columns('grant_id', 'txid', 'vout', 'amount_sats')}) ` +
       `ON "waystone_grant_input" ${to}`,
+    ...waystoneScanGrants(role),
   ];
+}
+
+/** The part of the rights above that lets the role call the functions of a scan. */
+export function waystoneScanGrants(role: string): string[] {
+  return ADDRESS_SCAN_FUNCTIONS.map((fn) => `GRANT EXECUTE ON FUNCTION ${fn} TO "${role}"`);
 }
