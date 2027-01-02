@@ -779,8 +779,9 @@ minutes.
 job reads it through the functions `waystone_portfolio_*` of the migration `1799581500000-WaystonePortfolio`, because the
 sync role may not read which account an address belongs to; they answer no script.
 
-- Balance: the stored outputs of the address. `syncing` until a scan read the address, without holding back the other
-  holdings of the account; `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
+- Balance: the stored outputs of the address. `syncing` until a scan read this registration of the address, also when a scan
+  for another account with the same address stored outputs of it, without holding back the other
+  holdings of the account; an address the scans leave out from the start, or left out when the migration came, stays so until one reads it. `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
 live/account`, also when a later scan had to leave the address out: `waystone_address_read` keeps that it was read, so a
   last balance of 0 stays known. A stale balance was last known current at the end of the last scan that got through; once
   a later scan left the address out, at the later of the first scan since the address was last left out (or registered) and
@@ -803,7 +804,7 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
 - End of a current balance (`src/sync/waystone/waystone-portfolio-deadline.ts`): a balance becomes old 60 s after the last
   check of the node or the last scan, whichever is earlier, and nobody writes anything then. That time is known beforehand,
   so the module has one timer for exactly that time, which requests the job `portfolio`; it is no poll. A check or a scan
-  that ends as the one before sends `NOTIFY waystone_portfolio_check`, without a payload and without a mark; the module
+  that ends as the one before sends `NOTIFY waystone_portfolio_check`, with its mark like every other write; the module
   then reads from the database when the state ends now (`changes_at` of `waystone_portfolio_current`) and sets the timer
   again, and so does every run of the job. So `stale` reaches the open wallet when `GET live/account` begins to answer
   `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
@@ -818,10 +819,13 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   net keeps the newest 10,000 (`WAYSTONE_MARKS_KEPT`) and logs the number of these changes as
   `changes of Waystone found by the portfolio, their notifications not judged`. Not logged: a mark no run took within an
   hour, which the next scan of all addresses removes, and one whose 2 s the end of the process cuts off. A write the
-  triggers do not take for a change has no mark. The end of a current balance has none either: when a run finds that it has
-  passed and its timer does not fire within 2 s, that is logged as
-  `end of the current state of Waystone found by the portfolio without its timer`. A lost `waystone_portfolio_check` is not
-  logged: the timer of the check before then starts a run that changes nothing and sets the next one.
+  triggers take neither for a change nor for a check has no mark. A lost `waystone_portfolio_check` is logged the same way, by
+  the mark of its write. It matters when the check was committed only after the one before had ended: the balance is current
+  again, and without the notification only the interval finds that. Any other lost check leaves the timer of the check before,
+  which starts a run that sets the next one; it is logged too, because the net does not tell the two apart. The end of a
+  current balance is no write and has no mark: when a run or a check finds that it has passed and its timer does not fire
+  within 2 s, that is logged as `end of the current state of Waystone found by the portfolio without its timer`, whatever
+  other runs and checks find within these 2 s.
 
 **A run.**
 

@@ -31,16 +31,21 @@ export type WaystonePortfolioNet = {
 };
 
 /**
- * The safety net of the event `waystone_portfolio` (CONTRIBUTING.md, hard rule on events, point 6). The event path is the
- * notification of a write, which starts the portfolio job at once; the interval of the job only finds what was lost. Every
- * transaction that changes what the portfolio reads of Waystone leaves a mark, the number of the transaction, and its
- * notification names the same mark (migration `1799581500000-WaystonePortfolio`). Every run takes the marks and compares
- * them with the ones it was told, like the net of the swaps (`swapSafetyNet` of src/sync/dfx/dfx-module.ts):
+ * The safety net of the events `waystone_portfolio` and `waystone_portfolio_check` (CONTRIBUTING.md, hard rule on events,
+ * point 6). The event path is the notification of a write, which starts the portfolio job at once, or for a check or a scan
+ * that ends as the one before lets the deadline of the balances be read again; the interval of the job only finds what was
+ * lost. Every transaction that changes what the portfolio reads of Waystone, that deadline included, leaves a mark, the
+ * number of the transaction, and its notification names the same mark (migration `1799581500000-WaystonePortfolio`). Every
+ * run takes the marks and compares them with the ones it was told, like the net of the swaps (`swapSafetyNet` of
+ * src/sync/dfx/dfx-module.ts):
  *
  * - A mark that was notified was brought by the event path. One that was not waits: a run can take it between the commit
  *   and the arrival of the notification. If its own notification does not arrive within `waitMs`, it is logged as a
  *   defect of the event path, once, with the number of such writes alone. The notification of another write stands for
  *   none, whenever it arrives and whatever it changed.
+ * - So a check that made the balances current again, because it was committed only after the one before had ended, is
+ *   logged when its notification is lost. A lost check that only moved the deadline is logged as well: the net does not
+ *   tell the two apart.
  * - The net keeps the newest `kept` notifications between two runs. When more came, the run after that cannot tell a lost
  *   one from a dropped one: it logs the number of the writes it has no notification of as not judged
  *   ({@link WAYSTONE_CHANGE_UNJUDGED}) and never as missed.

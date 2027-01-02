@@ -288,6 +288,7 @@ export const portfolioModuleOf =
     // After a connect the run above looks itself.
     listener.on(WAYSTONE_PORTFOLIO_CHECK_CHANNEL, (payload) => {
       if (payload !== undefined) {
+        net.notified(payload);
         void deadline.checked();
       }
     });

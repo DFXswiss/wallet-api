@@ -11,7 +11,7 @@ import {
 } from '../../../src/sync/portfolio/portfolio.module';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_CHANGE_UNJUDGED } from '../../../src/sync/waystone/waystone-portfolio-net';
-import { waystoneHoldings } from '../../../src/sync/waystone/waystone-portfolio-source';
+import { WaystoneCurrent, waystoneHoldings } from '../../../src/sync/waystone/waystone-portfolio-source';
 import { filteredAccountSql } from '../../../src/waystone/waystone-portfolio';
 import { withSwitches, withSwitchesAsync } from '../../environment-switches.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -105,8 +105,11 @@ describe('the safety net of the event', () => {
   const connected = async (options: { caughtUp?: boolean; kept?: number } = {}) => {
     const log = new MemoryLogger();
     const listen = new FakeListenClient();
-    const read = { marks: [] as string[], fail: false };
+    const read = { marks: [] as string[], fail: false, state: undefined as WaystoneCurrent | undefined };
     const recording = new RecordingDb((sql) => {
+      if (sql.includes('AS "changesAt"')) {
+        return read.state ? [read.state] : [];
+      }
       if (!sql.includes('"waystone_portfolio_marks"()')) {
         return [];
       }
@@ -117,18 +120,19 @@ describe('the safety net of the event', () => {
     });
     const db = Object.assign(recording, { transaction: (work: (tx: RecordingDb) => unknown) => work(recording) });
     const planned = new Map<object, () => void>();
+    /** The timers of the end of the current state. */
+    const ends = new Map<object, () => void>();
     let triggered = 0;
     const module = await withSwitchesAsync('dev', { walletFeatures: on, walletNetworks: { Waystone: true } }, () =>
       portfolioModuleOf(() => listen, {
         kept: options.kept,
         timers: {
           setTimeout: (callback, ms) => {
-            expect(ms).toBe(2_000);
             const handle = {};
-            planned.set(handle, callback);
+            (ms === 2_000 ? planned : ends).set(handle, callback);
             return handle;
           },
-          clearTimeout: (handle) => void planned.delete(handle as object),
+          clearTimeout: (handle) => void (planned.delete(handle as object) || ends.delete(handle as object)),
         },
       })({
         env: {},
@@ -169,8 +173,17 @@ describe('the safety net of the event', () => {
         return logged(MISSED);
       },
       unjudged: () => logged(WAYSTONE_CHANGE_UNJUDGED),
-      check: () => listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHECK_CHANNEL, payload: '' }),
+      check: (mark: string) =>
+        listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHECK_CHANNEL, payload: mark }),
       triggered: () => triggered,
+      /** Lets the one timer of the end of the current state fire. */
+      end: () => {
+        expect(ends.size).toBe(1);
+        const [[handle, callback]] = [...ends];
+        ends.delete(handle);
+        callback();
+      },
+      warnings: () => log.messages('warn'),
     };
   };
   const lost = (changes: number) => ['warn', { changes }];
@@ -284,11 +297,60 @@ describe('the safety net of the event', () => {
     await stop();
   });
 
+  describe('a check written before the one before had ended, and committed after', () => {
+    /** The balances were current, their end came with its timer, and the check makes them current again. */
+    const recovered = async () => {
+      const net = await connected();
+      net.read.state = { current: true, at: 0, changesAt: 60_000 };
+      await net.run();
+      net.read.state = { current: false, at: 60_001, changesAt: null };
+      const before = net.triggered();
+      net.end();
+      expect(net.triggered()).toBe(before + 1);
+      await net.run();
+      net.write('701');
+      net.read.state = { current: true, at: 60_100, changesAt: 119_900 };
+      return net;
+    };
+
+    it('is logged as a defect when its notification is lost and the interval finds the balances current again', async () => {
+      const { run, stop, write, check, missed, warnings } = await recovered();
+      await run();
+      // The next check is told, which says nothing of the one before.
+      write('702');
+      check('702');
+      await run();
+      expect(missed()).toEqual([lost(1)]);
+      expect(warnings()).toHaveLength(1);
+      await stop();
+    });
+
+    it('starts the job by its notification, and nothing is logged', async () => {
+      const { run, stop, check, missed, warnings, triggered } = await recovered();
+      const before = triggered();
+      check('701');
+      await pollUntil(() => triggered() === before + 1);
+      await run();
+      expect(missed()).toEqual([]);
+      expect(warnings()).toEqual([]);
+      await stop();
+    });
+
+    it('is not logged either when its notification arrives within two seconds after the run that found it', async () => {
+      const { run, stop, check, missed, warnings } = await recovered();
+      await run();
+      check('701');
+      expect(missed()).toEqual([]);
+      expect(warnings()).toEqual([]);
+      await stop();
+    });
+  });
+
   it('reads when the state ends after every check it is told of, and starts no run for it', async () => {
     const { db, stop, check, triggered } = await connected();
     const before = triggered();
     db.calls.length = 0;
-    check();
+    check('701');
     await pollUntil(() => db.calls.length === 1);
     expect(db.calls[0].sql).toContain('"waystone_portfolio_current"(3::smallint, t."at")');
     expect(triggered()).toBe(before);

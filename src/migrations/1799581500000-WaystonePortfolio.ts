@@ -8,8 +8,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
 export const WAYSTONE_PORTFOLIO_CHANNEL = 'waystone_portfolio';
 
 /**
- * The channel that tells the sync service of every check of the node and every scan that changed none of it, without a
- * payload: the time at which the balances become old has moved (`waystone_portfolio_current`).
+ * The channel that tells the sync service of every check of the node and every scan that changed none of it: the time at
+ * which the balances become old has moved (`waystone_portfolio_current`). The payload is the mark of the write here too.
  */
 export const WAYSTONE_PORTFOLIO_CHECK_CHANNEL = 'waystone_portfolio_check';
 
@@ -132,8 +132,8 @@ const scanForgetFunction = (
  *   rules generation, as its registration (migration `1799561400000-WaystoneAddressScan`), which another address of the
  *   account does not share and the same address registered again keeps. It does not answer the script.
  * - `waystone_portfolio_state(account, rules)`: the sum of its stored outputs, whether the last scan read the address, and
- *   since when the sum is known at least: null while no scan ever read the address and no output of it is stored, because
- *   then nothing says that the balance is 0.
+ *   since when the sum is known at least: null while no scan ever read this registration, also when outputs of its script
+ *   are stored, which a scan for another account may have found: nothing says yet that they are all.
  * - `waystone_portfolio_changes(account, rules)`: the changes of its script.
  * - `waystone_portfolio_current(rules, at)`: whether the node and the last scan of all live addresses are current at that
  *   time, by the rule of `balanceStale` of `GET live/account`, when that scan ended, and when this answer changes next
@@ -142,10 +142,11 @@ const scanForgetFunction = (
  * - The triggers send `NOTIFY waystone_portfolio` in the transaction of the write, when a write changes one of these
  *   answers: an output, the address, the proof of its scan, whether the node is usable, and whether the last scan counts.
  *   The sync service that computes the portfolio listens, also when an isolated worker runs the Waystone job.
- * - A check or a scan that ends as the one before sends `NOTIFY waystone_portfolio_check` instead, without a mark: it
- *   changes no answer but the time the next one changes at, to which the sync service sets its timer
- *   (src/sync/waystone/waystone-portfolio-deadline.ts).
- * - `waystone_portfolio_mark`: each such transaction also leaves its number here, and its notification names the same
+ * - A check or a scan that ends as the one before sends `NOTIFY waystone_portfolio_check` instead: it changes no answer but
+ *   the time the next one changes at, to which the sync service sets its timer
+ *   (src/sync/waystone/waystone-portfolio-deadline.ts). Committed only after the one before had ended, it also makes the
+ *   balances current again, which no trigger can know.
+ * - `waystone_portfolio_mark`: each transaction of either kind also leaves its number here, and its notification names the same
  *   number, so a notification that is lost is found whatever else is announced (`waystonePortfolioNet` of
  *   src/sync/waystone/waystone-portfolio-net.ts). The number says nothing of the account, the address or the amount.
  *   `waystone_portfolio_marks()` removes the marks and answers them, at each run of the portfolio. While none runs, the
@@ -231,7 +232,7 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       LANGUAGE sql STABLE ${definer} AS $$
         SELECT b."account", b."sats", b."scanned_at" IS NOT NULL, CASE
             WHEN b."scanned_at" IS NOT NULL THEN b."scanned_at"
-            WHEN b."read_at" IS NOT NULL OR b."sats" > 0 THEN greatest(b."read_at",
+            WHEN b."read_at" IS NOT NULL THEN greatest(b."read_at",
               (SELECT max(c."changed_at") FROM "waystone_balance_change" c
                 WHERE c."rules_version" = "rules" AND c."script_pubkey" = b."script"))
           END
@@ -291,8 +292,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
   private async createEvents(queryRunner: QueryRunner): Promise<void> {
     const trigger = `RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`;
     // However many rows a transaction changes, it has one mark and sends one notification.
-    const notify = `INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING;
-          PERFORM pg_notify('${WAYSTONE_PORTFOLIO_CHANNEL}', txid_current()::text);`;
+    const notifyOn = (channel: string) =>
+      `INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING;
+          PERFORM pg_notify('${channel}', txid_current()::text);`;
+    const notify = notifyOn(WAYSTONE_PORTFOLIO_CHANNEL);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_outputs"() ${trigger} AS $$
       BEGIN
         INSERT INTO "waystone_balance_change" AS c ("rules_version", "script_pubkey", "changed_at", "amount_sats")
@@ -333,9 +336,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       END
     $$`);
     // Any other check or scan only moves the time at which the balances become old. It is told as well, so none is missed
-    // that was written while the one before still counted and is committed after that.
+    // that was written while the one before still counted and is committed after that; and it leaves its mark, so one whose
+    // notification is lost is found.
     const moved = (column: string) => `ELSIF NEW."${column}" IS DISTINCT FROM OLD."${column}" THEN
-          PERFORM pg_notify('${WAYSTONE_PORTFOLIO_CHECK_CHANNEL}', '');`;
+          ${notifyOn(WAYSTONE_PORTFOLIO_CHECK_CHANNEL)}`;
     // Usable now and not before or the other way round, also by a check that ends more than 60 s without one, or a time
     // in the future of the clock.
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_node"() ${trigger} AS $$

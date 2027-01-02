@@ -50,8 +50,12 @@ describe('the migration of the Waystone balance in the portfolio', () => {
       );
       expect(sql.match(/pg_notify\('waystone_portfolio', /g)).toHaveLength(1);
     }
-    // A check and a scan also tell, without a mark, that they only moved the time the balances become old at.
-    expect(triggers.filter((sql) => sql.includes("pg_notify('waystone_portfolio_check', '')"))).toHaveLength(2);
+    // A check and a scan that only moved the time the balances become old at tell it on a channel of its own, with a mark too.
+    const moved =
+      'INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING; ' +
+      "PERFORM pg_notify('waystone_portfolio_check', txid_current()::text);";
+    expect(triggers.filter((sql) => sql.includes(moved))).toHaveLength(2);
+    expect(triggers.filter((sql) => sql.includes("pg_notify('waystone_portfolio_check'"))).toHaveLength(2);
   });
 
   it('waits on the way down for the run of the Waystone job first, by the lock every run takes, then for its tables', async () => {

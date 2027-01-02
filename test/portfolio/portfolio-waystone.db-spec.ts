@@ -305,6 +305,23 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await holdings(PRF)).toEqual(waystone('syncing', null, null));
   });
 
+  it('syncs a second account with an address whose outputs are stored, until a scan read its own registration', async () => {
+    await register(PRF);
+    await scan([output('11', 21_000)]);
+    await register(PASSWORD);
+    await run();
+    expect(await holdings(PRF)).toEqual(waystone('synced', '21000', 10.5));
+    expect(await holdings(PASSWORD)).toEqual(waystone('syncing', null, null));
+    await expect(service().portfolio(PASSWORD, 'chf')).resolves.toMatchObject({ state: 'syncing', total: null });
+    await scan([output('11', 21_000)]);
+    await run();
+    expect(await holdings(PASSWORD)).toEqual(waystone('synced', '21000', 10.5));
+    // Read once, its balance stays known when a later scan leaves the address out.
+    await forgetScanOf(db, [SCRIPT]);
+    await run();
+    expect(await holdings(PASSWORD)).toEqual(waystone('stale', '21000', 10.5));
+  });
+
   it('leaves out the address and the outputs of another rules generation', async () => {
     await register(PRF);
     await scan([output('11', 21_000)]);
@@ -513,13 +530,26 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await missed()).toEqual(lost(1));
     await scan([output('11', 21_000)]);
     expect(await missed()).toEqual(lost(1));
+    // A scan without news: it only moved the time the balance becomes old at, and was not told either.
     await scan([output('11', 21_000)]);
-    expect(await missed()).toEqual([]);
+    expect(await missed()).toEqual(lost(1));
     await owner.query(`UPDATE "sync_job_state" SET "last_success_at" = now() - interval '61 seconds'`);
+    // The time that passes is no write: the one that stands for it here leaves no mark.
+    await db.query(`SELECT "waystone_portfolio_marks"()`);
     expect(await missed()).toEqual([]);
     expect(await holdings(PRF)).toEqual(waystone('stale', '21000', 10.5));
     await recordUtxoScan(db, null);
     expect(await missed()).toEqual(lost(1));
+    // A scan written while the one before still counts and committed after that: for the triggers no change.
+    await scanEndsIn(2);
+    await db.transaction(async (tx) => {
+      await recordUtxoScan(tx, null);
+      await pollUntil(async () => !(await readWaystoneCurrent(db))?.current);
+      await missed();
+      expect(await holdings(PRF)).toEqual(waystone('stale', '21000', 10.5));
+    });
+    expect(await missed()).toEqual(lost(1));
+    expect(await holdings(PRF)).toEqual(waystone('synced', '21000', 10.5));
     await node('unavailable');
     expect(await missed()).toEqual(lost(1));
 
@@ -611,6 +641,7 @@ describe('the Waystone test network in the portfolio', () => {
         channel === 'portfolio_test_mark' ? marks++ : heard.push(`${channel} ${payload}`.trim()),
       );
       await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHANNEL}"`);
+      await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHECK_CHANNEL}"`);
       await listener.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
       await listener.query(`LISTEN "portfolio_test_mark"`);
     });
@@ -624,17 +655,22 @@ describe('the Waystone test network in the portfolio', () => {
       await pollUntil(() => marks >= mark);
     };
 
-    /** How often `write` told the portfolio. */
+    /** The marks that were heard on a channel. */
+    const heardOn = (channel: string) =>
+      heard.filter((event) => event.startsWith(`${channel} `)).map((event) => event.slice(channel.length + 1));
+
+    /** How often `write` told the portfolio of a change; a moved end is told on the other channel. */
     async function told(write: () => Promise<unknown>): Promise<number> {
       await settle();
       await db.query(`SELECT "waystone_portfolio_marks"()`);
       heard = [];
       await write();
       await settle();
-      const own = heard.filter((event) => event.startsWith(`${WAYSTONE_PORTFOLIO_CHANNEL} `));
-      // Each names the mark its transaction left.
+      const own = heardOn(WAYSTONE_PORTFOLIO_CHANNEL);
+      // Each names the mark its transaction left, and no mark is left without a notification.
       const left = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);
-      expect(own.sort()).toEqual(left.map(({ mark }) => `${WAYSTONE_PORTFOLIO_CHANNEL} ${mark}`).sort());
+      const named = new Set([...own, ...heardOn(WAYSTONE_PORTFOLIO_CHECK_CHANNEL)]);
+      expect([...named].sort()).toEqual(left.map(({ mark }) => mark).sort());
       return own.length;
     }
 
@@ -686,30 +722,19 @@ describe('the Waystone test network in the portfolio', () => {
       expect(await told(aborted)).toBe(0);
     });
 
-    it('tells of every other check and scan that the time the balances become old at has moved, without a mark', async () => {
+    it('tells of every other check and scan that the time the balances become old at has moved, with its mark', async () => {
       await register(PRF);
       await scan([output('11', 50_000)]);
-      const checks: string[] = [];
-      const hear = ({ channel, payload }: { channel: string; payload?: string }) => {
-        if (channel === WAYSTONE_PORTFOLIO_CHECK_CHANNEL) {
-          checks.push(payload ?? '');
-        }
-      };
-      listener.on('notification', hear);
-      await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHECK_CHANNEL}"`);
-      try {
-        expect(await told(() => node('ok'))).toBe(0);
-        expect(checks).toEqual(['']);
-        expect(await told(() => scan([output('11', 50_000)]))).toBe(0);
-        expect(checks).toEqual(['', '']);
-        // A change of the state is told on its own channel, and another write of the same rows on none.
-        expect(await told(() => node('unavailable'))).toBe(1);
-        expect(await told(() => owner.query(`UPDATE "waystone_node_state" SET "linked_height" = 7`))).toBe(0);
-        expect(checks).toEqual(['', '']);
-      } finally {
-        await listener.query(`UNLISTEN "${WAYSTONE_PORTFOLIO_CHECK_CHANNEL}"`);
-        listener.off('notification', hear);
-      }
+      const checks = () => heardOn(WAYSTONE_PORTFOLIO_CHECK_CHANNEL).length;
+      expect(await told(() => node('ok'))).toBe(0);
+      expect(checks()).toBe(1);
+      expect(await told(() => scan([output('11', 50_000)]))).toBe(0);
+      expect(checks()).toBe(1);
+      // A change of the state is told on its own channel, and another write of the same rows on none.
+      expect(await told(() => node('unavailable'))).toBe(1);
+      expect(checks()).toBe(0);
+      expect(await told(() => owner.query(`UPDATE "waystone_node_state" SET "linked_height" = 7`))).toBe(0);
+      expect(checks()).toBe(0);
     });
 
     /** What the open wallet hears of a changed portfolio. */
@@ -764,7 +789,8 @@ describe('the Waystone test network in the portfolio', () => {
       });
     });
 
-    it('brings the end of a current balance to the open wallet within a second when nobody scans any more', async () => {
+    // That the timer fires at the end and not later: waystone-portfolio-deadline.spec.ts, with a fake time.
+    it('brings the end of a current balance to the open wallet when nobody scans any more, without the interval', async () => {
       await register(PASSWORD);
       await scan([output('11', 21_000)]);
       await withModule(async (running, log) => {
@@ -783,8 +809,8 @@ describe('the Waystone test network in the portfolio', () => {
           `SELECT extract(epoch FROM clock_timestamp() - "last_success_at")::float8 - 60 AS "late" FROM "sync_job_state"
             WHERE "job" = 'waystone.utxos'`,
         );
-        expect(late).toBeGreaterThan(0);
-        expect(late).toBeLessThan(1);
+        // Information for a pull request; it judges nothing (CONTRIBUTING.md, maximum of the endpoints).
+        console.log(`end of a current balance heard by the open wallet at most ${Math.round(late * 1000)} ms after it`);
         expect(await holdings(PASSWORD)).toEqual(waystone('stale', '21000', 10.5));
         expect(log.messages('warn')).toEqual([]);
       });
@@ -849,6 +875,32 @@ describe('the Waystone test network in the portfolio', () => {
           fixed: true,
         })),
       );
+    });
+
+    it('leaves the rights on the function of the scan it extends as they are, down and up', async () => {
+      const rights = async () =>
+        (
+          await owner.query(
+            `SELECT coalesce(r."rolname"::text, 'PUBLIC') AS "role", a."privilege_type" AS "right"
+               FROM pg_proc p CROSS JOIN LATERAL aclexplode(p."proacl") a LEFT JOIN pg_roles r ON r."oid" = a."grantee"
+              WHERE p."oid" = 'waystone_scan_forget()'::regprocedure AND a."grantee" <> p."proowner" ORDER BY 1`,
+          )
+        ).map(({ role, right }: { role: string; right: string }) => [role, right]);
+      // By name for the sync service alone: `1799578260000-WaystoneScanRights`.
+      const named = [[SYNC_ROLE, 'EXECUTE']];
+      expect(await rights()).toEqual(named);
+      const migration = new WaystonePortfolio1799581500000();
+      const runner = owner.createQueryRunner();
+      try {
+        for (const direction of ['down', 'up'] as const) {
+          await runner.startTransaction();
+          await migration[direction](runner);
+          await runner.commitTransaction();
+          expect(await rights()).toEqual(named);
+        }
+      } finally {
+        await runner.release();
+      }
     });
 
     it('goes down and up again, and starts the history with the stored balances, also those of a scan under way', async () => {

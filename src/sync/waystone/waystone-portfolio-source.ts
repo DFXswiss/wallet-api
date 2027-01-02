@@ -25,7 +25,8 @@ export const waystoneKeyPartsSql = (filter: string, at: string): string => `
 
 /**
  * Removes and answers the marks of the transactions that changed what the portfolio reads of Waystone: each announced
- * itself with its own (`NOTIFY waystone_portfolio`, migration `1799581500000-WaystonePortfolio`).
+ * itself with its own (`NOTIFY waystone_portfolio` or `waystone_portfolio_check`, migration
+ * `1799581500000-WaystonePortfolio`).
  */
 export async function takeWaystoneMarks(db: Queryable): Promise<string[]> {
   const rows = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);

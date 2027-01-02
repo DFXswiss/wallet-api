@@ -167,6 +167,55 @@ describe('the end of the current state of Waystone', () => {
       expect(runs).toEqual([]);
     });
 
+    it('is logged once also when a check and other runs look while the timer may still fire', async () => {
+      const { deadline, runs, check, logged } = build(lossy);
+      await deadline.look();
+      await pass(75_000);
+      await deadline.look();
+      await pass(500);
+      await check();
+      expect(runs).toEqual([75_500]);
+      await deadline.look();
+      await pass(WAYSTONE_DEADLINE_WAIT_MS - 501);
+      expect(logged()).toEqual([]);
+      await pass(1);
+      expect(logged()).toEqual([['warn', WAYSTONE_DEADLINE_MISSED]]);
+      await pass(FRESH_MS / 2);
+      expect(logged()).toHaveLength(1);
+    });
+
+    it('is logged also when a check finds it first', async () => {
+      const { deadline, runs, logged } = build(lossy);
+      await deadline.look();
+      await pass(75_000);
+      await deadline.checked();
+      expect(runs).toEqual([75_000]);
+      await pass(WAYSTONE_DEADLINE_WAIT_MS);
+      expect(logged()).toEqual([['warn', WAYSTONE_DEADLINE_MISSED]]);
+    });
+
+    it('is logged for a state that becomes current at a known time, after the clock was set back', async () => {
+      const { deadline, node, logged } = build(lossy);
+      node.checkedAt = START + 5_000;
+      await deadline.look();
+      await pass(6_000);
+      await deadline.look();
+      await pass(WAYSTONE_DEADLINE_WAIT_MS);
+      expect(logged()).toEqual([['warn', WAYSTONE_DEADLINE_MISSED]]);
+    });
+
+    it('leaves no timer after a stop while it waits', async () => {
+      const { deadline, runs, logged } = build();
+      await deadline.look();
+      await pass(FRESH_MS);
+      await deadline.look();
+      expect(jest.getTimerCount()).toBe(2);
+      deadline.stop();
+      expect(jest.getTimerCount()).toBe(0);
+      await pass(FRESH_MS);
+      expect([runs, logged()]).toEqual([[], []]);
+    });
+
     it('is not logged when the timer fires right after the run looked', async () => {
       const { deadline, runs, logged } = build();
       await deadline.look();
