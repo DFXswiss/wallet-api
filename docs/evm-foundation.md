@@ -244,7 +244,6 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.
 - **Flows.** Tests drive each by command; in hosted environments the last three bytes of the recipient choose it, for a
   token payment those of the token recipient:
-
   - `c0de01` stays pending until a replacement with higher fees takes its nonce;
   - `c0de02` is accepted and dropped once, and mined after the same bytes are sent again;
   - `c0de03` is refused by the node;
@@ -1592,8 +1591,7 @@ export type EvmTransactionPage = {
 };
 
 export type EvmGasPrice =
-  | { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount }
-  | { type: 'legacy'; gasPrice: Amount };
+  { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount } | { type: 'legacy'; gasPrice: Amount };
 /** `transferCost`: an estimate for a native transfer to an address without code at this price, no upper bound. */
 export type EvmFees = Record<EvmFeeChoice, EvmGasPrice & { transferCost: Amount }> & { syncedAt: string };
 

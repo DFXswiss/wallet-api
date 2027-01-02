@@ -155,9 +155,9 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * Stores an estimate, unless the payment has ended, got one meanwhile, or is not waited for anymore. The provider was asked in between, so the
-   * funds it was made with are read again under the lock of the address: false, and nothing stored, when they are not the
-   * same anymore, as after another payment of the address was queued.
+   * Stores an estimate, unless the payment has ended, got one meanwhile, or is not waited for anymore. The provider was
+   * asked in between, so the funds it was made with are read again under the lock of the address: false, and nothing
+   * stored, when they are not the same anymore, as after another payment of the address was queued.
    */
   saveEstimate(
     network: EvmNetworkId,
