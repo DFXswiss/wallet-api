@@ -64,10 +64,11 @@ import type { WalletFamily } from './wallet-families';
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `evmHead`,
-//   `contacts`), fed by the database notifications of the triggers of the migrations
+//   `contacts`, `balanceReload`), fed by the database notifications of the triggers of the migrations
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
-//   `1799561200000-DeuroFrankencoinAccount` and `1799561300000-ContactLiveEvents` through one `LISTEN` connection of
+//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents` and
+//   `1799561600000-BalanceReload` through one `LISTEN` connection of
 //   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
 //   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
 //   says; nobody receives them then.

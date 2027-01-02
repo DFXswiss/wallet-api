@@ -20,6 +20,7 @@ import {
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
 import { buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
 import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
+import { AddressReloads, RELOADS_PER_PASS, RELOAD_ADDRESSES_PER_PASS } from '../../../src/sync/bitcoin/address-reloads';
 import {
   BitcoinStore,
   QUARANTINE_MAX_SECONDS,
@@ -34,6 +35,7 @@ import {
   socketConnector,
 } from '../../../src/sync/bitcoin/electrum-client';
 import { ElectrumConnection, SUBSCRIPTIONS_AT_ONCE } from '../../../src/sync/bitcoin/electrum-connection';
+import type { PendingReload } from '../../../src/sync/balances/balance-reloads';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
@@ -87,6 +89,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   let triggers: string[];
   let log: MemoryLogger;
   let metrics: SyncMetrics;
+  /** The reloads of the balances that are open, and those the sync answered. */
+  let reloading: PendingReload[];
+  let answered: string[];
   const histories = new Map<string, HistoryItem[]>();
   const unspent = new Map<string, { tx_hash: string; tx_pos: number; height: number; value: number }[]>();
   const txs = new Map<string, string>();
@@ -243,6 +248,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     unspent.clear();
     txs.clear();
     triggers = [];
+    reloading = [];
+    answered = [];
     log = new MemoryLogger();
     metrics = new SyncMetrics();
     nodeAhead = 0;
@@ -280,6 +287,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       metrics,
       log,
       (job) => triggers.push(job),
+      undefined,
+      undefined,
+      {
+        pending: () => reloading.filter(({ key }) => !answered.includes(key)),
+        answered: (key) => void answered.push(key),
+      },
     );
     connection = new ElectrumConnection(
       'BitcoinRegtest',
@@ -1724,6 +1737,327 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
     it('fails while Electrum is down', async () => {
       await expect(sync.syncAddresses()).rejects.toThrow('BitcoinRegtest Electrum not connected');
+    });
+  });
+
+  describe('the reload of the balances', () => {
+    const PRF = '00000000-0000-4000-8000-0000000000e1';
+    const PASSWORD = '00000000-0000-4000-8000-0000000000e2';
+    const wrong = '77777';
+    /** Nothing at the server tells of it: the stored balance of these addresses is wrong. */
+    const spoil = (...addresses: string[]) =>
+      source.query(`UPDATE "btc_watched_address" SET "confirmed_balance" = $2 WHERE "address" = ANY($1::text[])`, [
+        addresses,
+        wrong,
+      ]);
+    const balanceOf = async (address: string) => (await watched(address)).confirmed_balance;
+    const ask = (accountId: string, at = 1) => reloading.push({ key: `${accountId}:${at}`, accountId });
+
+    beforeEach(async () => {
+      await source.query(
+        `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')
+         ON CONFLICT DO NOTHING`,
+        [PRF, PASSWORD],
+      );
+      // The first account has a descriptor, the second one an address it asked for.
+      const id = await addDescriptor();
+      await source.query(`UPDATE "btc_wallet_descriptor" SET "wallet_account_id" = $2 WHERE "id" = $1`, [id, PRF]);
+      await requestWatchedAddresses(
+        source,
+        'BitcoinRegtest',
+        PASSWORD,
+        [account.address(0, 50)],
+        MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+      );
+      await connect();
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+    });
+
+    it.each([
+      ['PRF account with a descriptor', PRF, PASSWORD, [0, 1, 2].map((index) => account.address(0, index))],
+      ['password account with a requested address', PASSWORD, PRF, [account.address(0, 50)]],
+    ])(
+      'reads every address of a %s again, and none of another account',
+      async (_name, accountId, _other, addresses) => {
+        const others = [0, 1, 2, 50]
+          .map((index) => account.address(0, index))
+          .filter((each) => !addresses.includes(each));
+        await spoil(...addresses, ...others);
+        // Without a reload nothing reads them: the server told of no change.
+        await sync.syncAddresses();
+        expect(await balanceOf(addresses[0])).toBe(wrong);
+        ask(accountId);
+        await sync.syncAddresses();
+        expect(answered).toEqual([`${accountId}:1`]);
+        for (const address of addresses) {
+          expect([address, await balanceOf(address)]).toEqual([address, '0']);
+        }
+        for (const address of others) {
+          expect([address, await balanceOf(address)]).toEqual([address, wrong]);
+        }
+      },
+    );
+
+    it('answers only once the last address is stored: one the server cannot read keeps the reload open', async () => {
+      const read = mock.handlers['blockchain.scripthash.get_history'];
+      const broken = account.address(0, 1);
+      await spoil(broken);
+      mock.handlers['blockchain.scripthash.get_history'] = (params, socket) => {
+        if (params[0] === hashOf(0, 1)) {
+          throw new Error('cannot read');
+        }
+        return read(params, socket);
+      };
+      ask(PRF);
+      await sync.syncAddresses();
+      expect(answered).toEqual([]);
+      expect(await balanceOf(broken)).toBe(wrong);
+      mock.handlers['blockchain.scripthash.get_history'] = read;
+      await endQuarantine(broken);
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+      expect(answered).toEqual([`${PRF}:1`]);
+      expect(await balanceOf(broken)).toBe('0');
+    });
+
+    it('stays open while the server is not connected, and is answered at once without an address', async () => {
+      const nobody = '00000000-0000-4000-8000-0000000000e3';
+      await connection.stop();
+      ask(PRF);
+      ask(nobody);
+      await expect(sync.syncAddresses()).rejects.toThrow('not connected');
+      expect(answered).toEqual([`${nobody}:1`]);
+    });
+
+    it('goes on with the next run at once while more addresses are left than one pass reads', async () => {
+      const many = Array.from({ length: RELOAD_ADDRESSES_PER_PASS + 1 }, (_, index) => account.address(0, 100 + index));
+      await insertAddresses(...many);
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT 'BitcoinRegtest', $1, unnest($2::text[])`,
+        [PASSWORD, many],
+      );
+      await source.query(
+        `UPDATE "btc_watched_address" w SET "scripthash" = data."hash", "status" = 'synced', "synced_at" = now(),
+           "electrum_status" = NULL
+         FROM unnest($1::text[], $2::text[]) AS data("address", "hash") WHERE w."address" = data."address"`,
+        [many, many.map((_, index) => hashOf(0, 100 + index))],
+      );
+      // A new connection of the service loads and subscribes them.
+      mock.dropAll();
+      await until(() => connection.connected && mock.connections === 2 && !connection.resubscribing);
+      while (connection.subscribed < many.length) {
+        await sync.syncAddresses();
+      }
+      await spoil(...many);
+      triggers.length = 0;
+      ask(PASSWORD);
+      await sync.syncAddresses();
+      expect(answered).toEqual([]);
+      expect(triggers).toContain('addresses');
+      await sync.syncAddresses();
+      expect(answered).toEqual([`${PASSWORD}:1`]);
+      const left = await one<{ n: number }>(
+        `SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "confirmed_balance" = $1`,
+        [wrong],
+      );
+      expect(left.n).toBe(0);
+    });
+
+    /** The scripthashes whose history the server is asked for from now on; `first` runs before the first answer. */
+    const readsFrom = (first: () => unknown): string[] => {
+      const read = mock.handlers['blockchain.scripthash.get_history'];
+      const reads: string[] = [];
+      mock.handlers['blockchain.scripthash.get_history'] = (params, socket) => {
+        reads.push(params[0] as string);
+        const begun = reads.length === 1 ? first() : undefined;
+        return begun instanceof Promise ? begun.then(() => read(params, socket)) : read(params, socket);
+      };
+      return reads;
+    };
+    /** A payment in the mempool the server knows and tells of with the next notification. */
+    const pay = (address: string, hash: string, value: number) => {
+      const funding = fundingTx([[address, BigInt(value)]]);
+      addTx(funding);
+      histories.set(hash, [{ tx_hash: funding.txid, height: 0 }]);
+      unspent.set(hash, [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value }]);
+      return () => mock.notify(hash, electrumStatus(histories.get(hash)));
+    };
+
+    it('reads a change that arrives during the pass before the remaining addresses of the reload', async () => {
+      const notify = pay(account.address(0, 50), hashOf(0, 50), 7_000);
+      // The last address of the pass, which also waits for a reload of its own.
+      await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [
+        account.address(0, 50),
+      ]);
+      // The server tells of the payment before it answers the first address of the reload.
+      const reads = readsFrom(notify);
+      ask(PRF);
+      ask(PASSWORD);
+      await sync.syncAddresses();
+      expect(reads).toHaveLength(2 * GAP + 1);
+      expect(reads[1]).toBe(hashOf(0, 50));
+      expect(await watched(account.address(0, 50))).toMatchObject({ unconfirmed_balance: '7000' });
+      // The same pass goes on with the reload, and the change counts for the one that waited for it.
+      expect(answered).toEqual([`${PASSWORD}:1`, `${PRF}:1`]);
+    });
+
+    it('reads a changed address of the reload itself once, and lets the next run extend the gap', async () => {
+      const last = account.address(0, GAP - 1);
+      const notify = pay(last, hashOf(0, GAP - 1), 7_000);
+      await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [last]);
+      const reads = readsFrom(notify);
+      triggers.length = 0;
+      ask(PRF);
+      await sync.syncAddresses();
+      expect(reads).toHaveLength(2);
+      expect(reads[1]).toBe(hashOf(0, GAP - 1));
+      expect(answered).toEqual([]);
+      expect(triggers).toContain('addresses');
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+      expect(answered).toEqual([`${PRF}:1`]);
+      expect(reads.filter((hash) => hash === hashOf(0, GAP - 1))).toHaveLength(1);
+      expect(await one(`SELECT "next_receive_index" FROM "btc_wallet_descriptor"`)).toEqual({
+        next_receive_index: 2 * GAP,
+      });
+    });
+
+    it('reads what a reorg left before the remaining addresses of the reload', async () => {
+      const [address, hash] = [account.address(0, 50), hashOf(0, 50)];
+      await setChain(makeChain(101, 0, 0, chain));
+      await sync.syncTip();
+      const notify = pay(address, hash, 7_000);
+      const [{ tx_hash }] = histories.get(hash);
+      histories.set(hash, [{ tx_hash, height: 101 }]);
+      unspent.set(hash, [{ tx_hash, tx_pos: 0, height: 101, value: 7_000 }]);
+      notify();
+      await until(() => triggers.includes('addresses'));
+      await sync.syncAddresses();
+      expect(await balanceOf(address)).toBe('7000');
+      // Block 101 is replaced and the payment back in the mempool; the server tells of the new tip only.
+      const fork = makeChain(102, 5, 101, chain);
+      histories.set(hash, [{ tx_hash, height: 0 }]);
+      unspent.set(hash, [{ tx_hash, tx_pos: 0, height: 0, value: 7_000 }]);
+      // The tip runs while the first address of the reload is read, after the server answered and before the write.
+      const transactions = BitcoinStore.prototype.transactions;
+      const first = jest.spyOn(BitcoinStore.prototype, 'transactions').mockImplementationOnce(async function (
+        this: BitcoinStore,
+        txids: readonly string[],
+      ) {
+        await setChain(fork);
+        await sync.syncTip();
+        return transactions.call(this, txids);
+      });
+      const reads = readsFrom(() => undefined);
+      ask(PRF);
+      try {
+        await sync.syncAddresses();
+      } finally {
+        first.mockRestore();
+      }
+      expect(log.messages('warn')).toContain('reorg rolled back');
+      expect(reads).toHaveLength(2 * GAP + 1);
+      expect(reads[1]).toBe(hash);
+      expect(await watched(address)).toMatchObject({ confirmed_balance: '0', unconfirmed_balance: '7000' });
+      expect(answered).toEqual([`${PRF}:1`]);
+    });
+
+    it('extends the gap after a reload found a payment the server never told of', async () => {
+      pay(account.address(0, GAP - 1), hashOf(0, GAP - 1), 7_000);
+      triggers.length = 0;
+      ask(PRF);
+      await sync.syncAddresses();
+      expect(await watched(account.address(0, GAP - 1))).toMatchObject({ unconfirmed_balance: '7000' });
+      expect(triggers).toContain('addresses');
+      await sync.syncAddresses();
+      expect(await one(`SELECT "next_receive_index" FROM "btc_wallet_descriptor"`)).toEqual({
+        next_receive_index: 2 * GAP,
+      });
+    });
+
+    it.each([
+      ['an address of the reload', 0],
+      ['a change inside the pass', 1],
+    ])('ends the pass when the read of %s times out, and goes on later', async (_name, slowRead) => {
+      const notify = pay(account.address(0, 50), hashOf(0, 50), 7_000);
+      const read = mock.handlers['blockchain.scripthash.get_history'];
+      let count = 0;
+      mock.handlers['blockchain.scripthash.get_history'] = (params, socket) => {
+        if (count++ === slowRead) {
+          return hold(socket, () => read(params, socket));
+        }
+        notify();
+        return read(params, socket);
+      };
+      ask(PRF);
+      await sync.syncAddresses();
+      expect(count).toBe(slowRead + 1);
+      expect(answered).toEqual([]);
+      release();
+      mock.handlers['blockchain.scripthash.get_history'] = read;
+      await until(() => !mock.busy && connection.connected && !connection.resubscribing);
+      await until(async () => {
+        await sync.syncAddresses();
+        return answered.length > 0;
+      });
+      expect(answered).toEqual([`${PRF}:1`]);
+    });
+
+    it('fails when the connection is lost at an address of the reload, and goes on later', async () => {
+      const read = mock.handlers['blockchain.scripthash.get_history'];
+      const reads = readsFrom(() => {
+        mock.dropAll();
+      });
+      ask(PRF);
+      await expect(sync.syncAddresses()).rejects.toThrow();
+      expect(reads).toHaveLength(1);
+      expect(answered).toEqual([]);
+      mock.handlers['blockchain.scripthash.get_history'] = read;
+      await until(() => connection.connected && !connection.resubscribing);
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+      expect(answered).toEqual([`${PRF}:1`]);
+    });
+
+    it('asks the database for a bounded number of reloads and addresses, however many are open', async () => {
+      const many = 2_000;
+      // One address each, and the first account more than a pass reads.
+      const addresses = many + 2 * RELOAD_ADDRESSES_PER_PASS;
+      const accountSql = (n: string) => `('00000000-0000-4000-9000-' || lpad((${n})::text, 12, '0'))::uuid`;
+      const accounts: { id: string }[] = await source.query(
+        `INSERT INTO "wallet_account" ("id", "seed_protection")
+         SELECT ${accountSql('n')}, 'password' FROM generate_series(1, $1::int) n RETURNING "id"`,
+        [many],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "scripthash", "status", "synced_at")
+         SELECT 'BitcoinRegtest', 'many-' || n, md5(n::text) || md5(n::text), 'synced', now()
+         FROM generate_series(1, $1::int) n`,
+        [addresses],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT 'BitcoinRegtest', ${accountSql('CASE WHEN n > $2::int THEN 1 ELSE n END')}, 'many-' || n
+         FROM generate_series(1, $1::int) n`,
+        [addresses, many],
+      );
+      const store = new BitcoinStore(db, 'BitcoinRegtest');
+      const asked = jest.spyOn(store, 'balanceAddresses');
+      const pending = accounts.map(({ id }) => ({ key: id, accountId: id }));
+      const reloads = new AddressReloads(store, { pending: () => pending, answered: () => undefined });
+      const seen = new Set<string>();
+      for (let look = 0; look < 3; look++) {
+        await reloads.look();
+        const rows = await asked.mock.results[look].value;
+        expect(asked.mock.calls[look][0]).toHaveLength(RELOADS_PER_PASS);
+        expect(rows).toHaveLength(RELOADS_PER_PASS + (look === 0 ? RELOAD_ADDRESSES_PER_PASS : 0));
+        rows.forEach((row) => seen.add(row.accountId));
+      }
+      // Other reloads each time: all have their turn.
+      expect(seen.size).toBe(3 * RELOADS_PER_PASS);
     });
   });
 

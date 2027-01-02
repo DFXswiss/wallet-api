@@ -9,6 +9,7 @@ import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-br
 import { readSyncConfig } from '../../../src/sync/config';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
+import type { SyncContext } from '../../../src/sync/sync-app';
 import { pollUntil } from '../../support/poll';
 import { ElectrumMock } from '../support/electrum-mock';
 import { FakeListenClient, MemoryLogger } from '../support/fakes';
@@ -133,6 +134,8 @@ describe('bitcoinModule', () => {
     });
     const listen = new FakeListenClient();
     const urls: string[] = [];
+    const source = jest.fn((_source: string, _wake: () => void) => ({ pending: () => [], answered: () => undefined }));
+    const balanceReloads = { source } as unknown as SyncContext['balanceReloads'];
     const module = await bitcoinModule({
       connector: (await import('../../../src/sync/bitcoin/electrum-client')).socketConnector,
       // The request timeout is longer than the test may take, so no request fails because the work ran slowly.
@@ -143,8 +146,13 @@ describe('bitcoinModule', () => {
       },
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
       broadcast: { ...DEFAULT_BROADCAST_SETTINGS, batch: 1 },
-    })(value);
+    })({ ...value, balanceReloads });
     try {
+      // The reload of the balances has the address job read them.
+      const [[name, wake], ...others] = source.mock.calls;
+      expect([name, others]).toEqual(['bitcoin.BitcoinRegtest', []]);
+      wake();
+      expect(triggered.splice(0)).toEqual(['bitcoin.BitcoinRegtest.addresses']);
       expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
         ['bitcoin.BitcoinRegtest.tip', 2000],
         ['bitcoin.BitcoinRegtest.fees', 60000],

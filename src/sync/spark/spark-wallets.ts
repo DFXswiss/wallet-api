@@ -1,3 +1,4 @@
+import type { BalanceReloadSource } from '../balances/balance-reloads';
 import type { SyncLogger } from '../logger';
 import { ClaimLeavesError } from './claim-leaves';
 import { IncomingChecks, WaitingSource, WalletChecks, newWalletChecks } from './incoming-checks';
@@ -342,6 +343,8 @@ type Wallet = {
   timing?: SignTiming;
   /** What the checks for incoming transfers know of the wallet (`incoming-checks.ts`). */
   checks: WalletChecks;
+  /** The reloads of the balances the last sync of this open began for. */
+  reloads: readonly string[];
 };
 
 /**
@@ -395,6 +398,8 @@ export type SparkWalletsDependencies = {
    * before that was not reported (`unreported`): after an open, a publish, or a sync that failed while it stored.
    */
   balanceOrPaymentsChanged?: () => void;
+  /** The reloads of the balances accounts asked for (`takeReloads`). */
+  balanceReloads?: BalanceReloadSource;
   now?: () => number;
 };
 
@@ -511,6 +516,9 @@ export class SparkWallets {
    * `maxOpenWallets`, longer waits first, leases).
    */
   async reconcile(): Promise<void> {
+    // Taken before the sessions are read: a reload that arrives during that read may belong to a session that started
+    // during it too, which this list of the sessions does not hold. It waits for the next run, which reads both anew.
+    const reloads = this.deps.balanceReloads?.pending() ?? [];
     const sessions = await this.deps.store.liveSessions(this.deps.config.sessionLiveSeconds);
     const live = new Map(sessions.map((session) => [session.accountId, session]));
     for (const wallet of this.wallets.values()) {
@@ -518,6 +526,7 @@ export class SparkWallets {
         this.close(wallet);
       }
     }
+    this.takeReloads(live, reloads);
     for (const accountId of this.identityRefused) {
       if (!live.has(accountId)) {
         this.identityRefused.delete(accountId);
@@ -576,6 +585,45 @@ export class SparkWallets {
       }
       this.waitingSince.delete(session.accountId);
       this.open(session);
+    }
+  }
+
+  /**
+   * The reloads of the balances accounts asked for. Only an open wallet can be compared with the operators, and only the
+   * device of a live session opens one: an account without such a session has nothing to compare here, which answers its
+   * reload. An open wallet is synced at once, or right after the sync that runs (`syncForLaterReloads`). One that is not
+   * open yet is synced when it opens, and one whose sync failed by the next runs of `spark.sync`; until then its reload
+   * stays open. `reloads` are the pending ones as they were before `live` was read.
+   */
+  private takeReloads(
+    live: ReadonlyMap<string, LiveSession>,
+    reloads: readonly { key: string; accountId: string }[],
+  ): void {
+    for (const { key, accountId } of reloads) {
+      const wallet = this.wallets.get(accountId);
+      if (!live.has(accountId)) {
+        this.deps.balanceReloads?.answered(key);
+      } else if (wallet?.state === 'open' && !wallet.reloads.includes(key)) {
+        this.queueSync(wallet);
+      }
+    }
+  }
+
+  /** The reloads the account of the wallet waits for. */
+  private reloadsOf({ accountId }: Wallet): string[] {
+    const pending = this.deps.balanceReloads?.pending() ?? [];
+    return pending.filter((reload) => reload.accountId === accountId).map(({ key }) => key);
+  }
+
+  /**
+   * A sync has stored what it read: queues the next one at once when the account asked for a reload that this sync did
+   * not begin for (`wallet.reloads`). Such a reload arrived while the sync was queued or ran, when `takeReloads` could
+   * queue none (the key of the sync was taken), and the read of that sync may be older than it. The next sync begins for
+   * it, so no further one follows. A wallet that is closing is synced no more.
+   */
+  private syncForLaterReloads(wallet: Wallet): void {
+    if (wallet.state === 'open' && this.reloadsOf(wallet).some((key) => !wallet.reloads.includes(key))) {
+      this.queueSync(wallet);
     }
   }
 
@@ -651,6 +699,7 @@ export class SparkWallets {
       preparing: 0,
       unreported: true,
       checks: newWalletChecks(),
+      reloads: [],
     };
     this.wallets.set(wallet.accountId, wallet);
     wallet.tail = this.opens
@@ -937,11 +986,14 @@ export class SparkWallets {
    */
   private async runWork(wallet: Wallet, work: QueuedWork): Promise<void> {
     wallet.waiting.splice(wallet.waiting.indexOf(work), 1);
+    let synced = false;
     try {
       if (wallet.state === 'open' || work.kind === 'store') {
         wallet.job = work.job;
         wallet.refusal = null;
         await work.run(wallet.sdk as SdkInstance, this.now() - work.queuedAt);
+        // The store step is the end of a sync; one whose claim or store failed does not get here.
+        synced = work.kind === 'store';
       }
     } catch (error) {
       this.deps.log.warn('spark work failed', {
@@ -956,6 +1008,10 @@ export class SparkWallets {
         wallet.queued.delete(work.key);
       }
       wallet.heldUntil = Math.max(wallet.heldUntil, this.now() + work.holdMs);
+      // After the key is free: only now can the next sync be queued.
+      if (synced) {
+        this.syncForLaterReloads(wallet);
+      }
     }
   }
 
@@ -1053,6 +1109,8 @@ export class SparkWallets {
     const started = this.now();
     this.incoming.syncStarted(wallet);
     const { sends } = wallet.checks;
+    const reloads = this.reloadsOf(wallet);
+    wallet.reloads = reloads;
     try {
       await sdk.syncWallet({});
     } catch (error) {
@@ -1067,7 +1125,7 @@ export class SparkWallets {
       throw error;
     }
     const { refusal, settleMark } = wallet;
-    const claim = { waitedMs, claimMs: this.now() - started, refusal, settleMark, sends };
+    const claim = { waitedMs, claimMs: this.now() - started, refusal, settleMark, sends, reloads };
     wallet.waiting.push({
       key: 'sync',
       kind: 'store',
@@ -1091,7 +1149,14 @@ export class SparkWallets {
   private async storeSync(
     wallet: Wallet,
     sdk: SdkInstance,
-    claim: { waitedMs: number; claimMs: number; refusal: string | null; settleMark: number; sends: number },
+    claim: {
+      waitedMs: number;
+      claimMs: number;
+      refusal: string | null;
+      settleMark: number;
+      sends: number;
+      reloads: readonly string[];
+    },
     storeWaitMs: number,
   ): Promise<void> {
     const started = this.now();
@@ -1118,6 +1183,8 @@ export class SparkWallets {
     // Kept as soon as it is stored: a failure below must not leave an older balance to compare the next one with.
     wallet.balanceSats = balanceSats;
     wallet.unreported = false;
+    // Also after a refused claim: the balance is the one the operators say, without the transfer that still waits.
+    claim.reloads.forEach((key) => this.deps.balanceReloads.answered(key));
     if (unreported || paymentsChanged || balanceChanged) {
       this.deps.balanceOrPaymentsChanged?.();
     }

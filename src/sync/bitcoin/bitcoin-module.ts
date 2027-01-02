@@ -69,7 +69,7 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
 ): SyncModuleFactory {
-  return async ({ env, config, db, metrics, log, trigger }) => {
+  return async ({ env, config, db, metrics, log, trigger, balanceReloads }) => {
     const bitcoin = readBitcoinSyncConfig(env, config.environment);
     await assertOwnChainEndpoints(config.environment, bitcoin, deps.resolve);
     const connections: ElectrumConnection[] = [];
@@ -108,6 +108,7 @@ export function bitcoinModule(
         (kind) => trigger(bitcoinJobName(blockchain, kind)),
         () => ref.addresses as ElectrumConnection,
         () => ref.probe as ElectrumConnection,
+        balanceReloads?.source(`bitcoin.${blockchain}`, () => trigger(bitcoinJobName(blockchain, 'addresses'))),
       );
       for (const role of ['chain', 'addresses', 'probe'] as const) {
         const connection = new ElectrumConnection(

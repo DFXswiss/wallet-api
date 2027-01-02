@@ -13,6 +13,12 @@ import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import {
+  AccountAddressParams,
+  currentRequestedAddressesSql,
+  ownDescriptorAddressesSql,
+} from '../../bitcoin/chain/account-addresses';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -27,6 +33,9 @@ export type WatchedAddress = {
 
 /** An address on probation, with the account whose turn it is (null: a derived address, or one without a request). */
 export type ProbationAddress = WatchedAddress & { turnAccountId: string | null };
+
+/** An address whose balance an account has; `confirmed`: read on the address connection, otherwise by the probe. */
+export type BalanceAddress = { accountId: string; address: string; scripthash: string | null; confirmed: boolean };
 
 /**
  * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
@@ -530,6 +539,57 @@ export class BitcoinStore {
     );
     const [{ now }] = await this.db.query<{ now: Date }>(`SELECT now() AS "now"`);
     return { rows, now };
+  }
+
+  /**
+   * The watched addresses whose balances these accounts have: those of their descriptors and those they asked for, as the
+   * portfolio counts them (`account-addresses.ts`). Without the ones the sync does not read: refused for a long history,
+   * or no address of this network. An address on probation is among them; the probe reads it.
+   *
+   * Only those not synced since `takenAt` of their account (`databaseTime`), and at most `limit` per account: the
+   * confirmed ones first, the longest unsynced first. Name few accounts: the database goes through the addresses of each.
+   */
+  balanceAddresses(
+    reloads: readonly { accountId: string; takenAt: string }[],
+    limit: number,
+  ): Promise<BalanceAddress[]> {
+    const params: AccountAddressParams = {
+      account: `"asked"."account"`,
+      blockchain: '$1',
+      windowDays: '$3',
+      activeWindowDays: '$4',
+    };
+    return this.db.query<BalanceAddress>(
+      `SELECT "asked"."account" AS "accountId", "left"."address", "left"."scripthash", "left"."confirmed"
+       FROM unnest($2::uuid[], $5::timestamptz[]) AS "asked"("account", "taken_at")
+       CROSS JOIN LATERAL (
+         SELECT w."address", w."scripthash", w."synced_at", ${CONFIRMED_ROW('w')} AS "confirmed"
+         FROM (
+           SELECT own."address" FROM (${ownDescriptorAddressesSql(params)}) own
+           UNION
+           SELECT req."address" FROM (${currentRequestedAddressesSql(params)}) req
+         ) a
+         JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+         WHERE NOT ${refused('w')} AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+           AND (w."synced_at" IS NULL OR w."synced_at" <= "asked"."taken_at")
+         ORDER BY "confirmed" DESC, w."synced_at", w."address" LIMIT $6
+       ) "left"
+       ORDER BY "asked"."account", "left"."confirmed" DESC, "left"."synced_at", "left"."address"`,
+      [
+        this.blockchain,
+        reloads.map(({ accountId }) => accountId),
+        REQUESTED_ADDRESSES_WINDOW_DAYS,
+        REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+        reloads.map(({ takenAt }) => takenAt),
+        limit,
+      ],
+    );
+  }
+
+  /** The time of the clock that writes `synced_at`, to the microsecond (a `Date` would cut it to the millisecond). */
+  async databaseTime(): Promise<string> {
+    const [{ time }] = await this.db.query<{ time: string }>(`SELECT clock_timestamp()::text AS "time"`);
+    return time;
   }
 
   /** Every confirmed address, the longest unsynced first. */

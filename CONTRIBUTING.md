@@ -66,12 +66,15 @@ row of an internal transfer (coins a contract moves inside a call): its source s
 sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
 in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and only two kinds of routes let the user ask for a comparison with the source (reload, point 4).
+no notification, and only three kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
 chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
 reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
-for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
+([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again,
+and its Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat
+balances. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
@@ -309,7 +312,8 @@ locally:
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
   `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-  `1799557300000-EvmLiveHeads`), of the exchange of ZCHF, FPS
+  `1799557300000-EvmLiveHeads`), of the reload of the balances (its routes, the job that ends
+  it, and the migration `1799561600000-BalanceReload`), of the exchange of ZCHF, FPS
   and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
