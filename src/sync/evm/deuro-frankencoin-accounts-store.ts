@@ -4,7 +4,7 @@ import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncDatabase } from '../database';
-import { lockHead, tellAccountStates } from './evm-ledger-store';
+import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** What one savings contract holds of an address. The former one knows no claimable interest and always compounds. */
@@ -172,8 +172,8 @@ export class DeuroFrankencoinAccountsStore {
    * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
    * whose stored state is of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
    * knows; then nothing is stored. The triggers of the tables tell the open apps what changed, also
-   * that a state replaces one a reorg took back. They say nothing of the same values at a new block, so this write tells of
-   * those that replace a state older than the balances: until then wallet-api answers that the redemption is not known.
+   * that a state replaces one a reorg took back, or one older than the balances: until then wallet-api answers that the
+   * redemption is not known. They say nothing of any other state with the same values at a new block.
    */
   async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
     return this.db.transaction(async (tx) => {
@@ -181,8 +181,7 @@ export class DeuroFrankencoinAccountsStore {
         return null;
       }
       // In one order for every process and run, so two of them never wait for each other.
-      // The subquery of RETURNING sees the rows as they were before this statement.
-      const rows = await tx.query<{ address: Hex; was_behind: boolean }>(
+      const rows = await tx.query<{ address: Hex }>(
         `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
            "can_redeem", "holding_duration", "height", "block_hash", "block_time")
          SELECT s."address", s."zchf", s."fps", s."deuro", s."redeem", s."duration", $2::bigint, $3, $4::timestamptz
@@ -194,11 +193,7 @@ export class DeuroFrankencoinAccountsStore {
            "can_redeem" = EXCLUDED."can_redeem", "holding_duration" = EXCLUDED."holding_duration",
            "height" = EXCLUDED."height", "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"
          WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"
-         RETURNING "address", EXISTS (
-           SELECT 1 FROM "deuro_frankencoin_account" o
-           JOIN "evm_balance" b ON b."network_id" = 'Ethereum' AND b."address" = o."address" AND b."height" > o."height"
-           WHERE o."address" = "deuro_frankencoin_account"."address"
-         ) AS "was_behind"`,
+         RETURNING "address"`,
         [
           JSON.stringify(
             states.map((state) => ({
@@ -248,10 +243,6 @@ export class DeuroFrankencoinAccountsStore {
            "non_compounding" = EXCLUDED."non_compounding"`,
         [kept],
       );
-      const caughtUp = rows.filter((row) => row.was_behind).map(({ address }) => address);
-      if (caughtUp.length > 0) {
-        await tellAccountStates(tx, caughtUp);
-      }
       return [...stored];
     });
   }

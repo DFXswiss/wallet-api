@@ -14,6 +14,7 @@ import {
   EvmAccounts1799541600000,
 } from '../../../src/migrations/1799541600000-EvmAccounts';
 import { EvmLiveHeads1799557300000 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
+import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { MAX_RECEIPTS } from '../../../src/sync/evm/evm-addresses.job';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
@@ -1607,7 +1608,8 @@ describe('the account data of an EVM network', () => {
       listen.on('notification', ({ channel, payload }) => {
         if (channel === MARKERS) {
           lastMarker = Number(payload);
-        } else {
+        } else if (!payload?.endsWith(':deuroFrankencoin')) {
+          // That kind comes with every read on Ethereum (deuro-frankencoin-accounts-store.db-spec.ts).
           received.push(payload ?? '');
         }
       });
@@ -1848,8 +1850,9 @@ describe('the account data of an EVM network', () => {
         accounts.push(id);
       }
       const migration = new EvmAccounts1799541600000();
-      // It adds columns and a trigger to these tables: it goes before them and comes back after them.
+      // They add columns and triggers to these tables: they go before them and come back after them.
       const later = new EvmLiveHeads1799557300000();
+      const shares = new DeuroFrankencoinShares1799579400000();
       const runner = source.createQueryRunner();
       const named = async (catalog: string, column: string) =>
         (
@@ -1858,6 +1861,7 @@ describe('the account data of an EVM network', () => {
           )
         ).map((row: { name: string }) => row.name);
       try {
+        await shares.down(runner);
         await later.down(runner);
         await migration.down(runner);
         for (const table of ['evm_account_address', ...EVM_ACCOUNT_CHAIN_TABLES]) {
@@ -1868,6 +1872,7 @@ describe('the account data of an EVM network', () => {
         expect(await named('pg_proc', 'proname')).toEqual([...EVM_LIVE_FUNCTIONS].sort());
         expect(await named('pg_trigger', 'tgname')).toEqual(EVM_LIVE_TRIGGERS.map(({ name }) => name).sort());
         await later.up(runner);
+        await shares.up(runner);
       } finally {
         await runner.release();
       }

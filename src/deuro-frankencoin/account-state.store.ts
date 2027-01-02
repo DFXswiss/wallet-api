@@ -28,10 +28,10 @@ export type StoredAccountState = {
 
 /** What the address holds, as the jobs of the EVM networks read it: at another block than the state. */
 export type StoredShares = {
-  /** Null while the balance could not be read. */
+  /** Null while the balance could not be read, and after a reorg took its block back until it is read again. */
   fps: bigint | null;
   wfps: bigint | null;
-  /** Null before the first read. */
+  /** When the balances were last read from the chain. Null before the first read. */
   readAt: Date | null;
   /** Whether that read gave both balances; one whose contract did not answer keeps its former one. */
   areCurrent: boolean;
@@ -95,24 +95,26 @@ export class AccountStateStore {
    * Null while the account has no EVM address. One statement, so a position belongs to the state beside it. Every table is
    * read by the keys of the one address.
    *
-   * A token without a row is a balance of zero once every token was read. All balances of one read get its height, and
-   * ETH has its row at every read: the highest of them is that of the last read, and a lower one was kept because its
-   * contract did not answer. A height above `synced_height` is that of a block a reorg took back.
+   * ETH has its row at every read, so its height and its time are those of the last one. All balances of a read get its
+   * height; a lower one was kept because its contract did not answer. Once a reorg took the block of a balance back, the
+   * balance is not known until it is read again itself, also when the new chain has a block of that height
+   * (`1799579400000-DeuroFrankencoinShares`). A token without a row is a balance of zero only when the last read got every
+   * token and its block is still on the chain.
    */
   async account(walletAccountId: string): Promise<StoredAccount | null> {
     const amount = (row: string) =>
-      `coalesce(${row}."amount", CASE WHEN e."synced_at" IS NOT NULL AND e."incomplete_reads" = 0 THEN 0 END)`;
+      `CASE WHEN ${row}."height" IS NOT NULL THEN CASE WHEN NOT ${row}."taken_back" THEN ${row}."amount" END
+            WHEN NOT n."taken_back" AND NOT e."lacks_token" AND e."incomplete_reads" = 0 THEN 0 END`;
+    const isCurrent = (row: string) => `(${amount(row)}) IS NOT NULL AND coalesce(${row}."height" = n."height", true)`;
     const joined = (row: string, assetId: string) =>
       `LEFT JOIN "evm_balance" ${row} ON ${row}."network_id" = 'Ethereum' AND ${row}."address" = a."address"
          AND ${row}."asset_id" = '${assetId}'`;
-    const lastRead = `greatest(n."height", f."height", w."height")`;
     const rows: AccountRow[] = await this.dataSource.query(
       `SELECT a."address", s."height", s."block_time", s."can_redeem", s."holding_duration",
-         e."synced_at" AS "balances_at",
-         ${amount('f')}::text AS "fps", ${amount('w')}::text AS "wfps",
-         ${amount('f')} IS NOT NULL AND ${amount('w')} IS NOT NULL
-           AND coalesce(f."height" = ${lastRead}, true) AND coalesce(w."height" = ${lastRead}, true) AS "are_current",
-         coalesce(f."height" = ${lastRead} AND f."height" <= e."synced_height" AND f."height" <= s."height", false)
+         n."read_at" AS "balances_at",
+         (${amount('f')})::text AS "fps", (${amount('w')})::text AS "wfps",
+         ${isCurrent('f')} AND ${isCurrent('w')} AS "are_current",
+         coalesce(NOT f."taken_back" AND f."height" = n."height" AND f."height" <= s."height", false)
            AS "is_state_of_fps",
          (SELECT coalesce(jsonb_agg(jsonb_build_object('version', p."version", 'saved', p."saved"::text,
             'accrued', p."accrued_interest"::text, 'claimable', p."claimable_interest"::text,

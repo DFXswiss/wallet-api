@@ -181,22 +181,23 @@ export class SavingsPositionDto {
 }
 
 export class SharesDto {
-  @ApiProperty({ type: String, nullable: true, description: `FPS; null while the balance was not read. ${AMOUNT}` })
+  @ApiProperty({ type: String, nullable: true, description: `FPS; null while the balance is not known. ${AMOUNT}` })
   fps: string | null;
 
-  @ApiProperty({ type: String, nullable: true, description: `WFPS; null while the balance was not read. ${AMOUNT}` })
+  @ApiProperty({ type: String, nullable: true, description: `WFPS; null while the balance is not known. ${AMOUNT}` })
   wfps: string | null;
 
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'When the balances were last read, ISO 8601; null before the first read.',
+    description:
+      'When the balances were last read, ISO 8601; null before the first read. A new block without anything for the address starts no read.',
   })
   balancesReadAt: string | null;
 
   @ApiProperty({
     description:
-      'False while a contract did not answer at `balancesReadAt`: `fps` or `wfps` is then of an earlier read, or null.',
+      'False while a contract did not answer at `balancesReadAt`, or a reorg took the block of a balance back: `fps` or `wfps` is then of an earlier read, or null.',
   })
   balancesCurrent: boolean;
 

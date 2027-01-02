@@ -1,6 +1,5 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
-import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { Queryable } from '../database';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
 
@@ -106,18 +105,18 @@ async function replaceStoredAdjustments(
 }
 
 /**
- * Tells the open apps of the accounts with one of these addresses that what the contracts of `dEUROFrankencoin` hold of it,
- * or whether that is known, may have changed (README.md, "dEURO savings, FPS and WFPS of the account"): for the writes
- * whose change no trigger of the tables sees. Postgres folds the notifications of one account in a transaction into one.
- * An address without a stored state is left out: of it nothing is answered yet.
+ * Before the balances of these addresses are written: holds what the contracts of `dEUROFrankencoin` answered of them until
+ * the transaction ends. The writes of the two then come one after the other, so the later one sees the earlier one and its
+ * trigger tells the open apps (`1799579400000-DeuroFrankencoinShares`), whichever commits first. In the order of the
+ * addresses, which every write of these rows has, so none of them wait for each other.
  */
-export async function tellAccountStates(tx: Queryable, addresses: readonly string[]): Promise<void> {
-  await tx.query(
-    `SELECT pg_notify($1, a."wallet_account_id"::text || ':deuroFrankencoin') FROM "evm_account_address" a
-     WHERE a."address" = ANY($2::text[])
-       AND EXISTS (SELECT 1 FROM "deuro_frankencoin_account" s WHERE s."address" = a."address")`,
-    [LIVE_EVENTS_CHANNEL, addresses],
-  );
+export async function lockStates(tx: Queryable, network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
+  if (network === 'Ethereum') {
+    await tx.query(
+      `SELECT 1 FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[]) ORDER BY "address" FOR SHARE`,
+      [addresses],
+    );
+  }
 }
 
 /** Rows of one statement of a reorg, so none of them takes long however many addresses there are. */
@@ -127,7 +126,8 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. What the contracts of `dEUROFrankencoin` held of an address above the block
+ * next run of `changes` reads the new blocks. On Ethereum a trigger marks those balances as taken back, until each of them
+ * is read again (`1799579400000-DeuroFrankencoinShares`). What the contracts of `dEUROFrankencoin` held of an address above the block
  * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {

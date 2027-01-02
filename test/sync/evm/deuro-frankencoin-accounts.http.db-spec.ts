@@ -13,7 +13,9 @@ import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroF
 import { SyncDatabase } from '../../../src/sync/database';
 import { DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { EvmAccountStore, type EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
+import type { EvmBlock } from '../../../src/sync/evm/evm-provider';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { events, openSse } from '../../live-events/live-events.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -342,18 +344,25 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     };
     expect(await shares()).toMatchObject(answered);
 
-    for (const [change, back, balancesCurrent] of [
+    for (const [change, back, kept] of [
       // The contract of FPS did not answer at the last read: the balance is that of the read before.
       [
         () => set('evm_balance', `"height" = CASE "asset_id" WHEN 'Ethereum:FPS' THEN 2 ELSE 3 END`),
         () => set('evm_balance', '"height" = 3'),
-        false,
+        { fps: '150', wfps: '0' },
       ],
-      // A reorg took the block of the balances back.
-      [() => set('evm_address', '"synced_height" = 2'), () => set('evm_address', '"synced_height" = 3'), true],
+      // A reorg took the block of the balances back; a new chain of that height says nothing of them until they are read.
+      [
+        async () => {
+          await set('evm_address', '"synced_height" = 2');
+          await set('evm_address', '"synced_height" = 3');
+        },
+        () => set('evm_balance', '"height" = 3'),
+        { fps: null, wfps: null },
+      ],
     ] as const) {
       await change();
-      expect(await shares()).toMatchObject({ fps: '150', ...unknown, balancesCurrent });
+      expect(await shares()).toMatchObject({ ...kept, ...unknown, balancesCurrent: false });
       await back();
       expect(await shares()).toMatchObject(answered);
     }
@@ -368,8 +377,129 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const rolledBack = await read(session);
     expect(rolledBack.state).toMatchObject({ block: null, readAt: next.time.toISOString(), stale: false });
     expect(rolledBack.savings).toEqual(first.savings);
-    expect(rolledBack.shares).toMatchObject({ fps: '150', ...unknown });
+    expect(rolledBack.shares).toMatchObject({ fps: null, wfps: null, balancesCurrent: false, ...unknown });
     expect(await read(other)).toEqual({ address: null, ...nothing });
+  });
+
+  /** What the address job stores of a read; FPS null: its contract did not answer. */
+  async function saveRead(address: Hex, block: EvmBlock, fps: bigint | null, index: EvmSnapshot['index'] = 'notAsked') {
+    const snapshot: EvmSnapshot = {
+      address,
+      historyAt: null,
+      nonce: 0,
+      balances: new Map([
+        ['Ethereum:ETH', 1n],
+        ['Ethereum:FPS', fps],
+        ['Ethereum:WFPS', 0n],
+      ]),
+      transactions: [],
+      movements: [],
+      gone: [],
+      waiting: false,
+      hasMoreLost: false,
+      index,
+      lacksSent: 0,
+      toHistory: false,
+    };
+    const registry = { native: 'Ethereum:ETH', tokens: new Map<Hex, string>(), version: '' };
+    expect(await new EvmAccountStore(db).saveSnapshots('Ethereum', block, registry, [snapshot])).toBe(true);
+  }
+  /** Makes this the block of its height on the chain the head job knows. */
+  async function checkpoint(height: number, fork = 0): Promise<EvmBlock> {
+    const hash: Hex = `0x${`${fork}${height}`.padStart(64, '0')}`;
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
+       ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
+      [height, hash],
+    );
+    return { height, hash, time: new Date(Math.floor(Date.now() / 1000) * 1000) };
+  }
+  const addAddress = (address: Hex) =>
+    owner.query(`INSERT INTO "evm_address" ("network_id", "address") VALUES ('Ethereum', $1)`, [address]);
+  const saveState = (address: Hex, block: EvmBlock) =>
+    new DeuroFrankencoinAccountsStore(db).save(block, [
+      {
+        address,
+        zchfAllowance: 0n,
+        fpsAllowance: 0n,
+        deuroAllowance: 0n,
+        canRedeem: true,
+        holdingDuration: 8_000_000n,
+        savings: [],
+      },
+    ]);
+
+  it.each(KINDS)('a %s account gets a balance only from a read whose block is on the chain', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const address = randomAddress();
+    await registerEvmAddress(owner, id, address);
+    await addAddress(address);
+    const shares = async () => (await call('GET', `${BASE}/account`, session)).body.shares;
+    const unknown = { fps: null as null, wfps: null as null, balancesCurrent: false, redeemable: null as null };
+    const known = { wfps: '0', balancesCurrent: true, redeemable: true };
+
+    // FPS did not answer and has no earlier balance, and the look at the index is still open.
+    const first = await checkpoint(100);
+    await saveRead(address, first, null, 'pending');
+    await saveState(address, first);
+    const [{ reads }] = await owner.query(
+      `SELECT "incomplete_reads" AS "reads" FROM "evm_address" WHERE "address" = $1`,
+      [address],
+    );
+    expect(reads).toBe(0);
+    expect(await shares()).toMatchObject(unknown);
+    await saveRead(address, first, 0n);
+    expect(await shares()).toMatchObject({ ...known, fps: '0', redeemable: false });
+
+    const second = await checkpoint(101);
+    await saveRead(address, second, 100n);
+    await saveState(address, second);
+    expect(await shares()).toMatchObject({ ...known, fps: '100' });
+
+    // Another block of the same height: FPS does not answer there, and everything else does.
+    await rollBackAccounts(db, 'Ethereum', 100);
+    expect(await shares()).toMatchObject(unknown);
+    const other = await checkpoint(101, 1);
+    await saveRead(address, other, null);
+    await saveState(address, other);
+    expect(await shares()).toMatchObject(unknown);
+    await saveRead(address, other, 60n);
+    const answered = await shares();
+    expect(answered).toMatchObject({ ...known, fps: '60' });
+
+    // A new block without anything for the address starts no read, so the time stays.
+    const store = new EvmAccountStore(db);
+    const third = await checkpoint(102);
+    await store.saveChecked('Ethereum', third, { changed: [], unchanged: [address], sent: [] });
+    expect(await shares()).toEqual(answered);
+  });
+
+  it.each(KINDS)('a %s account hears of its address, which was read for another account before', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const earlier = await signUpAccount(KINDS.find((value) => value !== kind));
+    const address = randomAddress();
+    await registerEvmAddress(owner, earlier.id, address);
+    await addAddress(address);
+    const block = await checkpoint(200);
+    await saveRead(address, block, 100n);
+    await saveState(address, block);
+    await pollUntil(() => app.get(LiveEventsHub).listening);
+    const stream = await openSse(`${baseUrl}/v1/wallet/events`, session);
+    const changes = (text: string) => events(text).filter(({ event }) => event === 'changed');
+    try {
+      await stream.until((text) => events(text).some(({ event }) => event === 'ready'));
+      const read = async () => (await call('GET', `${BASE}/account`, session)).body;
+      expect(await read()).toMatchObject({ address: null, shares: null });
+      await registerEvmAddress(owner, id, address);
+      const heard = changes(await stream.until((text) => changes(text).length >= 1));
+      expect(heard).toEqual([{ event: 'changed', data: { kinds: ['deuroFrankencoin'] } }]);
+      expect(await read()).toMatchObject({
+        address: checksumAddress(address),
+        shares: { fps: '100', redeemable: true },
+      });
+    } finally {
+      stream.close();
+    }
   });
 
   it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {

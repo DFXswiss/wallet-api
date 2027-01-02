@@ -3,7 +3,7 @@ import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
-import { EvmAddressRequests } from '../../../src/evm/evm-address-requests';
+import { EvmAddressRequests, registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
@@ -19,6 +19,10 @@ import {
 } from '../../../src/migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DeuroFrankencoinReorgEvents1799578800000 } from '../../../src/migrations/1799578800000-DeuroFrankencoinReorgEvents';
+import {
+  DeuroFrankencoinShares1799579400000,
+  SHARES_FUNCTIONS,
+} from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import {
   AccountState,
@@ -35,8 +39,8 @@ import {
   DeuroFrankencoinReloadsJob,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
-import type { EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
-import { lockHead } from '../../../src/sync/evm/evm-ledger-store';
+import { EvmAccountStore, type EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
+import { lockHead, rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -159,6 +163,25 @@ describe('the state per address of dEUROFrankencoin', () => {
       [address, nativeAsset('Ethereum'), height],
     );
   }
+  const registry = { native: nativeAsset('Ethereum'), tokens: new Map<Hex, string>(), version: '' };
+  /** A read of the balances at this block, as the address job stores it. */
+  const readBalances = (on: Pick<SyncDatabase, 'query' | 'transaction'>, address: Hex, block: EvmBlock) => {
+    const snapshot: EvmSnapshot = {
+      address,
+      historyAt: null,
+      nonce: 0,
+      balances: new Map([[registry.native, 1n]]),
+      transactions: [],
+      movements: [],
+      gone: [],
+      waiting: false,
+      hasMoreLost: false,
+      index: 'notAsked',
+      lacksSent: 0,
+      toHistory: false,
+    };
+    return new EvmAccountStore(on).saveSnapshots('Ethereum', block, registry, [snapshot]);
+  };
   /** Waits until a statement waits for a lock another transaction holds. */
   const waits = () =>
     pollUntil(async () => {
@@ -563,6 +586,25 @@ describe('the state per address of dEUROFrankencoin', () => {
       return received.slice(0, -1).sort();
     }
     const eventsOf = (...ids: string[]) => ids.map((id) => `${id}:deuroFrankencoin`).sort();
+    const changesOf = (events: string[]) => events.filter((event) => event.endsWith(':deuroFrankencoin'));
+    /** A database whose transactions have written everything once `begun` is over, and commit only after `end`. */
+    function holding() {
+      let end: () => void;
+      let begin: () => void;
+      const ended = new Promise<void>((resolve) => (end = resolve));
+      const begun = new Promise<void>((resolve) => (begin = resolve));
+      const held: Pick<SyncDatabase, 'query' | 'transaction'> = {
+        query: (sql, params) => db.query(sql, params),
+        transaction: (work) =>
+          db.transaction(async (tx) => {
+            const result = await work(tx);
+            begin();
+            await ended;
+            return result;
+          }),
+      };
+      return { begun, end, held };
+    }
 
     it('that have the address, a PRF and a password account alike, and no other', async () => {
       const both = [await account(A, 'prf'), await account(A, 'password')];
@@ -620,7 +662,6 @@ describe('the state per address of dEUROFrankencoin', () => {
       await chain.saveHead('Ethereum', 1n, blockAt(105), { forkHeight: null, anchor: null });
       await save(B, blockAt(100));
       await save(A, blockAt(105));
-      const changesOf = (events: string[]) => events.filter((event) => event.endsWith(':deuroFrankencoin'));
       const head = { ...blockAt(103), hash: hashOf(7) };
       const reorg = () => chain.saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
       expect(changesOf(await during(reorg))).toEqual(eventsOf(...ids));
@@ -659,38 +700,103 @@ describe('the state per address of dEUROFrankencoin', () => {
 
     it('once of a read of the same balances, and once of the state that follows it with the same values', async () => {
       const ids = [await account(A, 'prf'), await account(A, 'password')];
-      await account(B);
+      const other = await account(B);
       await save(A, blockAt(1));
       for (const address of [A, B]) {
         await balanceAt(address, 1);
       }
       await checkpoint(blockAt(2));
-      const registry = { native: nativeAsset('Ethereum'), tokens: new Map<Hex, string>(), version: '' };
-      const read = async (address: Hex) => {
-        const snapshot: EvmSnapshot = {
-          address,
-          historyAt: null,
-          nonce: 0,
-          balances: new Map([[registry.native, 1n]]),
-          transactions: [],
-          movements: [],
-          gone: [],
-          waiting: false,
-          hasMoreLost: false,
-          index: 'notAsked',
-          lacksSent: 0,
-          toHistory: false,
-        };
-        const changes = await during(() =>
-          databaseStores(db).store.saveSnapshots('Ethereum', blockAt(2), registry, [snapshot]),
-        );
-        return changes.filter((event) => event.endsWith(':deuroFrankencoin'));
-      };
-      expect(await read(A)).toEqual(eventsOf(...ids));
-      // Nothing is answered of an address without a state.
-      expect(await read(B)).toEqual([]);
+      const read = (address: Hex) => () => readBalances(db, address, blockAt(2));
+      expect(changesOf(await during(read(A)))).toEqual(eventsOf(...ids));
+      // An address without a state too: its first one can be in a transaction that has not ended.
+      expect(changesOf(await during(read(B)))).toEqual(eventsOf(other));
       expect(await during(() => save(A, blockAt(2)))).toEqual(eventsOf(...ids));
       expect(await during(() => save(A, blockAt(3)))).toEqual([]);
+    });
+
+    it.each(['the balances', 'the state'] as const)(
+      'after the later commit when %s and the other of the two are written at the same time',
+      async (first) => {
+        const ids = [await account(A, 'prf'), await account(A, 'password')];
+        await save(A, blockAt(1));
+        await balanceAt(A, 1);
+        const block = blockAt(2);
+        await checkpoint(block);
+        const { begun, end, held } = holding();
+        const balances = (on: typeof held) => readBalances(on, A, block);
+        const state = (on: typeof held) => new DeuroFrankencoinAccountsStore(on).save(block, [stateOf(A, block)]);
+        const [one, two] = first === 'the balances' ? [balances, state] : [state, balances];
+        const events = await during(async () => {
+          const earlier = one(held);
+          await begun;
+          const later = two(db);
+          // The later one waits, so it sees what the earlier one wrote.
+          await waits();
+          end();
+          await Promise.all([earlier, later]);
+        });
+        // The read of the balances always tells. Before it, a state at a new block with the same values changes nothing.
+        expect(changesOf(events)).toEqual(
+          first === 'the balances' ? [...eventsOf(...ids), ...eventsOf(...ids)].sort() : eventsOf(...ids),
+        );
+      },
+    );
+
+    it.each(['the balances', 'the first state'] as const)(
+      'of both when %s and the other of the two are written at the same time, with no row to wait for',
+      async (first) => {
+        const id = await account(A);
+        await source.query(`INSERT INTO "evm_address" ("network_id", "address") VALUES ('Ethereum', $1)`, [A]);
+        const block = blockAt(2);
+        await checkpoint(block);
+        const { begun, end, held } = holding();
+        const balances = (on: typeof held) => readBalances(on, A, block);
+        const state = (on: typeof held) => new DeuroFrankencoinAccountsStore(on).save(block, [stateOf(A, block)]);
+        const [one, two] = first === 'the balances' ? [balances, state] : [state, balances];
+        const events = await during(async () => {
+          const earlier = one(held);
+          await begun;
+          await two(db);
+          end();
+          await earlier;
+        });
+        expect(changesOf(events)).toEqual([...eventsOf(id), ...eventsOf(id)]);
+      },
+    );
+
+    it('of a reorg that took the block of a balance back, and not of one that left all of them', async () => {
+      const id = await account(A, 'password');
+      await account(B);
+      await checkpoint(blockAt(5));
+      for (const address of [A, B]) {
+        await balanceAt(address, 4);
+        await readBalances(db, address, blockAt(5));
+      }
+      await source.query(`UPDATE "evm_address" SET "synced_height" = 9`);
+      expect(changesOf(await during(() => rollBackAccounts(db, 'Ethereum', 7)))).toEqual([]);
+      const back = () => source.query(`UPDATE "evm_address" SET "synced_height" = 4 WHERE "address" = $1`, [A]);
+      expect(changesOf(await during(back))).toEqual(eventsOf(id));
+      const marks = async () =>
+        (await source.query(`SELECT "taken_back" AS "gone" FROM "evm_balance" ORDER BY "address"`)).map(
+          ({ gone }: { gone: boolean }) => gone,
+        );
+      expect(await marks()).toEqual([true, false]);
+      // Nobody is told twice, and no height but that of a read of its own ends it.
+      const upAndBack = async () => {
+        await source.query(`UPDATE "evm_address" SET "synced_height" = 6 WHERE "address" = $1`, [A]);
+        await back();
+      };
+      expect(changesOf(await during(upAndBack))).toEqual([]);
+      expect(await marks()).toEqual([true, false]);
+      await readBalances(db, A, blockAt(5));
+      expect(await marks()).toEqual([false, false]);
+    });
+
+    it('of the address of the account itself, once', async () => {
+      const id = await account(null);
+      const register = () => registerEvmAddress(source, id, A);
+      expect(await during(register)).toEqual(eventsOf(id));
+      expect(await during(register)).toEqual([]);
     });
 
     it('nothing of a write that is rolled back', async () => {
@@ -961,13 +1067,55 @@ describe('the state per address of dEUROFrankencoin', () => {
     });
   });
 
+  it('takes over what a wallet-sync of before left, with the migration of the shares, which nobody can call', async () => {
+    await account(A);
+    await checkpoint(blockAt(5));
+    for (const address of [A, B]) {
+      await balanceAt(address, 4);
+      await readBalances(db, address, blockAt(5));
+    }
+    // A is to be read again, and a reorg took the block of B back.
+    await source.query(
+      `UPDATE "evm_address" SET "due_at" = CASE "address" WHEN $1 THEN now() END,
+         "synced_height" = CASE "address" WHEN $1 THEN 5 ELSE 4 END`,
+      [A],
+    );
+    const migration = new DeuroFrankencoinShares1799579400000();
+    const runner = source.createQueryRunner();
+    try {
+      await migration.down(runner);
+      await migration.up(runner);
+    } finally {
+      await runner.release();
+    }
+    const rows = await source.query(
+      `SELECT e."lacks_token", b."taken_back", b."read_at" = e."synced_at" AS "is_dated"
+       FROM "evm_address" e JOIN "evm_balance" b USING ("network_id", "address") ORDER BY "address"`,
+    );
+    expect(rows).toEqual([
+      { lacks_token: true, taken_back: false, is_dated: true },
+      { lacks_token: false, taken_back: true, is_dated: true },
+    ]);
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      for (const { name } of SHARES_FUNCTIONS) {
+        const [{ allowed }] = await source.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "allowed"`, [
+          role,
+          `${name}()`,
+        ]);
+        expect(allowed).toBe(false);
+      }
+    }
+  });
+
   it('goes with its migration and comes back', async () => {
     const migration = new DeuroFrankencoinAccount1799561200000();
     // The runner takes the later ones back first.
     const bounds = new DeuroFrankencoinBounds1799573500000();
     const reorgEvents = new DeuroFrankencoinReorgEvents1799578800000();
+    const shares = new DeuroFrankencoinShares1799579400000();
     const runner = source.createQueryRunner();
     try {
+      await shares.down(runner);
       await reorgEvents.down(runner);
       await bounds.down(runner);
       await migration.down(runner);
@@ -978,6 +1126,7 @@ describe('the state per address of dEUROFrankencoin', () => {
       await migration.up(runner);
       await bounds.up(runner);
       await reorgEvents.up(runner);
+      await shares.up(runner);
       await save(A, blockAt(1), { savings: [V2, V3] });
       expect(await savings()).toHaveLength(2);
     } finally {

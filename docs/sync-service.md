@@ -2335,9 +2335,14 @@ reorg took back, and the one that replaces it, also with the same values (migrat
 `1799578800000-DeuroFrankencoinReorgEvents`), reach the
 open apps of every account with the address as the live kind `deuroFrankencoin`, sent by the triggers of the tables.
 wallet-api answers this state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`, and says of the
-redemption only what the contract answered at the block of the balances or later. So two writes send the kind
-themselves, also when no value changed: each read of the balances on Ethereum of an address that has a state, and the
-first state after it.
+redemption only what the contract answered at the block of the balances or later. So the triggers of the migration
+`1799579400000-DeuroFrankencoinShares` send the kind as well, also when no value changed: for each read of the balances on
+Ethereum, for a reorg that took the block of one back, for the first state after a read, and for the address of an
+account, which can have been read for another one before. A state and a read of the balances can be written at the same
+time. Each then waits for the other (`lockStates`), so the later one sees the earlier one and its trigger tells of it,
+whichever commits first. The same migration keeps in `evm_balance.taken_back` that a reorg took the block of a balance
+back, until this balance is read again, and in `evm_address.lacks_token` that the last read did not get every token: in
+both cases wallet-api answers that the balance is not known.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -2474,7 +2479,8 @@ the whole suites.
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds`,
-  `1799577000000-DeuroFrankencoinReloadId` and `1799578800000-DeuroFrankencoinReorgEvents`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799577000000-DeuroFrankencoinReloadId`, `1799578800000-DeuroFrankencoinReorgEvents` and
+  `1799579400000-DeuroFrankencoinShares`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a

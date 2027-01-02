@@ -23,8 +23,8 @@
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
 // `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 // `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds`,
-// `1799577000000-DeuroFrankencoinReloadId` and `1799578800000-DeuroFrankencoinReorgEvents`), and of the
-// feature switches and
+// `1799577000000-DeuroFrankencoinReloadId`, `1799578800000-DeuroFrankencoinReorgEvents` and
+// `1799579400000-DeuroFrankencoinShares`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
@@ -300,6 +300,7 @@ module.exports = {
     'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
     'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
     'src/migrations/1799578800000-DeuroFrankencoinReorgEvents.ts',
+    'src/migrations/1799579400000-DeuroFrankencoinShares.ts',
     // The rules generation of every Waystone row: the standard of waystone.info on a chain of its own.
     'src/migrations/1799561961000-WaystoneRulesVersion.ts',
   ],

@@ -4,7 +4,7 @@ import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
 import { hasInternalIndex } from './alchemy-provider';
 import { ADJUST_AFTER_MS, EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
-import { lockHead, saveMovements, tellAccountStates } from './evm-ledger-store';
+import { lockHead, lockStates, saveMovements } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** An address that is due. */
@@ -404,6 +404,11 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
+      await lockStates(
+        tx,
+        network,
+        snapshots.map(({ address }) => address),
+      );
       for (const snapshot of snapshots) {
         await saveSnapshot(tx, network, head, registry, snapshot);
       }
@@ -429,6 +434,7 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
+      await lockStates(tx, network, [address]);
       const [state] = await tx.query<AddressState & { mark: string }>(
         `SELECT "explained_height", "nonce_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done",
            "history_registry_at"::text AS "history_at", ${MARK} AS "mark"
@@ -786,6 +792,7 @@ async function saveComparison(
          ELSE now() + make_interval(
            secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} AND NOT $14::boolean THEN ${pause} END)) END,
        "incomplete_reads" = CASE WHEN $14::boolean THEN "incomplete_reads" WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END,
+       "lacks_token" = $17::boolean,
        "index_due" = CASE WHEN $14::boolean THEN "index_due" ELSE $7 END,
        "index_answered" = "index_answered" OR $15::boolean,
        "index_asked_at" = CASE WHEN $15::boolean OR ($14::boolean AND NOT $13::boolean) THEN now() ELSE "index_asked_at" END,
@@ -811,6 +818,8 @@ async function saveComparison(
       // The index answered, which also counts from when it may be asked for this address again; so does a look that opens.
       snapshot.index === 'asked',
       isHeld,
+      // Also while a look is open, which decides nothing of it: a token without a row is no balance of zero then.
+      lacksToken,
     ],
   );
 }
@@ -925,8 +934,4 @@ async function saveBalances(
       head.height,
     ],
   );
-  if (network === 'Ethereum') {
-    // Also the same balances at a newer block change what is known of the FPS: the contract was not asked since then.
-    await tellAccountStates(tx, [address]);
-  }
 }

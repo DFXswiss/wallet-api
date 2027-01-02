@@ -284,13 +284,16 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   the pause of an open difference), `index_answered` (it did since the newest request), `index_asked_at` (when a look at
   the index last opened or answered for the address: a look a request asks for waits until ten seconds after it),
   `taken_back` (set by a trigger: a reorg took the block of a balance,
-  which was not read again yet), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
+  which was not read again yet), `lacks_token` (the last read did not get the balance of every token, also while its look
+  at the index is open), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
   `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
   registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
   that lacked the balance of a token or a payment the nonce counts; while it is not 0 the address is read again, by
   itself only for an open wallet).
 - **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
-  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
+  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). On Ethereum triggers keep
+  `taken_back` (a reorg took the block of this balance back, and it was not read again yet) and `read_at` (when it was read
+  at its block). The native coin always has a row, a
   token only while its balance is not zero or unexplained.
 - **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
   not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`, `fee_known`
@@ -703,7 +706,9 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again. A trigger holds that checkpoint for its writes
+  valid block gets the height 0 in the same transaction, so it is read again, and the balances on Ethereum read above it
+  are marked as taken back one by one: a height says nothing once the new chain has reached it, and a token that does not
+  answer then leaves its row as it was. A trigger holds that checkpoint for its writes
   as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
