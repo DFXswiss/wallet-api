@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS } from '../../../src/evm/evm-networks';
 import {
@@ -10,6 +11,7 @@ import {
 } from '../../../src/migrations/1799531400000-EvmChain';
 import { EvmLiveHeads1799557300000 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
 import type { SyncDatabase } from '../../../src/sync/database';
+import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import type { EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
@@ -142,7 +144,18 @@ describe('the EVM chain tables', () => {
        SELECT network, n, '0x' || lpad(to_hex(n), 64, '0'), now() - interval '2 days' + n * interval '1 second'
        FROM unnest(ARRAY['Ethereum', 'Base']) network, generate_series(1, 200) n`,
     );
-    await source.query(`INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 77, now() - interval '2 days')`);
+    const savings = { currentRatePpm: 1n, nextRatePpm: 1n, nextChange: 1n, applyChangeFails: false };
+    await new DeuroFrankencoinStore(db).save({
+      block: { ...block(77), time: new Date(Date.now() - 48 * 3_600_000) },
+      frankencoin: { equity: 1n, totalSupply: 1n, price: 1n },
+      savings: (['v2', 'v3'] as const).map((version) => ({ version, ...savings, currentTicks: 1n, deuroEquity: 1n })),
+    });
+    const answered = new ContractStateStore(source);
+    const isKnown = async () => [
+      (await answered.equity())?.block.height,
+      (await answered.savingsRates()).map((rate) => rate.block.height),
+    ];
+    expect(await isKnown()).toEqual([77, [77, 77]]);
     const left = async (network: string) =>
       (
         await source.query(
@@ -157,8 +170,10 @@ describe('the EVM chain tables', () => {
       await store.pruneCheckpoints('Base', 64);
       expect(await left('Ethereum')).toEqual([72, 77]);
       expect(await left('Base')).toEqual([72]);
+      // It is still known, so it is answered with its age.
+      expect(await isKnown()).toEqual([77, [77, 77]]);
     } finally {
-      await source.query('TRUNCATE "frankencoin_state", "evm_block"');
+      await source.query('TRUNCATE "frankencoin_state", "deuro_savings_state", "evm_block"');
     }
   });
 

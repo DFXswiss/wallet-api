@@ -92,7 +92,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 | Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn` and `evm_block`; the exceptions below. |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
@@ -2439,7 +2439,8 @@ starts the job `evm.<network>.head` at once, at most twice a second: it compares
 block by the parent hashes, stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the
 newest checkpoint that is still on the chain is the end of it, and those above it go, whatever a node that is behind says
 of their heights. On Ethereum the same happens, logged as `evm checkpoint not proven`, after a stop of more than 400
-blocks: the chain below the new head is proven no farther down before it is stored.
+blocks: the chain below the new head is proven no farther down before it is stored. Every state of `dEUROFrankencoin` is
+unknown then until it is read again (below).
 While the nodes do not lead from the block down to the last checkpoint, it is not stored. A node that
 answers an older block than the stored one changes nothing; the run fails once the stored head is more than 60 s old.
 
@@ -2691,7 +2692,16 @@ account and the end of a reload (`isContractStateValid`, `src/deuro-frankencoin/
 beside it during a rollout, looks no block up and does not know the column: a trigger takes the hash away with each of its
 writes (migration `1799579400000-DeuroFrankencoinShares`), at whatever height and moment it comes. So wallet-api answers
 none of them, every open app is told, and the next run of this version writes over it. While only a wallet-sync of before
-runs on that schema, these routes answer 503 `ContractStateNotSynced`. The pruning of the checkpoints keeps the one of the
+runs on that schema, these routes answer 503 `ContractStateNotSynced`.
+
+While both versions run, each of them reads the contracts at every head, so the state can change between unknown and known
+with each write: unknown after one of the version before, known after one of this version. Each change is an event for every
+open app, also when the values are the same. The trigger `<table>_known` sends it: it compares the row that is replaced with
+the new one in the write itself, so a write of the other version that comes in between, or that is still open when this
+one begins, is never missed. That ends with the last wallet-sync of before. While the state is unknown the quote and the rates
+answer 503, and the account has no `rate`.
+
+The pruning of the checkpoints keeps the one of the
 stored state, so a state that is not read again for long is still answered with its age. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
@@ -2772,8 +2782,16 @@ two are never combined.
   back and stores the new head (`docs/evm-foundation.md`, section 8). When the process ends between the two, the next head
   does the rest. The first transaction leaves a checkpoint right above the last valid block whose hash, all zeros, no block
   has (`REPLACED_HASH`): so the head job finds the reorg again by itself, also one of a wallet-sync of before and also
-  without the table. The record is still open (`is_done`) and says how deep it went. The second transaction removes that
-  checkpoint and closes the record.
+  without the table. The record is still open (`is_done`) and says how deep it went (`fork_height`). The second transaction
+  removes that checkpoint and closes the record.
+- **A checkpoint kept without a proof.** After a stop of more than 400 blocks, or while the nodes do not agree on the blocks
+  below the new head, the hashes do not lead down to the checkpoint the head job goes back to, and a node on a replaced
+  chain can still name it. The account data of the network goes back to it, as on every network, and is compared later.
+  No state of `dEUROFrankencoin` of before stays known then, neither of an address nor of the contracts, also below that
+  checkpoint: `height` of the record is 0 beside its `fork_height`. The state at the new head is known, because the head is on
+  the chain itself: the contracts, the changed and the open wallets are read there at once, the closed ones in their turn
+  or when they open. Nothing is stored at a block at or below that checkpoint any more (`isBelowUnproven`), and the
+  record waits for the writes that hold it.
 - **The migration beside a reorg.** The first transaction removes the checkpoints, which waits for every write that holds
   one, and only then asks whether `1799579400000-DeuroFrankencoinShares` has run. A write with balances that was let
   through first had committed after the migration, so the reorg is recorded and takes it back; any later one finds no

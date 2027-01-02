@@ -1,9 +1,8 @@
 import { LOCKED_BLOCK, isContractStateValid } from '../../deuro-frankencoin/known-state';
 import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
-import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
-import type { Queryable, SyncDatabase } from '../database';
-import { hasShares } from './deuro-frankencoin-reorgs';
+import type { SyncDatabase } from '../database';
+import { hasShares, isBelowUnproven } from './deuro-frankencoin-reorgs';
 import { EvmAccountStore } from './evm-account-store';
 import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
@@ -101,7 +100,8 @@ export class DeuroFrankencoinStore {
    * block of the state that is stored afterwards. The triggers of the tables tell the open apps what changed.
    *
    * The transaction holds the checkpoint of the block the state was read at. Once a reorg took it away nothing is stored,
-   * and the answer is null. The rows say which block that was (`isContractStateValid`).
+   * and the answer is null; the same while that checkpoint is only kept without a proof (`isBelowUnproven`). The rows say
+   * which block that was (`isContractStateValid`).
    */
   async save({ block, frankencoin, savings }: ContractState): Promise<StoredBlock | null> {
     return this.db.transaction(async (tx) => {
@@ -109,9 +109,11 @@ export class DeuroFrankencoinStore {
         return null;
       }
       const isShared = await hasShares(tx);
+      if (isShared && (await isBelowUnproven(tx, block.height))) {
+        return null;
+      }
       const at = [block.height, block.time, ...(isShared ? [`${LOCKED_BLOCK}${block.hash}`] : [])];
       const own = isShared ? ['block_hash'] : [];
-      const isAnswerAgain = isShared && (await this.hasUnknown(tx));
       const { equity, totalSupply, price } = frankencoin;
       await tx.query(upsert('frankencoin_state', 'id', [...FRANKENCOIN_COLUMNS, ...own], isShared), [
         1,
@@ -127,21 +129,8 @@ export class DeuroFrankencoinStore {
           ...at,
         ]);
       }
-      if (isAnswerAgain) {
-        // Also of the same values: until now wallet-api did not answer them.
-        await tx.query(`SELECT pg_notify($1, '*:deuroFrankencoin')`, [LIVE_EVENTS_CHANNEL]);
-      }
       const [stored] = await tx.query<{ height: string; block_time: Date }>(STORED_BLOCK);
       return { height: Number(stored.height), time: stored.block_time };
     });
-  }
-
-  /** Whether a row is stored that is not known to be of a block on the chain. */
-  private async hasUnknown(tx: Queryable): Promise<boolean> {
-    const [row] = await tx.query<{ found: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM "frankencoin_state" s WHERE NOT ${isContractStateValid('s')})
-         OR EXISTS (SELECT 1 FROM "deuro_savings_state" s WHERE NOT ${isContractStateValid('s')}) AS "found"`,
-    );
-    return row?.found === true;
   }
 }

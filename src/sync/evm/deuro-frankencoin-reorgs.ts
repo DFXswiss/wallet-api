@@ -55,8 +55,19 @@ export async function removeContractStates(tx: Queryable, forkHeight: number): P
  * The record stays open until the account data is taken back as well (`unfinishedReorg`), and the checkpoint above the
  * fork has a hash that no block has (`REPLACED_HASH`). So a process that ends in between leaves nothing behind that the
  * next head does not catch up with, whichever version stores it and whether the migration runs or is taken back meanwhile.
+ *
+ * `isProven` is false when the hashes do not lead from the new head down to the checkpoint at `forkHeight`, so a reorg can
+ * have replaced that one too. The account data of the network then goes back to it, as everywhere, but no state of
+ * `dEUROFrankencoin` stays known, also none of a block below: what is read at the new head, which is on the chain itself,
+ * is known again. This waits for the writes that hold one of the kept checkpoints as well, whose rows are then unknown with
+ * the others, and no later write at them is stored (`isBelowUnproven`).
  */
-export async function recordReorg(db: Pick<SyncDatabase, 'transaction'>, forkHeight: number): Promise<void> {
+export async function recordReorg(
+  db: Pick<SyncDatabase, 'transaction'>,
+  forkHeight: number,
+  isProven = true,
+): Promise<void> {
+  const knownHeight = isProven ? forkHeight : 0;
   await db.transaction(async (tx) => {
     await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" > $1`, [forkHeight]);
     await tx.query(
@@ -64,16 +75,45 @@ export async function recordReorg(db: Pick<SyncDatabase, 'transaction'>, forkHei
        ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
       [forkHeight + 1, REPLACED_HASH],
     );
-    if (await hasShares(tx)) {
-      await tx.query(`UPDATE "deuro_frankencoin_reorg" SET "height" = $1 WHERE "height" > $1`, [forkHeight]);
+    if (!isProven) {
+      // From the newest down, as everyone who holds more than one (`EvmStore.saveHead`).
       await tx.query(
-        `INSERT INTO "deuro_frankencoin_reorg" ("number", "height")
-         SELECT coalesce(max("number"), 0) + 1, $1 FROM "deuro_frankencoin_reorg"`,
+        `SELECT count(*) FROM (
+           SELECT 1 FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" <= $1 ORDER BY "height" DESC FOR UPDATE
+         ) k`,
         [forkHeight],
       );
     }
-    await removeContractStates(tx, forkHeight);
+    if (await hasShares(tx)) {
+      await tx.query(
+        `UPDATE "deuro_frankencoin_reorg"
+         SET "height" = least("height", $1::bigint), "fork_height" = least("fork_height", $2::bigint)
+         WHERE "height" > $1::bigint OR "fork_height" > $2::bigint`,
+        [knownHeight, forkHeight],
+      );
+      await tx.query(
+        `INSERT INTO "deuro_frankencoin_reorg" ("number", "height", "fork_height")
+         SELECT coalesce(max("number"), 0) + 1, $1::bigint, $2::bigint FROM "deuro_frankencoin_reorg"`,
+        [knownHeight, forkHeight],
+      );
+    }
+    await removeContractStates(tx, knownHeight);
   });
+}
+
+/**
+ * Whether this block is at or below a checkpoint that was kept without a proof. A writer that holds its checkpoint asks
+ * before it stores anything there: what a node answered at it can be of the replaced chain. No head is that low again,
+ * unless a later reorg goes deeper, which lowers `fork_height` with it.
+ */
+export async function isBelowUnproven(tx: Queryable, height: number): Promise<boolean> {
+  const [row] = await tx.query<{ found: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM "deuro_frankencoin_reorg" WHERE "height" < $1::bigint AND "fork_height" >= $1::bigint
+     ) AS "found"`,
+    [height],
+  );
+  return row?.found === true;
 }
 
 /** The last valid block of a recorded reorg whose account data was not taken back yet; null without one. */
@@ -82,7 +122,7 @@ export async function unfinishedReorg(tx: Queryable): Promise<number | null> {
     return null;
   }
   const [row] = await tx.query<{ height: string | null }>(
-    `SELECT min("height")::text AS "height" FROM "deuro_frankencoin_reorg" WHERE NOT "is_done"`,
+    `SELECT min("fork_height")::text AS "height" FROM "deuro_frankencoin_reorg" WHERE NOT "is_done"`,
   );
   return row?.height == null ? null : Number(row.height);
 }

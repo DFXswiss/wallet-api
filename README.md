@@ -1983,8 +1983,8 @@ the balances and the redemption in one call.
 - `state`: the block, its time (`readAt`) and its age. `stale` is true once it is older than 60 seconds, the bound of the
   quote; the values are still answered. That is normal for a wallet that was not open and ends once it is read again.
   `state`, `savings` and `shares` are null together while nothing is known: before the address was read, after a reorg took
-  the block back, after a stop of the sync service so long that it cannot prove the block to be still on the chain (more
-  than 400 blocks, docs/evm-foundation.md, section 8), and for what was stored without the balances (before the migration
+  the block back, while the sync service cannot prove the block to be still on the chain (after a stop of more than 400
+  blocks, or a reorg the nodes do not agree on, docs/evm-foundation.md, section 8), and for what was stored without the balances (before the migration
   `1799579400000-DeuroFrankencoinShares`, or by a wallet-sync of before during a rollout). The sync service reads each such
   address again by itself.
 

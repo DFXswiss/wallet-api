@@ -88,7 +88,8 @@ export class EvmStore {
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
    * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
    * null for a block it only told. `unlinkedTo` is the lowest checkpoint that is not compared with the chain of this head
-   * yet (`unlinkedHeight`); null when none is left.
+   * yet (`unlinkedHeight`); null when none is left. `isProven` is false when the hashes did not lead from this head down to
+   * the checkpoint at `forkHeight`: on Ethereum no state of `dEUROFrankencoin` stays known then (`recordReorg`).
    *
    * A reorg of Ethereum is recorded in a short transaction before that (`recordReorg`), so what it took back of
    * `dEUROFrankencoin` is not answered while the account data of all addresses is taken back. When the process ends in
@@ -104,10 +105,11 @@ export class EvmStore {
       anchor: EvmBlock | null;
       checkedAt?: string | null;
       unlinkedTo?: number | null;
+      isProven?: boolean;
     },
   ): Promise<void> {
     if (network === 'Ethereum' && change.forkHeight !== null) {
-      await recordReorg(this.db, change.forkHeight);
+      await recordReorg(this.db, change.forkHeight, change.isProven ?? true);
     }
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {

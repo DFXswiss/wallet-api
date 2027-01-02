@@ -27,6 +27,8 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
   head: (EvmBlock & { syncedAt: Date }) | null = null;
   fees: (EvmFeeData & { transferL1Fee: bigint }) | null = null;
   changes: { forkHeight: number | null; anchor: EvmBlock | null }[] = [];
+  /** For each stored head whether the hashes lead down to the block its reorg ends at. */
+  proven: boolean[] = [];
   /** For each stored head the time after which the provider was asked for it, null for one it only told. */
   checked: (string | null)[] = [];
   /** A user asked, and no head answers that yet. */
@@ -64,8 +66,9 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
     _network: string,
     chainId: bigint,
     head: EvmBlock,
-    { checkedAt, unlinkedTo, ...change }: Parameters<EvmStore['saveHead']>[3],
+    { checkedAt, unlinkedTo, isProven, ...change }: Parameters<EvmStore['saveHead']>[3],
   ) {
+    this.proven.push(isProven);
     expect(chainId).toBe(NETWORK.simulatedChainId);
     this.unlinked = unlinkedTo ?? null;
     this.changes.push(change);
@@ -1339,7 +1342,7 @@ describe('the head job of an EVM network', () => {
         expect((await source.block(last)).hash).not.toBe(old.hash);
         await run();
         // That node proves nothing below it either, so the end is the newest checkpoint of confirmed depth.
-        expect(own.changes).toEqual([{ forkHeight: last - 15, anchor: null }]);
+        expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - 15, anchor: null }], [false]]);
         expect(log.messages('warn')).toEqual(['evm reorg']);
       },
     );
@@ -1362,7 +1365,7 @@ describe('the head job of an EVM network', () => {
       // The answer for the height agrees with the last checkpoint, and proves nothing.
       expect((await source.block(last)).hash).toBe(own.blocks.get(last));
       await run();
-      expect(own.changes).toEqual([{ forkHeight: last - depth, anchor: null }]);
+      expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - depth, anchor: null }], [false]]);
       expect(log.entries).toEqual([
         {
           level: 'warn',
@@ -1372,6 +1375,36 @@ describe('the head job of an EVM network', () => {
       ]);
       expect(metrics.render()).not.toContain('wallet_sync_evm_reorgs_total');
       expect(asked.length).toBeLessThan(10);
+    });
+
+    it.each<[string, number[], number]>([
+      ['of confirmed depth', [3, 12, 15], 12],
+      ['that is the oldest one', [3], 3],
+    ])(
+      'never counts the checkpoint %s as proven after more than 400 blocks when a reorg took it and a node hides that',
+      async (_case, depths, depth) => {
+        ethereum().mine(20);
+        const last = ethereum().height();
+        for (const each of [0, ...depths]) {
+          const block = await source.block(last - each);
+          own.blocks.set(block.height, block.hash);
+          replaced.set(block.height, block);
+        }
+        own.head = { ...(await source.block(last)), syncedAt: new Date() };
+        ethereum().reorg(depth + 1);
+        ethereum().mine(401);
+        expect((await source.block(last - depth)).hash).not.toBe(own.blocks.get(last - depth));
+        await run();
+        expect([own.changes[0], own.proven[0]]).toEqual([{ forkHeight: last - depth, anchor: null }, false]);
+      },
+    );
+
+    it('counts the end of a reorg as proven when the hashes lead there', async () => {
+      const last = await stopped(0, [3, 15]);
+      ethereum().reorg(2);
+      ethereum().mine(5);
+      await run();
+      expect([own.changes, own.proven]).toEqual([[{ forkHeight: last - 3, anchor: null }], [true]]);
     });
   });
 

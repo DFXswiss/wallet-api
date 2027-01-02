@@ -30,6 +30,7 @@ import {
 } from '../../../src/migrations/1799577000000-DeuroFrankencoinReloadId';
 import {
   CONTRACT_BLOCK_FUNCTION,
+  CONTRACT_KNOWN_FUNCTION,
   DeuroFrankencoinShares1799579400000,
 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
@@ -447,6 +448,60 @@ describe('the tables of dEUROFrankencoin', () => {
       expect(await during(over)).toEqual([]);
       expect(await sent(aged(101, 0))).toEqual([EVENT]);
       expect(await sent(aged(102, 0))).toEqual([]);
+    });
+
+    /** The store in a transaction that lets the other connection act right before its first row is written. */
+    const storeAfter = (before: () => Promise<unknown>) => {
+      let isFirst = true;
+      const own = Object.assign(Object.create(db) as SyncDatabase, {
+        transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
+          db.transaction((tx) =>
+            work({
+              query: async <R>(sql: string, params?: readonly unknown[]) => {
+                if (isFirst && sql.startsWith('INSERT INTO "frankencoin_state"')) {
+                  isFirst = false;
+                  await before();
+                }
+                return tx.query<R>(sql, params);
+              },
+            }),
+          ),
+      });
+      return new DeuroFrankencoinStore(own);
+    };
+    const over = () => db.transaction((tx) => saveBefore(101, 5, tx));
+    /** The same write, which commits only once the one of this version waits for it. */
+    async function overOnceAwaited(): Promise<void> {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      await saveBefore(101, 5, { query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as Queryable);
+      void pollUntil(async () => {
+        const [{ found }] = await source.query(
+          `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT "granted" AND "pid" <> pg_backend_pid()) AS "found"`,
+        );
+        return found;
+      })
+        .then(() => runner.commitTransaction())
+        .finally(() => runner.release());
+    }
+
+    it.each([
+      ['commits after the write of this version began', over],
+      ['is open until that one waits for it', overOnceAwaited],
+    ])('of both, unknown and the same values again, when a write of before %s', async (_case, before) => {
+      await store.save(aged(101, 0));
+      const own = storeAfter(before);
+      expect(await during(() => own.save(aged(101, 0)))).toEqual([EVENT, EVENT]);
+      expect((await reader.equity()).state.equity).toBe(5n);
+      expect(await reader.savingsRates()).toHaveLength(2);
+    });
+
+    it('of the same values of a lower block when a wallet-sync of before took the higher one back meanwhile', async () => {
+      await store.save(aged(101, 0));
+      await store.save(aged(103, 0));
+      const own = storeAfter(() => source.query(`DELETE FROM "evm_block" WHERE "height" > 101`));
+      expect(await during(() => own.save(aged(101, 0)))).toEqual([EVENT]);
+      expect(await heights()).toEqual([101, 101, 101]);
     });
 
     it('of nothing when the write is rolled back', async () => {
@@ -1129,6 +1184,7 @@ describe('the tables of dEUROFrankencoin', () => {
       for (const role of [API_ROLE, SYNC_ROLE]) {
         expect(await asRole(role, `SELECT "${CONTRACT_STATE_FUNCTION}"()`)).toContain('permission denied');
         expect(await asRole(role, `SELECT "${CONTRACT_BLOCK_FUNCTION}"()`)).toContain('permission denied');
+        expect(await asRole(role, `SELECT "${CONTRACT_KNOWN_FUNCTION}"()`)).toContain('permission denied');
       }
       // The trigger itself needs no right of the writer.
       const write = `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 1, now())`;

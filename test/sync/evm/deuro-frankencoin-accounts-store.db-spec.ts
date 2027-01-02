@@ -498,8 +498,74 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await store.closedAddresses('', 10)).toEqual({ addresses: [A], next: '' });
     });
 
+    /**
+     * More than 400 blocks are between the stored head and the new one, and every block above 20 was replaced. The node
+     * that is asked for the heights of the checkpoints is still on the replaced chain, so 30 is kept without a proof.
+     */
+    it('and is not known at a checkpoint kept after such a stop without a proof, nor below it', async () => {
+      const chain = new EvmStore(db);
+      await account(A, 'prf', 1_000_000);
+      for (const height of [10, 30, 105]) {
+        await chain.saveHead('Ethereum', 1n, blockAt(height), { forkHeight: null, anchor: null });
+      }
+      await save(A, blockAt(30));
+      await save(B, blockAt(10));
+      expect(await compareAt(blockAt(30))).not.toBeNull();
+      await source.query(
+        `INSERT INTO "evm_address" ("network_id", "address", "synced_height") VALUES ('Ethereum', $1, 105)`,
+        [A],
+      );
+      const isNamed = (height: number) => height <= 20 || height === 30 || height === 105;
+      const now = (height: number) => hashOf(isNamed(height) ? height : 1_000_000 + height);
+      await headJob(506, now).run();
+      // The account data of the network goes back to that checkpoint and no further.
+      expect((await chain.checkpoints('Ethereum')).map(({ height }) => height)).toEqual([506, 30, 10]);
+      expect(await source.query(`SELECT "synced_height" AS "at" FROM "evm_address"`)).toEqual([{ at: '30' }]);
+      expect(await known()).toEqual([]);
+      for (const table of ['frankencoin_state', 'deuro_savings_state']) {
+        expect(await source.query(`SELECT "height" FROM "${table}"`)).toEqual([]);
+      }
+      expect(await store.closedAddresses('', 10)).toEqual({ addresses: [A], next: '' });
+      // What was read at that checkpoint and ends only now is not stored either.
+      expect(await store.save(blockAt(30), [stateOf(A, blockAt(30))])).toBeNull();
+      expect(await compareAt(blockAt(30))).toBeNull();
+      const head = { ...blockAt(506), hash: now(506) };
+      expect(await store.save(head, [stateOf(A, head)])).toEqual([A]);
+      expect(await compareAt(head)).toEqual(head);
+      expect(await known()).toEqual([A]);
+    });
+
+    it('at such a checkpoint by a write that is open while the stop is recorded, which waits and takes it back', async () => {
+      const block = blockAt(30);
+      await checkpoint(block);
+      await checkpoint(blockAt(105));
+      let recorded: Promise<void>;
+      await db.transaction(async (tx) => {
+        expect(await lockHead(tx, 'Ethereum', block)).toBe(true);
+        recorded = recordReorg(db, 30, false);
+        await waits();
+        const inside = { query: tx.query, transaction: <T>(work: (own: Queryable) => Promise<T>) => work(tx) };
+        expect(await new DeuroFrankencoinAccountsStore(inside).save(block, [stateOf(A, block)])).toEqual([A]);
+      });
+      await recorded;
+      expect(await known()).toEqual([]);
+      const records = () =>
+        source.query(
+          `SELECT "height"::integer AS "known", "fork_height"::integer AS "fork" FROM "${REORG_TABLE}" ORDER BY "number"`,
+        );
+      expect(await records()).toEqual([{ known: 0, fork: 30 }]);
+      // A later reorg that goes deeper, with its end proven: what is read at a shorter chain is stored again.
+      await recordReorg(db, 20);
+      expect(await records()).toEqual([
+        { known: 0, fork: 20 },
+        { known: 20, fork: 20 },
+      ]);
+      expect(await save(A, { ...blockAt(25), hash: hashOf(7) })).toEqual([A]);
+      expect(await known()).toEqual([A]);
+    });
+
     it('by the sync service, and only read by wallet-api', async () => {
-      const record = `INSERT INTO "${REORG_TABLE}" ("number", "height") VALUES (1, 1)`;
+      const record = `INSERT INTO "${REORG_TABLE}" ("number", "height", "fork_height") VALUES (1, 1, 1)`;
       for (const sql of [record, `UPDATE "${REORG_TABLE}" SET "height" = 0`]) {
         expect(await asRole(SYNC_ROLE, sql)).toBe('ok');
         expect(await asRole(API_ROLE, sql)).toContain('permission denied');
@@ -734,8 +800,15 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect([parts, await known()]).toEqual([[], []]);
       // The same with thousands of reorgs behind it, which is years of them.
       await source.query(
-        `INSERT INTO "${REORG_TABLE}" ("number", "height", "is_done") SELECT n, 50, true FROM generate_series(2, 5000) n`,
+        `INSERT INTO "${REORG_TABLE}" ("number", "height", "fork_height", "is_done")
+         SELECT n, 50, 50, true FROM generate_series(2, 5000) n`,
       );
+      // And with as many checkpoints as a day leaves, all of them kept without a proof.
+      await source.query(
+        `INSERT INTO "evm_block" ("network_id", "height", "hash")
+         SELECT 'Ethereum', 1000 + n, '0x' || lpad(to_hex(1000 + n), 64, '0') FROM generate_series(1, 7000) n`,
+      );
+      await timed('reorg recorded without a proof', () => recordReorg(db, 7_900, false));
       await timed('reorg recorded after 5,000', () => recordReorg(db, 49));
       await timed('closedAddresses after 5,000', () => store.closedAddresses('', 40));
       const migration = new DeuroFrankencoinShares1799579400000();

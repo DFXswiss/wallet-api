@@ -5,7 +5,7 @@ import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { Queryable, SyncDatabase } from '../database';
-import { hasShares } from './deuro-frankencoin-reorgs';
+import { hasShares, isBelowUnproven } from './deuro-frankencoin-reorgs';
 import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
@@ -196,7 +196,7 @@ export class DeuroFrankencoinAccountsStore {
   /**
    * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
    * whose stored state is known and of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
-   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed.
+   * knows, or its checkpoint is only kept without a proof (`isBelowUnproven`); then nothing is stored. The triggers of the tables tell the open apps what changed.
    */
   async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
     return this.db.transaction(async (tx) => {
@@ -204,9 +204,12 @@ export class DeuroFrankencoinAccountsStore {
         return null;
       }
       const isShared = await hasShares(tx);
+      if (isShared && (await isBelowUnproven(tx, block.height))) {
+        return null;
+      }
       const ownColumns = isShared ? ['fps_balance', 'wfps_balance', 'balances_hash', 'reorgs'] : [];
       const columns = ownColumns.map((name) => `, "${name}"`).join('');
-      // No reorg of this block can be recorded before the transaction ends: it holds the checkpoint.
+      // No reorg that takes this block back can be recorded before the transaction ends: it holds the checkpoint.
       const reorgs = `(SELECT coalesce(max("number"), 0) FROM "deuro_frankencoin_reorg")`;
       const values = isShared ? `, s."fpsBalance", s."wfpsBalance", $3, ${reorgs}` : '';
       const updates = ownColumns.map((name) => `, "${name}" = EXCLUDED."${name}"`).join('');

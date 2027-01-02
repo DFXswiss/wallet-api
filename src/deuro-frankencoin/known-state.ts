@@ -4,8 +4,9 @@
  *
  * - its balances are of its own block: `balances_hash` is its `block_hash`, and its height is not 0;
  * - no reorg took that block back. `reorgs` is how many reorgs were recorded when the row was written, and
- *   `deuro_frankencoin_reorg` holds, for each number, the last valid height of that reorg or of a later one that went
- *   deeper. So the next one after the row says for all later ones whether the block is above it.
+ *   `deuro_frankencoin_reorg` holds, for each number, the last height whose state stays known after that reorg or after a
+ *   later one that went deeper. So the next one after the row says for all later ones whether the block is above it. That
+ *   height is 0 after a stop or a reorg whose end is not proven by the hashes: no state of before is known then.
  *
  * A write is always of a block that is on the chain, because it holds the checkpoint of the block (`lockHead`), and a
  * reorg removes the checkpoints in the transaction that records it.

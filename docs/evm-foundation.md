@@ -816,7 +816,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   Farther down the last checkpoint counts as gone, and what was read at it is not known until it is read again. Where the
   hashes do not reach a checkpoint below a fork, because it is too far down or the nodes do not agree on the blocks between,
   it holds only when it was of confirmed depth below the last stored block, or is the oldest one, and the answer for its
-  height agrees; it is then compared by the hashes like the others. The account data of the network goes back with it as
+  height agrees; it is then compared by the hashes like the others. That answer proves nothing, so no state of
+  `dEUROFrankencoin` of before stays known then, at whatever height: each is read again at the new head. The account data of the network goes back with it as
   after a reorg: a transfer of the last minutes before the stop is missing from the history until the history job has
   read it again.
   The reorg ends at the last checkpoint that still holds: in one
