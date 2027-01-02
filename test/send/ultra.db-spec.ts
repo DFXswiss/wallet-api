@@ -250,7 +250,18 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       ]);
       await syncAccount(id);
       const txid = await fund(0, 100_000, 1);
+      // The same transaction pays an address of somebody else, which the history of the key set does not count.
+      await owner.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ($1, $2)`, [
+        REGTEST,
+        DESTINATION,
+      ]);
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 7, 0, 150)`,
+        [REGTEST, DESTINATION, txid],
+      );
       const view = await ultra.account(ACCOUNT, REGTEST, {});
+      await owner.query(`DELETE FROM "btc_watched_address" WHERE "address" = $1`, [DESTINATION]);
       expect(view.unresolvedPayment).toBeNull();
       const [wallet] = view.wallets;
       expect(wallet.scannedAt).not.toBeNull();

@@ -850,7 +850,11 @@ export class ChainStore {
     return number(row.spendable);
   }
 
-  /** The rows of (at least) the newest `limit` transactions of a key set, by its id as {@link keySetUtxos}. */
+  /**
+   * The rows of the newest `limit` transactions of a key set, by its id as {@link keySetUtxos}, in the order of the height
+   * its addresses hold. The rows of each of the newest come from `IDX_btc_address_transaction_txid`; `OFFSET 0` keeps the
+   * key out of that lookup: as a plain join, a planner that expects few rows of the key reads all of them for each one.
+   */
   async keySetHistory(blockchain: string, keyId: string, limit: number): Promise<HistoryRow[]> {
     const rows = await this.db.query(
       `WITH "newest" AS (
@@ -862,8 +866,13 @@ export class ChainStore {
        )
        SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
        FROM (SELECT DISTINCT "txid" FROM "newest") n
-       JOIN "btc_address_transaction" a ON a."blockchain" = $1 AND a."txid" = n."txid" AND a."key_id" = $2
-       JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"`,
+       CROSS JOIN LATERAL (
+         SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
+         WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
+       CROSS JOIN LATERAL (
+         SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
+         WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
+       WHERE a."key_id" = $2`,
       [blockchain, keyId, limit],
     );
     return rows.map(historyRow);
