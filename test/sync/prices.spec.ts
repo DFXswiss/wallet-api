@@ -40,7 +40,13 @@ import {
   seriesHoles,
   stepOf,
 } from '../../src/sync/prices/price-series';
-import { AssetQuotes, PRICE_REQUEST_ADVISORY_LOCK, PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
+import {
+  AssetQuotes,
+  PRICE_REQUEST_ADVISORY_LOCK,
+  PRICE_SERIES_ADVISORY_LOCK,
+  PriceSource,
+  PriceWriter,
+} from '../../src/sync/prices/price-writer';
 import { MIGRATED, PriceSchema, afterMigration } from '../../src/sync/prices/price-schema';
 import { simulatedPrice } from '../../src/sync/prices/price-simulator';
 import {
@@ -67,7 +73,7 @@ import { JobStateStore } from '../../src/sync/job-state.store';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { SyncContext } from '../../src/sync/sync-app';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
-import { MemoryLogger, RecordingDb } from './support/fakes';
+import { MemoryLogger, MemoryRequests, RecordingDb } from './support/fakes';
 import { ManualTimers, settle } from './support/timers';
 
 const QUOTE_URL = 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd';
@@ -596,6 +602,10 @@ describe('PriceWriter', () => {
       [1, 2],
       [sourceTime, sourceTime],
     ];
+    // The lock of the series of each asset, once, with the clock: before anything is read.
+    expect(tx.calls[0].sql).toContain('pg_advisory_xact_lock($1::int, k."key")');
+    expect(tx.calls[0].sql).toContain('SELECT DISTINCT hashtext(a."asset") AS "key"');
+    expect(tx.calls[0].params).toEqual([PRICE_SERIES_ADVISORY_LOCK, ['btc']]);
     // An answer without a read time counts as read at its write: the clock of the database is its sync time.
     const clock = new Date((T + 7200) * 1000);
     // One statement decides and writes: the newer source time wins, and the sync time is never moved back.
@@ -777,13 +787,55 @@ describe('PriceWriter', () => {
     expect(tx.calls[1].params.slice(3)).toEqual([[real], false, [readAt]]);
   });
 
-  it("takes a read time ahead of the database's clock as its now", async () => {
-    const { writer, tx } = writerWith(() => [], new Date(T * 1000));
-    const ahead = new Date((T + 5) * 1000);
+  it('takes the read time of an answer as it is, whatever the clock of the write says', async () => {
+    const readAt = new Date((T + 5) * 1000);
+    const named = new Date((T + 60) * 1000);
     const quotes = [{ currency: 'chf' as const, price: 1 }];
-    const syncedAt = await writer.prices.saveQuotes([{ asset: 'btc', quotes, sourceTime: ahead, readAt: ahead }]);
-    expect(tx.calls[1].params.slice(3)).toEqual([[new Date(T * 1000)], false, [new Date(T * 1000)]]);
-    expect(syncedAt).toEqual(new Date(T * 1000));
+    // The clock of the write behind the read, at it and after it, and the same answer written again: one time each.
+    for (const clock of [T, T + 5, T + 600, T + 600]) {
+      const { writer, tx } = writerWith(() => [], new Date(clock * 1000));
+      const syncedAt = await writer.prices.saveQuotes([
+        { asset: 'btc', quotes, sourceTime: named, readAt },
+        { asset: 'ETH', quotes, sourceTime: new Date((T - 60) * 1000), readAt },
+      ]);
+      expect(tx.calls[1].params.slice(3)).toEqual([[readAt, new Date((T - 60) * 1000)], false, [readAt, readAt]]);
+      expect(tx.calls[2].params[3]).toEqual([readAt, new Date((T - 60) * 1000)]);
+      expect(syncedAt).toEqual(readAt);
+    }
+  });
+
+  it.each<[string, number]>([
+    ['infinite', Infinity],
+    ['not a number', NaN],
+    ['zero', 0],
+    ['below zero', -1],
+    ['negative and infinite', -Infinity],
+  ])('refuses a write with a price that is %s, and a fill with such a point, before any statement', async (_c, bad) => {
+    const { writer, tx, db } = writerWith();
+    const sourceTime = new Date(T * 1000);
+    const good = { asset: 'btc', quotes: [{ currency: 'chf' as const, price: 1 }], sourceTime };
+    const wrong = { asset: 'ETH', quotes: [{ currency: 'usd' as const, price: bad }], sourceTime };
+    await expect(writer.prices.saveQuotes([good, wrong])).rejects.toThrow(
+      'the price of ETH in usd is not a positive finite number',
+    );
+    const points = [
+      { time: T, price: 1 },
+      { time: T + 300, price: bad },
+    ];
+    await expect(writer.prices.addPoints('ETH', 'usd', '1d', points, 300)).rejects.toThrow(
+      'a point of ETH in usd has a price that is not a positive finite number',
+    );
+    expect([tx.calls, db.calls]).toEqual([[], []]);
+  });
+
+  it('stores the largest and the smallest number that is a price', async () => {
+    const { writer, tx } = writerWith();
+    const quotes = [
+      { currency: 'chf' as const, price: Number.MAX_VALUE },
+      { currency: 'usd' as const, price: Number.MIN_VALUE },
+    ];
+    await writer.saveQuotes(quotes, new Date(T * 1000));
+    expect(tx.calls[1].params[2]).toEqual([Number.MAX_VALUE, Number.MIN_VALUE]);
   });
 
   describe('before the migration of the asset prices', () => {
@@ -822,10 +874,11 @@ describe('PriceWriter', () => {
 
     it('fills the series of Bitcoin without the mark, and refuses the price of any other asset', async () => {
       const db = new RecordingDb();
-      const writer = new PriceWriter(Object.assign(db, { transaction: jest.fn() }) as never, true, old);
+      const transaction = async (work: (q: RecordingDb) => Promise<unknown>) => work(db);
+      const writer = new PriceWriter(Object.assign(db, { transaction }) as never, true, old);
       await writer.addPoints('btc', 'chf', '1d', [{ time: T, price: 1 }], 300);
-      expect(db.calls[0].sql).not.toContain('"simulated"');
-      expect(db.calls[0].params).toEqual(['btc', 'chf', '1d', [T], [1], 300]);
+      expect(db.calls[1].sql).not.toContain('"simulated"');
+      expect(db.calls[1].params).toEqual(['btc', 'chf', '1d', [T], [1], 300]);
       const refused = 'the migration of the asset prices has not run: only prices of Bitcoin are stored';
       await expect(writer.addPoints('ETH', 'chf', '1d', [{ time: T, price: 1 }], 300)).rejects.toThrow(refused);
       const { tx, writer: quotes } = oldWriter(false);
@@ -916,9 +969,9 @@ describe('PriceWriter', () => {
   });
 
   it('adds missing points without touching stored ones, and nothing for none', async () => {
-    const { writer, db } = writerWith();
+    const { writer, tx, transaction } = writerWith();
     await writer.addPoints('usd', '1y', [], 86_400);
-    expect(db.calls).toHaveLength(0);
+    expect(transaction).not.toHaveBeenCalled();
     await writer.addPoints(
       'usd',
       '1y',
@@ -928,9 +981,16 @@ describe('PriceWriter', () => {
       ],
       86_400,
     );
-    expect(db.calls[0].sql).toContain('ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING');
-    expect(db.calls[0].sql).toContain('WHERE NOT EXISTS (');
-    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2], 86_400, false]);
+    // One transaction: the lock of the series of the asset in a statement of its own, then the look and the insert.
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(tx.calls).toHaveLength(2);
+    expect(tx.calls[0].sql).toBe('SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))');
+    expect(tx.calls[0].params).toEqual([PRICE_SERIES_ADVISORY_LOCK, 'btc']);
+    expect(tx.calls[1].sql).toContain('ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING');
+    expect(tx.calls[1].sql).toContain('WHERE NOT EXISTS (');
+    // Of several points of one step the newest is the one that is looked at.
+    expect(tx.calls[1].sql).toContain('SELECT DISTINCT ON (floor(u."time" / $6::double precision))');
+    expect(tx.calls[1].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2], 86_400, false]);
   });
 
   it('drops the points before the period but the newest of them close to its start', async () => {
@@ -1107,7 +1167,8 @@ describe('price jobs', () => {
     // The runner tells a job of each trigger; the tests run it by hand.
     const retry = jest.fn((name: string, _afterMs: number, event?: JobEvent) => job(name).triggered?.(event));
     const storedEvent = jest.fn();
-    const tools = { budget, log, retry, stopping, stored: storedEvent, now: clock };
+    const requests = new MemoryRequests(clock);
+    const tools = { budget, requests, log, retry, stopping, stored: storedEvent, now: clock };
     const jobs = priceJobs(using, client, writer, tools);
     const paths = () => client.getJson.mock.calls.map(([url]) => `${url.pathname.split('/')[4]}${url.search}`);
     /** The quote job, then the one it starts for the other assets; answers the result of the first. */
@@ -1118,7 +1179,7 @@ describe('price jobs', () => {
         await job(ASSET_QUOTE_JOB).run();
       }
     };
-    return { client, writer, jobs, job, log, retry, storedEvent, paths, runQuotes };
+    return { client, writer, jobs, job, log, retry, storedEvent, paths, runQuotes, requests };
   }
 
   it('has a quote job and one history job per period for Bitcoin, and two jobs beside /health for the others', () => {
@@ -1178,7 +1239,15 @@ describe('price jobs', () => {
       dropOtherSource: jest.fn(),
     };
     const log = new MemoryLogger();
-    const tools = { budget: UNLIMITED, log, retry: jest.fn(), now: () => NOW, migrated: async () => isMigrated };
+    const requests = new MemoryRequests(() => NOW);
+    const tools = {
+      budget: UNLIMITED,
+      requests,
+      log,
+      retry: jest.fn(),
+      now: () => NOW,
+      migrated: async () => isMigrated,
+    };
     const jobs = priceJobs(config, client, writer as unknown as PriceWriter, tools);
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
@@ -1219,7 +1288,13 @@ describe('price jobs', () => {
     const client = { getJson: jest.fn(async () => ({})) };
     const writer = { sources: jest.fn(async () => [BTC]) } as unknown as PriceWriter;
     const answered = jest.fn();
-    const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), answered };
+    const tools = {
+      budget: UNLIMITED,
+      requests: new MemoryRequests(),
+      log: new MemoryLogger(),
+      retry: jest.fn(),
+      answered,
+    };
     await expect(priceJobs(config, client, writer, tools)[0].run()).rejects.toThrow('malformed price answer');
     expect(answered.mock.calls).toEqual([[{}]]);
   });
@@ -2036,7 +2111,7 @@ describe('price jobs', () => {
       prune: jest.fn(),
       dropOtherSource: jest.fn(),
     };
-    const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn() };
+    const tools = { budget: UNLIMITED, requests: new MemoryRequests(), log: new MemoryLogger(), retry: jest.fn() };
     const [quotes] = priceJobs(config, client, writer, tools);
     await expect(quotes.run()).resolves.toEqual({ lagSeconds: expect.any(Number) });
   });
@@ -2092,6 +2167,10 @@ describe('pricesModule', () => {
       }
       if (sql.includes('SELECT now()')) {
         return [{ now: new Date() }];
+      }
+      if (sql.includes('"price_source_request"')) {
+        // The record of the requests notes each one and answers the time of the database.
+        return [{ asked_at: new Date().toISOString(), answered_at: new Date() }];
       }
       return sql.includes('"price_source"') ? listed : [];
     };

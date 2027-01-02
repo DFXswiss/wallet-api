@@ -50,22 +50,22 @@ const MARKET: readonly [asset: string, marketId: string, simulatedUsd: number][]
 ];
 
 /**
- * Asset, stored key, address of `price()` on Ethereum, the answer without equity or shares, the asset the answer is
- * counted in, base price of the price simulator in USD. `WFPS` and `DEPS` wrap their share one to one, so they have its
- * price.
+ * Asset, stored key, address of `price()` on Ethereum, the asset the answer is counted in, base price of the price
+ * simulator in USD. `WFPS` and `DEPS` wrap their share one to one, so they have its price. Whether a contract has a
+ * price at all is asked of its stored equity and shares (`ContractPriceStore`), not of a value of the answer: without
+ * them `price()` answers a constant, and the same value can be a real price.
  */
 const CONTRACT: readonly [
   asset: string,
   priceAsset: string,
   address: string,
-  emptyPrice: string,
   quoteAsset: string,
   simulatedUsd: number,
 ][] = [
-  ['FPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', '1000000000000000000', 'ZCHF', 1600],
-  ['WFPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', '1000000000000000000', 'ZCHF', 1600],
-  ['nDEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', '100000000000000', 'dEURO', 0.002],
-  ['DEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', '100000000000000', 'dEURO', 0.002],
+  ['FPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', 'ZCHF', 1600],
+  ['WFPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', 'ZCHF', 1600],
+  ['nDEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', 'dEURO', 0.002],
+  ['DEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', 'dEURO', 0.002],
 ];
 
 /**
@@ -73,6 +73,13 @@ const CONTRACT: readonly [
  * `DSC`: the provider has other coins under these symbols, and none for the contracts DFX lists.
  */
 const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
+
+/**
+ * The tables whose `price` is a `double precision`, which holds `Infinity` and `NaN` as well: their check `price > 0`
+ * lets both pass. Each gets a second check, `price < 'Infinity'`, which refuses both (`NaN` sorts above every number).
+ */
+const FINITE_PRICE_TABLES = ['price_quote', 'price_point', 'price_tick'] as const;
+const finitePriceCheck = (table: string): string => `CHK_${table}_price_finite`;
 
 /**
  * The statement triggers that tell the open app of a stored price (docs/asset-prices.md, "Live event"): the change they
@@ -158,9 +165,16 @@ const updatedFunction = (name: string, key: readonly string[], shown: readonly s
 
 /**
  * Where the price of each asset comes from (docs/asset-prices.md). `price_source` has one row per asset that is listed
- * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract,
+ * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract;
+ * its `price` is null while the contract was read and has no price (no equity, or no shares).
  * `price_request_day` counts the history requests of each UTC day, and holds the times of those of the last minute, for
- * the budget of the sync service.
+ * the budget of the sync service. `price_source_request` has one row per URL of the price source, named by the SHA-256
+ * of the URL: when a request to it was last begun and not yet ended (`asked_at`) and when one was last answered
+ * (`answered_at`). Every job and every instance of the sync service notes its requests there, so each can tell whether
+ * an answer of a URL would come from the cache of the price proxy. Only the sync service reads and writes it.
+ *
+ * A price is a positive finite number: `price_quote`, `price_point` and `price_tick` get a check that refuses `Infinity`
+ * and `NaN` (`FINITE_PRICE_TABLES`), and `price_contract_quote` has it from the start.
  *
  * `price_point.simulated` marks a point that the price simulator invented, as `price_quote.simulated` marks a current
  * price; the grants of `price_point` cover it. The points stored before are real where the current price of Bitcoin is,
@@ -192,22 +206,21 @@ export class AssetPrice1799535000000 implements MigrationInterface {
       "contract_network" text,
       "contract_address" text CHECK ("contract_address" ~ '^0x[0-9a-fA-F]{40}$'),
       "contract_decimals" smallint CHECK ("contract_decimals" BETWEEN 0 AND 36),
-      "empty_price" numeric(78, 0),
       "quote_asset" text REFERENCES "price_source" ("asset"),
-      "simulated_usd" double precision CHECK ("simulated_usd" > 0),
+      "simulated_usd" double precision CHECK ("simulated_usd" > 0 AND "simulated_usd" < 'Infinity'::float8),
       CONSTRAINT "CHK_price_source_columns" CHECK (CASE
         WHEN "source" IS NULL THEN num_nonnulls("price_asset", "market_id", "contract_network", "contract_address",
-          "contract_decimals", "empty_price", "quote_asset", "simulated_usd") = 0
+          "contract_decimals", "quote_asset", "simulated_usd") = 0
         WHEN "source" = 'market' THEN num_nulls("price_asset", "market_id", "simulated_usd") = 0
-          AND num_nonnulls("contract_network", "contract_address", "contract_decimals", "empty_price", "quote_asset") = 0
+          AND num_nonnulls("contract_network", "contract_address", "contract_decimals", "quote_asset") = 0
         WHEN "source" = 'contract' THEN "market_id" IS NULL AND num_nulls("price_asset", "contract_network",
-          "contract_address", "contract_decimals", "empty_price", "quote_asset", "simulated_usd") = 0
+          "contract_address", "contract_decimals", "quote_asset", "simulated_usd") = 0
         ELSE false
       END)
     )`);
     await queryRunner.query(`CREATE TABLE "price_contract_quote" (
       "price_asset" text PRIMARY KEY,
-      "price" numeric NOT NULL CHECK ("price" > 0),
+      "price" numeric CHECK ("price" > 0 AND "price" < 'Infinity'::numeric),
       "source_time" timestamptz NOT NULL,
       "synced_at" timestamptz NOT NULL,
       "simulated" boolean NOT NULL DEFAULT false
@@ -217,6 +230,16 @@ export class AssetPrice1799535000000 implements MigrationInterface {
       "count" integer NOT NULL CHECK ("count" > 0),
       "recent" timestamptz[] NOT NULL DEFAULT '{}'
     )`);
+    await queryRunner.query(`CREATE TABLE "price_source_request" (
+      "request" text PRIMARY KEY CHECK ("request" ~ '^[0-9a-f]{64}$'),
+      "asked_at" timestamptz,
+      "answered_at" timestamptz
+    )`);
+    for (const table of FINITE_PRICE_TABLES) {
+      await queryRunner.query(
+        `ALTER TABLE "${table}" ADD CONSTRAINT "${finitePriceCheck(table)}" CHECK ("price" < 'Infinity'::float8)`,
+      );
+    }
     await queryRunner.query(`ALTER TABLE "price_point" ADD COLUMN "simulated" boolean NOT NULL DEFAULT false`);
     await queryRunner.query(`UPDATE "price_point" SET "simulated" = true WHERE "asset" = 'btc'
       AND EXISTS (SELECT 1 FROM "price_quote" WHERE "asset" = 'btc' AND "simulated")`);
@@ -224,6 +247,7 @@ export class AssetPrice1799535000000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT ON "price_contract_quote" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_contract_quote" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_request_day" TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_source_request" TO "${SYNC_ROLE}"`);
     // Bitcoin's stored prices keep their key `btc`; a test coin shows the price of the real one.
     await queryRunner.query(`INSERT INTO "price_source"
       ("asset", "test_value", "price_asset", "source", "market_id", "simulated_usd") VALUES
@@ -242,8 +266,8 @@ export class AssetPrice1799535000000 implements MigrationInterface {
     for (const row of CONTRACT) {
       await queryRunner.query(
         `INSERT INTO "price_source" ("asset", "price_asset", "source", "contract_network", "contract_address",
-           "contract_decimals", "empty_price", "quote_asset", "simulated_usd")
-         VALUES ($1, $2, 'contract', 'Ethereum', $3, 18, $4, $5, $6)`,
+           "contract_decimals", "quote_asset", "simulated_usd")
+         VALUES ($1, $2, 'contract', 'Ethereum', $3, 18, $4, $5)`,
         [...row],
       );
     }
@@ -278,6 +302,10 @@ export class AssetPrice1799535000000 implements MigrationInterface {
         SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);
     }
     await queryRunner.query(`ALTER TABLE "price_point" DROP COLUMN "simulated"`);
+    for (const table of FINITE_PRICE_TABLES) {
+      await queryRunner.query(`ALTER TABLE "${table}" DROP CONSTRAINT "${finitePriceCheck(table)}"`);
+    }
+    await queryRunner.query(`DROP TABLE "price_source_request"`);
     await queryRunner.query(`DROP TABLE "price_request_day"`);
     await queryRunner.query(`DROP TABLE "price_contract_quote"`);
     await queryRunner.query(`DROP TABLE "price_source"`);

@@ -39,8 +39,11 @@ export type PriceSourceRow = {
   testValue: boolean;
 };
 
-/** The newest answer of a price contract, as an exact decimal in its quote asset. */
-export type ContractQuoteRow = { price: string; sourceTime: Date; simulated: boolean };
+/**
+ * The newest answer of a price contract, as an exact decimal in its quote asset; `price` is null while the contract
+ * was read and has no price (no equity, or no shares).
+ */
+export type ContractQuoteRow = { price: string | null; sourceTime: Date; simulated: boolean };
 
 /** The stored rows the answer of the current price of one asset rests on. */
 export type PriceRows = { listed: PriceSourceRow; quotes: PriceQuoteRow[]; contract: ContractQuoteRow | null };
@@ -89,7 +92,7 @@ export class PriceStore {
       quote_asset: string | null;
       test_value: boolean;
       quotes: Quote[];
-      contract: { price: string; sourceMs: number; simulated: boolean } | null;
+      contract: { price: string | null; sourceMs: number; simulated: boolean } | null;
     }[] = await this.dataSource.query(
       `SELECT s."price_asset", s."source", s."quote_asset", s."test_value",
          (SELECT coalesce(json_agg(json_build_object('currency', q."currency", 'price', q."price",

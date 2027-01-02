@@ -11,6 +11,8 @@ import {
   ContractWrite,
   MARKET_PRICES_EVENT,
   contractPriceJob,
+  contractStateEvent,
+  contractStateMark,
   toDecimal,
 } from '../../src/sync/prices/contract-prices';
 import { HttpJsonClient } from '../../src/sync/prices/http-json';
@@ -38,8 +40,36 @@ describe('the exact decimal of a contract answer', () => {
   });
 });
 
+describe('the event of a stored contract state', () => {
+  const time = ago(MINUTE);
+  const state = { price: BigInt(RAW), equity: 5n, totalSupply: 7n };
+
+  it('names the state by the time of its block and by its price, equity and shares', () => {
+    expect(contractStateMark(state)).toBe(`${RAW}:5:7`);
+    expect(contractStateEvent(time, state)).toEqual({
+      name: CONTRACT_STATE_EVENT,
+      at: time.getTime(),
+      mark: `${RAW}:5:7`,
+    });
+    // Another reserve at the same price is another state.
+    expect(contractStateMark({ ...state, equity: 6n })).not.toBe(contractStateMark(state));
+  });
+
+  it('names the time alone for a stored state the run did not read', () => {
+    expect(contractStateEvent(time)).toEqual({ name: CONTRACT_STATE_EVENT, at: time.getTime() });
+  });
+});
+
 describe('ContractPriceStore', () => {
-  const state = { asset: 'FPS', price: RAW, decimals: 18, time: ago(MINUTE).toISOString() };
+  const MARK = `${RAW}:5:7`;
+  const state = {
+    asset: 'FPS',
+    price: RAW,
+    decimals: 18,
+    empty: false,
+    mark: MARK,
+    time: ago(MINUTE).toISOString(),
+  };
   const times = { source_time: ago(30_000).toISOString(), synced_at: ago(10_000).toISOString() };
   const read = (rows: unknown[]) => {
     const db = new RecordingDb(() => rows);
@@ -56,6 +86,7 @@ describe('ContractPriceStore', () => {
       asset: 'FPS',
       price: EXACT,
       time: ago(MINUTE),
+      mark: MARK,
       rates: [
         { currency: 'chf', price: 1.002, ...rate },
         { currency: 'usd', price: 1.25, ...rate },
@@ -65,7 +96,21 @@ describe('ContractPriceStore', () => {
     // The state is that of this contract: its row in the list is found by the address the state is read from.
     expect(db.calls[0].params).toEqual([CONTRACTS.fps.address, PRICE_CURRENCIES, SOURCE_OUTDATED_MS]);
     expect(db.calls[0].sql).toContain('AND NOT q."simulated"');
-    expect(db.calls[0].sql).toContain('f."price" <> s."empty_price"');
+    // Whether there is a price is asked of the equity and the shares, and the mark names the whole state.
+    expect(db.calls[0].sql).toContain('NOT (f."equity" > 0 AND f."total_supply" > 0) AS "empty"');
+    expect(db.calls[0].sql).toContain(`concat_ws(':', f."price"::text, f."equity"::text, f."total_supply"::text)`);
+    expect(db.calls[0].sql).not.toContain('empty_price');
+  });
+
+  it('reads a price of exactly one ZCHF as a price, and a contract without equity or shares as one without', async () => {
+    const one = '1000000000000000000';
+    const none = { currency: null, rate: null, source_time: null, synced_at: null };
+    await expect(read([{ ...state, ...none, price: one }]).answer).resolves.toMatchObject({ price: '1' });
+    await expect(read([{ ...state, ...none, price: one, empty: true }]).answer).resolves.toMatchObject({
+      price: null,
+      time: ago(MINUTE),
+      mark: MARK,
+    });
   });
 
   it('has no rates without a market price, and nothing without a state', async () => {
@@ -76,7 +121,7 @@ describe('ContractPriceStore', () => {
 
   describe('accepting what was derived', () => {
     const none = { currency: null, rate: null, source_time: null, synced_at: null };
-    const known: ContractPrice = { asset: 'FPS', price: EXACT, time: ago(MINUTE), rates: [] };
+    const known: ContractPrice = { asset: 'FPS', price: EXACT, mark: MARK, time: ago(MINUTE), rates: [] };
     /** Accepts `contract` in a transaction that reads `rows` as the stored state, and `same` from the write. */
     const accept = (simulated: boolean, rows: unknown[], contract = known, same = true) => {
       const tx = new RecordingDb((sql) => {
@@ -100,7 +145,30 @@ describe('ContractPriceStore', () => {
       expect(tx.calls[0].sql).toContain('pg_advisory_xact_lock');
       // A later block replaces the stored answer, and so does another answer of the same block time.
       expect(tx.calls[2].sql).toContain('WHERE c."source_time" < EXCLUDED."source_time" OR (c."source_time" =');
-      expect(tx.calls[2].sql).toContain('c."price" <> EXCLUDED."price" OR c."simulated" <> EXCLUDED."simulated"');
+      expect(tx.calls[2].sql).toContain(
+        'c."price" IS DISTINCT FROM EXCLUDED."price" OR c."simulated" <> EXCLUDED."simulated"',
+      );
+    });
+
+    it('stores a state without a price as such, and takes the derived prices back on request', async () => {
+      const empty = { ...known, price: null };
+      const { tx, answer } = accept(false, [{ ...state, ...none, empty: true }], empty);
+      await expect(answer).resolves.toBe('stored');
+      expect(tx.calls[2].params).toEqual(['FPS', null, ago(MINUTE), false]);
+      expect(tx.calls[2].sql).toContain('c."price" IS NOT DISTINCT FROM $2::numeric');
+      // A state that got a price meanwhile is another one.
+      await expect(accept(false, [{ ...state, ...none }], empty).answer).resolves.toBe('replaced');
+      const db = new RecordingDb();
+      await new ContractPriceStore(new RecordingDb(), false).dropQuotes(db, 'FPS', ['chf', 'usd']);
+      expect(db.calls[0].sql).toContain(
+        'DELETE FROM "price_quote" WHERE "asset" = $1 AND "currency" = ANY($2::text[])',
+      );
+      expect(db.calls[0].params).toEqual(['FPS', ['chf', 'usd']]);
+    });
+
+    it('takes a state of the same block time with another mark as another state', async () => {
+      const other = [{ ...state, ...none, mark: `${RAW}:5:8` }];
+      await expect(accept(false, other).answer).resolves.toBe('replaced');
     });
 
     it.each<[string, unknown[]]>([
@@ -138,6 +206,7 @@ describe('the job of the contract prices', () => {
     const store = {
       read: jest.fn(async () => state.contract),
       accept: jest.fn(async (_tx: Queryable, _read: ContractPrice): Promise<ContractWrite> => 'stored'),
+      dropQuotes: jest.fn(async (_tx: Queryable, _asset: string, _currencies: readonly string[]) => undefined),
     };
     const tx = new RecordingDb();
     const writer = {
@@ -152,6 +221,7 @@ describe('the job of the contract prices', () => {
   const contract: ContractPrice = {
     asset: 'FPS',
     price: '1350',
+    mark: 'a',
     time: ago(20_000),
     rates: [
       { currency: 'chf', price: 1.002, sourceTime: ago(30_000), syncedAt: ago(5_000) },
@@ -221,11 +291,6 @@ describe('the job of the contract prices', () => {
 
   it('logs the first state that comes without its event, but no market price it had not read before', async () => {
     const { job, state, log } = setup(null);
-    const missed = (event: string, stored: Date) => ({
-      level: 'warn',
-      message: 'contract price event missed',
-      fields: { job: CONTRACT_PRICE_JOB, event, stored: stored.toISOString() },
-    });
     await job.run();
     state.contract = contract;
     await job.run();
@@ -238,10 +303,21 @@ describe('the job of the contract prices', () => {
     expect(log.entries.slice(1)).toEqual([missed(MARKET_PRICES_EVENT, ago(5_000))]);
   });
 
+  it('keeps the event of another state of the same block time until a run finds that state', async () => {
+    const { job, state, log } = setup(contract);
+    await job.run();
+    // The event of the state `b` comes while a run still holds the state `a` it read before.
+    job.triggered!({ name: CONTRACT_STATE_EVENT, at: contract.time.getTime(), mark: 'b' });
+    await job.run();
+    state.contract = { ...contract, mark: 'b' };
+    await job.run();
+    expect(log.entries).toEqual([]);
+  });
+
   it('keeps a bounded number of the events it finds no input for, the newest ones', async () => {
     const { job, state, log } = setup(contract);
     await job.run();
-    const at = (time: number) => ({ name: CONTRACT_STATE_EVENT, at: time });
+    const at = (time: number) => ({ name: CONTRACT_STATE_EVENT, at: time, mark: contract.mark });
     job.triggered!(at(NOW + 1));
     for (let index = 2; index <= 101; index += 1) {
       job.triggered!(at(NOW + index));
@@ -255,6 +331,87 @@ describe('the job of the contract prices', () => {
     await job.run();
     expect(log.entries).toHaveLength(1);
   });
+
+  const missed = (event: string, stored: Date) => ({
+    level: 'warn',
+    message: 'contract price event missed',
+    fields: { job: CONTRACT_PRICE_JOB, event, stored: stored.toISOString() },
+  });
+
+  it('logs a state of the same block time that no event announced, and none that its event did', async () => {
+    const { job, state, log } = setup(contract);
+    await job.run();
+    // A block took the place of the stored one: the same timestamp, another price, and its event never came.
+    state.contract = { ...contract, price: '1400', mark: 'b' };
+    await job.run();
+    expect(log.entries).toEqual([missed(CONTRACT_STATE_EVENT, contract.time)]);
+    // Once: the run after it finds the same state.
+    await job.run();
+    expect(log.entries).toHaveLength(1);
+    // The next replacement tells of itself, by the time and the mark of its state.
+    job.triggered!({ name: CONTRACT_STATE_EVENT, at: contract.time.getTime(), mark: 'c' });
+    state.contract = { ...contract, price: '1500', mark: 'c' };
+    await job.run();
+    expect(log.entries).toHaveLength(1);
+    // The event of the block that was replaced does not stand for the one that replaced it.
+    job.triggered!({ name: CONTRACT_STATE_EVENT, at: contract.time.getTime(), mark: 'c' });
+    state.contract = { ...contract, price: '1600', mark: 'd' };
+    await job.run();
+    expect(log.entries).toHaveLength(2);
+    // An event without a mark tells of whatever is stored for its time, once.
+    job.triggered!({ name: CONTRACT_STATE_EVENT, at: contract.time.getTime() });
+    state.contract = { ...contract, price: '1700', mark: 'f' };
+    await job.run();
+    expect(log.entries).toHaveLength(2);
+    state.contract = { ...contract, price: '1800', mark: 'g' };
+    await job.run();
+    expect(log.entries).toHaveLength(3);
+    // A state of an earlier block is repaired by nobody, so nothing is said of it.
+    state.contract = { ...contract, mark: 'e', time: new Date(contract.time.getTime() - 1000) };
+    await job.run();
+    expect(log.entries).toHaveLength(3);
+  });
+
+  it('takes every derived price back when the contract has no price any more, and stores them again after', async () => {
+    const { job, state, store, writer } = setup(contract);
+    await job.run();
+    state.contract = { ...contract, price: null, mark: 'empty' };
+    await expect(job.run()).resolves.toEqual({ lagSeconds: 20 });
+    // Nothing is derived; the answer without a price is accepted and the stored prices go, in the one transaction.
+    expect(writer.saveGuarded.mock.calls[1][0]).toEqual([]);
+    expect(store.accept.mock.calls[1][1]).toMatchObject({ price: null });
+    expect(store.dropQuotes.mock.calls).toEqual([[expect.anything(), 'FPS', [...PRICE_CURRENCIES]]]);
+    // Not while the state was replaced meanwhile: the run of what replaced it decides.
+    store.accept.mockResolvedValueOnce('replaced');
+    await job.run();
+    expect(store.dropQuotes).toHaveBeenCalledTimes(1);
+    // A price of exactly one ZCHF is a price.
+    state.contract = { ...contract, price: '1', mark: 'one' };
+    await job.run();
+    expect(writer.saveGuarded.mock.calls[3][0]).toEqual([
+      { asset: 'FPS', quotes: [{ currency: 'chf', price: 1.002 }], sourceTime: ago(30_000) },
+      { asset: 'FPS', quotes: [{ currency: 'usd', price: 1.25 }], sourceTime: ago(20_000) },
+    ]);
+    expect(store.dropQuotes).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, string, number]>([
+    ['overflows', '1300', 1e308],
+    ['is not a number', '1300', NaN],
+    ['is infinite', '1300', Infinity],
+    ['is zero', '1300', 0],
+    ['is below zero', '1300', -1],
+    ['underflows to zero', '0.000000000000000001', 1e-320],
+  ])(
+    'stores no derived price at all when one of them %s, and takes the stored ones back',
+    async (_case, price, rate) => {
+      const rates = [contract.rates[0], { ...contract.rates[1], price: rate }];
+      const { job, store, writer } = setup({ ...contract, price, rates });
+      await job.run();
+      expect(writer.saveGuarded.mock.calls[0][0]).toEqual([]);
+      expect(store.dropQuotes.mock.calls).toEqual([[expect.anything(), 'FPS', [...PRICE_CURRENCIES]]]);
+    },
+  );
 
   it('reads the current time by default, and is not part of /health', async () => {
     const { store, writer } = setup({ ...contract, time: new Date(Date.now() + MINUTE) });
@@ -279,7 +436,12 @@ describe('the contract prices in the sync service', () => {
     const answer = (sql: string) => {
       if (sql.includes('FROM "frankencoin_state"')) {
         const times = { time, source_time: time, synced_at: time };
-        return [{ asset: 'FPS', price: RAW, decimals: 18, currency: 'chf', rate: 1.5, ...times }];
+        const state = { asset: 'FPS', price: RAW, decimals: 18, empty: false, mark: `${RAW}:1:1` };
+        return [{ ...state, currency: 'chf', rate: 1.5, ...times }];
+      }
+      if (sql.includes('"price_source_request"')) {
+        // The record of the requests: each is noted, and read at the time of the database.
+        return [{ asked_at: time.toISOString(), answered_at: time }];
       }
       if (sql.includes('SELECT now()')) {
         return [{ now: time }];

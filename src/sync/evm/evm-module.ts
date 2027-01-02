@@ -6,7 +6,7 @@ import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000
 import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
-import { CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT } from '../prices/contract-prices';
+import { CONTRACT_PRICE_JOB, contractStateEvent } from '../prices/contract-prices';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
@@ -237,7 +237,8 @@ export function evmModule(
             store: new DeuroFrankencoinStore(context.db),
             confirmChain,
             // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
-            onStored: (time) => trigger(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() }),
+            // The event names the state by its block time and its mark: two blocks can have one timestamp.
+            onStored: (time, state) => trigger(CONTRACT_PRICE_JOB, contractStateEvent(time, state)),
             log,
             onCompared: (keys) => {
               reloadStates.compared(keys);

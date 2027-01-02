@@ -5,7 +5,6 @@ import { configureWalletApp } from '../src/app-setup';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { walletError } from '../src/common/wallet-error';
-import { ASSET_PRICE_RELOAD_CHANNEL } from '../src/migrations/1799561700000-AssetPriceReload';
 import { PriceReloadController } from '../src/prices/price-reload.controller';
 import { PRICE_RELOAD_ADVISORY_LOCK, PriceReloadStore } from '../src/prices/price-reload.store';
 
@@ -38,7 +37,8 @@ describe('/v1/wallet/prices/reload', () => {
     });
     // The reload table by account: every request sets its time and clears the end, and returns no row for an account that
     // has spent its budget, as its statement does (price-reload.db-spec.ts).
-    const reloads = new Map<string, { requested_at: Date; done_at: Date | null }>();
+    type Row = { requested_at: Date; done_at: Date | null; result: string | null; reason: string | null };
+    const reloads = new Map<string, Row>();
     const spent = new Set<string>();
     const query = jest.fn(async (sql: string, params: string[] = []) => {
       const [account] = params;
@@ -46,7 +46,7 @@ describe('/v1/wallet/prices/reload', () => {
         return [];
       }
       if (sql.includes('INSERT')) {
-        reloads.set(account, { requested_at: new Date(Date.now()), done_at: null });
+        reloads.set(account, { requested_at: new Date(Date.now()), done_at: null, result: null, reason: null });
       }
       return reloads.has(account) ? [reloads.get(account)] : [];
     });
@@ -90,30 +90,41 @@ describe('/v1/wallet/prices/reload', () => {
     async (token) => {
       const { get, post, query, reloads } = await start();
       const other = Object.keys(ACCOUNTS).find((name) => name !== token);
-      const answer = (status: number, requestedAt: string | null, doneAt: string | null) => ({
-        status,
-        cache: 'no-store',
-        body: { requestedAt, doneAt },
-      });
+      const answer = (
+        status: number,
+        state: string,
+        requestedAt: string | null,
+        doneAt: string | null,
+        reason: string | null = null,
+      ) => ({ status, cache: 'no-store', body: { state, reason, requestedAt, doneAt } });
       const at = (ms: number) => new Date(NOW + ms).toISOString();
-      expect(await get(token)).toEqual(answer(200, null, null));
-      expect(await post(token)).toEqual(answer(202, at(0), null));
-      // One statement writes the row and wakes the sync service on the channel of the prices; nothing else is asked.
+      expect(await get(token)).toEqual(answer(200, 'none', null, null));
+      expect(await post(token)).toEqual(answer(202, 'running', at(0), null));
+      // One statement writes the row; nothing else is asked, and nobody is woken: the route starts no request to a source.
       expect(query).toHaveBeenCalledTimes(2);
       const [sql, params] = query.mock.calls.at(-1)!;
-      expect(params).toEqual([ACCOUNTS[token], ASSET_PRICE_RELOAD_CHANNEL]);
+      expect(params).toEqual([ACCOUNTS[token]]);
       expect(sql).toContain(`pg_advisory_xact_lock(${PRICE_RELOAD_ADVISORY_LOCK}::bigint)`);
       expect(sql).toContain('INSERT INTO "asset_price_reload"');
-      expect(sql).toContain('pg_notify($2,');
+      expect(sql).not.toContain('pg_notify');
       // A second request, of another device or after a lost connection, joins the reload that runs: the last one counts.
       jest.setSystemTime(NOW + 1_000);
-      expect(await post(token)).toEqual(answer(202, at(1_000), null));
-      expect(await get(token)).toEqual(answer(200, at(1_000), null));
-      expect(await get(other)).toEqual(answer(200, null, null));
-      reloads.get(ACCOUNTS[token])!.done_at = new Date(NOW + 2_000);
-      expect(await get(token)).toEqual(answer(200, at(1_000), at(2_000)));
+      expect(await post(token)).toEqual(answer(202, 'running', at(1_000), null));
+      expect(await get(token)).toEqual(answer(200, 'running', at(1_000), null));
+      expect(await get(other)).toEqual(answer(200, 'none', null, null));
+      // The sync service ends it: with what the comparison found, or as failed with the reason.
+      const row = reloads.get(ACCOUNTS[token])!;
+      for (const [result, reason] of [
+        ['changed', null],
+        ['unchanged', null],
+        ['failed', 'limit'],
+        ['failed', 'source_failed'],
+      ]) {
+        Object.assign(row, { done_at: new Date(NOW + 2_000), result, reason });
+        expect(await get(token)).toEqual(answer(200, result!, at(1_000), at(2_000), reason));
+      }
       jest.setSystemTime(NOW + 3_000);
-      expect(await post(token)).toEqual(answer(202, at(3_000), null));
+      expect(await post(token)).toEqual(answer(202, 'running', at(3_000), null));
     },
   );
 

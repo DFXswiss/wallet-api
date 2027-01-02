@@ -49,6 +49,15 @@ export const PERIOD_FRESH_MS: Readonly<Record<PricePeriod, number>> = Object.fre
   all: 60 * 60 * 1000,
 });
 
+/**
+ * Whether a number is a price, or a value computed from prices that may be shown: finite and above zero. Finite factors
+ * can multiply to infinity, the database stores an infinite number and JSON turns it into null, so every place that
+ * computes or stores a price asks here. What fails is no price: it is never stored and never answered as known.
+ */
+export function isPrice(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
 export function isPriceCurrency(value: unknown): value is PriceCurrency {
   return typeof value === 'string' && (PRICE_CURRENCIES as readonly string[]).includes(value);
 }

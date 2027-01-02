@@ -17,6 +17,7 @@ import {
   QUOTE_FRESH_MS,
   SOURCE_FRESH_MS,
   SOURCE_OUTDATED_MS,
+  isPrice,
 } from './price-periods';
 import { ContractQuoteRow, PriceQuoteRow, PriceSourceRow, PriceStore } from './price.store';
 
@@ -113,9 +114,16 @@ export function priceAnswer(
   now: number,
 ): AssetPriceDto {
   const { source, testValue } = listed;
-  const contractPrice = contractPriceOf(listed, contract, now);
-  const allowed = rows.filter((row) => testValue || !row.simulated);
-  const usable = allowed.filter((row) => now - row.sourceTime.getTime() <= SOURCE_OUTDATED_MS);
+  // The answer of the contract that may be shown, and whether it says that the contract has no price now.
+  const shown = contractShown(listed, contract, now);
+  const contractPrice = shown?.price ? { price: shown.price, asset: shown.asset } : null;
+  const hasNoPrice = shown !== null && shown.price === null;
+  // A stored value that is no price (`isPrice`) is treated as not stored: it is never answered, as a number or as null
+  // beside `known`.
+  const stored = rows.filter((row) => isPrice(row.price));
+  const allowed = stored.filter((row) => testValue || !row.simulated);
+  // Beside a contract without a price no price derived from it is known, whatever is still stored.
+  const usable = hasNoPrice ? [] : allowed.filter((row) => now - row.sourceTime.getTime() <= SOURCE_OUTDATED_MS);
   const priceIn = (currency: PriceCurrency) => usable.find((row) => row.currency === currency)?.price ?? null;
   // The times of the prices, or of those too old to be answered.
   const timed = usable.length > 0 ? usable : allowed;
@@ -127,7 +135,8 @@ export function priceAnswer(
     sourceTime !== null &&
     !priceFreshness(syncedAt, syncLimitOf(source), now).stale &&
     !priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
-  const reason = usable.length > 0 ? null : unknownReason(listed, rows, allowed, contractPrice !== null);
+  const contractState = hasNoPrice ? 'none' : contractPrice !== null ? 'known' : null;
+  const reason = usable.length > 0 ? null : unknownReason(listed, stored, allowed, contractState);
   return {
     asset,
     state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
@@ -139,7 +148,7 @@ export function priceAnswer(
     contractPrice,
     sourceTime: sourceTime?.toISOString() ?? null,
     syncedAt: syncedAt?.toISOString() ?? null,
-    simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
+    simulated: (usable.length > 0 ? usable : stored).some((row) => row.simulated),
     testValue,
   };
 }
@@ -148,12 +157,16 @@ export function priceAnswer(
 export const syncLimitOf = (source: PriceSourceRow['source']): number =>
   source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS;
 
-/** The answer of the contract in its quote asset, under the same rules as the prices in fiat. */
-function contractPriceOf(
+/**
+ * The answer of the contract in its quote asset, under the same rules as the prices in fiat; its `price` is null for a
+ * contract that was read and has no price. Null where no answer may be shown: none is stored, it is simulated for a
+ * real asset, or it is a day old.
+ */
+function contractShown(
   { quoteAsset, testValue }: PriceSourceRow,
   contract: ContractQuoteRow | null,
   now: number,
-): AssetPriceDto['contractPrice'] {
+): { price: string | null; asset: string } | null {
   if (
     contract === null ||
     quoteAsset === null ||
@@ -186,17 +199,23 @@ export function historyBasis(
 const oldest = (times: readonly Date[]): Date | null =>
   times.length > 0 ? new Date(Math.min(...times.map((time) => time.getTime()))) : null;
 
-/** Why no price can be answered: `rows` are the stored ones, `allowed` those that are not a withheld simulated price. */
+/**
+ * Why no price can be answered: `rows` are the stored ones, `allowed` those that are not a withheld simulated price,
+ * `contract` what the answer of the contract says: a price (`known`), that it has none (`none`), or nothing.
+ */
 function unknownReason(
   listed: PriceSourceRow,
   rows: readonly PriceQuoteRow[],
   allowed: readonly PriceQuoteRow[],
-  contractKnown: boolean,
+  contract: 'known' | 'none' | null,
 ): AssetPriceReason {
   if (listed.source === null) {
     return 'no_source';
   }
-  if (contractKnown) {
+  if (contract === 'none') {
+    return 'no_price';
+  }
+  if (contract === 'known') {
     return 'quote_unknown';
   }
   if (rows.length === 0) {
@@ -216,10 +235,16 @@ export function changeOf(
   }
   const first = points[0];
   const last = points[points.length - 1];
+  // Without the digits only the binary subtraction adds.
+  const absolute = Number((last.price - first.price).toPrecision(12));
+  const percent = Math.round((last.price / first.price - 1) * 10_000) / 100;
+  // Two finite prices can be so far apart that their ratio is none: then no change is told, rather than a null in it.
+  if (!isPrice(first.price) || !isPrice(last.price) || !Number.isFinite(absolute) || !Number.isFinite(percent)) {
+    return null;
+  }
   return {
-    // Without the digits only the binary subtraction adds.
-    absolute: Number((last.price - first.price).toPrecision(12)),
-    percent: Math.round((last.price / first.price - 1) * 10_000) / 100,
+    absolute,
+    percent,
     from: first.time,
     to: last.time,
     wholePeriod: nowSeconds >= wholePeriodFrom(first.time, period),

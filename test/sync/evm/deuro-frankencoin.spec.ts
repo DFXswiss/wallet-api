@@ -231,10 +231,17 @@ describe('the runs of the job of dEUROFrankencoin', () => {
       now: () => now,
     });
     await run.run();
-    expect(onStored.mock.calls).toEqual([[stored.time]]);
+    // With the state of FPS it stored, which tells this state from another of the same block time.
+    const [[time, state]] = onStored.mock.calls;
+    expect(time).toBe(stored.time);
+    expect(state).toEqual({ price: expect.any(BigInt), equity: expect.any(BigInt), totalSupply: expect.any(BigInt) });
     save.mockRejectedValueOnce(new Error('database down'));
     await expect(run.run()).rejects.toThrow('database down');
     expect(onStored).toHaveBeenCalledTimes(1);
+    // The stored state is that of a later block, which this run did not read: it tells of the time alone.
+    save.mockResolvedValueOnce({ height: BLOCK.height + 1, time: stored.time });
+    await run.run();
+    expect(onStored.mock.calls[1]).toEqual([stored.time, undefined]);
   });
 
   it('count a head that is stored during a run for the next one', async () => {

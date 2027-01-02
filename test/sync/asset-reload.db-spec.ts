@@ -33,6 +33,7 @@ import {
   PriceReloadStore,
 } from '../../src/sync/prices/price-reload';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
+import { SourceRequestStore } from '../../src/sync/prices/source-requests';
 import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
 import { MemoryLogger } from './support/fakes';
@@ -598,9 +599,15 @@ describe('the reloads of an asset', () => {
           return [...keys];
         },
       },
-      source: { config, client: { getJson }, writer, budget: UNLIMITED_RELOADS, contracts } as unknown as NonNullable<
-        PriceReloadDependencies['source']
-      >,
+      // The record of the requests is that of the database, which every job and instance shares.
+      source: {
+        config,
+        client: { getJson },
+        requests: new SourceRequestStore(sync),
+        writer,
+        budget: UNLIMITED_RELOADS,
+        contracts,
+      } as unknown as NonNullable<PriceReloadDependencies['source']>,
       log: new MemoryLogger(),
       stopping: () => false,
       now: () => now,
@@ -619,8 +626,15 @@ describe('the reloads of an asset', () => {
           [ms],
         );
       }
+      // The requests to the source were sent that much earlier as well.
+      await source.query(
+        `UPDATE "price_source_request" SET "asked_at" = "asked_at" - $1::double precision * interval '1 millisecond',
+           "answered_at" = "answered_at" - $1::double precision * interval '1 millisecond'`,
+        [ms],
+      );
     };
     const clear = async () => {
+      await source.query(`DELETE FROM "price_source_request"`);
       await source.query(`DELETE FROM "price_quote" WHERE "asset" = 'btc'`);
       await source.query(`DELETE FROM "price_point" WHERE "asset" = 'btc'`);
     };

@@ -1,4 +1,4 @@
-import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod, isPrice } from '../../prices/price-periods';
 import type { Queryable } from '../database';
 import type { BudgetAnswer } from './history-budget';
 import type { Quote, SeriesPoint } from './price-parsers';
@@ -13,6 +13,25 @@ const RECENT_REQUESTS = `ARRAY(
            SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
          ) || now()`;
 
+/**
+ * First key of the transaction-scoped lock of the series of one asset; the second key is `hashtext` of the key of the
+ * asset in the price tables. Every transaction that adds points to a series holds it from before it looks at the series
+ * until it commits: the current price (`saveQuotes`) and the fills of the history job and of a reload (`addPoints`). So
+ * the look for a step without a point and the insert are one step for all of them, in every instance of the sync
+ * service, and a step never gets two points from two writers.
+ */
+export const PRICE_SERIES_ADVISORY_LOCK = 481201080;
+
+/**
+ * SQL, a further column of a `SELECT`: takes the lock of the series of every asset of `$2`, `$1` being
+ * `PRICE_SERIES_ADVISORY_LOCK`, in the order of the keys, so two transactions with several assets cannot wait for each
+ * other. A statement of its own, before the statements that read: those then see what the holder before committed.
+ */
+const SERIES_LOCKS = `, (
+         SELECT count(*) FILTER (WHERE pg_advisory_xact_lock($1::int, k."key") IS NOT NULL)
+         FROM (SELECT DISTINCT hashtext(a."asset") AS "key" FROM unnest($2::text[]) AS a("asset") ORDER BY 1) AS k
+       ) AS "locks"`;
+
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
 
@@ -26,8 +45,9 @@ export type PriceSource = { asset: string; marketId: string; simulatedUsd: numbe
 
 /**
  * The current prices of one asset, all with the same source time. `readAt` is when the answer that holds them was read
- * from the source, by the clock of the sync service: every job sets it at the moment the answer arrives, also for the
- * prices of an answer that are stored later. Without it the prices count as read at their write.
+ * from the source, by the clock of the database: every job reads it once, at the moment the answer arrives
+ * (`SourceRequests.answered`), and hands it on with every price of that answer, also with those that are stored later
+ * or again. The writer takes it as it is. Without it the prices count as read at their write.
  */
 export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime: Date; readAt?: Date };
 
@@ -153,7 +173,14 @@ export class PriceWriter {
    * stored for is the same at every write of its answer, however late and however often it is written, and an answer
    * read earlier never counts as newer than a price whose time had come when it was read later. The read time is the
    * sync time of the rows: the newest read that had an answer for the price, which a later write of an earlier read
-   * does not move. A read time ahead of the database's clock is taken as its now.
+   * does not move. The read time is a time of the database's own clock, read once with the answer, and no write
+   * compares it with its own clock again: a second cap by the clock of a later write would give the prices of one
+   * answer different times, and a later one of them would count as newer than a real price stored in between. So the
+   * clock of the sync service, ahead or behind, plays no part in the time a price is stored for.
+   *
+   * A price that is not a positive finite number refuses the whole write (`isPrice`).
+   *
+   * The write holds the lock of the series of each asset it stores (`PRICE_SERIES_ADVISORY_LOCK`).
    *
    * `derivedSync` is set for prices derived from a contract (`contract-prices.ts`): the sync time of what they are
    * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
@@ -191,16 +218,28 @@ export class PriceWriter {
   /** What `saveQuotes` does, in the transaction `tx`. */
   private async write(tx: Queryable, prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
     const derived = derivedSync !== undefined;
+    // No half of an answer is stored: one value that is no price refuses all that is written with it.
+    for (const { asset, quotes } of prices) {
+      const bad = quotes.find(({ price }) => !isPrice(price));
+      if (bad) {
+        throw new Error(`the price of ${asset} in ${bad.currency} is not a positive finite number`);
+      }
+    }
     // Without the migration the table of the points has no mark for a simulated one, and no asset but Bitcoin is kept.
     const isMigrated = await this.schema.prices();
     if (!isMigrated && prices.some(({ asset }) => asset !== PRICE_ASSET)) {
       throw new Error('the migration of the asset prices has not run: only prices of Bitcoin are stored');
     }
     const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
-    const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
+    // The clock, and the locks of the series this write extends, before anything is read (`SERIES_LOCKS`).
+    const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"${SERIES_LOCKS}`, [
+      PRICE_SERIES_ADVISORY_LOCK,
+      [...new Set(prices.map(({ asset }) => asset))],
+    ]);
     const now = new Date(clock.now).getTime();
     const rows = prices.flatMap(({ asset, quotes, sourceTime, readAt }) => {
-      const read = Math.min(readAt?.getTime() ?? now, now);
+      // The read time is the one the answer got when it was read, and is not judged again by the clock of this write.
+      const read = readAt?.getTime() ?? now;
       // The time the price is stored for follows from the answer and its read alone, whenever it is written.
       const stored = new Date(Math.min(sourceTime.getTime(), read));
       return quotes.map(({ currency, price }) => ({ asset, currency, price, stored, read: new Date(read) }));
@@ -338,11 +377,15 @@ export class PriceWriter {
   }
 
   /**
-   * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds a committed
-   * point, also one that the current price wrote after the series was read. A price written at the same moment can
-   * still leave a second point in that step, which the chart shows as one more point. A stored point stays. An added
-   * point counts as written at its own time, so a fill of a stale end makes the series exactly as fresh as its newest
-   * point (`PriceStore.series` takes the freshness of the newest point).
+   * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds a point, also
+   * one that the current price or another fill wrote after the series was read. The look and the insert run under the
+   * lock of the series of the asset (`PRICE_SERIES_ADVISORY_LOCK`), in one transaction: the lock is taken by a statement
+   * of its own, so the insert sees what the writer before it committed, and two fills at once (the history job and a
+   * reload, or two instances) never leave two points in one step. Of several points of one step in `points` the newest
+   * is taken. A stored point stays. An added point counts as written at its own time, so a fill of a stale end makes the
+   * series exactly as fresh as its newest point (`PriceStore.series` takes the freshness of the newest point).
+   *
+   * A point whose price is not a positive finite number refuses the whole fill (`isPrice`).
    */
   async addPoints(
     asset: string,
@@ -354,36 +397,46 @@ export class PriceWriter {
     if (points.length === 0) {
       return;
     }
+    if (points.some(({ price }) => !isPrice(price))) {
+      throw new Error(`a point of ${asset} in ${currency} has a price that is not a positive finite number`);
+    }
     // Before the migration of the asset prices the points have no mark, and only those of Bitcoin are kept.
     const isMigrated = await this.schema.prices();
     if (!isMigrated && asset !== PRICE_ASSET) {
       throw new Error('the migration of the asset prices has not run: only prices of Bitcoin are stored');
     }
-    await this.db.query(
-      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
-        isMigrated ? ', "simulated"' : ''
-      })
-       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time"))${
-         isMigrated ? ', $7::boolean' : ''
-       }
-       FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
-       WHERE NOT EXISTS (
-         SELECT 1 FROM "price_point" AS p
-         WHERE p."asset" = $1 AND p."currency" = $2 AND p."resolution" = $3
-           AND p."time" >= to_timestamp(floor(s."time" / $6::double precision) * $6::double precision)
-           AND p."time" < to_timestamp((floor(s."time" / $6::double precision) + 1) * $6::double precision)
-       )
-       ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
-      [
-        asset,
-        currency,
-        period,
-        points.map((point) => point.time),
-        points.map((point) => point.price),
-        step,
-        ...(isMigrated ? [this.simulated] : []),
-      ],
-    );
+    await this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))', [PRICE_SERIES_ADVISORY_LOCK, asset]);
+      await tx.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
+          isMigrated ? ', "simulated"' : ''
+        })
+         SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time"))${
+           isMigrated ? ', $7::boolean' : ''
+         }
+         FROM (
+           SELECT DISTINCT ON (floor(u."time" / $6::double precision)) u."time", u."price"
+           FROM unnest($4::bigint[], $5::double precision[]) AS u("time", "price")
+           ORDER BY floor(u."time" / $6::double precision), u."time" DESC
+         ) AS s
+         WHERE NOT EXISTS (
+           SELECT 1 FROM "price_point" AS p
+           WHERE p."asset" = $1 AND p."currency" = $2 AND p."resolution" = $3
+             AND p."time" >= to_timestamp(floor(s."time" / $6::double precision) * $6::double precision)
+             AND p."time" < to_timestamp((floor(s."time" / $6::double precision) + 1) * $6::double precision)
+         )
+         ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
+        [
+          asset,
+          currency,
+          period,
+          points.map((point) => point.time),
+          points.map((point) => point.price),
+          step,
+          ...(isMigrated ? [this.simulated] : []),
+        ],
+      );
+    });
   }
 
   /**

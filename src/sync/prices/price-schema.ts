@@ -48,7 +48,7 @@ export class PriceSchema implements PriceSchemaState {
    * them, is the one that reads these requests.
    */
   async accountReloads(): Promise<boolean> {
-    if (!this.hasAccountReloads && (await this.hasColumn('asset_price_reload', 'done_at'))) {
+    if (!this.hasAccountReloads && (await this.hasColumn('asset_price_reload', 'result'))) {
       this.hasAccountReloads = true;
     }
     return this.hasAccountReloads;

@@ -5,8 +5,15 @@ import type { PriceHistoryCurrency, PriceHistoryPeriod } from './price-history';
 export const ASSET_PRICE_STATES = ['known', 'stale', 'unknown'] as const;
 export type AssetPriceState = (typeof ASSET_PRICE_STATES)[number];
 
-/** Why a price is not known. */
-export const ASSET_PRICE_REASONS = ['no_source', 'not_synced', 'outdated', 'quote_unknown', 'simulated'] as const;
+/** Why a price is not known. `no_price`: the contract was read and has no price now (no equity, or no shares). */
+export const ASSET_PRICE_REASONS = [
+  'no_source',
+  'not_synced',
+  'outdated',
+  'quote_unknown',
+  'simulated',
+  'no_price',
+] as const;
 export type AssetPriceReason = (typeof ASSET_PRICE_REASONS)[number];
 
 export const ASSET_PRICE_SOURCES = ['market', 'contract'] as const;
@@ -20,7 +27,12 @@ export class AssetPriceBaseDto {
   @ApiProperty({ enum: ASSET_PRICE_STATES, description: '`unknown`: there is no price, and every price is null.' })
   state: AssetPriceState;
 
-  @ApiProperty({ enum: ASSET_PRICE_REASONS, nullable: true, description: 'Set exactly while `state` is `unknown`.' })
+  @ApiProperty({
+    enum: ASSET_PRICE_REASONS,
+    nullable: true,
+    description:
+      'Set exactly while `state` is `unknown`. `no_price`: the contract of the asset was read and has no price now.',
+  })
   reason: AssetPriceReason | null;
 
   @ApiProperty({

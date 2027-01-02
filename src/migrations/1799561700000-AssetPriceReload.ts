@@ -4,15 +4,20 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /**
  * The reload of the current prices (docs/asset-prices.md, "Reload of the current prices"): one row per account that
- * asked for a fresh comparison of the current prices with their source. It works like the reload of the contract state
- * (`1799555000000-DeuroFrankencoinReload`), with a table, a channel and a budget of its own.
+ * asked for a fresh comparison of the current prices with their source. Its row and its budget work like those of the
+ * reload of the contract state (`1799555000000-DeuroFrankencoinReload`); it has no channel, because it starts no
+ * request to the source.
  *
- * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it and sends `NOTIFY
- *   asset_price_reload` with that time (`PRICE_RELOAD_KEY`), which wakes the sync service. The database sets the value
- *   to the time of the request, also of one that joins a reload that still runs.
- * - `done_at`: null until a request to the source that began after that time was answered and its prices are stored.
- *   Only the sync service may write it. The database itself clears it with every accepted request, so wallet-api needs
- *   no right on it and cannot report a reload as done that never ran.
+ * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it; the quote job of the sync
+ *   service finds the row with its next run and starts no request for it. The database sets the value to the time of
+ *   the request, also of one that joins a reload that still runs. That time names the request (`PRICE_RELOAD_KEY`).
+ * - `done_at`: null until the reload has ended. Only the sync service may write it. The database itself clears it with
+ *   every accepted request, so wallet-api needs no right on it and cannot report a reload as done that never ran.
+ * - `result`: how it ended, set exactly with `done_at`. `changed` or `unchanged`: an answer of the source that was read
+ *   after the request, and not from a cache filled before it, is stored, and the stored current market prices differ
+ *   from those before it, or do not. `failed`: no such answer came in time.
+ * - `reason`: set exactly for `failed`. `source_failed`: the source gave no answer after the request. `limit`: it did,
+ *   but none that is known to be newer than the request.
  * - `accepted_at`: the times of the requests accepted within the last 60 seconds. Only the database writes it. An
  *   account with `PRICE_RELOADS_PER_MINUTE` of them is refused: the trigger skips the row, so nothing changes and the
  *   statement returns no row. The row is locked while the trigger counts, so the budget holds for all instances of
@@ -20,10 +25,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *
  * Live event (README.md, "Live events"): every accepted request and the end of a reload send `NOTIFY
  * wallet_account_changed, '<account id>:priceReload'` in their transaction, to the account that asked. The event names
- * no state: `done_at` alone tells whether the reload still runs. A refused request sends nothing.
+ * no state: the row tells whether the reload still runs and how it ended. A refused request sends nothing.
  */
 export const ASSET_PRICE_RELOAD_TABLE = 'asset_price_reload';
-export const ASSET_PRICE_RELOAD_CHANNEL = 'asset_price_reload';
 export const PRICE_RELOAD_ASKED_FUNCTION = 'asset_price_reload_asked';
 export const PRICE_RELOAD_CHANGED_FUNCTION = 'asset_price_reload_changed';
 /** Reloads an account may ask for within 60 seconds. What all accounts together cost the source is bounded apart. */
@@ -39,7 +43,12 @@ export class AssetPriceReload1799561700000 implements MigrationInterface {
       "wallet_account_id" uuid PRIMARY KEY REFERENCES "wallet_account"("id") ON DELETE CASCADE,
       "requested_at" timestamptz NOT NULL,
       "done_at" timestamptz,
-      "accepted_at" timestamptz[] NOT NULL
+      "result" text CHECK ("result" IN ('changed', 'unchanged', 'failed')),
+      "reason" text CHECK ("reason" IN ('source_failed', 'limit')),
+      "accepted_at" timestamptz[] NOT NULL,
+      CONSTRAINT "CHK_asset_price_reload_end" CHECK (
+        ("done_at" IS NULL) = ("result" IS NULL) AND ("reason" IS NOT NULL) = (coalesce("result", '') = 'failed')
+      )
     )`);
     // Every run of the quote job looks for the pending requests.
     await queryRunner.query(
@@ -60,6 +69,8 @@ export class AssetPriceReload1799561700000 implements MigrationInterface {
           END IF;
         END IF;
         NEW."done_at" := NULL;
+        NEW."result" := NULL;
+        NEW."reason" := NULL;
         NEW."accepted_at" := "recent" || "asked";
         RETURN NEW;
       END
@@ -92,7 +103,7 @@ export class AssetPriceReload1799561700000 implements MigrationInterface {
       `GRANT SELECT, INSERT ("wallet_account_id", "requested_at"), UPDATE ("requested_at")
        ON ${TABLE} TO "${API_ROLE}"`,
     );
-    await queryRunner.query(`GRANT SELECT, UPDATE ("done_at") ON ${TABLE} TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, UPDATE ("done_at", "result", "reason") ON ${TABLE} TO "${SYNC_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {

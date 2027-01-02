@@ -2107,8 +2107,8 @@ history of it is stored, or its `state` changes with time. Errors: 404 `AssetNot
 
 With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
 their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
-`changed` or `failed` with a `reason`; a reload within 60 seconds of the last comparison of the same thing is not compared
-and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
+`changed` or `failed` with a `reason`; a reload within 60 seconds of the last answer of the source for the same thing, whichever job
+or instance of the sync service asked for it, is not compared and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
 it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`. No request waits for another
 account; one whose own account is locked for more than 200 ms, or that comes while another request of the account is
 still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing
@@ -2122,27 +2122,34 @@ with their source, for an app whose user reloads. It answers 202 at once, and `G
 the progress of the newest reload of the account:
 
 ```json
-{ "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
+{ "state": "running", "reason": null, "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
 ```
 
-`doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The
-request is a row of the account (`asset_price_reload`, migration `1799561700000-AssetPriceReload`), so it survives a
+`state` is `none` while the account never asked (both times are null then), `running` until the reload has ended, and
+then how it ended, with `doneAt` as the time of the end:
+
+- `changed`, `unchanged`: an answer of the source that was read after the request is stored, and the stored current
+  market prices differ from those before it, or do not.
+- `failed`: no such answer came within 3 minutes. `reason` says why, and is null in every other state: `source_failed`
+  (the source gave no answer since the request) or `limit` (it answered, but with nothing that is known to be newer than
+  the request).
+
+The request is a row of the account (`asset_price_reload`, migration `1799561700000-AssetPriceReload`), so it survives a
 lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last
-request counts. The request wakes the sync service (`NOTIFY asset_price_reload`, with the time of the request and
-nothing of the account), which starts the job `price-quotes` at once, or as soon as its current run has ended. That run
-asks the source for the current prices of every asset in one request; a reload is done once a request that began after
-it was answered and its prices are stored, also when no price changed. Requests for the current prices begin at least
-15 seconds apart while reloads are asked for, so all accounts together cause at most four a minute. A changed price
-reaches every stream as the event `assets`; the accepted request and the end of a reload reach the streams of the
-account that asked as the live kind `priceReload` (section "Live events"). The kind does not tell a request from an
-end: the app reads the `GET` again, and the reload is over only when `doneAt` holds a time. A request whose
-notification is lost is served by the next run of the job, at the latest after 30 seconds, and the sync service logs
-the loss. Only the sync service may write the end (`done_at`); the database clears it with each accepted request.
+request counts. A reload sends no request to the source and starts no job: the job `price-quotes` asks the source for
+the current prices of every asset every 30 seconds anyway, and the next of its answers that is a comparison for the
+reload ends it, once the prices of that answer are stored. The pricing proxy answers the same URL from its cache for
+60 seconds, so an answer is a comparison only when it cannot come from a cache that was filled before the request: a
+reload usually ends 30 to 60 seconds after it was asked for. A changed price reaches every stream as the event
+`assets`; the accepted request and the end of a reload reach the streams of the account that asked as the live kind
+`priceReload` (section "Live events"). The kind does not tell a request from an end: the app reads the `GET` again, and
+the reload is over only when `state` is neither `running` nor `none`. Only the sync service may write the end
+(`done_at`, `result`, `reason`); the database clears it with each accepted request.
 
 Both need a session (401 otherwise). The `POST` answers 429 `PriceReloadRateLimited` after 4 accepted requests of one
 account within 60 seconds. The database counts them in the row of the account (`accepted_at`, which neither service
 may write), so the budget holds for all instances together and over a restart; a refused request changes nothing,
-wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`. What a reload
+tells nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`. What a reload
 compares and what it costs the source: [docs/asset-prices.md](docs/asset-prices.md), "Reload of the current prices".
 Both routes need no key either: a password account gets this reload exactly as a PRF account does.
 
