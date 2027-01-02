@@ -1267,17 +1267,22 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     raised balance is kept, whatever else is answered meanwhile: that sync, when it reads less (it read before the
     claim, or a payment left since), stores no balance, and another one follows. A sync that began before the question
     of a comparison may read its balance after that question was put; when it has stored it, nobody can tell which of
-    the two was read later, so the answer of the comparison is not stored, and the balance is asked for again. When a
-    statement that stores what waits fails, the balance kept in the service and the stored one may differ: the next
-    write of a balance or of what waits stores both in one statement, whether or not they changed, so no transfer
-    stays stored beside a balance that holds it and none is missing beside an older one. A transfer that waits no
+    the two was read later, so the answer of the comparison is not stored, and the balance is asked for again; the
+    same holds for the answer about the balance after a payment left or a claim ended. The other way round too: when a
+    balance the operators answered is stored after a sync read its own and before it stores it, that sync stores none,
+    and another one follows. An answer that names a transfer as not yet claimed shows it only when no balance was
+    stored since its question was put; else the question of an arrival is put again. When a statement that stores what
+    waits fails, the balance kept in the service and the stored one may differ: the next write of a balance or of what
+    waits stores both in one statement, whether or not they changed, and runs the jobs of the portfolio and the
+    history, also at the end of a sync that stores no balance of its own; so no transfer stays stored beside a balance
+    that holds it and none is missing beside an older one. A transfer that waits no
     longer was claimed or went back to its sender. It stays in `incoming` until a balance that holds it is stored in
     the same statement, or the operators name it as returned or expired: in an event, in the newest transfers, else
     asked for by its id. That it is missing from an answer, or that nobody answers, takes nothing away. When a payment
     left meanwhile, its event tells the balance, and before the first sync of an account that sync does. When only the
     newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher
-    balance are stored all the same. When only the balance is not answered, the answer about what waits still counts: a claim it shows is noted, and the
-    sync that follows brings the balance.
+    balance are stored all the same. When only the balance is not answered, the answer about what waits still counts:
+    a claim it shows is noted, and the sync that follows brings the balance.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
     id, so both write the same row. Only that id makes two of them one: two payments of the same sats a moment apart
     stay two rows, and one an event stored stays until the SDK lists its id.
