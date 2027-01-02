@@ -1341,7 +1341,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     answer about the balance the sync that runs stores both. The balance questions of a wallet are put to the
     operators one after another, each when the one before it is answered or has failed: of two questions open at once
     nobody could tell which was read later. So the balance after a payment waits for an open question, at most for
-    its time limit of 2 seconds. A sync whose reads failed (`lastSyncError`) answers the balance the SDK had before:
+    its time limit of 2 seconds; what waits is stored as soon as it is answered, without waiting for the balance. A
+    raise whose statement fails counts as stored for the first sync of the open, which stores no lower balance. A sync whose reads failed (`lastSyncError`) answers the balance the SDK had before:
     it is not stored over one that is known in the service, and the next sync without that error stores its own. A
     transfer that waits no longer was claimed or went back to its sender. It stays in `incoming` until a balance that holds it is stored in
     the same statement, or the operators name it as returned or expired: in an event, in the newest transfers, else

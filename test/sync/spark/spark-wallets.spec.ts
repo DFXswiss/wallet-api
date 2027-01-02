@@ -5455,7 +5455,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       waits.mockRejectedValueOnce(new ClaimLeavesError('grpc-14'));
       await wallets.requests();
       await wallets.idle();
-      expect(store.setIncoming).not.toHaveBeenCalled();
+      // What waits was stored as soon as it was answered, before the sync ended; nothing after it.
+      expect(store.setIncoming.mock.calls).toEqual([[A, null]]);
       expect(store.raiseBalance).not.toHaveBeenCalled();
       expect(store.endRefresh).toHaveBeenLastCalledWith('f3', null);
     });
@@ -6688,7 +6689,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       });
       store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
       store.raiseClaimed.mockRejectedValueOnce(new Error('connection lost'));
-      const synced = holdSync(sdks.get(ID_A) as FakeSdk);
+      const sdk = sdks.get(ID_A) as FakeSdk;
+      const synced = holdSync(sdk);
       await wallets.reconcile();
       await flush();
       expect(store.raiseClaimed).toHaveBeenCalledTimes(1);
@@ -6696,9 +6698,68 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       streams[0](transfer({ id: 't2', sats: 40 }));
       await flush();
       expect(store.setIncoming).not.toHaveBeenCalled();
+      // The raise may be stored: the first sync, which read 2500 before the claim, does not store that over it.
+      const next = holdSync(sdk);
       synced();
+      await flush();
+      const balances = () =>
+        store.setWalletState.mock.calls.map(([, state]) => (state as { balanceSats?: number }).balanceSats);
+      expect(balances()).not.toContain(2500);
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3240 });
+      next();
       await wallets.idle();
-      expect(store.setWalletState).toHaveBeenLastCalledWith(A, expect.objectContaining({ balanceSats: 2500 }));
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, expect.objectContaining({ balanceSats: 3240 }));
+    });
+
+    // Regression: the first sync of an open whose reads failed stored the balance the SDK had before over the one a
+    // quick comparison had raised.
+    it('does not store the balance of a first sync whose reads failed over one a quick comparison raised', async () => {
+      const follow: FollowEvents = () => new Promise(() => undefined);
+      const { wallets, store, sdks } = setup({
+        events: { follow, balance: async () => 3200, waiting: async () => waiting(), recent: async () => [] },
+      });
+      const sdk = sdks.get(ID_A) as FakeSdk;
+      store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+      store.raiseClaimed.mockResolvedValue(true);
+      const failed = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await failed.promise;
+        return { lastSyncError: { message: 'read failed' } };
+      });
+      await wallets.reconcile();
+      await flush();
+      expect(store.raiseClaimed).toHaveBeenCalledWith(A, null, 3200);
+      // The SDK still answers a higher balance from before a payment that left.
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3300 });
+      failed.resolve();
+      await wallets.idle();
+      const balances = store.setWalletState.mock.calls.map(
+        ([, state]) => (state as { balanceSats?: number }).balanceSats,
+      );
+      expect(balances).not.toContain(3300);
+    });
+
+    // Regression: a sync whose reads failed left the reload of the balances open and queued another sync at once, again
+    // and again while the reads failed.
+    it('queues no sync after another for a reload while the reads of the syncs fail', async () => {
+      const pending: { key: string; accountId: string }[] = [];
+      const answered: string[] = [];
+      const { wallets, sdk, streams, balance } = await followed({
+        balanceReloads: {
+          pending: () => pending.filter(({ key }) => !answered.includes(key)),
+          answered: (key: string) => void answered.push(key),
+        },
+      });
+      balance.mockResolvedValue(2400);
+      streams[0].say(transfer({ kind: 'outgoing', id: 'p1', sats: 100, type: 0, status: PENDING }));
+      await wallets.idle();
+      const before = sdk.syncWallet.mock.calls.length;
+      pending.push({ key: `${A}:1`, accountId: A });
+      sdk.syncWallet.mockResolvedValue({ lastSyncError: { message: 'read failed' } });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet.mock.calls.length).toBe(before + 1);
+      expect(answered).toEqual([]);
     });
 
     // Regression: a sync whose reads failed answered the balance the SDK had before, and stored it over the lower one

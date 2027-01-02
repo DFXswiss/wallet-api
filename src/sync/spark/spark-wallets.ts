@@ -1948,19 +1948,23 @@ export class SparkWallets {
         return undefined;
       });
     const question = async (order: number) => {
+      // What waits shows as soon as it is answered: the balance may wait for a balance question put before
+      // (`readBalance`), and the balance next to what waits takes another question.
+      const shown = waiting(identityPublicKey, signal).then((answered) => {
+        this.write(wallet, async () => {
+          if (wallet.state === 'open' && !outdated()) {
+            await this.takeWaiting(wallet, answered, order);
+          }
+        });
+        return answered;
+      });
       const [waits, read, moved] = await Promise.all([
-        waiting(identityPublicKey, signal),
+        shown,
         // Without the balance the answer about what waits still counts: it alone names a claim made elsewhere.
         this.readBalance(wallet, signal).catch((error) => this.notAnswered(wallet, error)),
         transfers,
       ]);
       const balanceSats = read?.balanceSats;
-      // What waits shows now; the balance next to it takes another question.
-      this.write(wallet, async () => {
-        if (wallet.state === 'open' && !outdated()) {
-          await this.takeWaiting(wallet, waits, order);
-        }
-      });
       if (waits.ids.length === 0 && live.incoming.size === 0) {
         // Nothing waited, so the answer names nothing a balance read after it could hold.
         return { waits, moved, answer: { balanceSats, gone: [], order: read?.order, waits } };
@@ -2050,9 +2054,17 @@ export class SparkWallets {
           const unsure = this.unsureOf(live, after);
           const hidden = unsure.length > 0;
           const beside = hidden || live.unstored;
-          const raised = beside
-            ? await this.deps.store.raiseClaimed(accountId, this.incomingOf(wallet, unsure), balanceSats)
-            : await this.deps.store.raiseBalance(accountId, balanceSats);
+          const raise = beside
+            ? this.deps.store.raiseClaimed(accountId, this.incomingOf(wallet, unsure), balanceSats)
+            : this.deps.store.raiseBalance(accountId, balanceSats);
+          const raised = await raise.catch((error: unknown) => {
+            // The statement may be stored though its answer is lost: the first sync of this open stores no lower
+            // balance over it (`storeSync`).
+            if (live.comparedAt === null) {
+              live.raisedSats = Math.max(live.raisedSats ?? 0, balanceSats);
+            }
+            throw error;
+          });
           if (raised) {
             this.holdUnsure(live, after, from, false);
             if (beside) {
@@ -2534,7 +2546,7 @@ export class SparkWallets {
       // A sync whose reads failed answers the balance the SDK had before (`syncError`): it is not stored over one that
       // is known here, which an event or an answer of the operators may have stored since. No sync follows for that
       // alone: the reads may fail again, and the next run of the job syncs the wallet.
-      const unread = claim.syncError !== null && wallet.balanceSats !== undefined;
+      const unread = claim.syncError !== null && (wallet.balanceSats !== undefined || raisedSats !== null);
       const outdated = older || lacks || unread;
       // What was claimed and is in no stored balance yet goes on waiting until the balance of the next sync holds it.
       if (missesClaim || overtaken || ((older || lacks) && claimed.length > 0)) {
@@ -2584,7 +2596,8 @@ export class SparkWallets {
       // refresh whose sync was refused or failed ends with that code all the same; its reload stays open.
       if (outdated) {
         const carried = live.refreshing !== null && !refusal && !claim.syncError;
-        live.syncAgain ||= carried || claim.reloads.length > 0;
+        // Not after reads that failed alone: they may fail again, and the next run of the job answers the reload.
+        live.syncAgain ||= carried || (claim.reloads.length > 0 && (older || lacks));
         if (carried) {
           live.refreshing = null;
         }
