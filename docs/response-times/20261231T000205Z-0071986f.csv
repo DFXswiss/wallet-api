@@ -1,1 +1,0 @@
-0071986f,2026-12-31T00:02:05.710Z,13.0,,POST /v1/wallet/bitcoin/{blockchain}/outgoing/{txid}/cancel
