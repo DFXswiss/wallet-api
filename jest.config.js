@@ -1,5 +1,4 @@
 module.exports = {
-  preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
   testMatch: ['**/*.spec.ts'],
@@ -7,5 +6,8 @@ module.exports = {
   // see jest.architecture.config.js.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/architecture/'],
   moduleFileExtensions: ['ts', 'js', 'json'],
+  // Every file is only transpiled here: each worker of Jest would check the types of the code again. `npm run lint`
+  // checks them once, of every file (test/type-check.spec.ts).
+  transform: { '^.+\\.ts$': ['ts-jest', { isolatedModules: true }] },
   clearMocks: true,
 };
