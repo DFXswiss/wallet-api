@@ -1055,6 +1055,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     them out of `incoming`, and the operators are asked at once. A transfer shows as waiting again only when an answer to
     a question put after that balance says that nobody has begun to claim it (`SENDER_KEY_TWEAKED`); until then, or when
     it was claimed, it does not show beside the balance. When the operators do not answer, the next check asks again.
+    The same holds for a transfer whose arrival is named only after such a balance was stored: it is asked for at once
+    and shows when the answer says that it still waits. A sync whose balance is older than the stored one, because a
+    payment left or a claim ended after it began, stores none; it ends no refresh and answers no reload of the
+    balances, which the sync that follows does with its own balance.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
@@ -1075,6 +1079,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     operators name it as returned or expired: in an event, in the newest transfers, else asked for by its id. That it is missing from
     an answer, or that nobody answers, takes nothing away. When a payment left meanwhile, its event tells the balance, and
     before the first sync of an account that sync does. When only the newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
+    When only the balance is not answered, the answer about what waits still counts: a claim it shows is noted, and the
+    sync that follows brings the balance.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
     id, so both write the same row. Only that id makes two of them one: two payments of the same sats a moment apart
     stay two rows, and one an event stored stays until the SDK lists its id.

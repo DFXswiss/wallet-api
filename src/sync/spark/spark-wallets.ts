@@ -417,6 +417,11 @@ type LiveWallet = {
   /** The last question put before a sync stored a balance nobody explains (`holdWaiting`). */
   unsureFrom: number;
   /**
+   * The balance the last sync stored is not what the payments explain: it may hold a transfer whose arrival is named only
+   * later, so such an arrival is not shown until the operators say that it still waits (`eventTaken`).
+   */
+  unexplained: boolean;
+  /**
    * Transfers that were claimed and whose sats the stored balance holds, until a sync tells the same: with their sats, or
    * 0 where `syncedSats` holds them. None of them is waiting any more, and none is counted a second time.
    */
@@ -466,6 +471,7 @@ const newLiveWallet = (): LiveWallet => ({
   incoming: new Map(),
   waitingFrom: 0,
   unsureFrom: 0,
+  unexplained: false,
   counted: new Map(),
   claimedAt: 0,
   signed: new Set(),
@@ -991,7 +997,10 @@ export class SparkWallets {
           const answer = await bridge.call(...args);
           if (args[3] === 'prepareClaim') {
             const { signed } = wallet.live;
-            signed.add((args[4][0] as { transferId: string }).transferId);
+            const { transferId } = Object(args[4]?.[0]) as { transferId?: unknown };
+            if (typeof transferId === 'string') {
+              signed.add(transferId);
+            }
             if (signed.size > MAX_ANNOUNCED) {
               signed.delete([...signed][0]);
             }
@@ -1407,7 +1416,15 @@ export class SparkWallets {
       }
     } else if (isClaimable(event) && !live.counted.has(event.id)) {
       const waited = live.incoming.has(event.id);
-      live.incoming.set(event.id, { ...live.incoming.get(event.id), sats: event.sats, since: live.questions });
+      // An arrival named after a balance nobody explains may be in that balance already, its payment not listed yet: it
+      // is not shown beside it until the operators say that it still waits.
+      const unsure = !waited && live.unexplained;
+      live.incoming.set(event.id, {
+        ...live.incoming.get(event.id),
+        sats: event.sats,
+        since: live.questions,
+        ...(unsure ? { held: live.questions } : {}),
+      });
       this.write(wallet, async () => {
         // A check may have found the transfer before its event came, and a sync may have claimed it since. One that waits
         // still goes only with the balance that holds it, also when its payment is stored already (`outcomeTaken`).
@@ -1416,6 +1433,9 @@ export class SparkWallets {
         }
         await this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet));
       });
+      if (unsure) {
+        void this.askBalance(wallet);
+      }
     } else if (status === 'failed') {
       // The operators say of this very transfer that it went back.
       this.write(wallet, () => this.dropReturned(wallet, [{ ...event, sent: false }]));
@@ -2256,6 +2276,7 @@ export class SparkWallets {
         }
         // Hidden in the statement that stores this balance (`incomingOf`).
         uncertain = !explained && this.holdWaiting(live) && this.events !== undefined;
+        live.unexplained = !explained && this.events !== undefined;
         live.syncedSats = syncedSats;
         live.sent = new Map(live.uncounted);
         live.counted.clear();
@@ -2271,8 +2292,17 @@ export class SparkWallets {
       // Kept as soon as it is stored: a failure below must not leave an older balance to compare the next one with.
       wallet.balanceSats = balanceSats;
       wallet.unreported = false;
-      // Also after a refused claim: the balance is the one the operators say, without the transfer that still waits.
-      claim.reloads.forEach((key) => this.deps.balanceReloads?.answered(key));
+      // A sync whose balance is older than the stored one has compared nothing: the sync that follows stores its own,
+      // answers the reloads and ends the refresh (`syncEnded` leaves a refresh that was not ended to the next sync).
+      const carried = outdated && !refusal && !claim.syncError;
+      if (carried) {
+        // Only what was asked for needs that sync: without a refresh or a reload the stored balance is the newer one.
+        live.syncAgain ||= live.refreshing !== null || claim.reloads.length > 0;
+        live.refreshing = null;
+      } else {
+        // Also after a refused claim: the balance is the one the operators say, without the transfer that still waits.
+        claim.reloads.forEach((key) => this.deps.balanceReloads?.answered(key));
+      }
       if (unreported || stored || changed.size > 0 || moved) {
         this.deps.balanceOrPaymentsChanged?.();
       }
