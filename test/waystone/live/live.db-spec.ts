@@ -4,13 +4,23 @@ import { WAYSTONE_WORK_CHANNEL } from '../../../src/waystone/live/live-config';
 import { pollUntil } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneRegtest1799240000000 } from '../../../src/migrations/1799240000000-WaystoneRegtest';
+import {
+  ADDRESS_SCAN_FUNCTIONS,
+  ADDRESS_SCAN_TRIGGER_FUNCTIONS,
+  SCAN_FRESH_SECONDS,
+  SCAN_STATE_ROW,
+  WaystoneAddressScan1799561400000,
+} from '../../../src/migrations/1799561400000-WaystoneAddressScan';
+import { WaystoneScanRights1799578260000 } from '../../../src/migrations/1799578260000-WaystoneScanRights';
 import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
+import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize, txidOf } from '../../../src/waystone/live/live-keys';
 import {
   FAUCET_PER_ACCOUNT_PER_HOUR,
   FAUCET_TOTAL_PER_HOUR,
   LIVE_GATE_OFF,
+  NODE_STATE_MAX_AGE_SECONDS,
   WELCOME_GRANT_SATS,
   WaystoneLiveService,
 } from '../../../src/waystone/live/live.service';
@@ -20,6 +30,7 @@ import { WaystoneWelcomeGrant1799270000000 } from '../../../src/migrations/17992
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
+import { waystoneScanGrants, waystoneWorkerGrants } from '../../sync/support/waystone-worker-grants';
 import * as p2mrVerify from '../../../src/waystone/p2mr-verify';
 import * as wayscript from '../vectors/wayscript.json';
 import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG, signedTransaction as signed } from './live.fixtures';
@@ -76,7 +87,10 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
   beforeEach(async () => {
     verifyMock.mockReturnValue({ valid: true });
-    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming" CASCADE`);
+    await owner.query(
+      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming", "sync_job_state",
+         "waystone_address_scan" CASCADE`,
+    );
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
     // Available, its height not known yet; the tests that need a height, or no node, set it.
     await setNode('ok', null);
@@ -105,6 +119,16 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   const register = (account = ACCOUNT) =>
     service.registerAddress(account, { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY, address: OWN.address });
 
+  /** A scan of the sync service read the live address of the account; answers how many proofs it wrote. */
+  const scanned = async (account = ACCOUNT): Promise<number> => {
+    const [row] = await owner.query(
+      `SELECT "waystone_scan_covered"(ARRAY(
+         SELECT "script_pubkey" FROM "waystone_live_address" WHERE "wallet_account_id" = $1)) AS "covered"`,
+      [account],
+    );
+    return row.covered;
+  };
+
   describe('the node', () => {
     beforeEach(noNode);
 
@@ -116,6 +140,12 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await service.nodeState()).toEqual({ status: 'unavailable', height: 120 });
       await setNode('unavailable', 121);
       expect(await service.nodeState()).toEqual({ status: 'unavailable', height: 121 });
+    });
+
+    it('takes a check in the future of the database clock for none', async () => {
+      // The clock was set back after the check: without this the node would look checked for 30 s more than a minute.
+      await setNode('ok', 120, -30);
+      expect(await service.nodeState()).toEqual({ status: 'unavailable', height: 120 });
     });
 
     it('is unavailable while the last check was one of an earlier sync service, whose node runs other rules', async () => {
@@ -313,6 +343,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         address: null,
         keyType: null,
         balanceSats: 0,
+        balanceStale: false,
+        balanceSyncedAt: null,
         utxos: [],
         faucet: { available: true, remaining: 2, nextAt: null, requests: [] },
         payments: [],
@@ -322,6 +354,103 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         explorerUrl: 'http://127.0.0.1:3002/',
         mode: 'isolated',
       });
+    });
+
+    it('marks the balance as stale unless a scan of the last minute got through and none was missed since', async () => {
+      await register();
+      await addUtxo('aa'.repeat(32), 5000);
+      const balance = async () => {
+        const answer = await service.account(ACCOUNT, null, 'shared');
+        return [answer.balanceSats, answer.balanceStale, answer.balanceSyncedAt !== null, answer.node.status];
+      };
+      const setScan = (ageSeconds: number | null, error: string | null = null) =>
+        owner.query(
+          `INSERT INTO "sync_job_state" ("job", "last_success_at", "last_error")
+           VALUES ($1, now() - make_interval(secs => $2), $3)
+           ON CONFLICT ("job") DO UPDATE SET "last_success_at" = EXCLUDED."last_success_at", "last_error" = $3`,
+          [WAYSTONE_UTXO_STATE, ageSeconds, error],
+        );
+      await setNode('ok', 120);
+      expect(await balance()).toEqual([5000, true, false, 'ok']);
+      // A scan of all addresses got through, but none has read this one: it says nothing about its coins.
+      await setScan(0);
+      expect(await balance()).toEqual([5000, true, false, 'ok']);
+      expect(await scanned()).toBe(1);
+      expect(await balance()).toEqual([5000, false, true, 'ok']);
+      // The proof is written once.
+      expect(await scanned()).toBe(0);
+      // The age at which the state of the node is old as well.
+      await setScan(NODE_STATE_MAX_AGE_SECONDS + 1);
+      expect(await balance()).toEqual([5000, true, true, 'ok']);
+      // A scan in the future of the database clock (the clock was set back) is no current one.
+      await setScan(-30);
+      expect(await balance()).toEqual([5000, true, true, 'ok']);
+      // A missed scan counts at once, however young the last one is.
+      await setScan(5, 'Scan already in progress');
+      expect(await balance()).toEqual([5000, true, true, 'ok']);
+      await setScan(null, 'Scan already in progress');
+      expect(await balance()).toEqual([5000, true, false, 'ok']);
+      await setScan(0);
+      await setNode('unavailable', 120);
+      expect(await balance()).toEqual([5000, true, true, 'unavailable']);
+    });
+
+    it('takes the proof of a scan for the registration it read: another address of the account has none', async () => {
+      await register();
+      await setNode('ok', 120);
+      await owner.query(
+        `INSERT INTO "sync_job_state" ("job", "last_success_at") VALUES ($1, now())
+         ON CONFLICT ("job") DO UPDATE SET "last_success_at" = now(), "last_error" = NULL`,
+        [WAYSTONE_UTXO_STATE],
+      );
+      const state = async () => {
+        const answer = await service.account(ACCOUNT, null);
+        return [answer.address, answer.balanceStale, answer.balanceSyncedAt !== null];
+      };
+      const registration = async (): Promise<string> => {
+        const [row] = await owner.query(
+          `SELECT "registration" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`,
+          [ACCOUNT],
+        );
+        return row.registration;
+      };
+      await scanned();
+      expect(await state()).toEqual([OWN.address, false, true]);
+      // The same address again is the same registration and keeps its proof.
+      const first = await registration();
+      await register();
+      expect(await registration()).toBe(first);
+      expect(await state()).toEqual([OWN.address, false, true]);
+      // Another address replaces it: no scan has read that one.
+      await service.registerAddress(ACCOUNT, {
+        keyType: TRIPLE_KEY_TYPE,
+        publicKey: TRIPLE_KEY_2,
+        address: SECOND.address,
+      });
+      const second = await registration();
+      expect(second).not.toBe(first);
+      expect(await state()).toEqual([SECOND.address, true, false]);
+      // Back to the first address: a new registration, which the proof of the earlier one does not cover.
+      await register();
+      expect([first, second]).not.toContain(await registration());
+      expect(await state()).toEqual([OWN.address, true, false]);
+      // The sync service removes the proofs of the registrations that are gone and records the one there is.
+      expect(await owner.query(`SELECT "waystone_scan_forget"() AS "gone"`)).toEqual([{ gone: 1 }]);
+      expect(await scanned()).toBe(1);
+      expect(await state()).toEqual([OWN.address, false, true]);
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_address_scan"`)).toEqual([{ n: 1 }]);
+      // A scan that had to leave the address out takes its proof, once: the balance is old again.
+      const uncover = () =>
+        owner.query(
+          `SELECT "waystone_scan_uncovered"(ARRAY(SELECT "script_pubkey" FROM "waystone_live_address")) AS "n"`,
+        );
+      expect(await uncover()).toEqual([{ n: 1 }]);
+      expect(await uncover()).toEqual([{ n: 0 }]);
+      expect(await state()).toEqual([OWN.address, true, false]);
+      expect(await scanned()).toBe(1);
+      // Nobody sets a registration by hand: the row keeps the one it has.
+      await owner.query(`UPDATE "waystone_live_address" SET "registration" = gen_random_uuid()`);
+      expect(await state()).toEqual([OWN.address, false, true]);
     });
 
     it('answers no faucet in the shared mode, with the payments and the shared explorer', async () => {
@@ -372,6 +501,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         address: OWN.address,
         keyType: TRIPLE_KEY_TYPE,
         balanceSats: 12_000,
+        // No scan is recorded yet.
+        balanceStale: true,
+        balanceSyncedAt: null,
         utxos: [
           { txid: 'bb'.repeat(32), vout: 0, amountSats: 7000, height: 150, confirmations: 1 },
           { txid: 'aa'.repeat(32), vout: 0, amountSats: 5000, height: 101, confirmations: 50 },
@@ -1410,6 +1542,195 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         ).rejects.toThrow('broken');
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 0 }]);
       });
+    });
+  });
+
+  describe('the migration 1799561400000-WaystoneAddressScan', () => {
+    const migration = new WaystoneAddressScan1799561400000();
+    const runAs = async (role: string, sql: string) => {
+      const runner = owner.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await runner.query(`SET LOCAL ROLE "${role}"`);
+        await runner.query(sql);
+        return 'ok';
+      } catch (error) {
+        return (error as Error).message;
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    };
+
+    it('tests a scan and the node as wallet-api does, on the row wallet-api reads', () => {
+      expect(SCAN_FRESH_SECONDS).toBe(NODE_STATE_MAX_AGE_SECONDS);
+      expect(SCAN_STATE_ROW).toBe(WAYSTONE_UTXO_STATE);
+    });
+
+    it('lets wallet-api read the proofs and no role write them or call a trigger function', async () => {
+      const denied = 'permission denied';
+      await register();
+      expect(await runAs(API_ROLE, `SELECT * FROM "waystone_address_scan"`)).toBe('ok');
+      for (const role of [API_ROLE, SYNC_ROLE]) {
+        expect(
+          await runAs(role, `INSERT INTO "waystone_address_scan" ("registration") VALUES (gen_random_uuid())`),
+        ).toContain(denied);
+        expect(await runAs(role, `DELETE FROM "waystone_address_scan"`)).toContain(denied);
+        expect(await runAs(role, `UPDATE "waystone_address_scan" SET "scanned_at" = now()`)).toContain(denied);
+      }
+      // The sync service reads no proof, no registration and no account of an address, and needs none of them: the three
+      // functions of the scan are all it calls.
+      expect(await runAs(SYNC_ROLE, `SELECT * FROM "waystone_address_scan"`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `SELECT "registration" FROM "waystone_live_address"`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `SELECT "wallet_account_id" FROM "waystone_live_address"`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_covered"(ARRAY['${SCRIPT}'])`)).toBe('ok');
+      expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_forget"()`)).toBe('ok');
+      expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_uncovered"(ARRAY['${SCRIPT}'])`)).toBe('ok');
+      // No temporary object of a session stands in for one the functions name.
+      expect(
+        await owner.query(
+          `SELECT count(*)::int AS "n" FROM pg_proc WHERE proname LIKE 'waystone\\_scan\\_%'
+             AND 'search_path=pg_catalog, public, pg_temp' = ANY(proconfig)`,
+        ),
+      ).toEqual([{ n: 4 }]);
+    });
+
+    it('goes down and up again over registered addresses, which then have no proof', async () => {
+      await register();
+      await register(OTHER);
+      // One script in two accounts: a scan of it reads both registrations.
+      expect(await scanned()).toBe(2);
+      const objects = async () => {
+        const [row] = await owner.query(
+          `SELECT to_regclass('waystone_address_scan')::text AS "table",
+             (SELECT count(*)::int FROM information_schema.columns
+               WHERE table_name = 'waystone_live_address' AND column_name = 'registration') AS "column",
+             (SELECT count(*)::int FROM pg_trigger WHERE NOT tgisinternal
+               AND tgname IN ('waystone_registration_set', 'waystone_scan_state_changed')) AS "triggers",
+             (SELECT count(*)::int FROM pg_proc WHERE proname = ANY($1::text[])) AS "functions"`,
+          [[...ADDRESS_SCAN_FUNCTIONS, ...ADDRESS_SCAN_TRIGGER_FUNCTIONS].map((name) => name.split('(')[0])],
+        );
+        return row;
+      };
+      const there = { table: 'waystone_address_scan', column: 1, triggers: 2, functions: 5 };
+      expect(await objects()).toEqual(there);
+      const runner = owner.createQueryRunner();
+      try {
+        await migration.down(runner);
+        expect(await objects()).toEqual({ table: null, column: 0, triggers: 0, functions: 0 });
+        expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_live_address"`)).toEqual([{ n: 2 }]);
+        await migration.up(runner);
+        // New functions are open to every role: the later migration gives them their rights again.
+        await new WaystoneScanRights1799578260000().up(runner);
+      } finally {
+        await runner.release();
+      }
+      expect(await objects()).toEqual(there);
+      // Each row has a registration of its own and no proof: current only after the first scan that reads it.
+      expect(
+        await owner.query(
+          `SELECT count(DISTINCT a."registration")::int AS "registrations",
+             (SELECT count(*)::int FROM "waystone_address_scan") AS "proofs" FROM "waystone_live_address" a`,
+        ),
+      ).toEqual([{ registrations: 2, proofs: 0 }]);
+      expect((await service.account(ACCOUNT, null)).balanceStale).toBe(true);
+    });
+  });
+
+  describe('the migration 1799578260000-WaystoneScanRights', () => {
+    const migration = new WaystoneScanRights1799578260000();
+    const WORKER = 'waystone_scan_worker_test';
+    const BYSTANDER = 'waystone_scan_bystander_test';
+
+    const dropRoles = async () => {
+      for (const role of [WORKER, BYSTANDER]) {
+        const [found] = await owner.query(`SELECT 1 FROM pg_roles WHERE rolname = $1`, [role]);
+        if (found) {
+          await owner.query(`DROP OWNED BY "${role}"`);
+          await owner.query(`DROP ROLE "${role}"`);
+        }
+      }
+    };
+
+    /** Which of the three functions the role may call. */
+    const callable = async (role: string): Promise<string[]> =>
+      (
+        await owner.query(
+          `SELECT f FROM unnest($2::text[]) WITH ORDINALITY u(f, n) WHERE has_function_privilege($1, f, 'EXECUTE') ORDER BY n`,
+          [role, ADDRESS_SCAN_FUNCTIONS],
+        )
+      ).map((row: { f: string }) => row.f);
+
+    const migrate = async (direction: 'up' | 'down') => {
+      const runner = owner.createQueryRunner();
+      try {
+        await migration[direction](runner);
+      } finally {
+        await runner.release();
+      }
+    };
+
+    beforeEach(dropRoles);
+    afterEach(async () => {
+      await migrate('up');
+      await dropRoles();
+    });
+
+    it('lets the role of the sync service call the three functions, and neither wallet-api nor any other role', async () => {
+      await owner.query(`CREATE ROLE "${BYSTANDER}" NOLOGIN`);
+      // It sees the schema, so only the right on the function is missing.
+      await owner.query(`GRANT USAGE ON SCHEMA public TO "${BYSTANDER}"`);
+      expect(await callable(SYNC_ROLE)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(API_ROLE)).toEqual([]);
+      expect(await callable(BYSTANDER)).toEqual([]);
+      const runner = owner.createQueryRunner();
+      try {
+        await runner.startTransaction();
+        await runner.query(`SET LOCAL ROLE "${BYSTANDER}"`);
+        await expect(runner.query(`SELECT "waystone_scan_forget"()`)).rejects.toThrow(
+          'permission denied for function waystone_scan_forget',
+        );
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    });
+
+    it('goes down and up again, and keeps a worker running that has only the rights it had before', async () => {
+      await migrate('down');
+      await owner.query(`CREATE ROLE "${WORKER}" NOLOGIN`);
+      await owner.query(`CREATE ROLE "${BYSTANDER}" NOLOGIN`);
+      const named = waystoneScanGrants(WORKER);
+      for (const statement of waystoneWorkerGrants(WORKER).filter((grant) => !named.includes(grant))) {
+        await owner.query(statement);
+      }
+      // A right to read the blocks makes no worker.
+      await owner.query(`GRANT SELECT ON "waystone_chain_block" TO "${BYSTANDER}"`);
+      // Before the migration every role may call them.
+      for (const role of [SYNC_ROLE, API_ROLE, WORKER, BYSTANDER]) {
+        expect(await callable(role)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      }
+
+      await migrate('up');
+      expect(await callable(SYNC_ROLE)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(WORKER)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+      expect(await callable(API_ROLE)).toEqual([]);
+      expect(await callable(BYSTANDER)).toEqual([]);
+
+      // A role set up after the migration needs the right from the host.
+      for (const statement of waystoneScanGrants(BYSTANDER)) {
+        await owner.query(statement);
+      }
+      expect(await callable(BYSTANDER)).toEqual(ADDRESS_SCAN_FUNCTIONS);
+
+      await migrate('down');
+      const grantees = await owner.query(
+        `SELECT DISTINCT a.grantee::int AS "grantee" FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+          WHERE p.oid = ANY($1::text[]::regprocedure[]) AND a.grantee <> p.proowner`,
+        [ADDRESS_SCAN_FUNCTIONS],
+      );
+      // PUBLIC alone (0), and no grant by name is left.
+      expect(grantees).toEqual([{ grantee: 0 }]);
     });
   });
 

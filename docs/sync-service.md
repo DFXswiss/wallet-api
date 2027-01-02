@@ -1870,7 +1870,9 @@ does the work, and a run that leaves some starts the next one itself.
   also when its scan was left out, and after one that failed or left its outputs out, once the pause before the next try
   has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
-  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run.
+  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run. A reserve
+  with more outputs than one answer takes is scanned by full runs only, once each, as soon as the job knows that: the run
+  that first meets it, or the first one after a restart, asks once, also when it is a short one.
 - **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
   whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
   starts the next run itself; that is no event, so the next run is judged like any other. When
@@ -1999,6 +2001,23 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
      tip `getblockchaininfo` answers then. When the node scanned at another block than the highest one of step 2, the next
      run starts at once (section "Events of the Waystone jobs"); a scan of the grant reserve at another block signs nothing.
+     An answer above 16 MiB is asked again for each half of its scripts, down to one script. A single script whose
+     outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
+     below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
+     others counts. How the scan ended is written in the same transaction to the row
+     `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
+     left out addresses whose own outputs do not fit an answer (they are told by their missing proof, not by this row),
+     and `last_error` when it was missed. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
+     writes the same row. With the outputs of a scan, the run records that the addresses of its scripts were read
+     (`waystone_scan_covered`, migration `1799561400000-WaystoneAddressScan`): one proof per registration, written
+     once, also by the scan of the addresses registered since the last run. An address registered after a scan chose
+     its scripts is in no answer and gets no proof, so wallet-api answers its balance as stale until a later scan has
+     read it. The proofs of registrations that are gone are removed with a scan of all live addresses. A write of the
+     row that changes whether the last scan is current, and the first proof of an address, tell the open wallets in
+     the transaction of the run (`NOTIFY wallet_account_changed, '<account>:chain'`), so they arrive at its commit; so
+     does a write of `waystone_node_state` that changes whether the node is usable, which the trigger
+     `waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion` tells every open wallet.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run. The next run starts after a short pause, not only with the interval. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a
@@ -2008,9 +2027,12 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   a scan or the proof of its outputs takes longer than its time, only the step that needs it is left out, with a warning: the pending grants stay
   `pending` and are tried again after a short pause, `waystone_utxo` and the height of the node stay as they are, and everything else of the run is kept. A run without its
   UTXOs fails after its commit, so UTXOs that stay old show in the state of the job and in `/health` (`degraded`), and
-  the next full run follows after a short pause.
+  the next full run follows after a short pause. Only a full run is a success of the job: the runs an event starts in between
+  (`result="partial"` in `wallet_sync_job_runs_total`) change neither its last success nor its last error, so they never
+  hide full runs that fail. A run that did nothing because another process holds the advisory lock counts the same
+  way: it read no block and no address, so it is no success and clears no earlier failure.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
-  from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  from the read of its login or token file to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
   read are kept, and the next run starts at once and goes on after them. After three quarters it makes no further call
   to the queue: the payments and grants stay `queued`, and the next run starts after a short pause. After nine tenths a
@@ -2018,8 +2040,15 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   is made: the run rolls back, gives its connection and its lock back and fails, which the state of the job shows. The
   node answered `getblockchaininfo` at the start of that run, so it is recorded as `ok` with the height it had: a run
   that is too long never closes the routes for everyone. A node that does not answer a call within the 30 s is
-  unavailable. An answer of the node is read up to 64 MiB, one of the queue up to 64 KiB; a larger one ends the call as
-  an unreachable node or queue. `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
+  unavailable. An answer of the node is read up to 32 MiB (a full block with its transactions is about 20 MB at worst),
+  one of the queue up to 64 KiB; a larger one ends the call as an unreachable node or queue. An answer to a scan is read
+  up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
+  about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
+  many keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
+  scan of the other scripts counts. For the reserve of the grants see section "Welcome grant", "A reserve with too many
+  outputs". An answer takes about five times
+  its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
+  (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
   (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
   (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
@@ -2031,9 +2060,9 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   asks again after its own first 429.
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
   neither. The job has its own loop and a pool of its own with one connection (`wallet-sync-waystone` in
-  `pg_stat_activity`), which a run holds while it waits for the node and the queue; the five connections of the service's
-  pool stay with the other jobs. It uses an advisory lock and tables that no other job uses. A node
-  that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
+  `pg_stat_activity`), which a run holds while it waits for the node and the queue and which stays open between the runs
+  (an idle one is closed after 60 s); the five connections of the service's pool stay with the other jobs. It uses an
+  advisory lock and tables that no other job uses. A node that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
   `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
   the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
   `unhealthy`.
@@ -2073,6 +2102,69 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   becomes `queued` with its txid, its bytes, its inputs and the highest scanned block (`attempt_height`,
   `attempt_hash`). Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
+  does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
+  the change of its 200 newest confirmed grants (`WaystoneGrantStore.ownChange`) that no `queued` or `confirmed` grant
+  spends and no `failed` one named, as far as the blocks prove it unspent: the job reads every block from the one that
+  created the output up to the scanned tip, and an output any transaction in them spends is never used, whoever made that
+  transaction. It logs `waystone grant reserve not read: its outputs are more than one answer takes` with the reserve
+  address, the number of outputs it knows to be unspent and the number of grants it is about to sign. Each full run that
+  has a grant to sign asks for the reserve once more. A short run does so only while the job does not know yet that the
+  outputs do not fit (the first run that meets it, or the first after a restart). As soon as they fit, the scan counts
+  again.
+  - The proof has bounds. While the reserve does not fit, the job keeps in memory what the blocks it scans spend; once it
+    fits again, this is dropped. Blocks it does not know, as after a restart, are read behind a run: once it
+    is committed and over, outside its transaction and without the advisory lock. So no confirmation of a payment or a
+    grant waits for them, and no event does either: an event that comes meanwhile starts the next run as always, 0.5 s
+    after the last one or at once when that has passed, and this run first ends the call to the node that is under way,
+    at once whatever that call waits for, the read of its login file included.
+    What was read until then is kept, and the next reading goes on below it. One reading takes at most 200 blocks
+    (`WALK_BLOCKS`) and then starts the next run, which signs, under all checks of "Signing", or has the next blocks read.
+    The stop of the service ends a reading at once as well.
+  - The blocks are read from the scanned tip down to the oldest known change, at the latest 1000 blocks deep
+    (`KEEP_BLOCKS`), or until they have 200000 spends and blocks together (`MAX_FACTS`): what is kept up to there is not
+    pushed out, so no block is read again for it. Change below that end is unknown and not used. At 6 ms a block 200
+    blocks take about 1.2 s and 1000 blocks about 6 s after a restart; while events start runs all the time, each pause of
+    0.5 s between them still gives about 80 (calculated, not measured). A node that needs longer than that pause for one
+    block makes no progress under such steady events, only once they pause. Until the proven change is enough, the grants
+    stay `pending`. One block may take 5 s (`READ_BLOCK_MS`). When the node does not answer for it, the run before stays as
+    it is, the job logs `waystone grant blocks not read: grants stay pending`, and the next run comes after 0.5 s, then
+    after twice the pause up to 5 s. Full runs fail after their commit while that lasts, with
+    `the blocks that prove the change of the grants were not read: grants stay pending` and the reason.
+  - Before it signs from change, the run asks the node for its tip again. When that is another block than the one the
+    proof ends at, it signs nothing, as after a scan at another block, and the next run follows at once with that block.
+    The hash alone decides, so no block is read for it. The run holds what it confirmed meanwhile, so this call takes at
+    most 0.25 s (`TIP_CHECK_MS`). Without a usable answer by then the run signs nothing either, logs
+    `waystone grant tip not checked: grants stay pending` with the reason, commits the rest, and the next run comes after
+    the pause of a retry.
+  - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not
+    measured). The memory limit of the sync container is set outside this repository and must leave room for it.
+  - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
+    the scan does not fit, and neither is the change of older grants. Without enough change that is known and proven
+    unspent, for example when it happens before the first grant is confirmed or when the change was spent, the grants
+    stay `pending`, and each full run fails after its commit with
+    `the grant reserve has more outputs than one answer takes, ...`: that is the `last_error` of `waystone.shared`, and
+    `/health` becomes `degraded`. It starts no earlier next run. The node stays available, and payments, blocks and
+    balances go on as always.
+  - What the operator does then: either set a new key with a funded address, and the grants that wait are signed from it,
+    or spend the outputs of the address together into a few that pay back to it. When they still do not fit one answer,
+    the step is repeated.
+  - Spending outputs of the reserve while the job has its key can cost grants. The job learns of that transaction only
+    from its block. A grant it signs before that, or has signed already, from an output that transaction spends is refused
+    by the producer. It becomes `failed` like after any other final refusal: it is never signed again, and that account
+    gets no grant. That no grant is `queued` when the transaction is made does not prevent this, because the job may sign
+    the next one before the block comes.
+  - The way without that loss uses the key as it is configured today. First restart the sync process without
+    `WAYSTONE_GRANT_RESERVE_KEY` and make sure that the process before it has ended: it logs
+    `waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending`, signs none, and still
+    hands out and confirms the `queued` ones; payments go on. Then wait until no row of `waystone_grant` is `queued`. Only
+    then spend the outputs together, wait until the block of that transaction is on the chain of the node, and restart
+    with the key: the job signs only after it has scanned up to the tip of the node. Grants registered meanwhile are
+    `pending` and are signed then. The same order holds for an address whose key was replaced: its outputs are free once
+    no grant signed with the old key is `queued`. A reorg that removes the block of a grant or of the transaction
+    afterwards can still lead to a refusal.
+  - The switch `waystoneWelcomeGrant` is not the way for this: while it is off, `queued` grants are not handed out either
+    and stay `queued`.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2107,7 +2199,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
   exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
   reorgs and the queue's answers work as for a payment (step 3), with slots of their own besides the payments; a
-  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+  final refusal of the producer makes the grant `failed` (logged, never signed again). Its inputs are free again for a
+  grant signed from a scan, which shows whether they are unspent. Without a scan ("A reserve with too many outputs")
+  change a failed grant named is left out: the refusal may mean that it is spent.
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when
   no scanned block is left, on whatever chain the node has then.
@@ -2127,9 +2221,23 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   with its `rules_version` (and `rules_checked_at` of the node state, and to read and write `attempt_hash` of the
   payments and grants): a worker without the rights on these columns fails
   its run and changes nothing. `LISTEN` and the events of its writes need no right of their own;
-  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
-  its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
-  its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
+  the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
+  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. The proof that a scan read an address
+  and the notifications of the open wallets need no right on a table (migration `1799561400000-WaystoneAddressScan`):
+  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which run
+  with the rights of their owner, and the rest are triggers; the role reads no proof, no registration and no account of
+  an address. Only roles named for it may call these functions (migration `1799578260000-WaystoneScanRights`):
+  `wallet_sync`, and each worker role that holds `DELETE` on `waystone_chain_block` when the migration runs, so a worker
+  set up before it needs no change. A worker role set up or created again after it gets, as the owner of the schema:
+
+  ```sql
+  GRANT EXECUTE ON FUNCTION waystone_scan_covered(text[]), waystone_scan_uncovered(text[]), waystone_scan_forget()
+    TO <worker role>;
+  ```
+
+  Without that right each of its full runs fails and is rolled back (`permission denied for function` in the job state).
+  `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.
@@ -2471,7 +2579,8 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
   and `complete: false` while the index is behind.
 
-- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}`, `wallet_sync_job_duration_seconds`,
+- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `partial` for a run that
+  did only a part of its job's work and is no success of it), `wallet_sync_job_duration_seconds`,
   `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,

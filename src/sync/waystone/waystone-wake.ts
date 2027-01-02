@@ -113,6 +113,8 @@ export class WaystoneWake {
   /** The next try of a run that left its work open, and the pause before the one after it. */
   private retry: unknown;
   private retryMs = RETRY_MIN_MS;
+  /** The start for work behind the last run (`wakeIn`). */
+  private behind: unknown;
   private stopped = false;
   private running = false;
   /** Something asked for a run while one was under way. */
@@ -172,6 +174,14 @@ export class WaystoneWake {
     this.start();
   }
 
+  /** As `wake`, in `ms` milliseconds, for work behind the last run that has to wait; a run that begins before takes it up. */
+  wakeIn(ms: number): void {
+    this.timers.clearTimeout(this.behind);
+    if (!this.stopped) {
+      this.behind = this.timers.setTimeout(() => this.start(), ms);
+    }
+  }
+
   /** The listener has a new connection and says so itself: no payload of a notification stands for it. */
   connected(): void {
     this.announceUnnamed(WAYSTONE_WORK_KINDS);
@@ -205,6 +215,7 @@ export class WaystoneWake {
     this.timers.clearTimeout(this.timer);
     this.timers.clearTimeout(this.retry);
     this.timers.clearTimeout(this.starting);
+    this.timers.clearTimeout(this.behind);
   }
 
   private announce(kind: WaystoneKind, id: string): void {
@@ -370,6 +381,7 @@ export class WaystoneWake {
     const number = ++this.runs;
     // This run takes up every event so far, whoever started it.
     this.timers.clearTimeout(this.starting);
+    this.timers.clearTimeout(this.behind);
     this.starting = undefined;
     this.asked = false;
     this.running = true;

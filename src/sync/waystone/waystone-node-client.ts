@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { AnswerLateError, WaystoneStopped, loopbackCall } from './waystone-http';
+import { AnswerTooLargeError } from './waystone-answer';
+import { AnswerLateError, WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -67,6 +68,9 @@ export class NodeLateError extends NodeUnreachableError {}
 /** The time of the run is used up (`within`): it says nothing about the node. */
 export class RunOverError extends NodeUnreachableError {}
 
+/** The answer of the node is larger than the limit of the call. */
+export class NodeAnswerTooLargeError extends NodeUnreachableError {}
+
 /** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
 export type NodeInfo = { chain: string; blocks: number; bestblockhash?: unknown; waystone_rules_version?: unknown };
 
@@ -77,6 +81,8 @@ export type NodeTransaction = {
   coinbase: boolean;
   /** What it pays the miner, as the node worked it out from the outputs it spends; null where the node does not say. */
   feeSats: number | null;
+  /** The outputs it spends, each as `<txid>:<vout>`; none of a coinbase. */
+  spends: string[];
   vout: { valueSats: number; script: string }[];
 };
 
@@ -132,6 +138,7 @@ export type PostJson = (
   body: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  maxBytes?: number,
 ) => Promise<{ status: number; body: string }>;
 
 /** The longest one call takes, from its start to the last byte of the answer. */
@@ -147,10 +154,22 @@ const NO_BLOCK = '0'.repeat(64);
 const SCAN_BUSY = 'Scan already in progress';
 
 /**
- * The largest answer taken from the node. The largest one asked for is a block or a scan of `SCAN_CHUNK` scripts
- * (waystone-shared-job.ts), a few megabytes each.
+ * The largest answer taken from the node. The largest one asked for is a block with its transactions (`getblock`,
+ * verbosity 2), which names the bytes of every transaction several times over in hex: about 20 MB for a full block at
+ * worst. While an answer is read and parsed it takes about five times its size (its chunks, the joined bytes, the text
+ * and the parsed objects), so about 160 MiB at this limit.
  */
-export const NODE_ANSWER_LIMIT_BYTES = 64 * 1024 * 1024;
+export const NODE_ANSWER_LIMIT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * The largest answer taken to one `scantxoutset`. An output takes about 420 bytes in it, so a scan of `SCAN_CHUNK`
+ * (10,000) scripts with one output each is about 4 MB, and this limit takes about 40,000 outputs, four for each script.
+ * At most about 80 MiB at the peak, as above. The shared job asks again for half of the scripts when it is not enough,
+ * and leaves out a script whose own outputs do not fit.
+ */
+export const SCAN_ANSWER_LIMIT_BYTES = 16 * 1024 * 1024;
+
+const NODE_LATE = 'the node did not answer in time';
 
 export const postJson = (
   port: number,
@@ -167,7 +186,7 @@ export const postJson = (
     headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
     body,
     timeoutMs,
-    late: 'the node did not answer in time',
+    late: NODE_LATE,
     maxBytes,
     signal,
   });
@@ -299,9 +318,9 @@ export class WaystoneNodeClient {
   /**
    * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
    * begins. One that this ends fails as `RunOverError`, with nothing left without asking the node; one that its own
-   * limit ends as `NodeLateError`.
+   * limit ends as `NodeLateError`. `end` ends the calls of this client as the stop of the service does.
    */
-  within(remainingMs: () => number): WaystoneNodeClient {
+  within(remainingMs: () => number, end?: AbortSignal): WaystoneNodeClient {
     return new WaystoneNodeClient(
       this.port,
       this.cookiePath,
@@ -309,7 +328,7 @@ export class WaystoneNodeClient {
       this.readCookie,
       this.timeoutMs,
       this.methods,
-      this.stop,
+      end && this.stop ? AbortSignal.any([this.stop, end]) : (end ?? this.stop),
       remainingMs,
     );
   }
@@ -353,10 +372,11 @@ export class WaystoneNodeClient {
         isUnique(block.tx.map(({ txid }) => txid)) &&
         isUnique(block.tx.slice(1).flatMap(({ vin }) => vin.map((input) => `${input.txid}:${input.vout}`))),
     );
-    const transaction = ({ txid, fee, vout }: TransactionAnswer, index: number): NodeTransaction => ({
+    const transaction = ({ txid, fee, vin, vout }: TransactionAnswer, index: number): NodeTransaction => ({
       txid,
       coinbase: index === 0,
       feeSats: fee ?? null,
+      spends: index === 0 ? [] : vin.map((input) => `${input.txid}:${input.vout}`),
       vout: vout.map(({ value, scriptPubKey }) => ({ valueSats: value as number, script: scriptPubKey.hex })),
     });
     return { hash, height: at, previousblockhash, tx: tx.map(transaction) };
@@ -399,7 +419,12 @@ export class WaystoneNodeClient {
       throw new Error('scantxoutset takes only raw(<hex script>) descriptors');
     }
     const descriptors = scripts.map((script) => ({ desc: `raw(${script})` }));
-    const result = await this.call<ScanAnswer | null>('scantxoutset', ['start', descriptors]);
+    const result = await this.call<ScanAnswer | null>(
+      'scantxoutset',
+      ['start', descriptors],
+      this.stop,
+      SCAN_ANSWER_LIMIT_BYTES,
+    );
     if (result?.success !== true) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
@@ -450,7 +475,12 @@ export class WaystoneNodeClient {
     return wellFormed('waitfornewblock', tip as NodeTip, isHash(tip?.hash) && isHeight(tip?.height));
   }
 
-  private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal = this.stop): Promise<T> {
+  private async call<T>(
+    method: WaystoneNodeMethod,
+    params: unknown[],
+    signal = this.stop,
+    maxBytes = NODE_ANSWER_LIMIT_BYTES,
+  ): Promise<T> {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }
@@ -458,7 +488,6 @@ export class WaystoneNodeClient {
     let answer: { status: number; body: string };
     let Late = NodeLateError;
     try {
-      const auth = (await this.readCookie(this.cookiePath)).trim();
       const remainingMs = this.remainingMs();
       const timeoutMs = Math.min(this.timeoutMs, remainingMs);
       if (remainingMs <= this.timeoutMs) {
@@ -467,18 +496,20 @@ export class WaystoneNodeClient {
       if (timeoutMs <= 0) {
         throw new AnswerLateError(RUN_TIME_USED_UP);
       }
-      answer = await this.post(
-        this.port,
-        auth,
-        JSON.stringify({ jsonrpc: '1.0', id, method, params }),
-        timeoutMs,
-        signal,
-      );
+      // The limit and the signal hold for the login file as well: a read that hangs holds no run.
+      answer = await boundedCall({ timeoutMs, late: NODE_LATE, signal }, async (bounded) => {
+        const auth = (await this.readCookie(this.cookiePath)).trim();
+        const body = JSON.stringify({ jsonrpc: '1.0', id, method, params });
+        return this.post(this.port, auth, body, timeoutMs, bounded, maxBytes);
+      });
     } catch (error) {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();
       }
       const message = `node unreachable: ${(error as Error).message}`;
+      if (error instanceof AnswerTooLargeError) {
+        throw new NodeAnswerTooLargeError(message);
+      }
       throw error instanceof AnswerLateError ? new Late(message) : new NodeUnreachableError(message);
     }
     let parsed: RpcAnswer<T>;

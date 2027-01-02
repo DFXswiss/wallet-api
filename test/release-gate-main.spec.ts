@@ -432,12 +432,28 @@ const PR_ENV = {
   PR_HEAD_REPO: REPO,
 };
 
-function runGate(
-  f: Fixture,
-  body = script,
-  extraEnv: Record<string, string> = {},
-  cwd = root,
-): { status: number | null; posted: string[]; calls: string[]; output: string } {
+interface GateRun {
+  status: number | null;
+  posted: string[];
+  calls: string[];
+  output: string;
+}
+
+// The runs of the script so far, by everything that goes into one. Many cases look at the same run from another side; it
+// takes a few dozen processes, so it is started once. A run in another checkout also leaves files there: never kept.
+const gateRuns = new Map<string, GateRun>();
+
+function runGate(f: Fixture, body = script, extraEnv: Record<string, string> = {}, cwd = root): GateRun {
+  if (cwd !== root) return startGate(f, body, extraEnv, cwd);
+  const { head, ...rest } = f;
+  const archived = head ? createHash('sha256').update(head).digest('hex') : String(head);
+  const key = JSON.stringify([rest, archived, body, extraEnv]);
+  const known = gateRuns.get(key) ?? startGate(f, body, extraEnv, cwd);
+  gateRuns.set(key, known);
+  return known;
+}
+
+function startGate(f: Fixture, body: string, extraEnv: Record<string, string>, cwd: string): GateRun {
   const dir = mkdtempSync(join(tmpdir(), 'release-gate-'));
   try {
     const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
