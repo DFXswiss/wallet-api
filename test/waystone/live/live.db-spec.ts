@@ -1678,6 +1678,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
     it('lets the role of the sync service call the three functions, and neither wallet-api nor any other role', async () => {
       await owner.query(`CREATE ROLE "${BYSTANDER}" NOLOGIN`);
+      // It sees the schema, so only the right on the function is missing.
+      await owner.query(`GRANT USAGE ON SCHEMA public TO "${BYSTANDER}"`);
       expect(await callable(SYNC_ROLE)).toEqual(ADDRESS_SCAN_FUNCTIONS);
       expect(await callable(API_ROLE)).toEqual([]);
       expect(await callable(BYSTANDER)).toEqual([]);
