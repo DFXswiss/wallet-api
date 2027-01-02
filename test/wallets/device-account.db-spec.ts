@@ -2353,6 +2353,28 @@ describe('the device account (Postgres, role wallet_api)', () => {
       // The oldest transaction, which no address shows in its block yet, stays the oldest.
       await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = NULL WHERE "block_height" = 99`);
       await same();
+
+      // A reorganisation moved the transaction of two addresses, and only one of them was read again. The others are
+      // far older, so a place it takes twice leaves the oldest one out.
+      const [{ txid }] = await owner.query(both);
+      const rows = `UPDATE "btc_address_transaction" SET "block_height" = $1 WHERE "txid" = $2`;
+      const settled = async () => {
+        await owner.query(
+          `UPDATE "btc_address_transaction" a SET "block_height" = t."block_height" FROM "btc_transaction" t
+           WHERE t."blockchain" = a."blockchain" AND t."txid" = a."txid"`,
+        );
+      };
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 50 WHERE "block_height" = 99`);
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 20 WHERE "block_height" IS NULL`);
+      await settled();
+      await owner.query(`${rows} AND "address" = $3`, [101, txid, deviceAddress(0, 1)]);
+      await same();
+      // Its rows still name the earlier, lower block: it is the newest all the same.
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 99 WHERE "block_height" = 50`);
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 101 WHERE "txid" = $1`, [txid]);
+      await settled();
+      await owner.query(rows, [97, txid]);
+      await same();
     });
 
     it('see nothing another account’s watch brought before the account sees the address', async () => {

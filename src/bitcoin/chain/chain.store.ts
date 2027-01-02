@@ -338,6 +338,12 @@ export type WalletReads = {
  */
 const readByKey = (f: string) => `(${f}."sync_state" = 'synced' AND ${f}."public_key" IS NOT NULL)`;
 
+/**
+ * By how many blocks a reorganisation of the chain may move a transaction while the history of a device account still
+ * ranks it right before every address of it is read again. One that moves further is ranked by its earlier block until then.
+ */
+const MOVED_BLOCKS = 10;
+
 /** SQL: `address` (a column of the caller) is one of wallet `$3` read by its key; one primary-key lookup (`LIMIT`). */
 const ofWallet = (address: string) => `CROSS JOIN LATERAL (
   SELECT 1 FROM "account_wallet_address" f WHERE f."wallet_id" = $3 AND f."address" = ${address} AND ${readByKey('f')}
@@ -693,17 +699,23 @@ export class ChainStore {
       },
       history: async (limit) => {
         // The newest by the height of the transaction, each once, as `history` reads them. Each address is synced on its
-        // own, so while a transaction of several addresses confirms, the row of one still has no height and another has
-        // it. So the limit cannot apply to the rows: the candidates are every transaction with a row without a height
-        // and the newest by the height of their rows, and the limit applies to these. Both come from
+        // own, so the rows of one transaction can differ for a moment: while it confirms, one has no height yet, and
+        // while the chain is reorganised, one still has the height of the block before. So the limit cannot apply to the
+        // rows. `confirmed` is that many different transactions, each at its highest row; the candidates are every
+        // transaction with a row without a height or not more than MOVED_BLOCKS below the lowest of these, and the limit
+        // applies to them by the height of the transaction. All reads of the key come from
         // `IDX_btc_address_transaction_key`. The rows of each of the newest transactions come from
-        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the look per transaction: as a plain join the planner may
+        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the looks per transaction: as a plain join the planner may
         // read every transaction of the key for each of them.
         const own = await this.db.query(
           `WITH "confirmed" AS (
-             SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
+             SELECT a."block_height" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
              WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
                AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 1
+               AND NOT EXISTS (
+                 SELECT 1 FROM "btc_address_transaction" h
+                 WHERE h."blockchain" = $1 AND h."txid" = a."txid" AND h."key_id" = $2
+                   AND h."block_height" > a."block_height" OFFSET 0)
              GROUP BY a."block_height", a."txid"
              ORDER BY a."block_height" DESC, a."txid"
              LIMIT $5
@@ -712,7 +724,10 @@ export class ChainStore {
              WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
                AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 0
              UNION
-             SELECT "txid" FROM "confirmed"
+             SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
+             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 1
+               AND a."block_height" >= (SELECT min("block_height") FROM "confirmed") - ${MOVED_BLOCKS}
            ), "newest" AS (
              SELECT c."txid" FROM "candidates" c
              CROSS JOIN LATERAL (
