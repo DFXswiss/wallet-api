@@ -31,14 +31,7 @@ import {
   PriceReloadJob,
   PriceReloadStore,
 } from './price-reload';
-import {
-  NONE_OPEN,
-  NO_RELOADS,
-  OpenReloads,
-  PriceReloadSyncStore,
-  PriceReloads,
-  ReloadRun,
-} from './price-reloads';
+import { NONE_OPEN, NO_RELOADS, OpenReloads, PriceReloadSyncStore, PriceReloads, ReloadRun } from './price-reloads';
 import {
   HOLE_STEPS,
   PERIOD_STEP_SECONDS,

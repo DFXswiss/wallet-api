@@ -323,9 +323,8 @@ describe('the quote job with reloads', () => {
     const reloads = {
       open: jest.fn(async (): Promise<OpenReloads> => OPEN),
       // As `PriceReloads` answers: the open ones for an answer of the source, none for one out of the cache.
-      answered: jest.fn(
-        async (open: OpenReloads, from: ReadStatus): Promise<ReloadRun> =>
-          from === 'fresh' && open.reloads.length > 0 ? { reloads: open.reloads, prices: open.prices } : NO_RELOADS,
+      answered: jest.fn(async (open: OpenReloads, from: ReadStatus): Promise<ReloadRun> =>
+        from === 'fresh' && open.reloads.length > 0 ? { reloads: open.reloads, prices: open.prices } : NO_RELOADS,
       ),
       unanswered: jest.fn(async (_open: OpenReloads) => undefined),
       complete: jest.fn(async (_run: ReloadRun) => undefined),

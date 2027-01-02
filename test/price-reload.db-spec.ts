@@ -298,7 +298,9 @@ describe('the table of the price reloads', () => {
       await reloads.request(PASSWORD);
       const run = await tracker.answered(await tracker.open(), 'fresh');
       expect(run.reloads).toEqual(await pendingKeys());
-      expect((await during(() => tracker.complete(run))).sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)].sort());
+      expect((await during(() => tracker.complete(run))).sort()).toEqual(
+        [...eventOf(PRF), ...eventOf(PASSWORD)].sort(),
+      );
       expect(await reloads.newest(PRF)).toMatchObject({ result: 'unchanged', reason: null });
       expect(await reloads.newest(PASSWORD)).toMatchObject({ result: 'unchanged', reason: null });
       expect(log.entries).toEqual([]);
