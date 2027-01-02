@@ -237,10 +237,16 @@ export class EvmPaymentSyncStore {
 
   /**
    * The start is over: a node answered it, or nothing went out (`isSent` false), and then it does not count. What waits
-   * for it is due at once. One without any answer is not ended: its time has to pass.
+   * for it is due at once. One without any answer is not ended: its time has to pass. `error` is why the node refused it.
    */
-  async endSend(network: EvmNetworkId, payment: EvmOutgoing, start: EvmSendStart, isSent: boolean): Promise<void> {
-    await this.db.transaction((tx) => this.endSendIn(tx, network, payment, start, { isSent, error: null }));
+  async endSend(
+    network: EvmNetworkId,
+    payment: EvmOutgoing,
+    start: EvmSendStart,
+    isSent: boolean,
+    error: string | null = null,
+  ): Promise<void> {
+    await this.db.transaction((tx) => this.endSendIn(tx, network, payment, start, { isSent, error }));
   }
 
   private async endSendIn(
@@ -258,12 +264,13 @@ export class EvmPaymentSyncStore {
           own !== undefined && status === 'queued' && version > own.version ? 0 : undefined,
       };
     });
-    // Only by the latest start: what a later one noted stays.
+    // Only by the latest start: what a later one noted stays. One that never went out says nothing of the payment.
     await tx.query(
-      `UPDATE "evm_outgoing_transaction" SET "last_error" = $3, "sends" = "sends" - $4::integer,
+      `UPDATE "evm_outgoing_transaction" SET "last_error" = CASE WHEN $4::boolean THEN $3::text ELSE "last_error" END,
+         "sends" = "sends" - CASE WHEN $4::boolean THEN 0 ELSE 1 END,
          "sending_until" = CASE WHEN $5::boolean THEN NULL ELSE "sending_until" END, ${UPDATED}
        WHERE "id" = $1 AND "sends" = $2`,
-      [payment.id, start.number, error, isSent ? 0 : 1, start.isAlone],
+      [payment.id, start.number, error, isSent, start.isAlone],
     );
   }
 

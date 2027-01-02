@@ -186,7 +186,7 @@ describe('what the EVM routes read', () => {
     const service = new EvmAccountService(
       store,
       new EvmAddressRequests(db, new WalletFamilies({ bitcoin: true, spark: false, evm: true })),
-      { outgoing: async () => [] } as unknown as EvmPayments,
+      { outgoing: async () => [], unresolved: async () => false } as unknown as EvmPayments,
       { get: () => 'dev' } as unknown as ConfigService,
     );
     const listener = source.createQueryRunner();

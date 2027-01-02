@@ -319,6 +319,20 @@ describe('the answer to a payment that was sent twice', () => {
     expect(own.versions).toMatchObject([{ status: 'broadcast', sent: true }]);
   });
 
+  it('keeps the reason when a payment that is sent again is refused, and decides nothing', async () => {
+    const own = payment([original]);
+    own.options.isHeld = true;
+    own.dropped.push('1');
+    const endSend = jest.spyOn(own.store, 'endSend');
+    const run = own.job().run();
+    await pollUntil(() => own.held.length === 1);
+    own.held[0](REFUSED);
+    await run;
+    const start: EvmSendStart = { number: 2, isAlone: true };
+    expect(endSend.mock.calls).toEqual([['Base', expect.objectContaining({ id: '1' }), start, true, 'invalid']]);
+    expect(own.versions).toMatchObject([{ status: 'broadcast', sends: 2 }]);
+  });
+
   it('is no acceptance when it names another transaction', async () => {
     const own = payment([unsent]);
     own.options.isHeld = true;

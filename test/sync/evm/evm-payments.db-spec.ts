@@ -1055,8 +1055,11 @@ describe('the payments of an EVM network', () => {
     // the version that replaces it, and which of them are reserved: both (what takes most), the second, or none.
     const QUEUED = `"status" = 'queued'`;
     const SENT = `"status" = 'broadcast'`;
-    /** A block the address was not read at yet, and one below its last read. */
-    const LATER = '1000000';
+    /**
+     * A block the address was not read at yet, and one below its last read. The height of the simulated chain follows
+     * the clock, 43,200 blocks a day on Base since 2024, so the first is one it does not reach.
+     */
+    const LATER = '1000000000000';
     const READ = '1';
     const ended = (status: string, height = LATER) =>
       `"status" = '${status}', "ended_at" = now(), "ended_height" = ${height}` +
@@ -1470,13 +1473,15 @@ describe('the payments of an EVM network', () => {
       own.fake.broadcast = answering(async () => ({ refused: 'invalid' }));
       await makeDue();
       await own.broadcast.run();
-      // A node can have taken one of the attempts nobody answered.
+      // A node can have taken one of the attempts nobody answered. So it is looked for in the same run, and as no node
+      // knows it, sent once more: a fifth start, which is no attempt. The reason of that refusal is kept too.
       expect(await own.row(payment)).toMatchObject({
         status: 'broadcast',
         last_error: 'invalid',
         attempts: 4,
-        sends: 4,
+        sends: 5,
       });
+      expect(own.count('sentAgain')).toBe(1);
     });
 
     it('keeps a payment whose nonce was used already at the first attempt: it can be this very one', async () => {

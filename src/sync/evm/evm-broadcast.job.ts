@@ -304,10 +304,10 @@ export class EvmBroadcastJob implements SyncJob {
           throw answer;
         }
         if (answer !== 'withheld') {
-          // Whatever the node says of it now: it was sent before, so this answer decides nothing.
-          await store.endSend(network.id, payment, start, true);
-          const text = typeof answer === 'string' ? answer : answer.refused;
-          this.note('evm payment sent again', payment, { answer: text });
+          // Whatever the node says of it now: it was sent before, so this answer decides nothing. Its reason is kept.
+          const refused = typeof answer === 'string' ? null : answer.refused;
+          await store.endSend(network.id, payment, start, true, refused);
+          this.note('evm payment sent again', payment, { answer: refused ?? answer });
           this.count('sentAgain');
         }
       }
