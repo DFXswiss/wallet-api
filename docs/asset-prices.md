@@ -309,11 +309,30 @@ which have a fixed limit of their own for all customers together.
     the fill of the series fails as it does for an error of the source, and a reload ends as `failed` with
     `source_failed`.
   - `HIT`, and any other value: the answer of an earlier request, at most 60 s old. Its prices are stored for the time
-    that answer was read at: the time the record holds for the last answer of the source to that URL, and where the
-    record holds none of the last 60 s (another service filled the cache) 60 s before now, the earliest the cache can
-    have been filled. So a hit never makes a price look newer than the read it comes from, and a price that only hits
-    follow goes `stale` 120 s after that read ("Known, stale and unknown"). A reload ends the part it asked for as `failed` with `limit`. The points
+    that answer was read at: the time the record holds for the last answer of the source to that URL. So a hit never
+    makes a price look newer than the read it comes from, and a price that only hits follow goes `stale` 120 s after
+    that read ("Known, stale and unknown"). A reload ends the part it asked for as `failed` with `limit`. The points
     of a history are stored for their own times whenever they are read, so the history jobs take a hit as it is.
+  - A `HIT` whose read the record does not hold within the last 60 s: another service filled the cache, or the read
+    was never noted. Nobody here knows when that answer was read, and no time is made up for it: a time counted back
+    from the clock of each read would differ from read to read, and one price of the source would stay in `price_tick`
+    at as many times as it was read, each before the time the source names, where the value of a receipt reads it. Such
+    an answer is stored for the time the source itself names (`last_updated_at`), for the current price, the tick and
+    the point alike. That time is the same at every read of the answer, by every job and instance and after every
+    restart, so one answer of the source leaves at most one tick, and the answer of the source that follows it with
+    the same time leaves none beside it. While the time the source names is still ahead of the clock of the database,
+    nothing of that asset is stored; the first read after it has come stores it.
+
+    The sync time of such a price is another column, names no price and may differ from read to read. It is a time at
+    which the source certainly still named the price: the clock of the database when the request was begun, less the
+    60 s of the cache. The proxy answers from its cache for no longer than that and answered after the request was
+    begun, so the source gave the cached answer after that time. Where the source names a later time in what is
+    written together (the prices of Bitcoin, or those of the other assets of one answer), the newest of those times is
+    taken: the source named all of them when it gave the answer. So all prices of one write have one sync time, the
+    one the event of that write tells, and a stored sync time never moves back. A price that such hits keep
+    confirming therefore stays current, 60 to 90 s old as with a hit of a read this service noted, however long ago
+    the source updated it, and it goes `stale` once no read confirms it any more: a stale copy fails the read, so
+    120 s after the time the last hit was synced at.
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
@@ -621,8 +640,8 @@ Both give the same answer, with `Cache-Control: no-store`:
   - `no_price`: the source has no price of the asset in this currency, or no history of it, or the contract of the
     asset has no price now.
   - `limit`: the price, the history or both were not compared, because the source had no new answer for that part.
-    Either the same thing was asked for less than 60 s ago, by any job or instance, which is the time the proxy answers
-    from its cache, or the proxy answered from its cache all the same ("What is compared"), or the requests to the
+    Either the source answered the same thing less than 60 s ago, to any job or instance, which is the time the proxy
+    answers from its cache, or the proxy answered from its cache all the same ("What is compared"), or the requests to the
     source for reloads are used up until 00:00 UTC ("Request budget"). The two parts are tried each for itself: the
     other one may have been compared, and what it found new is stored although the reload ends as `failed`. A reload
     never ends as `unchanged` or `changed` from an answer that was read before.
@@ -682,10 +701,13 @@ starts the job `price-reload`:
   stands in for the request, neither that of an earlier reload nor that of `price-quotes`. So `unchanged` always says
   that the source was asked for this reload and had nothing new, and a reload never renews the time by which a route
   judges a price as fresh without an answer of the source.
-- What follows for the current prices: `price-quotes` asks for them every 30 s, with the same URL. While it gets
-  answers, a reload of a market asset finds an answer of the last 60 s in the record and ends as `failed` with `limit`;
-  the price the job stored is then the newest one the proxy gives. Such a reload compares the current prices only while
-  the job has had no answer for a minute, and the history of its series unless the history job asked for it within 60 s.
+- What follows for the current prices: `price-quotes` asks for them every 30 s, with the same URL, and behind the 60 s
+  cache of the proxy only every second of its reads is answered by the source; the read between them is a hit, which
+  notes no answer. So the record holds the time of the last answer of the source, not that of the last read. Within
+  60 s of it a reload of a market asset ends as `failed` with `limit`; the price the job stored is then the newest one
+  the proxy gives. From 60 s after it the cache is empty, and until the job asks next, a moment later, a reload asks
+  itself, gets the answer of the source and is compared; the read of the job that follows is then the hit. The history
+  of its series is compared unless a job or a reload got an answer of the source for it within 60 s.
 - FPS and WFPS: the market price of ZCHF is compared like that, and their price derived anew from the stored contract
   state, which the EVM jobs keep with every block ("Contract": a derivation stores only while what it read is still
   stored; the reload then reads and derives again, up to three times, and else ends as `not_stored`). A contract

@@ -16,9 +16,15 @@ import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { AssetStateStore } from '../../src/prices/asset-states';
 import { PRICE_PERIODS } from '../../src/prices/price-periods';
 import { PriceStore } from '../../src/prices/price.store';
+import { ReceiptPriceStore } from '../../src/receipts/receipt-price.store';
 import { PERIOD_STEP_SECONDS } from '../../src/sync/prices/price-series';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
-import { ContractPriceStore, contractPriceJob, deriveContractPrice } from '../../src/sync/prices/contract-prices';
+import {
+  ContractPriceStore,
+  MARKET_PRICES_EVENT,
+  contractPriceJob,
+  deriveContractPrice,
+} from '../../src/sync/prices/contract-prices';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs, pricesModule } from '../../src/sync/prices/prices.module';
@@ -520,6 +526,74 @@ describe('price tables (step 4)', () => {
     },
   );
 
+  it.each([
+    ['a real price replaces a simulated one', false],
+    ['a simulated price replaces a real one', true],
+  ])(
+    'gives the newest point of Bitcoin the mark of its price when, within one second, %s',
+    async (_case, laterSimulated) => {
+      const db = syncDatabase();
+      const tables = ['price_quote', 'price_point', 'price_tick'];
+      const own = `"asset" = 'btc' AND "currency" = 'chf'`;
+      // What other tests left of Bitcoin in CHF is put back at the end.
+      const kept = new Map<string, unknown[]>();
+      try {
+        for (const table of tables) {
+          kept.set(table, await source.query(`SELECT * FROM "${table}" WHERE ${own}`));
+          await source.query(`DELETE FROM "${table}" WHERE ${own}`);
+        }
+        // The series of Bitcoin is the one that keeps the points of both sources: an environment that changes its
+        // source writes a real and a simulated price into it, and here both fall into one second, one that is over.
+        const t = Math.floor(Date.now() / 1000) - 5;
+        const writer = (simulated: boolean) => new PriceWriter(db, simulated);
+        const save = (simulated: boolean, ms: number, price: number) =>
+          writer(simulated).saveQuotes([
+            { asset: 'btc', quotes: [{ currency: 'chf', price }], sourceTime: new Date(t * 1000 + ms) },
+          ]);
+        const quote = async () =>
+          (await source.query(`SELECT "price", "simulated" FROM "price_quote" WHERE ${own}`))[0];
+        const heads = () =>
+          source.query(
+            `SELECT "price", "simulated" FROM "price_point" WHERE ${own} AND "time" = to_timestamp($1)
+             ORDER BY "resolution"`,
+            [t],
+          );
+        const all = (point: { price: number; simulated: boolean }) => PRICE_PERIODS.map(() => point);
+        // A point before that second in every series, which the current price then extends.
+        for (const period of PRICE_PERIODS) {
+          const step = PERIOD_STEP_SECONDS[period];
+          await writer(!laterSimulated).addPoints('btc', 'chf', period, [{ time: t - step, price: 5 }], step);
+        }
+        // The price of the former source, 100 ms into the second.
+        await save(!laterSimulated, 100, 1);
+        expect(await quote()).toEqual({ price: 1, simulated: !laterSimulated });
+        expect(await heads()).toEqual(all({ price: 1, simulated: !laterSimulated }));
+        // The price of the new source, 900 ms into the same second: the point takes its price and its mark together.
+        await save(laterSimulated, 900, 2);
+        expect(await quote()).toEqual({ price: 2, simulated: laterSimulated });
+        expect(await heads()).toEqual(all({ price: 2, simulated: laterSimulated }));
+        // The former source writes its earlier price again, and then one of the same value as the current price: it
+        // is not the current price, so neither the price nor the mark of the point follows it.
+        await save(!laterSimulated, 100, 1);
+        await save(!laterSimulated, 100, 2);
+        expect(await quote()).toEqual({ price: 2, simulated: laterSimulated });
+        expect(await heads()).toEqual(all({ price: 2, simulated: laterSimulated }));
+      } finally {
+        for (const table of tables) {
+          await source.query(`DELETE FROM "${table}" WHERE ${own}`);
+          const rows = kept.get(table) ?? [];
+          if (rows.length > 0) {
+            await source.query(
+              `INSERT INTO "${table}" SELECT * FROM json_populate_recordset(NULL::"${table}", $1::json)`,
+              [JSON.stringify(rows)],
+            );
+          }
+        }
+        await db.close();
+      }
+    },
+  );
+
   it('gives a step one point when two fills and the current price write it at once', async () => {
     const db = syncDatabase();
     const other = syncDatabase();
@@ -616,7 +690,7 @@ describe('price tables (step 4)', () => {
       const again = await instances[1].beginFresh(url);
       expect(again).not.toBeNull();
       // The answer of the first request: its time is that of the database, and the later request keeps its own note.
-      const readAt = await instances[0].answered(claim, 'fresh');
+      const readAt = (await instances[0].answered(claim, 'fresh'))!;
       const [{ now }]: { now: Date }[] = await source.query(`SELECT clock_timestamp() AS "now"`);
       expect(Math.abs(now.getTime() - readAt.getTime())).toBeLessThan(5000);
       expect(await row()).toMatchObject({ answered_at: readAt });
@@ -659,8 +733,6 @@ describe('price tables (step 4)', () => {
           requestKey(of),
         ])
       )[0];
-    const clock = async (): Promise<number> =>
-      (await source.query(`SELECT clock_timestamp() AS "now"`))[0].now.getTime();
     try {
       await source.query(`DELETE FROM "price_source_request"`);
       const [reload, job] = [new SourceRequestStore(first), new SourceRequestStore(second)];
@@ -669,7 +741,7 @@ describe('price tables (step 4)', () => {
       const noted = (await row()).asked_at;
       const regular = await job.begin(url);
       // It takes no note: the one of the reload stays, and ending the regular request takes nothing back.
-      expect(regular).toEqual({ request: claim.request, askedAt: null, recorded: true });
+      expect(regular).toEqual({ request: claim.request, askedAt: null, recorded: true, begunAt: expect.any(Date) });
       await job.failed(regular);
       expect(await row()).toEqual({ asked_at: noted, answered_at: null });
       // The proxy answers the regular request first, from the source: that answer is the one that is noted.
@@ -679,21 +751,23 @@ describe('price tables (step 4)', () => {
       await expect(reload.answered(claim, 'hit')).resolves.toEqual(filled);
       expect(await row()).toEqual({ asked_at: null, answered_at: filled });
       await expect(reload.beginFresh(url)).resolves.toBeNull();
-      // A hit long after the last answer that is noted: another user of the proxy filled the cache, at the earliest
-      // its lifetime ago. The noted answer stays as it is.
+      // Half the lifetime of the cache later a hit is still that answer.
+      await source.query(
+        `UPDATE "price_source_request" SET "answered_at" = "answered_at" - $1 * interval '1 millisecond'`,
+        [SOURCE_CACHE_MS / 2],
+      );
+      const late = (await row()).answered_at;
+      await expect(job.answered(await job.begin(url), 'hit')).resolves.toEqual(late);
+      // A hit after that: another user of the proxy filled the cache, and nobody here knows when. It has no read time,
+      // and none is made up from the clock. The noted answer stays as it is.
       await source.query(`UPDATE "price_source_request" SET "answered_at" = "answered_at" - interval '10 minutes'`);
       const old = (await row()).answered_at;
-      const before = await clock();
-      const hit = await job.answered(await job.begin(url), 'hit');
-      const after = await clock();
-      expect(hit.getTime()).toBeGreaterThanOrEqual(before - SOURCE_CACHE_MS - 1);
-      expect(hit.getTime()).toBeLessThanOrEqual(after - SOURCE_CACHE_MS);
+      await expect(job.answered(await job.begin(url), 'hit')).resolves.toBeNull();
       expect(await row()).toEqual({ asked_at: null, answered_at: old });
       // The same for a URL the record never held: the hit is read, and no answer is noted for it.
       const unknown = new URL(`${url}&x=1`);
       const claimless = { request: requestKey(unknown), askedAt: null, recorded: true };
-      const early = await job.answered(claimless, 'hit');
-      expect(early.getTime()).toBeLessThanOrEqual((await clock()) - SOURCE_CACHE_MS);
+      await expect(job.answered(claimless, 'hit')).resolves.toBeNull();
       expect(await row(unknown)).toEqual({ asked_at: null, answered_at: null });
       await expect(reload.beginFresh(unknown)).resolves.not.toBeNull();
       // Both at once, on two connections: whichever is first, the URL has one note, never one written over the other.
@@ -1063,6 +1137,189 @@ describe('price tables (step 4)', () => {
         await source.query(`DROP FUNCTION "refuse_eth"()`);
       }
     });
+
+    it('stores one answer of the source once, for the time the source names, whoever reads it out of a cache', async () => {
+      const config = readPriceSyncConfig({
+        WALLET_PRICE_URL: 'https://prices.example/simple?ids=bitcoin',
+        WALLET_PRICE_HISTORY_URL: 'https://prices.example/coins/bitcoin/chart?c={currency}&d={days}',
+        WALLET_PRICE_HOSTS: 'prices.example',
+      })!;
+      // The job that derives FPS from the price of ZCHF, which the stored prices of the other assets start: it lives
+      // across the reads, as in the service, and says when prices were stored that no event told it of.
+      const derived = syncDatabase();
+      const contractLog = new MemoryLogger();
+      const contracts = contractPriceJob(new ContractPriceStore(derived, false), new PriceWriter(derived), contractLog);
+      /**
+       * One read of the current prices by each of `instances` new sets of jobs, as after a restart, at the same time.
+       * Answers the sync times the jobs told of the prices of the other assets they stored, in ms.
+       */
+      const read = async (cache: 'fresh' | 'hit', answer: Record<string, unknown>, instances = 1) => {
+        const dbs = Array.from({ length: instances }, () => syncDatabase());
+        const told: number[] = [];
+        try {
+          await Promise.all(
+            dbs.map(async (db) => {
+              const tools = {
+                budget: UNLIMITED,
+                requests: new SourceRequestStore(db),
+                log: new MemoryLogger(),
+                retry: () => undefined,
+                stored: (syncedAt: Date) => {
+                  told.push(syncedAt.getTime());
+                  contracts.triggered!({ name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
+                },
+              };
+              const client = { getJson: async () => answer, getAnswer: async () => ({ body: answer, cache }) };
+              const jobs = priceJobs(config, client, new PriceWriter(db), tools);
+              for (const name of ['price-quotes', 'price-quotes-assets']) {
+                await jobs.find((job) => job.name === name)!.run();
+              }
+            }),
+          );
+          await contracts.run();
+        } finally {
+          await Promise.all(dbs.map((db) => db.close()));
+        }
+        return told;
+      };
+      const clock = async (): Promise<number> =>
+        new Date((await source.query(`SELECT clock_timestamp() AS "now"`))[0].now).getTime();
+      const ticks = async (asset: string): Promise<{ currency: string; time: Date; price: number }[]> =>
+        source.query(
+          `SELECT "currency", "time", "price"::float8 AS "price" FROM "price_tick" WHERE "asset" = $1
+           ORDER BY "time", "currency"`,
+          [asset],
+        );
+      const quote = async (asset: string): Promise<{ price: number; source_time: Date; synced_at: Date }> =>
+        (
+          await source.query(
+            `SELECT "price"::float8 AS "price", "source_time", "synced_at" FROM "price_quote"
+             WHERE "asset" = $1 AND "currency" = 'chf'`,
+            [asset],
+          )
+        )[0];
+      const clean = `DELETE FROM "price_source_request"; DELETE FROM "price_quote"; DELETE FROM "price_point";
+        DELETE FROM "price_tick" WHERE "asset" IN ('btc', 'ETH', 'ZCHF', 'FPS', 'WFPS');
+        DELETE FROM "frankencoin_state"; DELETE FROM "price_contract_quote"`;
+      await source.query(clean);
+      try {
+        const all = (time: Date, price: number) => ['chf', 'eur', 'usd'].map((currency) => ({ currency, time, price }));
+        // The contract of FPS has a state, and its job has run once: what it finds from now on is new to it.
+        await source.query(
+          `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, '1324061251906770474102', 2, to_timestamp($1::bigint))`,
+          [now() - 60],
+        );
+        await contracts.run();
+
+        // A quiet price: the source has named it for ten minutes, and ZCHF for a little longer. The cache of the proxy
+        // holds that answer, and this service never read it from the source.
+        const quiet = new Date((now() - 600) * 1000);
+        const quietZchf = new Date(quiet.getTime() - 20_000);
+        const still = {
+          bitcoin: every(87_000, quiet.getTime() / 1000),
+          ethereum: every(2900, quiet.getTime() / 1000),
+          frankencoin: every(1.002, quietZchf.getTime() / 1000),
+        };
+        const begun = await clock();
+        const [told] = await read('hit', still);
+        const ended = await clock();
+        // The price is stored for the time the source names, in the tick the receipts read as well.
+        const first = await quote('btc');
+        expect(first).toMatchObject({ price: 87_000, source_time: quiet });
+        expect(await ticks('btc')).toEqual(all(quiet, 87_000));
+        expect(await ticks('ETH')).toEqual(all(quiet, 2900));
+        // It counts as synced when the cache that answered can have been filled at the earliest: the lifetime of the
+        // cache before the request was begun. So a price that such hits confirm is current, however old its time is.
+        expect(first.synced_at.getTime()).toBeGreaterThanOrEqual(begun - SOURCE_CACHE_MS);
+        expect(first.synced_at.getTime()).toBeLessThanOrEqual(ended - SOURCE_CACHE_MS);
+        // The other assets of the answer have one sync time, each at its own source time, and the event tells exactly
+        // that time: the job of the contract prices finds the prices it was told of, and logs no missed event.
+        expect(await quote('ETH')).toEqual({ price: 2900, source_time: quiet, synced_at: new Date(told) });
+        expect(await quote('ZCHF')).toEqual({ price: 1.002, source_time: quietZchf, synced_at: new Date(told) });
+        expect(contractLog.entries).toEqual([]);
+        expect((await quote('FPS')).price).toBeCloseTo(1324.0612519 * 1.002, 6);
+        // The same answer again, by jobs that started anew, and then by two instances at once: still one price at the
+        // one time, and a sync time that only goes on.
+        const again = await read('hit', still);
+        const twoAtOnce = await read('hit', still, 2);
+        expect(await ticks('btc')).toEqual(all(quiet, 87_000));
+        expect(await ticks('ETH')).toEqual(all(quiet, 2900));
+        expect((await quote('btc')).synced_at.getTime()).toBeGreaterThanOrEqual(first.synced_at.getTime());
+        expect(again).toHaveLength(1);
+        expect(twoAtOnce).toHaveLength(2);
+        expect((await quote('ZCHF')).synced_at.getTime()).toBe(Math.max(told, ...again, ...twoAtOnce));
+        expect(contractLog.entries).toEqual([]);
+        // A receipt of a transaction near that time reads the price at the time of the source, and none before it.
+        const receipts = new ReceiptPriceStore(source);
+        const beforeQuiet = new Date(quiet.getTime() - 40_000);
+        const atQuiet = { price: 87_000, time: quiet, source: 'tick' };
+        await expect(receipts.priceAt('chf', beforeQuiet)).resolves.toEqual(atQuiet);
+        await expect(receipts.priceAt('chf', new Date(first.synced_at.getTime() - 60_000))).resolves.toBeNull();
+
+        // The source names a new time for its prices: a few seconds ago, later than the cache can be proved to hold.
+        await source.query(`DELETE FROM "price_source_request"`);
+        const named = new Date((now() - 5) * 1000);
+        const answer = {
+          bitcoin: every(88_000, named.getTime() / 1000),
+          ethereum: every(3000, named.getTime() / 1000),
+          frankencoin: every(1.003, named.getTime() / 1000 - 20),
+        };
+        const once = [...all(quiet, 87_000), ...all(named, 88_000)];
+        // The first read of it out of the cache: a price is never synced before the time it is of.
+        const [newer] = await read('hit', answer);
+        expect(await ticks('btc')).toEqual(once);
+        expect(await quote('btc')).toEqual({ price: 88_000, source_time: named, synced_at: named });
+        expect(await quote('ETH')).toEqual({ price: 3000, source_time: named, synced_at: named });
+        // ZCHF has its own, earlier time in that answer, and the sync time of the answer: the one the event told.
+        expect(newer).toBe(named.getTime());
+        expect(await quote('ZCHF')).toEqual({
+          price: 1.003,
+          source_time: new Date(named.getTime() - 20_000),
+          synced_at: named,
+        });
+        expect(contractLog.entries).toEqual([]);
+        // The next read of the same answer, by jobs that started anew, and then by two instances at once: the price has
+        // the time of the source at each of them, so it is stored once and nothing counts as read later.
+        await read('hit', answer);
+        await read('hit', answer, 2);
+        expect(await ticks('btc')).toEqual(once);
+        expect(await quote('btc')).toEqual({ price: 88_000, source_time: named, synced_at: named });
+        expect(contractLog.entries).toEqual([]);
+        // A receipt of a transaction before that time reads the price at its own time, and no other one before it.
+        const before = new Date(named.getTime() - 40_000);
+        await expect(receipts.priceAt('chf', before)).resolves.toEqual({ price: 88_000, time: named, source: 'tick' });
+        // Then this service is the one the source answers: the same price at the same time, now read at a known time.
+        await read('fresh', answer);
+        expect(await ticks('btc')).toEqual(once);
+        const synced = (await quote('btc')).synced_at;
+        expect(synced.getTime()).toBeGreaterThan(named.getTime());
+        expect(await quote('btc')).toEqual({ price: 88_000, source_time: named, synced_at: synced });
+        // A hit in the cache that answer filled is that answer, and one after the cache let it go is nobody's again.
+        await read('hit', answer);
+        await source.query(`UPDATE "price_source_request" SET "answered_at" = "answered_at" - interval '10 minutes'`);
+        await read('hit', answer, 2);
+        expect(await ticks('btc')).toEqual(once);
+        expect(await quote('btc')).toEqual({ price: 88_000, source_time: named, synced_at: synced });
+        await expect(receipts.priceAt('chf', before)).resolves.toEqual({ price: 88_000, time: named, source: 'tick' });
+        // A newer answer of the source in a cache nobody here filled: one more price, at the time the source names, and
+        // the prices count as read no later than the last read this service knows the time of.
+        const later = new Date(named.getTime() + 3000);
+        await read('hit', { bitcoin: every(88_100, later.getTime() / 1000) });
+        await read('hit', { bitcoin: every(88_100, later.getTime() / 1000) }, 2);
+        const twice = [...once, ...all(later, 88_100)];
+        expect(await ticks('btc')).toEqual(twice);
+        expect(await quote('btc')).toEqual({ price: 88_100, source_time: later, synced_at: synced });
+        // A time the source names that has not come: nothing of it is stored while nobody knows when it was read.
+        await read('hit', { bitcoin: every(90_000, now() + 600) });
+        expect(await ticks('btc')).toEqual(twice);
+        expect(await quote('btc')).toEqual({ price: 88_100, source_time: later, synced_at: synced });
+        // Whatever was read: every sync of the prices of the other assets that was stored was told.
+        expect(contractLog.entries).toEqual([]);
+      } finally {
+        await derived.close();
+        await source.query(clean);
+      }
+    });
   });
 
   it('never mixes simulated and real points of an asset once the source changes, and keeps those of Bitcoin', async () => {
@@ -1202,14 +1459,21 @@ describe('price tables (step 4)', () => {
       await write();
       return (await settle()).filter((payload) => !payload.startsWith(ASSETS_SYNCED));
     }
-    const save = (assets: string[], seconds: number, price = 1) =>
-      new PriceWriter(db).saveQuotes(
+    // Each write is a read of its own, later than the one before: the sync of a price is announced when its sync time
+    // moves, and two writes that read the clock in the same millisecond would have the same one.
+    let lastRead = 0;
+    const save = (assets: string[], seconds: number, price = 1) => {
+      lastRead = Math.max(Date.now(), lastRead + 1);
+      const readAt = new Date(lastRead);
+      return new PriceWriter(db).saveQuotes(
         assets.map((asset) => ({
           asset,
           quotes: (['chf', 'eur', 'usd'] as const).map((currency) => ({ currency, price })),
           sourceTime: new Date((T + seconds) * 1000),
+          readAt,
         })),
       );
+    };
     const fill = (asset: string) =>
       new PriceWriter(db).addPoints(asset, 'chf', '1d', [{ time: T - 300, price: 1 }], 300);
 

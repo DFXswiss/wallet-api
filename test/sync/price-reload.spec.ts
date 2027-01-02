@@ -310,6 +310,46 @@ describe('the job of the reloads', () => {
     expect(getJson.mock.calls.filter(([url]) => String(url) === QUOTES_ASKED)).toHaveLength(2);
   });
 
+  it('compares the current prices once the cache has let the last answer of the source go, half a minute after the quote job read a hit', async () => {
+    let cache: CacheStatus = 'fresh';
+    const { reload, source, pass, writer, getJson } = setup({ cache: () => cache });
+    const market = source as unknown as MarketSource;
+    const ids = SOURCES.map(({ marketId }) => marketId);
+    const quotesAsked = () => getJson.mock.calls.filter(([url]) => String(url) === QUOTES_ASKED).length;
+    writer.series.mockResolvedValue([
+      { time: NOW_S - 900, price: 1 },
+      { time: NOW_S - 600, price: 2 },
+    ] as never);
+    // 0 s: the quote job gets the answer of the source, which the proxy keeps for 60 s.
+    await askQuotes(market, ids);
+    // 30 s: the quote job reads again and gets that answer out of the cache. A hit notes no answer, so the record
+    // still holds the answer of 0 s, not this read.
+    pass(30_000);
+    cache = 'hit';
+    await expect(askQuotes(market, ids)).resolves.toMatchObject({ cache: 'hit', readAt: new Date(NOW) });
+    // 1 ms before 60 s: the cache still holds the answer, so a reload asks nothing for the prices and ends as `limit`.
+    pass(29_999);
+    expect(await reload(eth('1'))).toEqual([['1', 'failed', 'limit']]);
+    expect(quotesAsked()).toBe(2);
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    // 60 s: the cache is empty and the quote job has not asked yet. The reload asks, the source answers its request,
+    // and the reload is compared: successful reads of the job every 30 s do not force `limit` for good.
+    pass(1);
+    cache = 'fresh';
+    expect(await reload(eth('2', { period: '1w' }))).toEqual([['2', 'unchanged', null]]);
+    expect(quotesAsked()).toBe(3);
+    const quotes = (['chf', 'eur', 'usd'] as const).map((currency) => ({ currency, price: price[currency] }));
+    // Stored with the time the source answered the reload at.
+    const read = { sourceTime: new Date(NOW), readAt: new Date(NOW + 60_000) };
+    expect(writer.saveQuotes.mock.calls).toEqual([[[{ asset: 'ETH', quotes, ...read }]]]);
+    // The read of the quote job that follows is the hit of that answer, and the next reload waits for its cache.
+    pass(1000);
+    cache = 'hit';
+    await expect(askQuotes(market, ids)).resolves.toMatchObject({ cache: 'hit', readAt: new Date(NOW + 60_000) });
+    expect(await reload(eth('3', { period: '1m' }))).toEqual([['3', 'failed', 'limit']]);
+    expect(quotesAsked()).toBe(4);
+  });
+
   it('ends a reload of a history as `limit` when the history job asked that series within the cache', async () => {
     const { reload, source, pass, getJson, log } = setup();
     const market = source as unknown as MarketSource;
@@ -381,7 +421,7 @@ describe('the job of the reloads', () => {
 
   it('ends as `limit` when a regular request overtook its own and got the answer of the source', async () => {
     const jobs: { market?: MarketSource } = {};
-    let regular: { cache: string; readAt: Date } | null = null;
+    let regular: { cache: string; readAt: Date | null } | null = null;
     const cache = async (url: URL): Promise<CacheStatus> => {
       if (String(url) !== QUOTES_ASKED || regular !== null) {
         return 'fresh';
