@@ -157,6 +157,9 @@ module.exports = {
     'src/migrations/1798480000000-ProvenAddressOwner.ts',
     'src/migrations/1798490000000-BtcProbeTurn.ts',
     'src/migrations/1799480000000-WatchedAddressLookup.ts',
+    // The firm bound of the count of the requests that wait for their first sync.
+    'src/migrations/1799580180000-WaitingRequestBound.ts',
+    'src/migrations/1799580240000-WaitingRequestIndexes.ts',
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',

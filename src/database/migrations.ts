@@ -88,14 +88,16 @@ import { DeviceAccountIndexes1799578200000 } from '../migrations/1799578200000-D
 import { WaystoneScanRights1799578260000 } from '../migrations/1799578260000-WaystoneScanRights';
 import { EvmPayments1799580060000 } from '../migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../migrations/1799580120000-EvmSend';
+import { WaitingRequestBound1799580180000 } from '../migrations/1799580180000-WaitingRequestBound';
+import { WaitingRequestIndexes1799580240000 } from '../migrations/1799580240000-WaitingRequestIndexes';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
  *
  * The runner applies all pending migrations in one transaction. A migration that has to build an index of a live table
  * without stopping its writes commits that transaction and opens a new one behind its work
- * (`1799512100000-DfxSwapIndexes`, `1799578200000-DeviceAccountIndexes`): the migrations before it are then applied and
- * recorded, whatever a later one does.
+ * (`1799512100000-DfxSwapIndexes`, `1799578200000-DeviceAccountIndexes`, `1799580240000-WaitingRequestIndexes`): the
+ * migrations before it are then applied and recorded, whatever a later one does.
  *
  * One runner of a database runs them at a time (`WalletMigrationSource`, migration-source.ts): two containers that
  * start together never apply or record a migration twice, and the one that waits holds nothing a concurrent index
@@ -192,4 +194,6 @@ export const WALLET_MIGRATIONS = [
   WaystoneScanRights1799578260000,
   EvmPayments1799580060000,
   EvmSend1799580120000,
+  WaitingRequestBound1799580180000,
+  WaitingRequestIndexes1799580240000,
 ];
