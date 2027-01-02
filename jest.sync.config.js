@@ -1,6 +1,6 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of the
-// prices of every asset (routes, migrations `1799500000000-AssetPrice` and `1799561400000-AssetPriceLink`), of sending
+// prices of every asset (routes, migrations `1799500000000-AssetPrice` and `1799577480000-AssetPriceLink`), of sending
 // through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, the position of one asset, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
@@ -180,7 +180,7 @@ module.exports = {
     // Where the price of each asset comes from.
     'src/migrations/1799500000000-AssetPrice.ts',
     // The price source each asset of the registry names.
-    'src/migrations/1799561400000-AssetPriceLink.ts',
+    'src/migrations/1799577480000-AssetPriceLink.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.
@@ -292,6 +292,8 @@ module.exports = {
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
     // The triple key of the DFX test network v2: the hard cut of the shared mode.
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
+    // The proof that a scan read a live address, and the push of every change of `balanceStale`.
+    'src/migrations/1799561400000-WaystoneAddressScan.ts',
     // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',
@@ -307,6 +309,8 @@ module.exports = {
     'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
     'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
     'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
+    // The rules generation of every Waystone row: the standard of waystone.info on a chain of its own.
+    'src/migrations/1799561961000-WaystoneRulesVersion.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

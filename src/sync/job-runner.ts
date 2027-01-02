@@ -4,9 +4,11 @@ import { SyncMetrics } from './metrics';
 
 /**
  * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
- * although they were due, for a job that has a budget.
+ * although they were due, for a job that has a budget. `partial` is a run that did only a part of the job's work,
+ * between two whole ones: it is no success of the job, so the last success, the last error and the health stay those of
+ * the last whole run, and so does the number of series left out.
  */
-export type JobResult = { lagSeconds?: number; leftOut?: number } | void;
+export type JobResult = { lagSeconds?: number; leftOut?: number; partial?: boolean } | void;
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
@@ -156,6 +158,13 @@ export class JobRunner {
     await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
     try {
       const result = await slot.job.run();
+      if (result && result.partial) {
+        this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', {
+          job: name,
+          result: 'partial',
+        });
+        return;
+      }
       const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
       slot.lastSuccessAt = this.now();
       slot.lastError = null;

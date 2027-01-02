@@ -14,7 +14,7 @@ The key of an asset is a text such as `BTC`, `ETH` or `test:BTC`. Clients treat 
 upper and lower case included. It is the key of the asset registry (`wallet_asset_identity.id`, README.md, "Assets").
 
 An asset of the registry names its price source: `wallet_asset_identity.price_asset` (migration
-`1799561400000-AssetPriceLink`) is the key of a row of `price_source`, or null for an asset without a price source. An
+`1799577480000-AssetPriceLink`) is the key of a row of `price_source`, or null for an asset without a price source. An
 asset that is not in the registry is listed for prices when `price_source` has a row with its key. Two assets of the
 registry can so share a row, and `price_asset` there is the asset key `price_source.asset`, not the stored key below.
 

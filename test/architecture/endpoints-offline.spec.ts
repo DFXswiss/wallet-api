@@ -40,10 +40,11 @@ import { allFeaturesOn } from '../wallet-features.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 import { BUY } from '../business-receipts/business-receipt.fixtures';
 import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
-import { compactSize } from '../../src/waystone/p2mr';
+import { fromHex, p2mrAddress } from '../../src/waystone/p2mr';
 import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
-import { TRIPLE_KEY_TYPE, liveOutput } from '../../src/waystone/live/live-keys';
+import { liveOutput } from '../../src/waystone/live/live-keys';
 import { TRIPLE_KEY } from '../waystone/live/live.fixtures';
+import { largestPayment, syntheticSpend } from '../waystone/vectors/wayscript.json';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -103,21 +104,26 @@ const EMAIL_LOGIN_KDF = {
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
 
-/** A BIP-340 x-only key (the generator's x) for the Waystone cases, and a verify body from its synthetic spend. */
-const WAYSTONE_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+/** A triple key of the Waystone cases, and a verify body: its synthetic spend with the signature of all three schemes. */
+const WAYSTONE_KEY = syntheticSpend.publicKey;
 const WAYSTONE_SPEND = new WaystoneRegtestService().prepare(WAYSTONE_KEY).spend;
 const WAYSTONE_VERIFY_BODY = {
   unsignedTx: WAYSTONE_SPEND.unsignedTx,
   prevouts: WAYSTONE_SPEND.prevouts,
   inputIndex: 0,
-  witness: [],
+  witness: [syntheticSpend.signature, syntheticSpend.leaves[0].script, syntheticSpend.leaves[0].controlBlock],
 };
 
-/** A secp521r1 key of the demo leaf of the live Waystone path and its address. */
-const WAYSTONE_LIVE_KEY = `01${'23'.repeat(65)}`;
-const WAYSTONE_LIVE_ADDRESS = liveOutput('secp521r1', Buffer.from(WAYSTONE_LIVE_KEY, 'hex')).address;
-/** The stable triple key of the shared Waystone mode, and the accounts that already have their welcome grant there. */
-const WAYSTONE_STABLE = liveOutput(TRIPLE_KEY_TYPE, Buffer.from(TRIPLE_KEY, 'hex'));
+/** The registration of a triple key on the live Waystone path. */
+const waystoneRegistration = (publicKey: string) => ({
+  rulesVersion: 3,
+  keyType: 'secp256k1+secp521r1+shrincs',
+  publicKey,
+  address: liveOutput(fromHex(publicKey)).address,
+});
+const WAYSTONE_LIVE = waystoneRegistration(`${WAYSTONE_KEY.slice(0, -2)}00`);
+/** The registration of the stable key of the shared mode, and the accounts that already have their welcome grant there. */
+const WAYSTONE_STABLE = { ...waystoneRegistration(TRIPLE_KEY), stableAddress: true };
 const WAYSTONE_GRANTED_ACCOUNTS = 100_000;
 
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
@@ -147,8 +153,8 @@ const KEEPER_HISTORY_ID = `h-${'A'.repeat(22)}`;
 const KEEPER_SENT_CANCELLED = signedPayment('b', RBF_SEQUENCE);
 const KEEPER_SENT_SPED_UP = signedPayment('c', RBF_SEQUENCE);
 const KEEPER_INCOMING = spendableUtxo(100_000, '3', KEEPER_ADDRESS, false);
-const KEEPER_WAYSTONE_KEY = `01${'45'.repeat(65)}`;
-const KEEPER_WAYSTONE = liveOutput('secp521r1', Buffer.from(KEEPER_WAYSTONE_KEY, 'hex'));
+/** The key whose payment of eight inputs, the most one payment has, is signed in the vectors of the Waystone tests. */
+const KEEPER_WAYSTONE = waystoneRegistration(largestPayment.publicKey);
 const KEEPER_WATCHED_ADDRESS = p2wpkh(6, REGTEST_PARAMS);
 /** The key OpenCryptoPay pays from, on BitcoinRegtest as on every `loc`, and its two outputs: one to spend, one spent. */
 const KEEPER_PAY_KEY = 12;
@@ -304,8 +310,11 @@ type Context = {
    * the contract state or in that of the balances. It gives no body: the reload takes none.
    */
   reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'balance_reload') => Promise<undefined>;
-  /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
-  waystoneSubmitBody: () => Promise<unknown>;
+  /**
+   * The body of a Waystone submit: a payment of eight inputs, prepared for this case and signed. With `behind`, another
+   * submit of that size is on its way first, whose last signature does not hold, so all its inputs are checked too.
+   */
+  waystoneSubmitBody: (behind?: boolean) => Promise<unknown>;
   /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
   waystoneStableBody: () => Promise<unknown>;
   /** Checks that the stable registration created the welcome grant (the statement that also sends its `NOTIFY`). */
@@ -568,7 +577,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/waystone/regtest/live/address',
       session: true,
-      json: { keyType: 'secp521r1', publicKey: WAYSTONE_LIVE_KEY, address: WAYSTONE_LIVE_ADDRESS },
+      json: WAYSTONE_LIVE,
     },
     {
       route: 'POST /v1/wallet/waystone/regtest/live/faucet',
@@ -598,7 +607,8 @@ function cases(context: Context): Case[] {
       session: true,
       json: () =>
         context.after('POST /v1/wallet/waystone/regtest/live/address', {
-          destination: WAYSTONE_LIVE_ADDRESS,
+          rulesVersion: 3,
+          destination: WAYSTONE_LIVE.address,
           amountSats: 1000,
         }),
     },
@@ -2012,7 +2022,7 @@ function successCases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/waystone/regtest/live/prepare',
       session: 'keeper',
-      json: () => context.synced({ destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 }),
+      json: () => context.synced({ rulesVersion: 3, destination: WAYSTONE_LIVE.address, amountSats: 1000 }),
     },
     {
       route: 'POST /v1/wallet/waystone/regtest/live/submit',
@@ -2022,6 +2032,17 @@ function successCases(context: Context): Case[] {
       path: '/v1/wallet/waystone/regtest/live/submit',
       session: 'keeper',
       json: () => context.waystoneSubmitBody(),
+    },
+    {
+      // The longest a submit waits for its signature check, and the last one of this endpoint, so the one its response
+      // time is taken from.
+      route: 'POST /v1/wallet/waystone/regtest/live/submit',
+      label: 'submit behind another payment of the largest size, all the queue of the signature checks holds',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/submit',
+      session: 'keeper',
+      json: () => context.waystoneSubmitBody(true),
     },
     // The registration as Staging and Production get it: shared mode, stable triple key, the welcome grant created and
     // announced in the same transaction. The case of the isolated mode above creates none. measure.js enters the last
@@ -2355,6 +2376,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   /** The session of an e-mail account of its own (the password change case). */
   let emailToken: string;
   let keeperToken: string;
+  /** The submit a case sent ahead of its own (`waystoneSubmitBody`). */
+  let waystoneAhead: Promise<unknown> | undefined;
   let submitBody: unknown;
   // Four software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, one
   // signs the step-up of the password change (the revoke cases revoke the second one), and one is the account's of the
@@ -2496,41 +2519,48 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return undefined;
     },
-    // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
-    waystoneSubmitBody: async () => {
-      const body = await context().synced({ destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 });
-      const prepared = await post('/v1/wallet/waystone/regtest/live/prepare', body, keeperToken);
-      const unsigned = Buffer.from(prepared.unsignedTx, 'hex');
-      const witnesses = prepared.inputs.map((input: { leafScript: string; controlBlock: string }) => {
-        const items = [
-          Buffer.alloc(64, 1),
-          Buffer.from(input.leafScript, 'hex'),
-          Buffer.from(input.controlBlock, 'hex'),
-        ];
-        return Buffer.concat([compactSize(items.length), ...items.flatMap((item) => [compactSize(item.length), item])]);
+    // The service checks every signature, so the outputs are those of a payment the vectors hold signed.
+    waystoneSubmitBody: async (behind) => {
+      const dataSource = app.get(DataSource);
+      // The payment of an earlier case spent these outputs; this one is prepared from the same ones.
+      await dataSource.query('DELETE FROM waystone_payment WHERE txid = $1', [largestPayment.txid]);
+      await dataSource.query('DELETE FROM waystone_prepare WHERE unsigned_tx = $1', [largestPayment.unsignedTx]);
+      await dataSource.query('DELETE FROM waystone_utxo WHERE script_pubkey = $1', [largestPayment.scriptPubKey]);
+      for (const { txid, vout, amountSats } of largestPayment.utxos) {
+        await dataSource.query(
+          `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase, rules_version)
+           VALUES ($1, $2, $3, $4, 50, false, 3)`,
+          [txid, vout, largestPayment.scriptPubKey, amountSats],
+        );
+      }
+      const body = await context().synced({
+        rulesVersion: 3,
+        destination: p2mrAddress(fromHex(largestPayment.destinationScriptPubKey).slice(2), 'bcrt'),
+        amountSats: largestPayment.amountSats,
       });
-      // The segwit form: version, marker and flag, inputs and outputs, one witness per input, lock time.
-      const signedTx = Buffer.concat([
-        unsigned.subarray(0, 4),
-        Buffer.from([0x00, 0x01]),
-        unsigned.subarray(4, -4),
-        ...witnesses,
-        unsigned.subarray(-4),
-      ]);
-      return { prepareId: prepared.prepareId, signedTx: signedTx.toString('hex') };
+      const prepared = await post('/v1/wallet/waystone/regtest/live/prepare', body, keeperToken);
+      expect(prepared.unsignedTx).toBe(largestPayment.unsignedTx);
+      if (behind) {
+        // From the end: lock time (4 bytes), control block (1 + 1), leaf script (1 + 150), hash type (1), then the last
+        // byte of the last SHRINCS signature.
+        const forged = Buffer.from(largestPayment.signedTx, 'hex');
+        forged[forged.length - 159] ^= 1;
+        waystoneAhead = post(
+          '/v1/wallet/waystone/regtest/live/submit',
+          { prepareId: prepared.prepareId, signedTx: forged.toString('hex') },
+          keeperToken,
+          400,
+        );
+      }
+      return { prepareId: prepared.prepareId, signedTx: largestPayment.signedTx };
     },
     waystoneStableBody: async () => {
       await storeGrantedWaystoneAccounts(app.get(DataSource));
-      return {
-        keyType: TRIPLE_KEY_TYPE,
-        publicKey: TRIPLE_KEY,
-        address: WAYSTONE_STABLE.address,
-        stableAddress: true,
-      };
+      return WAYSTONE_STABLE;
     },
     waystoneGrantStored: async () => {
       const dataSource = app.get(DataSource);
-      const script = Buffer.from(WAYSTONE_STABLE.scriptPubKey).toString('hex');
+      const script = Buffer.from(liveOutput(fromHex(TRIPLE_KEY)).scriptPubKey).toString('hex');
       const grants = await dataSource.query(`SELECT status FROM waystone_grant WHERE script_pubkey = $1`, [script]);
       expect(grants).toEqual([{ status: 'pending' }]);
     },
@@ -2605,7 +2635,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
     // The node state as the sync service writes it, so the live Waystone routes reach their logic.
-    await dataSource.query(`INSERT INTO waystone_node_state (id, status, height) VALUES (1, 'ok', 100)`);
+    await dataSource.query(`INSERT INTO waystone_node_state (id, status, height, rules_version, rules_checked_at)
+       VALUES (1, 'ok', 100, 3, now())`);
     // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
@@ -2646,11 +2677,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeEvmHistory(dataSource);
     keeperToken = await registerPasskey(keeper);
     await storeKeeperRows(dataSource, keeper.credentialId);
-    await post(
-      '/v1/wallet/waystone/regtest/live/address',
-      { keyType: 'secp521r1', publicKey: KEEPER_WAYSTONE_KEY, address: KEEPER_WAYSTONE.address },
-      keeperToken,
-    );
+    await post('/v1/wallet/waystone/regtest/live/address', KEEPER_WAYSTONE, keeperToken);
     guard.take();
   }, 60_000);
 
@@ -2690,6 +2717,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       } finally {
         switchedOff?.mockRestore();
         backToIsolated?.();
+      }
+      if (waystoneAhead) {
+        expect(await waystoneAhead).toMatchObject({ code: 'WaystoneWitnessInvalid' });
+        waystoneAhead = undefined;
       }
       const { status, code } = answer;
       // Work the request started without awaiting it counts as well.
@@ -2902,24 +2933,24 @@ async function storeGrantedWaystoneAccounts(dataSource: DataSource): Promise<voi
   await dataSource.query(`INSERT INTO wallet_account (id) SELECT id FROM ${accounts}`);
   await dataSource.query(
     `INSERT INTO waystone_live_address (wallet_account_id, key_type, public_key, address, script_pubkey, leaf_script,
-       control_block, key_version, stable)
-     SELECT id, $1, lpad(to_hex(n), 292, '0'), 'address-' || n, script, '4c93a7' || lpad(to_hex(n), 292, '0') || 'ac',
-       'c3', 167, true FROM ${accounts}`,
-    [TRIPLE_KEY_TYPE],
+       control_block, key_version, stable, rules_version)
+     SELECT id, $1, '43' || lpad(to_hex(n), 292, '0'), 'address-' || n, script, '4c9343' || lpad(to_hex(n), 292, '0') || 'ac',
+       'c3', 67, true, 3 FROM ${accounts}`,
+    [WAYSTONE_STABLE.keyType],
   );
   await dataSource.query(
     `INSERT INTO waystone_grant (id, wallet_account_id, address, script_pubkey, status, txid, signed_tx, fee_sats,
-       block_hash, height, signed_at)
-     SELECT id, id, 'address-' || n, script, 'confirmed', txid, repeat('00', 250), 1000, repeat('0', 64), 50, now()
+       block_hash, height, signed_at, rules_version)
+     SELECT id, id, 'address-' || n, script, 'confirmed', txid, repeat('00', 250), 1000, repeat('0', 64), 50, now(), 3
        FROM ${accounts}`,
   );
   await dataSource.query(
-    `INSERT INTO waystone_incoming (txid, vout, script_pubkey, amount_sats, block_hash, height)
-     SELECT txid, 0, script, 10000, repeat('0', 64), 50 FROM ${accounts}`,
+    `INSERT INTO waystone_incoming (txid, vout, script_pubkey, amount_sats, block_hash, height, rules_version)
+     SELECT txid, 0, script, 10000, repeat('0', 64), 50, 3 FROM ${accounts}`,
   );
   await dataSource.query(
-    `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase)
-     SELECT txid, 0, script, 10000, 50, false FROM ${accounts}`,
+    `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase, rules_version)
+     SELECT txid, 0, script, 10000, 50, false, 3 FROM ${accounts}`,
   );
   await dataSource.query(
     'ANALYZE wallet_account, waystone_live_address, waystone_grant, waystone_incoming, waystone_utxo',
@@ -3132,7 +3163,7 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
-  await dataSource.query(`UPDATE waystone_node_state SET checked_at = now()`);
+  await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);
 }
 
@@ -3302,11 +3333,11 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
       Buffer.from(decodeWalletAddress(network, KEEPER_ADDRESS).script).toString('hex'),
     ],
   );
-  // Two outputs of the live Waystone address, one for the prepare and one for the submit.
+  // An output of the live Waystone address for the prepare; the submit stores the outputs its payment spends.
   await dataSource.query(
-    `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase)
-     VALUES ($1, 0, $2, 50000, 50, false), ($1, 1, $2, 50000, 50, false)`,
-    ['5a'.repeat(32), Buffer.from(KEEPER_WAYSTONE.scriptPubKey).toString('hex')],
+    `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase, rules_version)
+     VALUES ($1, 0, $2, 50000, 50, false, 3)`,
+    ['5a'.repeat(32), largestPayment.scriptPubKey],
   );
   await dataSource.query(
     `INSERT INTO lnurl_lookup (id, wallet_account_id, kind, target, status, error_code, resolved_at)

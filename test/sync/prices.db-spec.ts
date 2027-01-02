@@ -408,7 +408,7 @@ describe('price tables (step 4)', () => {
     ).rejects.toThrow('check constraint');
   });
 
-  // `wallet_asset_identity.price_asset` (migration `1799561400000-AssetPriceLink`).
+  // `wallet_asset_identity.price_asset` (migration `1799577480000-AssetPriceLink`).
   describe('the price source of an asset of the registry', () => {
     const links = (): Promise<{ id: string; price_asset: string | null }[]> =>
       source.query(`SELECT "id", "price_asset" FROM "wallet_asset_identity" ORDER BY "sort_order"`);

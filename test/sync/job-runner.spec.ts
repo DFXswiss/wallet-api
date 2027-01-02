@@ -97,6 +97,31 @@ describe('JobRunner', () => {
     await runner.stop();
   });
 
+  it('keeps the last success and the last error of the whole runs over a partial one', async () => {
+    const results = [async () => undefined, async () => Promise.reject(new Error('node busy'))];
+    const { runner, db, metrics, timers, advance } = setup(
+      [{ name: 'parts', intervalMs: 100, run: async () => (results.shift() ?? (async () => ({ partial: true })))() }],
+      { staleAfterMs: 10_000 },
+    );
+    runner.start();
+    await timers.fire();
+    const lastSuccessAt = new Date(1_000_000).toISOString();
+    advance(5_000);
+    await timers.fire();
+    advance(5_000);
+    const before = db.calls.length;
+    await timers.fire();
+    expect(runner.health()).toEqual([{ job: 'parts', lastSuccessAt, lastError: 'node busy', healthy: true }]);
+    advance(1);
+    await timers.fire();
+    expect(runner.health()).toEqual([{ job: 'parts', lastSuccessAt, lastError: 'node busy', healthy: false }]);
+    // Only that they ran is written, no success.
+    expect(db.calls.slice(before).map((call) => call.params)).toEqual([['parts'], ['parts']]);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'parts', result: 'ok' })).toBe(1);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'parts', result: 'partial' })).toBe(2);
+    await runner.stop();
+  });
+
   it('names an independent job as one in its health, also while it fails', async () => {
     const down = async () => {
       throw new Error('node away');

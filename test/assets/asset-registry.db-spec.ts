@@ -23,7 +23,7 @@ import { EvmAccounts1799541600000 } from '../../src/migrations/1799541600000-Evm
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
 import { WaystoneAsset1799555100000 } from '../../src/migrations/1799555100000-WaystoneAsset';
 import { EvmLiveHeads1799557300000 } from '../../src/migrations/1799557300000-EvmLiveHeads';
-import { AssetPriceLink1799561400000 } from '../../src/migrations/1799561400000-AssetPriceLink';
+import { AssetPriceLink1799577480000 } from '../../src/migrations/1799577480000-AssetPriceLink';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
 import { freshSchema } from '../sync/support/database';
@@ -595,7 +595,7 @@ describe('the central asset registry', () => {
         const identity = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
         const waystone = new WaystoneAsset1799555100000();
-        const priceLink = new AssetPriceLink1799561400000();
+        const priceLink = new AssetPriceLink1799577480000();
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
         // Migrations go down in reverse order: the later ones, which require an asset of every entry, first.
         await priceLink.down(runner);
@@ -651,7 +651,7 @@ describe('the central asset registry', () => {
       try {
         const migration = new EvmAssets1799520000000();
         const waystone = new WaystoneAsset1799555100000();
-        const priceLink = new AssetPriceLink1799561400000();
+        const priceLink = new AssetPriceLink1799577480000();
         const before = await content();
         await priceLink.down(runner);
         await waystone.down(runner);
@@ -677,7 +677,7 @@ describe('the central asset registry', () => {
         const migration = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
         const waystone = new WaystoneAsset1799555100000();
-        const priceLink = new AssetPriceLink1799561400000();
+        const priceLink = new AssetPriceLink1799577480000();
         const before = await assets();
         await priceLink.down(runner);
         await waystone.down(runner);
@@ -707,7 +707,7 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
-        await new AssetPriceLink1799561400000().down(runner);
+        await new AssetPriceLink1799577480000().down(runner);
         await new EvmLiveHeads1799557300000().down(runner);
         await new WaystoneAsset1799555100000().down(runner);
         // Its tables refer to the entries, so the registry can go only after them.
@@ -733,7 +733,7 @@ describe('the central asset registry', () => {
         await new EvmReceive1799548800000().up(runner);
         await new WaystoneAsset1799555100000().up(runner);
         await new EvmLiveHeads1799557300000().up(runner);
-        await new AssetPriceLink1799561400000().up(runner);
+        await new AssetPriceLink1799577480000().up(runner);
       } finally {
         await runner.release();
       }
