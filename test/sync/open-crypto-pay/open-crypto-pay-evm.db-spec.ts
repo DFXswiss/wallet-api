@@ -223,7 +223,7 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       expect(await row(paid)).toMatchObject({ status: 'broadcast' });
       // And no other payment of the account takes the next nonce behind one its provider took and no block has.
       expect(await codeOf(own.payments.prepareTransfer(own.account, NETWORK, transfer))).toBe('PaymentUnresolved');
-      const same ={ ...second, key: { link: `${LINK}x`, paymentId: paid.key.paymentId } };
+      const same = { ...second, key: { link: `${LINK}x`, paymentId: paid.key.paymentId } };
       expect(await codeOf(own.payments.prepareHandover(own.account, NETWORK, same))).toBe('OpenCryptoPayUnresolved');
     });
 
@@ -653,9 +653,9 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       await own.real.broadcast(paid.raw, async () => true);
       await look(own);
       expect(await row(paid)).toMatchObject({ status: 'broadcast', handover_unseen_since: null, sends: 0 });
-      expect(
-        await codeOf(own.payments.replace(own.account, NETWORK, paid.prepareId, 'cancel', 'normal')),
-      ).toBe('PaymentNotCancellable');
+      expect(await codeOf(own.payments.replace(own.account, NETWORK, paid.prepareId, 'cancel', 'normal'))).toBe(
+        'PaymentNotCancellable',
+      );
 
       // The note is written with the role of the sync service, and only a change of it.
       const store = new EvmPaymentSyncStore(limited);
