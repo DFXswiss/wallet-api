@@ -114,7 +114,7 @@ export class EvmFollowJob implements SyncJob {
     await this.nonces.start(head);
     const { free } = this.flights;
     if (free > 0) {
-      for (const payment of await store.takeDue(network.id, confirmed, MIN_BACKOFF_MS, free, this.flights.ids)) {
+      for (const payment of await store.takeDue(network.id, head, confirmed, MIN_BACKOFF_MS, free, this.flights.ids)) {
         this.flights.launch(payment.id, () => this.follow(head, payment));
       }
     }
