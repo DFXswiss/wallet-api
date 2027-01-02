@@ -43,9 +43,7 @@ export function offer(overrides: Partial<OpenCryptoPayOffer> = {}): OpenCryptoPa
   };
 }
 
-export function activation(
-  overrides: Partial<OpenCryptoPayBitcoinActivation> = {},
-): OpenCryptoPayBitcoinActivation {
+export function activation(overrides: Partial<OpenCryptoPayBitcoinActivation> = {}): OpenCryptoPayBitcoinActivation {
   return { address: PROVIDER_ADDRESS, amountSats: SATS, expiresAt: QUOTE_EXPIRATION, ...overrides };
 }
 
@@ -75,7 +73,10 @@ export const EVM_PREPARE = '00000000-0000-4000-8000-00000000d0e1';
 export const EVM_HASH: Hex = `0x${'ab'.repeat(32)}`;
 
 /** The way of paying {@link EVM_TOKEN} as an offer stores it. */
-export function evmOffered(asset: OpenCryptoPayEvmAsset = EVM_TOKEN, overrides: Partial<OfferedMethod> = {}): OfferedMethod {
+export function evmOffered(
+  asset: OpenCryptoPayEvmAsset = EVM_TOKEN,
+  overrides: Partial<OfferedMethod> = {},
+): OfferedMethod {
   const { id, ...evm } = asset;
   return { id, amount: EVM_AMOUNT, minFeeRate: EVM_MIN_GAS_PRICE, available: true, evm, ...overrides };
 }

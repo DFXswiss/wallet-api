@@ -156,7 +156,9 @@ describe('the price per gas of a payment its provider broadcasts', () => {
         priorityFee: normal.priorityFee,
       });
     }
-    expect(handoverPrice(base, FEES, 'slow', fast.maxFee)?.priorityFee).toBe(paymentPrice(base, FEES, 'slow').priorityFee);
+    expect(handoverPrice(base, FEES, 'slow', fast.maxFee)?.priorityFee).toBe(
+      paymentPrice(base, FEES, 'slow').priorityFee,
+    );
   });
 
   it('is none once the provider asks for more than twice the price of fast', () => {
@@ -282,10 +284,10 @@ describe('submitting the payment of an OpenCryptoPay link on an EVM network', ()
       { amount: '6' },
     ]) {
       const { payments, inside } = paymentsWith(stored);
-      expect([other, await codeOf(payments.submit(ACCOUNT, 'Base', dto as never, 'session', { ...asked, ...other }))]).toEqual([
+      expect([
         other,
-        notFound,
-      ]);
+        await codeOf(payments.submit(ACCOUNT, 'Base', dto as never, 'session', { ...asked, ...other })),
+      ]).toEqual([other, notFound]);
       expect(inside.queue).not.toHaveBeenCalled();
     }
   });

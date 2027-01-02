@@ -4,7 +4,11 @@ import { OPEN_CRYPTO_PAY_TABLE } from './1799552160000-OpenCryptoPay';
 
 const EVM_TABLES = ['evm_prepared_payment', 'evm_outgoing_transaction'] as const;
 /** What the sync service writes of a hand-over; the endpoints write the other new columns with the row. */
-export const OPEN_CRYPTO_PAY_EVM_SYNC_UPDATE = ['handover_sent_at', 'handover_attempts', 'handover_attempt_at'] as const;
+export const OPEN_CRYPTO_PAY_EVM_SYNC_UPDATE = [
+  'handover_sent_at',
+  'handover_attempts',
+  'handover_attempt_at',
+] as const;
 
 /**
  * OpenCryptoPay payments on the EVM networks (feature `openCryptoPay`, README.md "OpenCryptoPay").
@@ -75,9 +79,7 @@ export class OpenCryptoPayEvm1799583000000 implements MigrationInterface {
    */
   async down(queryRunner: QueryRunner): Promise<void> {
     // Before the look, so no payment is submitted between it and the end of the transaction.
-    await queryRunner.query(
-      `LOCK TABLE "evm_outgoing_transaction", "evm_prepared_payment" IN ACCESS EXCLUSIVE MODE`,
-    );
+    await queryRunner.query(`LOCK TABLE "evm_outgoing_transaction", "evm_prepared_payment" IN ACCESS EXCLUSIVE MODE`);
     const [{ standing }] = await queryRunner.query(
       `SELECT count(*)::int AS "standing" FROM "evm_outgoing_transaction"
        WHERE "handover_until" IS NOT NULL AND NOT ("status" = 'rejected' AND "handover_sent_at" IS NULL)`,

@@ -1438,7 +1438,9 @@ What then holds for it without further code:
 `transfer`. Swap (`dfxSwap`, #420), OpenCryptoPay (`openCryptoPay`, #418) and the exchange and savings of dEURO and
 Frankencoin (`dEUROFrankencoin`, #423) are switches of other tasks: this series neither builds nor reads them. A payment
 of such a feature that leaves an EVM address goes through this outbox and therefore needs `evm` as well; what else its
-switch depends on is stated by its own pull request.
+switch depends on is stated by its own pull request. The payment of an OpenCryptoPay link is such a payment
+(README.md, "OpenCryptoPay"): a `transfer` of this outbox that its provider broadcasts instead of the broadcaster
+(`handover_until`), with the cancellation of this document as its only recovery.
 
 ## 10. Endpoints
 

@@ -210,7 +210,13 @@ describe('the routes of OpenCryptoPay', () => {
     const { app, service, call } = await start();
     try {
       // Whatever the client names of the recipient, the asset, the amount or the network is dropped.
-      const forged = { assetId: 'Polygon:USDT', recipient: `0x${'11'.repeat(20)}`, amount: '1', max: true, network: 'Base' };
+      const forged = {
+        assetId: 'Polygon:USDT',
+        recipient: `0x${'11'.repeat(20)}`,
+        amount: '1',
+        max: true,
+        network: 'Base',
+      };
       const prepared = await call('POST', `/${ID}/evm/prepare`, { ...EVM_PREPARE_BODY, ...forged });
       expect([prepared.status, prepared.headers.get('cache-control')]).toEqual([202, 'no-store']);
       expect(await prepared.json()).toEqual({ prepareId: PREPARE, state: 'estimating', paymentId: ID });
@@ -222,7 +228,10 @@ describe('the routes of OpenCryptoPay', () => {
       expect((service.submitEvm.mock.calls[0] as unknown[]).slice(0, 3)).toEqual([ACCOUNT, ID, EVM_SUBMIT_BODY]);
 
       // The stored outcome of a payment that is sent or has ended answers 200.
-      service.submitEvm.mockResolvedValue({ httpStatus: 200, body: { prepareId: PREPARE, state: 'sent', paymentId: ID } });
+      service.submitEvm.mockResolvedValue({
+        httpStatus: 200,
+        body: { prepareId: PREPARE, state: 'sent', paymentId: ID },
+      });
       const sent = await call('POST', `/${ID}/evm/submit`, { prepareId: PREPARE });
       expect([sent.status, await sent.json()]).toEqual([200, { prepareId: PREPARE, state: 'sent', paymentId: ID }]);
 

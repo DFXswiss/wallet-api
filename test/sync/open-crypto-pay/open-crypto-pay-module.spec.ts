@@ -412,7 +412,11 @@ describe('the EVM networks in the OpenCryptoPay module of the sync service', () 
     // Known to the registry, but not sent by the wallet.
     { ...ZCHF, send: false },
   ];
-  const evmOn = { walletFamilies: { evm: true }, walletFeatures: { openCryptoPay: true }, walletNetworks: { Polygon: true } };
+  const evmOn = {
+    walletFamilies: { evm: true },
+    walletFeatures: { openCryptoPay: true },
+    walletNetworks: { Polygon: true },
+  };
   const onPrd = <T>(work: () => Promise<T>) => withSwitchesAsync('prd', evmOn, work);
   const tokenUri = (chainId = EVM_CHAIN_ID) =>
     `ethereum:${EVM_TOKEN.contract}@${chainId}/transfer?address=${EVM_RECIPIENT}&uint256=${EVM_AMOUNT}`;
@@ -438,10 +442,8 @@ describe('the EVM networks in the OpenCryptoPay module of the sync service', () 
       { walletFamilies: onlyEvm, walletFeatures: features, walletNetworks: networksOff },
       async () => expect(openCryptoPayOn('prd')).toBe(false),
     );
-    await withSwitchesAsync(
-      'prd',
-      { walletFamilies: onlyEvm, walletFeatures: { openCryptoPay: false } },
-      async () => expect(openCryptoPayOn('prd')).toBe(false),
+    await withSwitchesAsync('prd', { walletFamilies: onlyEvm, walletFeatures: { openCryptoPay: false } }, async () =>
+      expect(openCryptoPayOn('prd')).toBe(false),
     );
     // Simulated everywhere else: a payment signed there is invalid on every real network.
     for (const environment of ['loc', 'dev', 'stg'] as const) {
@@ -686,7 +688,13 @@ describe('the EVM networks in the OpenCryptoPay module of the sync service', () 
         async () => json({}, 429),
         async () => json({ message: 'No actual quote found' }, 404),
         async () => json({ message: 'Failed to handle hex payment plp_1: nonce too low' }, 400),
-        async () => json({ message: `Failed to handle hex payment plp_1: Transaction ${EVM_HASH} already assigned to another quote` }, 400),
+        async () =>
+          json(
+            {
+              message: `Failed to handle hex payment plp_1: Transaction ${EVM_HASH} already assigned to another quote`,
+            },
+            400,
+          ),
         async () => json({ txId: `0x${'cd'.repeat(32)}` }),
       ]) {
         const { db, log, run } = setup(evmHandoverRows({ attempts: 3 }), { enabled: undefined, fetch });
@@ -720,7 +728,14 @@ describe('the EVM networks in the OpenCryptoPay module of the sync service', () 
 
   it('shares the batch of a run with Bitcoin, and wakes on the payments of both', async () => {
     await onPrd(async () => {
-      const bitcoinRow = { id: OUTGOING, txid: TXID, rawHex: RAW_HEX, attempts: 1, offer: offer(), previousSentAt: null };
+      const bitcoinRow = {
+        id: OUTGOING,
+        txid: TXID,
+        rawHex: RAW_HEX,
+        attempts: 1,
+        offer: offer(),
+        previousSentAt: null,
+      };
       const evmRow = { ...bitcoinRow, id: EVM_OUTGOING, txid: EVM_HASH, rawHex: RAW, network: 'Polygon', from: FROM };
       let bitcoinLeft = 4;
       const urls: string[] = [];

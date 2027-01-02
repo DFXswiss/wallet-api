@@ -347,12 +347,14 @@ describe('the stored row of an OpenCryptoPay payment', () => {
       sendLookupId: null,
     });
     // Prepared and not submitted: no transaction yet.
-    expect(toOpenCryptoPayRow({ id: PAYMENT, evmStatus: null, evmSent: false, evmPrepareId: EVM_PREPARE })).toMatchObject(
-      { evmHandover: null, evmPrepareId: EVM_PREPARE },
+    expect(
+      toOpenCryptoPayRow({ id: PAYMENT, evmStatus: null, evmSent: false, evmPrepareId: EVM_PREPARE }),
+    ).toMatchObject({ evmHandover: null, evmPrepareId: EVM_PREPARE });
+    expect(toOpenCryptoPayRow({ id: PAYMENT, evmStatus: 'rejected', evmHash: EVM_HASH, evmSent: false })).toMatchObject(
+      {
+        evmHandover: { status: 'rejected', sent: false, recoverableAt: null },
+      },
     );
-    expect(toOpenCryptoPayRow({ id: PAYMENT, evmStatus: 'rejected', evmHash: EVM_HASH, evmSent: false })).toMatchObject({
-      evmHandover: { status: 'rejected', sent: false, recoverableAt: null },
-    });
   });
 });
 
@@ -375,7 +377,10 @@ describe('the ways of paying on the EVM networks', () => {
     });
     expect(evmMethod(EVM_COIN)).toMatchObject({ id: 'Polygon:POL', asset: 'POL', decimals: 18, contract: null });
     expect(offeredWay(evmOffered(), 'Bitcoin')).toEqual(evmMethod(EVM_TOKEN));
-    expect(offeredWay(offer().methods[1], 'BitcoinRegtest')).toMatchObject({ family: 'bitcoin', network: 'BitcoinRegtest' });
+    expect(offeredWay(offer().methods[1], 'BitcoinRegtest')).toMatchObject({
+      family: 'bitcoin',
+      network: 'BitcoinRegtest',
+    });
     // An id of the registry without what the offer stored of it is no way of paying.
     expect(offeredWay({ id: 'Polygon:USDT', amount: '1', minFeeRate: 0, available: true }, 'Bitcoin')).toBeUndefined();
   });
@@ -422,7 +427,9 @@ describe('the ways of paying on the EVM networks', () => {
       [false, 'networkOff'],
     ]);
     const refused = offeredRow({ offer: offer({ methods: [evmOffered(EVM_TOKEN, { available: false })] }) });
-    expect(paymentView(refused, NOW, polygonOn).methods).toMatchObject([{ available: false, reason: 'providerUnavailable' }]);
+    expect(paymentView(refused, NOW, polygonOn).methods).toMatchObject([
+      { available: false, reason: 'providerUnavailable' },
+    ]);
   });
 
   it('are selecting until the provider named the address, then ready or failed as every activated way', () => {
@@ -470,7 +477,12 @@ describe('the ways of paying on the EVM networks', () => {
       outcomeUnknown: false,
       recoverableAt: null as string | null,
     };
-    expect(paymentView(evmRow(), NOW, polygonOn)).toMatchObject({ status: 'ready', lightning: null, bitcoin: null, evm });
+    expect(paymentView(evmRow(), NOW, polygonOn)).toMatchObject({
+      status: 'ready',
+      lightning: null,
+      bitcoin: null,
+      evm,
+    });
     expect(paymentView(evmRow({ evmPrepareId: EVM_PREPARE }), NOW, polygonOn).evm).toEqual({
       ...evm,
       prepareId: EVM_PREPARE,
@@ -492,9 +504,15 @@ describe('the ways of paying on the EVM networks', () => {
       offer: offer({ methods: [evmOffered(EVM_COIN, { minFeeRate: 0 })] }),
       selectedMethod: EVM_COIN.id,
       activationMethod: EVM_COIN.id,
-      activation: evmActivation({ evm: { network: 'Polygon', chainId: EVM_CHAIN_ID, assetId: EVM_COIN.id, contract: null } }),
+      activation: evmActivation({
+        evm: { network: 'Polygon', chainId: EVM_CHAIN_ID, assetId: EVM_COIN.id, contract: null },
+      }),
     });
-    expect(paymentView(coin, NOW, polygonOn).evm).toMatchObject({ assetId: 'Polygon:POL', contract: null, minGasPrice: '0' });
+    expect(paymentView(coin, NOW, polygonOn).evm).toMatchObject({
+      assetId: 'Polygon:POL',
+      contract: null,
+      minGasPrice: '0',
+    });
     // A way the offer does not hold anymore names no lowest price either.
     expect(paymentView({ ...coin, offer: offer() }, NOW, polygonOn).evm?.minGasPrice).toBe('0');
   });
@@ -507,7 +525,10 @@ describe('the ways of paying on the EVM networks', () => {
     const chosen = bitcoinRow({ selectedMethod: EVM_TOKEN.id });
     expect(paymentView(chosen, NOW, polygonOn)).toMatchObject({ status: 'selecting', bitcoin: null, evm: null });
     // Once a transaction was submitted the block stays, whatever is chosen.
-    const paid = evmRow({ selectedMethod: BITCOIN_METHOD_ID, evmHandover: evmHandover({ status: 'confirmed', sent: true }) });
+    const paid = evmRow({
+      selectedMethod: BITCOIN_METHOD_ID,
+      evmHandover: evmHandover({ status: 'confirmed', sent: true }),
+    });
     expect(paymentView(paid, NOW, polygonOn)).toMatchObject({ status: 'confirmed', evm: { state: 'confirmed' } });
     // A row read without the EVM columns has none.
     const bare = evmRow();

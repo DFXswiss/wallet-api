@@ -250,7 +250,10 @@ export class OpenCryptoPayService {
    * payment has none, 403 as every route of the network while it is off, 409 `OpenCryptoPayMethodUnavailable` while the
    * network pays no link here.
    */
-  private evmWay(row: OpenCryptoPayRow): { activation: OpenCryptoPayEvmActivation; payments: OpenCryptoPayEvm['payments'] } {
+  private evmWay(row: OpenCryptoPayRow): {
+    activation: OpenCryptoPayEvmActivation;
+    payments: OpenCryptoPayEvm['payments'];
+  } {
     const { activation } = row;
     if (!isEvmActivation(activation)) {
       throw walletError(409, 'OpenCryptoPayNotReady');

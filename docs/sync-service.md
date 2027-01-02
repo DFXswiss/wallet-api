@@ -1335,10 +1335,11 @@ more.
 ## OpenCryptoPay
 
 The part `src/sync/open-crypto-pay/` (README.md, "OpenCryptoPay") runs only while the feature `openCryptoPay` is on and at
-least one of the networks `Lightning` and `Bitcoin` (on `loc` `BitcoinRegtest`) is, with its family; otherwise it has no
-job, no listener and no request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
-data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `openCryptoPay.handovers` by
-`NOTIFY btc_outgoing`; both also run every 2 seconds.
+least one of the networks `Lightning` and `Bitcoin` (on `loc` `BitcoinRegtest`) is, with its family, or, on `prd`, one
+of the EVM networks with the family `evm`; otherwise it has no job, no listener and no request. It asks only hosts of
+the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer data. The job
+`openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `openCryptoPay.handovers` by `NOTIFY btc_outgoing` and,
+with an EVM network, `NOTIFY evm_outgoing`; both also run every 2 seconds.
 
 - `openCryptoPay.payments` reads the pending links (merchant, amount, quote, ways of paying) and activates a chosen
   Bitcoin payment (`GET` of the link's callback with `quote`, `method` and `asset`). It writes a result only while the row
@@ -1370,12 +1371,45 @@ payment not found …`) does not: a repeated delivery of one request gets it aft
   also while the feature is off; one it may have waits for the chain or the user's recovery. The log names the txid and
   the kind of outcome, never the transaction or the link.
 
+- **EVM networks.** Both jobs serve the EVM networks that are on, outside `prd` none (there the EVM part is simulated).
+  `openCryptoPay.payments` reads the assets of these networks the wallet sends (`wallet_asset`, once per run) and
+  keeps of a link's ways only those whose network and asset both sides have; the offer stores chain id and contract
+  of each. It activates a chosen way like a Bitcoin one and stores the answer only when its `ethereum:` URI has one of
+  the two forms (`ethereum:<address>@<chainId>?value=<wei>`, `ethereum:<contract>@<chainId>/transfer?address=<address>&uint256=<units>`)
+  and names the chain id and the contract of the registry, a recipient of the form of an address and the amount of the
+  offer; anything else is a stored refusal (`malformedAnswer`, `amountMismatch`, `noMethod` or `expired`), and no
+  request follows it.
+
+  `openCryptoPay.handovers` takes an EVM row (`evm_outgoing_transaction` with `handover_until`) in the same batch as
+  the Bitcoin rows and hands its signed transaction over with the same request (`hex` with `0x`). The EVM broadcaster
+  never takes, starts, repeats or counts such a row, whatever its status and also after a restart, a retry or a
+  roll-back of its versions (`HANDOVER_EXCLUDED` in `src/sync/evm/evm-payment-store.ts`). What becomes of the version
+  is decided in `src/evm/evm-payment-states.ts` alone:
+
+  | Outcome                                                                       | The version                                                      |
+  | ----------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+  | the provider answers with the hash of this transaction                        | event `sent`: `accepted`; the follower looks for it at once      |
+  | the first hand-over is refused with one of the 400s below                     | event `refused`: `rejected`, nonce and funds free                |
+  | the connection was never made, or the host is not listed                      | `queued`, as before the hand-over; tried again                   |
+  | anything else, as for Bitcoin, and any refusal after an earlier hand-over     | `queued`, unknown; tried again until `handover_until`            |
+
+  The list of the EVM refusals that prove that nothing was broadcast (`DFX_EVM_REFUSED_BEFORE_BROADCAST`) stands
+  beside Bitcoin's and holds only what the provider checks before it claims the quote or before it sends: the method
+  is not offered, the hex is no transaction, and the checks of the decoded transaction (`HEX validation failed …`,
+  `Fee … lower than min fee …`). An answer that the quote is already assigned, a revert, every text of a node and every
+  404, 429 and 5xx prove nothing. From the first hand-over on the follower looks for the transaction, so the chain
+  decides whatever the provider answers, or does not. After `handover_until` the EVM broadcast job ends a row that was
+  never handed over (`rejected`, `handoverExpired` in its run), also while the feature is off; one the provider may
+  have waits for the chain or the user's cancellation at the same nonce. The log names the kind of outcome, never the
+  transaction, an address or the link.
+
 - `openCryptoPay.purge` removes payments without a transaction after 24 hours, once an hour.
 
 **Deploy condition.** A sync container of an image without this part broadcasts a hand-over row itself. The feature is
 switched on in an environment only once its sync container runs an image with it. Once a payment was handed over, the sync
 container never goes back to an image without this part, and the migration refuses its rollback: a reorganization of the
-chain makes even a confirmed payment due again, and only `handover_until` keeps the broadcaster from sending it.
+chain makes even a confirmed payment due again, and only `handover_until` keeps the broadcaster from sending it. The
+same holds for the EVM networks and the migration `1799583000000-OpenCryptoPayEvm`.
 
 ## Fiat balances
 

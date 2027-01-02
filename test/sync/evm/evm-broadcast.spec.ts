@@ -1143,7 +1143,9 @@ describe('a payment its provider broadcasts', () => {
 
   it('is left out by the one condition of every statement that hands a payment to a node', async () => {
     expect(HANDOVER_EXCLUDED).toBe('"handover_until" IS NULL');
-    const { calls, store } = recording((sql) => (sql.includes('"broadcast_at" IS NOT NULL AS "sent"') ? [queuedVersion] : []));
+    const { calls, store } = recording((sql) =>
+      sql.includes('"broadcast_at" IS NOT NULL AS "sent"') ? [queuedVersion] : [],
+    );
     // The take, whatever made the row due: a submit, a retry, a restart or the roll-back of a reorganization.
     expect(await store.takeQueued('Base', 5_000, 60_000, [])).toBeNull();
     expect(squeezed(calls[0].sql)).toContain(
@@ -1165,7 +1167,11 @@ describe('a payment its provider broadcasts', () => {
 
   it('notes a start only for a payment this service sends', async () => {
     const { store } = recording((sql) =>
-      sql.includes('"broadcast_at" IS NOT NULL AS "sent"') ? [queuedVersion] : sql.includes('RETURNING "id"') ? [{ id: '7' }] : [],
+      sql.includes('"broadcast_at" IS NOT NULL AS "sent"')
+        ? [queuedVersion]
+        : sql.includes('RETURNING "id"')
+          ? [{ id: '7' }]
+          : [],
     );
     expect(await store.startSend('Base', { id: '7', from: FROM, nonce: '1' } as never)).toEqual({
       number: 1,

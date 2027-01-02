@@ -133,7 +133,8 @@ export class OpenCryptoPayMethodDto {
   decimals: number;
 
   @ApiProperty({
-    description: 'In base units of the asset (sats, or the smallest unit of an asset of an EVM network), a decimal string.',
+    description:
+      'In base units of the asset (sats, or the smallest unit of an asset of an EVM network), a decimal string.',
     example: '15000',
   })
   amount: string;

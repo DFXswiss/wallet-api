@@ -1660,9 +1660,20 @@ every way of paying the link offers and this wallet serves (`OPEN_CRYPTO_PAY_MET
 | --------------- | --------- | ----------- | ------------- | -------------------------------------------------------------------------- |
 | `Lightning:BTC` | `spark`   | `Lightning` | `Spark:BTC`   | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")    |
 | `Bitcoin:BTC`   | `bitcoin` | `Bitcoin`   | `Bitcoin:BTC` | a Bitcoin payment the device signs and the **provider** broadcasts (below) |
+| `<network>:<symbol>` | `evm` | an EVM network | the asset of the registry with that id | a payment of the family `evm` the device signs and the **provider** broadcasts (below, "EVM networks") |
 
-A further asset or network is one more entry of that list: the routes, the payment and the table name a way of paying
-only by its `id`, family, network, asset and decimals. A way the link offers and the list does not have is left out.
+The ways of the EVM networks are not in that list: they follow from the asset registry (`wallet_asset`, section
+"Assets"). Each asset the wallet sends (`send`) on an EVM network that pays a link here is a way of paying, with the id of
+the registry as its `id` (`Polygon:USDT`; the provider names the method by the network and the asset by the symbol). It is
+offered only when the link offers it **and** the wallet serves it: the family `evm` and the network are on, and the
+environment is `prd` (`openCryptoPayEvmNetworks`). Everywhere else the EVM networks are simulated (section "EVM
+networks"), a payment there is signed for the chain id of the simulation, and no provider could take it, so no EVM way is
+offered and nothing is asked for one. A way that was offered while its network paid a link stays in `methods` with
+`available` `false` and the `reason` `networkOff` once it does not.
+
+A further asset or network outside the EVM networks is one more entry of that list: the routes, the payment and the table
+name a way of paying only by its `id`, family, network, asset and decimals. A way the link offers and the wallet does not
+serve is left out.
 
 The environment decides which Bitcoin network pays (`openCryptoPayBitcoin`), never the client: `BitcoinRegtest` where that
 network is effective, which it is only on `loc`, else mainnet. On `loc` the way keeps its `id` and is answered with the
@@ -1671,11 +1682,14 @@ network `BitcoinRegtest` and the asset `BitcoinRegtest:BTC`, so a local DFX API 
 The routes read and write only the database; the sync service asks the provider ([docs/sync-service.md](docs/sync-service.md),
 "OpenCryptoPay"). They are the same for a passkey account and a password account.
 
-**Guard order.** 403 `WalletFeatureDisabled` while the feature is off; 403 `WalletFamilyDisabled` while `spark` and
-`bitcoin` are both off, 403 `WalletNetworkDisabled` while `Lightning` and `Bitcoin` are both switched off; the session
+**Guard order.** 403 `WalletFeatureDisabled` while the feature is off; 403 `WalletFamilyDisabled` while every family
+that pays a link is off (`spark`, `bitcoin`, and `evm` where its networks pay one), 403 `WalletNetworkDisabled` while
+each of their networks is switched off (`Lightning`, `Bitcoin`, and the EVM networks that pay a link); the session
 (401); the body (400); the budget (429 `OpenCryptoPayRateLimited`: 20 opened, renewed or selected payments per account
-and minute in each running instance; the Bitcoin steps take the budgets of `POST prepare` and `POST submit`). The Bitcoin
-steps also need the family `bitcoin` and its network. A payment of another account is 404 `OpenCryptoPayNotFound`.
+and minute in each running instance; the steps that prepare and submit take the budgets of the Bitcoin `POST prepare` and
+`POST submit`, as the routes of the EVM networks do). The Bitcoin steps also need the family `bitcoin` and its network,
+the EVM steps the family `evm` and the network of the chosen way. A payment of another account is 404
+`OpenCryptoPayNotFound`.
 
 | Route (`/v1/wallet/open-crypto-pay/payments`) | Body                                                                                                  | Answer                                                                                                |
 | --------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -1687,17 +1701,39 @@ steps also need the family `bitcoin` and its network. A payment of another accou
 | `POST /:id/submit`                            | as the Bitcoin `POST submit`                                                                          | 202, the answer of the Bitcoin `POST submit` and `paymentId`                                          |
 | `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                       | 201, as `prepare`, and `originalFee` (sats) and `originalTransaction` (signed, hex) of the payment    |
 | `POST /:id/recover/submit`                    | as the Bitcoin `POST submit`                                                                          | 202, as `submit`                                                                                      |
+| `POST /:id/evm/prepare`                       | `fee`: `slow`, `normal` or `fast`                                                                     | 202, the payment of the EVM `POST prepare` (`estimating`) and `paymentId`                             |
+| `POST /:id/evm/submit`                        | as the EVM `POST submit`: `prepareId`, `transaction`, `confirmation`                                  | 202 while `queued`, else 200: the payment of the EVM `POST submit` and `paymentId`                    |
 
-A prepared payment is confirmed with the passkey and released through the Bitcoin routes
+A prepared Bitcoin payment is confirmed with the passkey and released through the Bitcoin routes
 (`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`; the network is the `blockchain` of
-the prepared payment).
+the prepared payment). A prepared payment of an EVM network is read, confirmed and released through the routes of that
+family (`GET /v1/wallet/evm/:network/payments/:prepareId`, `POST …/prepare/:prepareId/confirm/begin` and `…/cancel`;
+section "Sending on an EVM network"), with the `network` of the `evm` block.
 
 **The payment.** `id`, `status`, `errorCode`, `link`, `merchant` (`displayName`, `recipientName`), `description`,
 `requested` (`currency`, `amount`), `quote` (`id`, `expiresAt`), `methods` (`id`, `family`, `network`, `assetId`,
 `symbol`, `decimals`, `amount` in base units, `available`, and `reason` `networkOff` or `providerUnavailable`),
 `selectedMethodId`, `amountChanged` (a renewal asks for something else than the user saw), `lightning` (`lookupId`),
-`bitcoin` (`address`, `amountSats`, `minFeeRateSatPerVb`, `txid`, `outcomeUnknown`, `recoverableAt`), `createdAt`,
-`updatedAt`.
+`bitcoin` (`address`, `amountSats`, `minFeeRateSatPerVb`, `txid`, `outcomeUnknown`, `recoverableAt`), `evm` (below),
+`createdAt`, `updatedAt`.
+
+`evm` is null unless a way of an EVM network is chosen and the provider named where it pays, or a transaction was signed
+for it:
+
+| Field            | Content                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `network`        | the EVM network of the way, the `:network` of the routes of the family                                    |
+| `chainId`        | the chain id the provider named, which is the one the payment is signed for (a number)                    |
+| `assetId`        | the asset of the registry that pays                                                                       |
+| `contract`       | the contract of a token with its EIP-55 checksum; null for the coin of the network                        |
+| `recipient`      | the address that is paid, with its EIP-55 checksum                                                        |
+| `amount`         | in the smallest unit of the asset, a decimal string                                                       |
+| `minGasPrice`    | the lowest price per gas the provider takes, in wei, a decimal string; `0` when it names none             |
+| `prepareId`      | the payment of the family `evm` that pays: the one that was signed, else the newest prepared one; or null |
+| `state`          | the state of the signed transaction (`queued`, `broadcast`, `confirmed`, `rejected`, `reverted`, `replaced`); null before |
+| `hash`           | the hash of the signed transaction; null before                                                           |
+| `outcomeUnknown` | it was handed to the provider and nothing is known of it yet                                              |
+| `recoverableAt`  | from when on the nonce may be taken back (ISO 8601); null while it may not                                |
 
 | `status`    | Meaning                                                                                                                                 |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1706,12 +1742,12 @@ the prepared payment).
 | `selecting` | chosen: the sync service asks the provider for the address                                                                              |
 | `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                                      |
 | `submitted` | signed and stored; its outcome is not known                                                                                             |
-| `accepted`  | the provider broadcast the Bitcoin transaction                                                                                          |
-| `confirmed` | the Lightning payment went through, or the transaction is in a block                                                                    |
-| `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch`, `amountChanged` or `refused` |
+| `accepted`  | the provider took the transaction and broadcast it                                                                                      |
+| `confirmed` | the Lightning payment went through, or the transaction is in a block (on an EVM network: at the confirmed depth, and it moved the asset) |
+| `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch`, `amountChanged`, `refused`, or `reverted`: the transaction of an EVM network is in a block and moved nothing |
 | `expired`   | the quote ran out before it was paid, or the link asks for another payment now                                                          |
 | `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`)         |
-| `recovered` | the coins were taken back                                                                                                               |
+| `recovered` | the coins were taken back; on an EVM network the nonce was used by the cancellation or by another transaction                           |
 
 **Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
 payment is a Spark send like every other of a lookup, the device's direct check included
@@ -1768,11 +1804,58 @@ payment, and the account still cannot pay a second time (below).
    fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
    `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
 
-**Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
-account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
+**EVM networks.** The way of an asset on an EVM network is carried out like Bitcoin's, with the payments of the family
+`evm` (section "Sending on an EVM network").
+
+1. `select` has the sync service ask the provider where the way pays to. The provider answers a payment URI, and the sync
+   service reads exactly its two forms and nothing else (`parseEvmPaymentUri`,
+   `src/open-crypto-pay/evm-payment-uri.ts`): `ethereum:<address>@<chain id>?value=<wei>` for the coin of the network and
+   `ethereum:<contract>@<chain id>/transfer?address=<address>&uint256=<units>` for a token. It is taken only when the
+   network is the one of the way, the chain id the one the wallet signs for, the form and the contract those of the asset
+   in the registry (the coin has none, a token exactly its own), the recipient a valid address (an EIP-55 checksum has to
+   be right) that is no contract of the registry on that network, and the amount exactly the one the user was offered.
+   Another amount is `amountMismatch`; everything else (another scheme, a parameter it does not know such as `gas` or
+   `gasPrice`, another function, a name in place of an address, an amount with a fraction or an exponent) is
+   `malformedAnswer`. Each is stored for the payment (`failed`); nothing is guessed. A way whose asset the registry does
+   not send anymore, or has another contract for, ends `noMethod` without a request.
+2. `evm/prepare` prepares a transfer of that asset to that recipient with that amount; the client names only `fee`. It is
+   estimated and answered as every other payment of the family, and ends 15 seconds before the quote (410
+   `OpenCryptoPayExpired` from then on). Its highest price per gas is raised to the lowest one the provider takes
+   (`evm.minGasPrice`, the `minFee` of the link); a lowest price above twice the price of `fast` is no price of that
+   network anymore and answers 409 `OpenCryptoPayMethodUnavailable`, and one above 1,000,000 gwei makes the way not
+   `available` at all. The provider compares with its own price of the moment, so a payment can still be refused for its
+   price; then nothing was broadcast (step 4).
+3. `evm/submit` checks the signed transaction as the EVM `POST submit` does (exactly the prepared fields, the signature of
+   the account's address, the transaction confirmation) and stores it in the outbox with `handover_until`. Only the
+   payment that was prepared for what the link asks for now is taken (asset, recipient, amount; else 404
+   `PrepareNotFound`), and `POST /v1/wallet/evm/:network/submit` does not take it either (404 `PrepareNotFound`): a
+   payment for a provider is never queued for this service's broadcaster, and the other way round. The sync service hands
+   it to the provider. **wallet-api never broadcasts it**: every statement that hands a payment to a node leaves out a row
+   with `handover_until` (the take of the broadcaster, the note of a start, the second send of a lost transaction and the
+   wake-up), also after a restart, a retry or the roll-back of a reorganization. It is never sped up (`speedUp.possible`
+   `false`).
+4. The nonce and the funds stay reserved until the outcome is known, and while the payment is `queued` every other
+   payment of the account on that network answers 409 `PaymentUnresolved`. The provider answers the hash of the
+   transaction it took (`accepted`); from then on the chain decides: `confirmed`, or `failed` with `reverted` when the
+   transaction is in a block and moved nothing (its fee is paid and the merchant got nothing; the link can be paid
+   again). A refusal that proves that nothing was broadcast ends it `rejected` with `refused`
+   ([docs/sync-service.md](docs/sync-service.md) lists them, beside Bitcoin's). A transaction that was never handed over
+   before `handover_until` ends `rejected` with `expired`. After an answer that never came (a timeout, a 5xx) or any
+   other refusal nothing is released (`outcomeUnknown`): it is handed over again until `handover_until`, and the sync
+   service looks for the transaction on the chain all the while, so a block or a used nonce settles it.
+5. Recovery: the nonce of a payment that never got into a block is taken back with the cancellation of the family,
+   `POST /v1/wallet/evm/:network/payments/:prepareId/cancel` with `evm.prepareId`, from `evm.recoverableAt` on: one hour
+   after the last hand-over of a payment without a known outcome, 14 days after that of one the provider accepted, and
+   only while neither a block nor a used nonce says that it went through (409 `PaymentNotCancellable` before). The
+   cancellation is an ordinary version of the payment at the same nonce, which this service broadcasts; at most one of
+   the two is ever in a block, and the payment is `recovered` once the cancellation is. There is no speed-up: the merchant
+   counts on exactly the transaction the provider holds.
+
+**Never paid twice.** The submit of a payment on Bitcoin or an EVM network and the creation and signing of the Spark send
+take one lock per account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
 (`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
 payment of the same link has no known outcome, and for good once one of the same payment of the provider is `accepted` or
-`confirmed`, whichever way (one that is `recovered` paid nothing). So an account pays a payment of the provider once, also
+`confirmed`, whichever way (one that is `recovered`, or `reverted` on an EVM network, paid nothing). So an account pays a payment of the provider once, also
 one for several payers (mode `Multiple`), which the provider would take from the same payer again. This limit stands
 because the offer does not say the mode of the payment, and the provider may go on offering a paid payment for one payer:
 it ends that one only at the completion status the merchant configured. The block can be lifted only for an offer that
@@ -1784,7 +1867,7 @@ Errors of the feature's own: 400 `DestinationUnrecognized` and `DestinationUnsup
 link of a listed host, 404 `OpenCryptoPayNotFound`, 409 `OpenCryptoPayNotReady`, `OpenCryptoPayMethodUnavailable`,
 `OpenCryptoPayUnresolved` and `OpenCryptoPayNotRecoverable`, 410 `OpenCryptoPayExpired`, 429 `OpenCryptoPayRateLimited`
 (also while the account has 5 payments that are not read yet). The Bitcoin steps add the codes of `POST prepare` and
-`POST submit`.
+`POST submit`, the EVM steps those of the prepare and the submit of the family `evm`.
 
 **Storage.** `open_crypto_pay_payment` (migration `1799552160000-OpenCryptoPay`) holds the link, the offer, the choice and
 the address. The endpoints may insert the link and write the choice, the sync service writes the offer and the address;
@@ -1795,9 +1878,17 @@ or the feature is on again and the user takes them back. The migration cannot be
 was handed to the provider, whatever became of it: after a reorganization of the chain even a confirmed one would be
 broadcast by this service. The revert then fails and changes nothing; to stop the feature, switch it off.
 
-**What the device cannot check.** The address and amount of a Bitcoin payment reach the device through the sync service.
-The device checks that it signs exactly what the user saw, not that the provider named it; for Lightning the direct check
-closes this gap. A client shows address and amount before it signs.
+The payments of the EVM networks are stored as every other one of the family. Migration `1799583000000-OpenCryptoPayEvm`
+adds to `evm_prepared_payment` and `evm_outgoing_transaction` the payment they pay (`open_crypto_pay_id`) and
+`handover_until`, and to the outbox the hand-over (`handover_sent_at`, `handover_attempts`, `handover_attempt_at`); all
+are null for every other payment. The same holds as for Bitcoin: a signed payment the provider never got ends `rejected`
+when its quote runs out, by the broadcaster of its network and whatever the switch says, and the migration cannot be
+reverted once a payment was handed to the provider.
+
+**What the device cannot check.** The address and amount of a Bitcoin payment, and the recipient, asset and amount of a
+payment on an EVM network, reach the device through the sync service. The device checks that it signs exactly what the
+user saw, not that the provider named it; for Lightning the direct check closes this gap. A client shows recipient and
+amount before it signs.
 
 ## Esplora proxy
 

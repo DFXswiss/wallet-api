@@ -1052,6 +1052,8 @@ function cases(context: Context): Case[] {
         ['submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
         ['recover/prepare', { changeAddress: KEEPER_PAY_ADDRESS, feeRateSatPerVb: 2 }],
         ['recover/submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
+        ['evm/prepare', { fee: 'normal' }],
+        ['evm/submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transaction: '0x00' }],
       ] as const
     ).map(([action, json]): Case => ({
       route: `POST /v1/wallet/open-crypto-pay/payments/:id/${action}`,

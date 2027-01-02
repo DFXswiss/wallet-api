@@ -256,8 +256,7 @@ export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (netw
   const showBitcoin = activation !== null && (row.selectedMethod === BITCOIN_METHOD_ID || handover !== null);
   // The activation is that of the way it was made for; it is shown while that way is chosen, or was paid with.
   const evm = isEvmActivation(row.activation) ? row.activation : null;
-  const showEvm =
-    evm !== null && (row.activationMethod === row.selectedMethod || (row.evmHandover ?? null) !== null);
+  const showEvm = evm !== null && (row.activationMethod === row.selectedMethod || (row.evmHandover ?? null) !== null);
   // Kept when another way is chosen; shown then only when its send is the one that pays.
   const sendStands = row.sendStatus === 'completed' || SEND_UNRESOLVED.has(row.sendStatus as string);
   const showLightning = row.lookupId !== null && (row.selectedMethod === LIGHTNING_METHOD_ID || sendStands);

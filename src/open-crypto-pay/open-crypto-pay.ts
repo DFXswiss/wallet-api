@@ -165,7 +165,10 @@ export type OfferedMethod = {
 };
 
 /** The way of paying an offered method stands for; undefined for one this wallet does not serve. */
-export function offeredWay(offered: OfferedMethod, bitcoin: OpenCryptoPayBitcoinNetwork): OpenCryptoPayMethod | undefined {
+export function offeredWay(
+  offered: OfferedMethod,
+  bitcoin: OpenCryptoPayBitcoinNetwork,
+): OpenCryptoPayMethod | undefined {
   return offered.evm ? evmMethod({ id: offered.id, ...offered.evm }) : openCryptoPayMethod(offered.id, bitcoin);
 }
 

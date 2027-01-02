@@ -619,9 +619,11 @@ describe('the payment of an OpenCryptoPay link on an EVM network', () => {
       [evmRow({ lookupId: LOOKUP, sendStatus: 'unknown' }), NOW, 409, 'OpenCryptoPayUnresolved'],
     ] as const) {
       const { service, evm } = setup([row], { ...prd, now: () => now });
-      expect([row.evmHandover, now, await walletCodeAsync(() => service.prepareEvm(ACCOUNT, PAYMENT, 'normal'))]).toEqual(
-        [row.evmHandover, now, { status, code }],
-      );
+      expect([
+        row.evmHandover,
+        now,
+        await walletCodeAsync(() => service.prepareEvm(ACCOUNT, PAYMENT, 'normal')),
+      ]).toEqual([row.evmHandover, now, { status, code }]);
       expect(evm.prepareHandover).not.toHaveBeenCalled();
     }
   });
