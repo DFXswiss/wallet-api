@@ -118,6 +118,8 @@ function payment(versions: EvmFollowedVersion[]) {
     usedAt: Infinity,
     /** The transactions the provider has in that block. */
     transactions: [] as { hash: Hex; from: Hex; nonce: number }[],
+    /** Every page of that block says that there is another one. */
+    isPartial: false,
   };
   const parents = new EvmParents();
   for (let height = 1; height <= HEAD.height; height += 1) {
@@ -233,10 +235,16 @@ function payment(versions: EvmFollowedVersion[]) {
     jest
       .spyOn(provider, 'nonce')
       .mockImplementation(async (_address, hash) => (parseInt(hash.slice(-2), 16) >= options.usedAt ? 2 : 1));
-    jest.spyOn(provider, 'nonceUser').mockImplementation(async (height, address, nonce) => {
+    jest.spyOn(provider, 'nonceUser').mockImplementation(async (height, address, nonce, skip = 0) => {
       const listed = height === options.usedAt ? options.transactions : [];
       const user = listed.find((transaction) => transaction.from === address && transaction.nonce === nonce);
-      return { hash: blockHash(height), user: user?.hash ?? null, next: null };
+      return {
+        hash: blockHash(height),
+        // With one of somebody else, as every block has.
+        transactions: [hashOf('0x04'), ...listed.map(({ hash }) => hash)],
+        user: user?.hash ?? null,
+        next: options.isPartial ? skip + 1 : null,
+      };
     });
     const jobs = paymentJobs(
       {
@@ -478,7 +486,8 @@ describe('a payment whose nonce is used', () => {
       await own.job().follow();
     };
     own.options.usedAt = DEEP;
-    // No receipt, and the block names none of the address: nobody knows who used the nonce.
+    // No receipt, and what was read of the block names none of the address: nobody knows yet who used the nonce.
+    own.options.isPartial = true;
     for (const transactions of [[], [{ ...winner, from: OTHER }], [{ ...winner, nonce: 2 }]]) {
       own.options.transactions = transactions;
       await look();
@@ -491,6 +500,33 @@ describe('a payment whose nonce is used', () => {
     await look();
     expect(own.versions).toMatchObject([{ status: 'replaced', endedHeight: DEEP }]);
     expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'replaced' })).toBe(1);
+  });
+
+  it.each([
+    ['queued', unsent],
+    ['broadcast', original],
+  ] as const)('is not %s anymore once its block was read in full without any version of it', async (_status, first) => {
+    const own = payment([first, { ...first, id: '2', version: 1 }]);
+    const replace = jest.spyOn(own.store, 'replace');
+    own.options.usedAt = DEEP;
+    own.due.push('1');
+    await own.job().follow();
+    // A contract creation by delegated code raises the nonce, and no transaction of that nonce exists.
+    expect(own.versions).toMatchObject([1, 2].map(() => ({ status: 'replaced', height: null, endedHeight: DEEP })));
+    const { block } = provenAt(DEEP);
+    const passed = { absent: [hashOf(RAW['1']), hashOf(RAW['2'])], block };
+    expect(replace.mock.calls).toEqual([['Base', HEAD, expect.objectContaining({ id: '1' }), passed]]);
+    expect(own.sent).toEqual([]);
+    expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'replaced' })).toBe(1);
+  });
+
+  it('gets its own block when that lists it, also where nothing says that it used the nonce', async () => {
+    const own = payment([original]);
+    own.options.usedAt = DEEP;
+    own.options.transactions = [{ ...winner, hash: hashOf(RAW['1']), from: OTHER }];
+    own.due.push('1');
+    await own.job().follow();
+    expect(own.versions).toEqual([{ ...original, height: DEEP }]);
   });
 
   it('is not replaced by a transaction that can still be reorganised', async () => {

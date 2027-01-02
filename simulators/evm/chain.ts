@@ -57,6 +57,8 @@ export type MinedTransaction = {
   type: 0 | 2 | 4 | typeof DEPOSIT_TYPE;
   /** Of a transaction of type 4: what one address signed, and whether it was valid and raised its nonce. */
   authorization?: { authority: Hex; entry: AuthorizationEntry; applied: boolean };
+  /** The address whose delegated code created a contract in it, which raised its nonce. No node answers that. */
+  creator?: Hex;
   from: Hex;
   to: Hex;
   nonce: number;
@@ -310,6 +312,16 @@ export class SimulatedChain {
     return hash;
   }
 
+  /**
+   * A call of the faucet, with 1 wei, in the next block, in which the delegated code of this address creates a contract.
+   * It raises the nonce of the address, and neither a transaction nor an authorization of that nonce exists.
+   */
+  createContract(creator: Hex): Hex {
+    const hash = this.deposit(creator, null, 1n);
+    Object.assign(this.state.mined.at(-1), { creator });
+    return hash;
+  }
+
   // What the RPC reads.
 
   /**
@@ -389,7 +401,8 @@ export class SimulatedChain {
     const authorized = mined.filter(
       ({ authorization }) => authorization?.applied && authorization.authority === address,
     );
-    return mined.filter((transaction) => transaction.from === address).length + authorized.length;
+    const created = mined.filter(({ creator }) => creator === address);
+    return mined.filter((transaction) => transaction.from === address).length + authorized.length + created.length;
   }
 
   balance(address: Hex, contract: Hex | null, height = this.height()): bigint {

@@ -162,6 +162,7 @@ export class AlchemyProvider implements EvmProvider {
         );
         return {
           hash: parseHash(ofHeight(read, height).hash),
+          transactions: transactions.map((transaction) => parseHash(transaction.hash)),
           sent: sent === undefined ? null : parseHash(sent.hash),
           authorizations: transactions.flatMap(({ hash, authorizationList }) =>
             ((authorizationList ?? []) as Json[])
@@ -174,21 +175,21 @@ export class AlchemyProvider implements EvmProvider {
     if (block === null) {
       return null;
     }
-    const { hash, sent, authorizations } = block;
+    const { hash, transactions, sent, authorizations } = block;
     if (sent !== null) {
-      return { hash, user: sent, next: null };
+      return { hash, transactions, user: sent, next: null };
     }
     const end = Math.min(skip + AUTHORIZATIONS_PER_PAGE, authorizations.length);
     for (let at = skip; at < end; at += 1) {
       if (parseAuthority(authorizations[at].entry) === address) {
-        return { hash, user: authorizations[at].hash, next: null };
+        return { hash, transactions, user: authorizations[at].hash, next: null };
       }
       if ((at - skip + 1) % RECOVERIES_AT_ONCE === 0) {
         // Each recovery takes about a millisecond: everything else in the process goes on in between.
         await new Promise((resolve) => setImmediate(resolve));
       }
     }
-    return { hash, user: null, next: end < authorizations.length ? end : null };
+    return { hash, transactions, user: null, next: end < authorizations.length ? end : null };
   }
 
   /**

@@ -52,7 +52,10 @@ export type EvmSendStart = {
   isAlone: boolean;
 };
 
-/** `mined`, `ended` and `overtaken` need a proven transaction: the store accepts them with nothing else (`lockProof`). */
+/**
+ * `mined`, `ended` and `overtaken` need their proof: the store accepts them with nothing else (`lockProof`). It is a
+ * transaction in a proven block, and for `overtaken` also the block in which the nonce passed without any of ours.
+ */
 export type EvmPaymentEvent =
   /** A node took it, or can have it. */
   | { type: 'sent'; id: string }
@@ -64,7 +67,7 @@ export type EvmPaymentEvent =
   | { type: 'mined'; id: string; height: number }
   /** Its block has the confirmed depth. */
   | { type: 'ended'; id: string; height: number; status: 'confirmed' | 'reverted' }
-  /** A transaction that is none of these versions used the nonce, at this block of confirmed depth. */
+  /** The nonce was used at this block of confirmed depth, and by none of these versions. */
   | { type: 'overtaken'; height: number }
   /** Every block above this height is gone. */
   | { type: 'reorganised'; forkHeight: number };

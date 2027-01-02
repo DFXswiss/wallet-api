@@ -2628,7 +2628,7 @@ writes the database only; no route passes a request on to a node. The routes are
   fee do not settle.
 - **States.** `estimating`, then `prepared` or `refused`, then `queued` (not with a node yet), `broadcast`, and at the
   depth of the network `confirmed`. `reverted`: it is in a block, but moved nothing, and cost its fee. `rejected`: no
-  node ever took it. `replaced`: another transaction with its nonce is in the block, or the very same transaction was
+  node ever took it. `replaced`: its nonce was used and not by this payment, or the very same transaction was
   sent under another `prepareId` after this one was refused or had expired. `expired`: not submitted within 10
   minutes, released, or followed by a new `prepare`. The last two send `changed` with `chain`; the 10 minutes end at
   `expiresAt`, which the app knows, and no event tells of it. After a reorganisation of the chain a payment that had
@@ -2686,7 +2686,7 @@ A `reason` has a sentence of its own in `userMessage`, because the sentence of t
 A speed-up or a cancellation that was not sent says nothing of the payment it belongs to. So each error of such a version
 (`PrepareExpired`, `PrepareNotFound`, `PaymentNotSubmitted`, `NonceTaken`, `TransactionMismatch`, `SignatureInvalid`,
 `BroadcastRejected` and the errors of the confirmation) has the `reason` `evmPaymentInProgress` while the payment can
-still be mined, and `evmPaymentOvertaken` when another transaction, which is proven, took its nonce (a submit answers
+still be mined, and `evmPaymentOvertaken` once its nonce is proven to be used without it (a submit answers
 `NonceTaken` then). While the payment is being checked, and once it or its cancellation is in a block, the answer is the
 code of that instead. The same holds for a payment that was refused or had expired when
 the very same transaction was sent under another `prepareId`: its answers tell of that one. An app must not offer to pay again after any of these. An id

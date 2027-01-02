@@ -20,6 +20,14 @@ import { EvmBlock, EvmProvider, EvmProviderUnavailable, EvmReceipt, EvmTransacti
  */
 export type EvmProvenTransaction = { hash: Hex; block: EvmProvenBlock };
 
+/**
+ * The block in which the nonce of a payment passed without a transaction that can be named: the nonce was exactly that of
+ * the payment after the block below and is higher after this one, which was read in full and holds none of `absent`, the
+ * versions of the payment. None of them can be in any block of this chain then: below the nonce had not come to them or
+ * was not used, in this one they are not, and above it is used.
+ */
+export type EvmProvenPassed = { absent: readonly Hex[]; block: EvmProvenBlock };
+
 /** A transaction of ours that is in a block, by its receipt. */
 export type EvmMined = { transaction: EvmProvenTransaction; receipt: EvmReceipt };
 /** A node has it in a block of this height, which the head has not reached. */
@@ -30,13 +38,15 @@ export type EvmSignedVersion = Pick<EvmOutgoing, 'id' | 'hash' | 'from' | 'nonce
 
 /**
  * Who used the nonce of a payment. `unused`: nobody, at the confirmed depth. `ours`: this version, which is in a block.
- * `ahead`: one of ours is in a block the head has not reached. `other`: a transaction that is none of ours.
+ * `ahead`: one of ours is in a block the head has not reached. `other`: a transaction that is none of ours. `passed`: none
+ * of ours, and no transaction says who, as when delegated code of the address created a contract.
  */
 export type EvmNonceUser =
   | { by: 'unused' }
   | { by: 'ahead'; height: number }
   | { by: 'ours'; version: EvmSignedVersion; transaction: EvmProvenTransaction }
-  | { by: 'other'; transaction: EvmProvenTransaction };
+  | { by: 'other'; transaction: EvmProvenTransaction }
+  | { by: 'passed'; passed: EvmProvenPassed };
 
 /** Pages of authorizations one attempt reads of a block; the next one goes on where it ended. */
 export const PAGES_PER_ATTEMPT = 4;
@@ -50,8 +60,8 @@ const MAX_SEARCHES = 10_000;
 type NonceSearch = {
   /** The lowest block known after which the nonce is used. */
   used: EvmBlockRef;
-  /** The highest block known after which it is not; null until there is one. */
-  unused: EvmBlockRef | null;
+  /** The highest block known after which it is not, with the next nonce of the address there; null until there is one. */
+  unused: (EvmBlockRef & { next: number }) | null;
   /** How far below `used` the next look for such a block is. */
   step: number;
   /** The authorizations of the block `used` that were read. */
@@ -60,7 +70,10 @@ type NonceSearch = {
 
 type NonceOf = Pick<EvmSignedVersion, 'from' | 'nonce'>;
 
-/** The chain counts the nonce as used, and its whole block names no transaction that did it: nothing is decided by that. */
+/**
+ * The chain counts the nonce as used, its whole block names no transaction that did it, and the nonce was not that of the
+ * payment right before that block: nothing is decided by that.
+ */
 export class EvmUndecided extends EvmProviderUnavailable {
   constructor(network: string) {
     super(`${network}: who used the nonce of a payment is not known`);
@@ -146,11 +159,9 @@ export class EvmPaymentProof {
       }
     }
     await this.firstUsed(head, search, payment);
-    const transaction = await this.transactionAt(head, search, payment);
+    const user = await this.userIn(head, search, payment, versions);
     this.searches.delete(keyOf(payment));
-    const version = versions.find(({ hash }) => hash === transaction.hash);
-    // Its receipt lags behind; the block that holds it proves the same.
-    return version === undefined ? { by: 'other', transaction } : { by: 'ours', version, transaction };
+    return user;
   }
 
   /**
@@ -198,7 +209,7 @@ export class EvmPaymentProof {
   private async nonceAt(head: EvmBlock, height: number, { from, nonce }: NonceOf) {
     const hash = await this.hashAt(head, height);
     const next = await this.ask(head, height, (provider) => provider.nonce(from, hash));
-    return { block: { height, hash }, isUsed: next > Number(nonce) };
+    return { block: { height, hash }, next, isUsed: next > Number(nonce) };
   }
 
   /** The search an earlier attempt began, while its block is still below the head, or a new one; null while it is unused. */
@@ -234,47 +245,81 @@ export class EvmPaymentProof {
         return;
       }
       const height = unused === null ? Math.max(0, used.height - step) : Math.floor((used.height + low) / 2);
-      const { block, isUsed } = await this.nonceAt(head, height, payment);
+      const { block, next, isUsed } = await this.nonceAt(head, height, payment);
       if (isUsed) {
         Object.assign(search, { used: block, step: step * 2, skip: 0 });
       } else {
-        search.unused = block;
+        search.unused = { ...block, next };
       }
     }
   }
 
   /**
-   * The transaction of this block that used the nonce: the one of the address with exactly that nonce, or, where the
-   * address sent none, the one that carries its authorization (EIP-7702), which uses a nonce too. Only once the whole
-   * block was read and names neither, nobody knows.
+   * What used the nonce in this block: a version of the payment that is in it, whether its receipt is there or not; else
+   * the transaction of the address with exactly that nonce, or, where the address sent none, the one that carries its
+   * authorization (EIP-7702), which uses a nonce too. Only once the whole block was read and names neither, the nonce
+   * passed without one ({@link EvmProvenPassed}).
    */
-  private async transactionAt(
+  private async userIn(
     head: EvmBlock,
     search: NonceSearch,
     { from, nonce }: NonceOf,
-  ): Promise<EvmProvenTransaction> {
-    const { height, hash } = search.used;
-    // Two versions of a payment can be looked for at once and share the search, each below a head of its own.
+    versions: readonly EvmSignedVersion[],
+  ): Promise<EvmNonceUser> {
+    // Two versions of a payment can be looked for at once and share the search, each below a head of its own. So all of
+    // this is taken at one moment, and what another look changes meanwhile is not mixed with it.
+    const { used, unused } = search;
+    let { skip } = search;
+    const { height, hash } = used;
     if ((await this.hashAt(head, height)) !== hash) {
       throw new EvmUnproven(this.network.id, 'it is on another chain');
     }
+    const block = { height, hash, provenBelow: head.hash };
     for (let page = 0; page < PAGES_PER_ATTEMPT; page += 1) {
+      const at = skip;
       const read = await this.alone(() =>
-        this.ask(head, height, (provider) => provider.nonceUser(height, from, Number(nonce), search.skip)),
+        this.ask(head, height, (provider) => provider.nonceUser(height, from, Number(nonce), at)),
       );
       if (read === null || read.hash !== hash) {
         throw new EvmUnproven(this.network.id, 'the provider has another block');
       }
+      if (read.transactions.length === 0) {
+        // No nonce moves in an empty block, so the answer lacks what the block holds.
+        throw new EvmUnproven(this.network.id, 'the provider names none of its transactions');
+      }
+      const version = versions.find((own) => read.transactions.includes(own.hash));
+      if (version !== undefined) {
+        return { by: 'ours', version, transaction: { hash: version.hash, block } };
+      }
       if (read.user !== null) {
-        return { hash: read.user, block: { height, hash, provenBelow: head.hash } };
+        return { by: 'other', transaction: { hash: read.user, block } };
       }
       if (read.next === null) {
+        if (await this.isPassed(head, used, unused, nonce)) {
+          return { by: 'passed', passed: { absent: versions.map((own) => own.hash), block } };
+        }
         this.searches.delete(keyOf({ from, nonce }));
         throw new EvmUndecided(this.network.id);
       }
-      search.skip = read.next;
+      skip = read.next;
+      if (search.used.hash === hash) {
+        search.skip = skip;
+      }
     }
     throw new EvmUnfinished(this.network.id);
+  }
+
+  /** Whether the nonce was exactly that of the payment after the block right below this one, on the chain of the head. */
+  private async isPassed(
+    head: EvmBlock,
+    used: EvmBlockRef,
+    unused: NonceSearch['unused'],
+    nonce: string,
+  ): Promise<boolean> {
+    if (unused === null || unused.height !== used.height - 1 || unused.next !== Number(nonce)) {
+      return false;
+    }
+    return (await this.hashAt(head, unused.height)) === unused.hash;
   }
 
   private alone<T>(read: () => Promise<T>): Promise<T> {

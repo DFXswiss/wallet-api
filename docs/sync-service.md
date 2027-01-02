@@ -2215,9 +2215,10 @@ requests before everything else, each from a share of its own:
   shows that it waits there. A receipt counts only when it names the asked transaction, its sender, its target and a
   success or a failure, logs that are its own, and a block that is proven to be on the stored chain: the hashes the chain
   itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
-  of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, proven in
-  the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
-  nonce the confirmed depth, not with the timer.
+  of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, or by the
+  block in which the nonce passed without any version of it, proven in the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
+  nonce the confirmed depth, not with the timer; only a nonce that passed without a transaction is found by the look each
+  minute.
 
 **Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
 run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
@@ -2284,7 +2285,8 @@ What to watch of them:
   `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
   the provider is in trouble. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
   stop. The same payment over and over with `who used the nonce of a payment is not known`: its whole block names no
-  transaction that used it (evm-foundation.md, "What can keep a payment uncertain"). The payment stays reserved.
+  transaction that used it, and the nonce was lower than the payment's before that block (evm-foundation.md, "What can keep
+  a payment uncertain"). The payment stays reserved.
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,

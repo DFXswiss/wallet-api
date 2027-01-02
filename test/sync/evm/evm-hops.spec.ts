@@ -43,7 +43,8 @@ function chain(usedAt = Infinity) {
     },
     nonceUser: async (height: number) => {
       count('nonceUser');
-      return { hash: blockHash(height), user: height === usedAt ? WINNER : null, next: null as null };
+      const user = height === usedAt ? WINNER : null;
+      return { hash: blockHash(height), transactions: [WINNER], user, next: null as null };
     },
   };
   const headers: number[] = [];
@@ -166,4 +167,21 @@ describe('who used a nonce far below the head', () => {
       expect(own.headers.length).toBeLessThanOrEqual(attempts * (ANCESTRY_STEPS + 10));
     },
   );
+
+  it('is proven with no more requests where the nonce passed without a transaction', async () => {
+    const usedAt = TOP - 28_800;
+    const own = chain(usedAt);
+    const read = own.far.nonceUser;
+    own.far.nonceUser = async (height) => ({ ...(await read(height)), user: null });
+    const proof = new EvmPaymentProof(
+      EVM_NETWORKS.Arbitrum,
+      own.near as never,
+      undefined,
+      own.far as unknown as EvmProvider,
+    );
+    const user = await proof.userOfNonce(headAt(TOP), TOP - 30, versions[0], async () => versions);
+    const block = { height: usedAt, hash: blockHash(usedAt), provenBelow: blockHash(TOP) };
+    expect(user).toEqual({ by: 'passed', passed: { absent: [versions[0].hash], block } });
+    expect(own.requests()).toBeLessThanOrEqual(worstCase(28_800).requests);
+  });
 });

@@ -22,7 +22,7 @@ import {
 } from '../../evm/evm-payment-states';
 import type { Queryable, SyncDatabase } from '../database';
 import { lockHead } from './evm-ledger-store';
-import type { EvmProvenTransaction, EvmSignedVersion } from './evm-payment-proof';
+import type { EvmProvenPassed, EvmProvenTransaction, EvmSignedVersion } from './evm-payment-proof';
 import { EvmChange, EvmNonce, changeVersions, newsAt, readVersions } from './evm-payment-versions';
 import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
 import { REQUEST_START_MS, REQUEST_TIMEOUT_MS } from './evm-rpc-client';
@@ -547,21 +547,22 @@ export class EvmPaymentSyncStore {
   }
 
   /**
-   * This transaction, which is none of the versions, used their nonce in a block of confirmed depth: they are replaced.
-   * Answers how many were; none when one of them got a block meanwhile. False when its proof does not hold, or not
-   * anymore ({@link lockProof}).
+   * This transaction, which is none of the versions, used their nonce in a block of confirmed depth, or the nonce passed in
+   * such a block without any of them: they are replaced. Answers how many were; none when one of them got a block
+   * meanwhile. False when its proof does not hold, or not anymore ({@link lockProof}). Under the lock of the address, so
+   * no version is queued between the look at all of them and their end.
    */
   replace(
     network: EvmNetworkId,
     head: EvmBlock,
     payment: EvmNonce,
-    transaction: EvmProvenTransaction,
+    proof: EvmProvenTransaction | EvmProvenPassed,
   ): Promise<number | false> {
-    return this.db.transaction(async (tx) => {
-      if (!(await lockProof(tx, network, head, payment, transaction, 'other'))) {
+    return this.underLock(network, payment.from, async (tx) => {
+      if (!(await lockProof(tx, network, head, payment, proof, 'other'))) {
         return false;
       }
-      const { height } = transaction.block;
+      const { height } = proof.block;
       return changeVersions(tx, network, [payment], (versions) => ({
         versions: afterEvent(versions, { type: 'overtaken', height }),
         due: KEPT,
@@ -619,18 +620,20 @@ const KEPT: EvmChange['due'] = () => undefined;
  * (docs/evm-foundation.md, section 9, "What ends a payment"). The evidence is a transaction in a block the parent hashes
  * of this very head lead to (`EvmPaymentProof`), and the head has to be stored still; it is locked with that. The
  * parents never change, so the block holds as long as the head does. `ours`: it is this very version. `other`: it is none
- * of the versions of this nonce. A block proven below another head decides nothing, and neither do a height, a row of the
- * history, a used nonce or a missing receipt, which are no transaction at all.
+ * of the versions of this nonce, or, where no transaction used it, every version there is now was looked for in the block
+ * in which it passed (`EvmProvenPassed`). A block proven below another head decides nothing, and neither do a height, a
+ * row of the history, a used nonce or a missing receipt, which are no such proof.
  */
 async function lockProof(
   tx: Queryable,
   network: EvmNetworkId,
   head: EvmBlock,
   payment: EvmNonce & { hash?: Hex },
-  { hash, block }: EvmProvenTransaction,
+  proof: EvmProvenTransaction | EvmProvenPassed,
   whose: 'ours' | 'other',
 ): Promise<boolean> {
-  if (block.provenBelow !== head.hash || (whose === 'ours' && hash !== payment.hash)) {
+  const winner = 'hash' in proof ? proof.hash : null;
+  if (proof.block.provenBelow !== head.hash || (whose === 'ours' && winner !== payment.hash)) {
     return false;
   }
   if (!(await lockHead(tx, network, head))) {
@@ -639,12 +642,14 @@ async function lockProof(
   if (whose === 'ours') {
     return true;
   }
-  const own = await tx.query(
+  // A version the proof contradicts: the winner itself, or one that was not looked for in the block.
+  const against = await tx.query(
     `SELECT 1 FROM "evm_outgoing_transaction"
-     WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3 AND "hash" = $4 AND "status" <> 'rejected' LIMIT 1`,
-    [network, payment.from, payment.nonce, hash],
+     WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3 AND "status" <> 'rejected'
+       AND ("hash" = ANY($4::text[])) = $5::boolean LIMIT 1`,
+    [network, payment.from, payment.nonce, 'hash' in proof ? [proof.hash] : proof.absent, winner !== null],
   );
-  return own.length === 0;
+  return against.length === 0;
 }
 
 /**

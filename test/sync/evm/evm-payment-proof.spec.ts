@@ -7,7 +7,7 @@ import {
   EvmUndecided,
   PAGES_PER_ATTEMPT,
 } from '../../../src/sync/evm/evm-payment-proof';
-import type { EvmNonceRead, EvmProvider, EvmReceipt } from '../../../src/sync/evm/evm-provider';
+import { EvmNonceRead, EvmProvider, EvmProviderUnavailable, EvmReceipt } from '../../../src/sync/evm/evm-provider';
 
 const blockHash = (height: number, chain = 'a'): Hex => `0x${chain}${height.toString(16).padStart(63, '0')}`;
 const heightOf = (hash: Hex) => parseInt(hash.slice(3), 16);
@@ -25,9 +25,19 @@ const version = (id: string): EvmSignedVersion => ({
 });
 const OURS = [version('1'), version('2')];
 const WINNER: Hex = `0x${'9'.repeat(64)}`;
+/** A transaction of somebody else that is in every block. */
+const FOREIGN: Hex = `0x${'8'.repeat(64)}`;
 
-/** A chain on which the address used the nonce 4 in the block `usedAt`, with who the pages of that block say it was. */
-function chain(usedAt: number, pages: (Hex | null)[], receipts: Partial<Record<string, Partial<EvmReceipt>>> = {}) {
+/**
+ * A chain on which the address used the nonce 4 in the block `usedAt`, with who the pages of that block say it was.
+ * `before` is the next nonce of the address below that block, `listed` what else the block holds.
+ */
+function chain(
+  usedAt: number,
+  pages: (Hex | null)[],
+  receipts: Partial<Record<string, Partial<EvmReceipt>>> = {},
+  { before = 4, listed = [FOREIGN] }: { before?: number; listed?: Hex[] } = {},
+) {
   const asked: number[] = [];
   /** Every page that was read, as the block and where in it. */
   const read: [number, number][] = [];
@@ -35,7 +45,7 @@ function chain(usedAt: number, pages: (Hex | null)[], receipts: Partial<Record<s
     header: async (height: number) => ({ hash: blockHash(height), parentHash: blockHash(height - 1) }),
     nonce: async (_address: Hex, hash: Hex) => {
       asked.push(heightOf(hash));
-      return heightOf(hash) >= usedAt ? 5 : 4;
+      return heightOf(hash) >= usedAt ? 5 : before;
     },
     receipt: async (hash: Hex) => {
       const receipt = receipts[hash];
@@ -45,7 +55,8 @@ function chain(usedAt: number, pages: (Hex | null)[], receipts: Partial<Record<s
       expect([address, nonce]).toEqual([FROM, 4]);
       read.push([height, skip]);
       const user = height === usedAt ? pages[skip] : null;
-      return { hash: blockHash(height), user, next: user === null && skip + 1 < pages.length ? skip + 1 : null };
+      const next = user === null && skip + 1 < pages.length ? skip + 1 : null;
+      return { hash: blockHash(height), transactions: user === null ? listed : [...listed, user], user, next };
     },
   };
   const proof = new EvmPaymentProof(EVM_NETWORKS.Base, provider as unknown as EvmProvider);
@@ -105,13 +116,56 @@ describe('who used the nonce of a payment', () => {
     expect(await user()).toEqual({ by: 'ahead', height: HEAD.height + 1 });
   });
 
-  it('is not decided by a block without that transaction, by another block or by a receipt of a fork', async () => {
-    await expect(chain(TOP, [null]).user()).rejects.toThrow(EvmUndecided);
+  it.each([TOP, 150, 1])(
+    'is none of ours when the nonce passed in the block %i that was read in full without one of them',
+    async (usedAt) => {
+      const absent = OURS.map(({ hash }) => hash);
+      const { user } = chain(usedAt, [null, null]);
+      const { block } = proven(WINNER, usedAt);
+      expect(await user()).toEqual({ by: 'passed', passed: { absent, block } });
+    },
+  );
+
+  it('is not said of a block that was read in part, and is once an attempt has read the rest', async () => {
+    const pages = Array<Hex | null>(PAGES_PER_ATTEMPT + 1).fill(null);
+    const { user } = chain(150, pages);
+    await expect(user()).rejects.toThrow(EvmUnfinished);
+    expect(await user()).toMatchObject({ by: 'passed' });
+  });
+
+  it('is a version of ours in that block, also where nothing says that it used the nonce', async () => {
+    const { user } = chain(150, [null], {}, { listed: [FOREIGN, OURS[1].hash] });
+    expect(await user()).toEqual({ by: 'ours', version: OURS[1], transaction: proven(OURS[1].hash, 150) });
+  });
+
+  it('is not said when the nonce below that block was not the one of the payment, or is not read', async () => {
+    await expect(chain(150, [null], {}, { before: 3 }).user()).rejects.toThrow(EvmUndecided);
+    // With a transaction to name it does not matter.
+    expect(await chain(150, [WINNER], {}, { before: 3 }).user()).toMatchObject({ by: 'other' });
+    const unread = chain(150, [null]);
+    const { nonce } = unread.provider;
+    unread.provider.nonce = async (address, hash) => {
+      if (heightOf(hash) === 149) {
+        throw new EvmProviderUnavailable('no state');
+      }
+      return nonce(address, hash);
+    };
+    await expect(unread.user()).rejects.toThrow('no state');
+  });
+
+  it('is not said of a block whose transactions are missing', async () => {
+    await expect(chain(150, [null], {}, { listed: [] }).user()).rejects.toThrow('names none of its transactions');
+  });
+
+  it('is not decided by another block or by a receipt of a fork', async () => {
     const gone = chain(TOP, [WINNER]);
     gone.provider.nonceUser = async () => null;
     await expect(gone.user()).rejects.toThrow('the provider has another block');
     const fork = chain(TOP, [WINNER]);
-    fork.provider.nonceUser = async (height) => ({ hash: blockHash(height, 'b'), user: WINNER, next: null });
+    fork.provider.nonceUser = async (height) => ({
+      ...{ hash: blockHash(height, 'b'), transactions: [WINNER] },
+      ...{ user: WINNER, next: null },
+    });
     await expect(fork.user()).rejects.toThrow('the provider has another block');
     const receipt = { height: 150, blockHash: blockHash(150, 'b') };
     await expect(chain(TOP, [WINNER], { [OURS[0].hash]: receipt }).user()).rejects.toThrow('on another chain');

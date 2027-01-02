@@ -119,8 +119,11 @@ export type EvmBlock = {
 /** How far below a block `ancestor` reaches: every network keeps the hashes of the 256 blocks below each one. */
 export const ANCESTOR_BLOCKS = 250;
 
-/** One page of `nonceUser`: the block that was read, its transaction that used the nonce, and where the next begins. */
-export type EvmNonceRead = { hash: Hex; user: Hex | null; next: number | null };
+/**
+ * One page of `nonceUser`: the block that was read with the hashes of all its transactions, the one of them that used the
+ * nonce, and where the next page begins.
+ */
+export type EvmNonceRead = { hash: Hex; transactions: readonly Hex[]; user: Hex | null; next: number | null };
 
 export type EvmBlockTransactions = {
   hash: Hex;

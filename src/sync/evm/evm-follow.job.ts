@@ -52,7 +52,7 @@ function pauseAfter(error: EvmProviderUnavailable): number {
  * a slow answer about one holds no other.
  *
  * Nothing ends here without its proof (`EvmPaymentProof`): a used nonce, a missing receipt and a row of the history only
- * say where to look. Until the transaction that used the nonce is proven the payment stays live, followed and reserved,
+ * say where to look. Until it is proven what became of the nonce the payment stays live, followed and reserved,
  * however long that takes; each look for it goes on where the one before ended.
  */
 export class EvmFollowJob implements SyncJob {
@@ -211,8 +211,8 @@ export class EvmFollowJob implements SyncJob {
 
   /**
    * Whether the nonce is used for good at the confirmed depth, and then by what: one of the versions gets its block, or
-   * another transaction, which is proven, replaces them all. Nothing else ends the payment: while nobody proves who used
-   * the nonce, this throws, and the payment is looked for again.
+   * another transaction, which is proven, replaces them all, or the proof that the nonce passed without any of them.
+   * Nothing else ends the payment: while neither is proven, this throws, and the payment is looked for again.
    */
   private async decideByNonce(head: EvmBlock, payment: EvmOutgoing): Promise<boolean> {
     const { network, store } = this.deps;
@@ -230,8 +230,10 @@ export class EvmFollowJob implements SyncJob {
         // The end of that version ends this one too.
         await store.saveUnseen(payment, LOOK_AGAIN_MS);
         return true;
-      case 'other': {
-        const replaced = await store.replace(network.id, head, payment, user.transaction);
+      case 'other':
+      case 'passed': {
+        const proof = user.by === 'other' ? user.transaction : user.passed;
+        const replaced = await store.replace(network.id, head, payment, proof);
         if (replaced === false) {
           throw new EvmMoved(network.id);
         }

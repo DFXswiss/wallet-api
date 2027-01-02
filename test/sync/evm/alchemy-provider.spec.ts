@@ -129,10 +129,25 @@ describe('the Alchemy client against the simulator', () => {
     chain.mine();
     const hash = hashAt(id);
     const user = (address: Hex, nonce: number) => rpc.nonceUser(height(id), address, nonce);
-    expect(await user(ALICE.address, 1)).toEqual({ hash, user: decodeTransaction(signed[1]).hash, next: null });
-    expect(await user(BOB.address, 0)).toEqual({ hash, user: carrier, next: null });
-    expect(await user(ALICE.address, 2)).toEqual({ hash, user: null, next: null });
+    const sent = signed.map((raw) => decodeTransaction(raw).hash);
+    // Each answer names every transaction of the block, whoever sent it.
+    const transactions = expect.arrayContaining([carrier, ...sent]);
+    expect(await user(ALICE.address, 1)).toEqual({ hash, transactions, user: sent[1], next: null });
+    expect(await user(BOB.address, 0)).toEqual({ hash, transactions, user: carrier, next: null });
+    expect(await user(ALICE.address, 2)).toEqual({ hash, transactions, user: null, next: null });
     expect(await rpc.nonceUser(height(id) + 1, ALICE.address, 0)).toBeNull();
+  });
+
+  it.each(EVM_NETWORK_IDS)('names nobody for a nonce a contract creation used in a block of %s', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    const before = await rpc.nonce(ALICE.address, hashAt(id));
+    const call = chain.createContract(ALICE.address);
+    chain.mine();
+    expect(await rpc.nonce(ALICE.address, hashAt(id))).toBe(before + 1);
+    const read = await rpc.nonceUser(height(id), ALICE.address, before);
+    expect(read).toMatchObject({ hash: hashAt(id), user: null, next: null });
+    expect(read.transactions).toContain(call);
   });
 
   it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash', async (id) => {
@@ -761,7 +776,8 @@ describe('the Alchemy client with answers of its own', () => {
       const block = { number: '0x1', hash: encodeWord(2n), transactions };
       return answering('Ethereum', [{ result: block }]).nonceUser(1, ALICE.address, 0, skip);
     };
-    const answer = { hash: encodeWord(2n), user: transaction.hash, next: null as number | null };
+    const block = { hash: encodeWord(2n), transactions: [encodeWord(7n), transaction.hash] };
+    const answer = { ...block, user: transaction.hash, next: null as number | null };
     // More than the other jobs read of a block.
     const many = Array(MAX_AUTHORIZATIONS_PER_BLOCK + 1).fill(foreign);
     expect(await read([...many, mine])).toEqual(answer);

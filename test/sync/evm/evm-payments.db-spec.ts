@@ -179,6 +179,36 @@ describe('the payments of an EVM network', () => {
     return { sent, held, broadcast };
   }
 
+  /** What the open payments of the address take of its native balance. */
+  async function reservedOf({ key }: Awaited<ReturnType<typeof wallet>>): Promise<bigint> {
+    const available = availableOf(await new EvmPaymentTransaction(source, 'Base', key.address).funds());
+    const [{ amount }] = await source.query(
+      `SELECT "amount" FROM "evm_balance" WHERE "address" = $1 AND "asset_id" = 'Base:ETH'`,
+      [key.address],
+    );
+    return BigInt(amount) - available('Base:ETH');
+  }
+
+  /**
+   * A payment whose nonce delegated code of its address used by creating a contract: no transaction has that nonce, and no
+   * node keeps the payment anymore. That block has the confirmed depth and the minute until the next look is over: the
+   * read of the address leaves its nonce open while nothing explains it, so no news makes the payment due.
+   */
+  async function passed() {
+    const own = await wallet();
+    const payment = await own.sent({ recipient: recipientOf('c0de01') });
+    own.chain.createContract(own.key.address);
+    own.chain.mine(1);
+    own.chain.forget(payment.hash);
+    const height = String(own.chain.height());
+    await own.round();
+    own.chain.mine(EVM_NETWORKS.Base.confirmations);
+    await own.head.run();
+    expect(await own.row(payment)).toMatchObject({ status: 'broadcast' });
+    await makeDue();
+    return { ...own, payment, height };
+  }
+
   describe('from the prepare to the confirmed block', () => {
     it.each(['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Base'] as const)(
       'sends the coin and a token on %s',
@@ -1467,15 +1497,7 @@ describe('the payments of an EVM network', () => {
 
     it('stays live and reserved for as long as nobody proves what used the nonce, and ends with that proof', async () => {
       const own = await overtaken();
-      const held = async () => {
-        const available = availableOf(await new EvmPaymentTransaction(source, 'Base', own.key.address).funds());
-        const [{ amount }] = await source.query(
-          `SELECT "amount" FROM "evm_balance" WHERE "address" = $1 AND "asset_id" = 'Base:ETH'`,
-          [own.key.address],
-        );
-        return BigInt(amount) - available('Base:ETH');
-      };
-      const reserved = await held();
+      const reserved = await reservedOf(own);
       expect(reserved).toBeGreaterThan(0n);
       // The chain counts the nonce far below the confirmed depth and has no receipt; the node does not show the block.
       own.fake.nonceUser = async () => null;
@@ -1487,7 +1509,7 @@ describe('the payments of an EVM network', () => {
         await own.broadcast.run();
         expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', ended_at: null, ended_height: null });
       }
-      expect(await held()).toBe(reserved);
+      expect(await reservedOf(own)).toBe(reserved);
       expect(await own.read(own.payment.prepareId)).toMatchObject({
         state: 'broadcast',
         speedUp: no('PaymentBeingChecked'),
@@ -1601,6 +1623,66 @@ describe('the payments of an EVM network', () => {
       own.chain.mine(1);
       await own.head.run();
       expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', ended_height: null, ended_at: null });
+    });
+
+    it('is replaced when the nonce passed in a block that no version of it is in, and releases what it took', async () => {
+      const own = await passed();
+      expect(await reservedOf(own)).toBeGreaterThan(0n);
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'replaced', height: null, ended_height: own.height });
+      expect(await own.read(own.payment.prepareId)).toMatchObject({
+        state: 'replaced',
+        speedUp: no('SpeedUpNotPossible'),
+        cancel: no('PaymentNotCancellable'),
+      });
+      expect(await reservedOf(own)).toBe(0n);
+      expect(own.count('replaced')).toBe(1);
+      await own.round();
+      expect(await codeOf(own.ask())).toBe('ok');
+    });
+
+    it('stays reserved while that block is read in part, and ends with the rest of it', async () => {
+      const own = await passed();
+      const reserved = await reservedOf(own);
+      own.fake.nonceUser = async (height, address, nonce, skip = 0) => ({
+        ...(await own.real.nonceUser(height, address, nonce, skip)),
+        next: skip + 1,
+      });
+      for (let look = 0; look < 3; look += 1) {
+        await makeDue();
+        await own.broadcast.run();
+        expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', ended_at: null, ended_height: null });
+      }
+      expect(own.count('sentAgain')).toBe(0);
+      expect(await reservedOf(own)).toBe(reserved);
+      delete own.fake.nonceUser;
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'replaced', ended_height: own.height });
+    });
+
+    it('is mined and not replaced when that block holds it, also where nothing says that it used the nonce', async () => {
+      const own = await hidden();
+      own.fake.nonceUser = async (...query) => ({ ...(await own.real.nonceUser(...query)), user: null });
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: own.height, ended_at: null });
+      expect(['mined', 'replaced'].map(own.count)).toEqual([1, 0]);
+    });
+
+    it('is open and reserved again after a reorg took the block in which the nonce passed', async () => {
+      const own = await passed();
+      const reserved = await reservedOf(own);
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'replaced' });
+      own.chain.reorg(EVM_NETWORKS.Base.confirmations + 2, { drop: true });
+      own.chain.mine(1);
+      await own.head.run();
+      const open = { status: 'broadcast', ended_height: null as null, ended_at: null as null };
+      expect(await own.row(own.payment)).toMatchObject({ ...open, next_look_at: expect.any(Date) });
+      // The balances count as unread until the address is read again.
+      await own.round();
+      expect(await own.row(own.payment)).toMatchObject(open);
+      expect(await reservedOf(own)).toBe(reserved);
     });
   });
 
@@ -2156,6 +2238,18 @@ describe('the payments of an EVM network', () => {
       }
     });
 
+    it('tells the account when a payment ends because its nonce passed without it', async () => {
+      const own = await passed();
+      const { listen, of } = await listening();
+      try {
+        // The end of the check and of the payment are one change; what is noted before tells the same.
+        expect(await of(() => own.broadcast.run())).toEqual([`${LIVE_EVENTS_CHANNEL} ${own.account}:chain`]);
+        expect(await own.row(own.payment)).toMatchObject({ status: 'replaced' });
+      } finally {
+        await listen.end();
+      }
+    });
+
     it('tells the sync service of each payment, and the account of each change', async () => {
       const own = await wallet();
       const { listen, of } = await listening();
@@ -2216,7 +2310,10 @@ describe('the payments of an EVM network', () => {
       expect(await own.store.end('Base', now, row, 'confirmed', { hash: winner, block })).toBe(false);
       expect(await own.store.saveHeight('Base', now, row, { hash: winner, block })).toBe(false);
       expect(await own.store.replace('Base', now, row, { hash, block })).toBe(false);
+      // Nor by a block that was not searched for it, as for a version queued while the block was read.
+      expect(await own.store.replace('Base', now, row, { absent: [winner], block })).toBe(false);
       expect(await own.row(payment)).toEqual(before);
+      expect(await own.store.replace('Base', now, row, { absent: [winner, hash], block })).toBe(1);
     });
 
     it('takes over no block above the head it holds, which a reorg takes back before it is written', async () => {
