@@ -5445,8 +5445,9 @@ and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `a
 not to the account's current live address, so it is one of an earlier rules generation, and its coins are no receipt of
 that address):
 
-- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low or not configured, or the sync
-  service has not run yet; `reason` is null;
+- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low, not configured or has more outputs
+  than the node can answer at once (docs/sync-service.md, "Welcome grant"), or the sync service has not run yet; `reason`
+  is null;
 - `queued`: signed, on its way to or at the block producer; `txid` is final from here on;
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
@@ -5559,7 +5560,8 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
-`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion`; they go with their account, except a grant,
+`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion` (`1799578260000-WaystoneScanRights` says
+which roles may call the functions of a scan); they go with their account, except a grant,
 which keeps its row without the account (its reserve outputs stay held while its transaction may be mined), and the proof
 that a scan read an address, which the next scan of all live addresses removes once its registration is gone.
 
