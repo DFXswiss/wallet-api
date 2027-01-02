@@ -244,6 +244,7 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.
 - **Flows.** Tests drive each by command; in hosted environments the last three bytes of the recipient choose it, for a
   token payment those of the token recipient:
+
   - `c0de01` stays pending until a replacement with higher fees takes its nonce;
   - `c0de02` is accepted and dropped once, and mined after the same bytes are sent again;
   - `c0de03` is refused by the node;
@@ -305,8 +306,7 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   (`evm fees not stored`). On BinanceSmartChain the price names no block, so there only the head itself is compared.
 - **`evm_account_address`**, key `wallet_account_id`, indexes `address` and `asked_at`: `address`, `last_requested_at`
   (the wallet was open), `asked_at` (the user opened or reloaded it, with each reload). Written by wallet-api, read by the sync service.
-- **`evm_address`**, key (`network_id`, `address`), indexes (`network_id`, `due_at`) and, for the roll-back of a reorg,
-  (`network_id`, `chain_nonce_height`): `nonce`, `synced_height`,
+- **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
   `synced_at`, `due_at`, `nonce_height` (up to where everything that used a nonce is known, section 7;
   while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `chain_nonce` and `chain_nonce_height` (the nonce the chain
   counted at the newest read and its block, whatever used the ones before: for the payments, section 9; written with each snapshot and by `follow`, and null after a reorg that took its block), `explained_height` (up to where
@@ -378,6 +378,11 @@ what the chain says about it is public, an account watches one address at most, 
 registry and 101 transfers at a time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
 1 million transfers, 100,000 addresses and one address of 100,000 transfers; the maximum is 500 ms
 ([response-time-rule.md](response-time-rule.md)).
+
+`chain_nonce_height` has no index on purpose. Measured on Postgres 16 with 100,000 addresses and 2,500 live payments: the
+addresses whose nonce is to be read are found in 12 ms, and the nonces above the last valid block in 7 ms, with an index
+in 1 ms. Each statement of a roll-back that changes 2,000 rows takes at most 71 ms, with and without it. An index would
+be written with every read of a nonce.
 
 ## 7. Jobs and request budget
 
@@ -1587,7 +1592,8 @@ export type EvmTransactionPage = {
 };
 
 export type EvmGasPrice =
-  { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount } | { type: 'legacy'; gasPrice: Amount };
+  | { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount }
+  | { type: 'legacy'; gasPrice: Amount };
 /** `transferCost`: an estimate for a native transfer to an address without code at this price, no upper bound. */
 export type EvmFees = Record<EvmFeeChoice, EvmGasPrice & { transferCost: Amount }> & { syncedAt: string };
 

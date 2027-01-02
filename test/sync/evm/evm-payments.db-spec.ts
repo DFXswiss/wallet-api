@@ -25,10 +25,6 @@ import {
   EvmPayments1799580060000,
 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmSend';
-import {
-  CHAIN_NONCE_INDEX,
-  EvmChainNonceIndex1799580180000,
-} from '../../../src/migrations/1799580180000-EvmChainNonceIndex';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, SENDS_AT_ONCE } from '../../../src/sync/evm/evm-broadcast.job';
 import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
@@ -2987,18 +2983,13 @@ describe('the payments of an EVM network', () => {
           [[...EVM_PAYMENT_TABLES]],
         );
       try {
-        const index = () => source.query('SELECT to_regclass($1)::text AS "index"', [`"${CHAIN_NONCE_INDEX}"`]);
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
-        await new EvmChainNonceIndex1799580180000().down(runner);
-        expect(await index()).toEqual([{ index: null }]);
         await new EvmSend1799580120000().down(runner);
         expect(await sends()).toMatchObject([{ on: 0 }]);
         await new EvmPayments1799580060000().down(runner);
         expect(await tables()).toEqual([{ count: 0, columns: 0 }]);
         await new EvmPayments1799580060000().up(runner);
         await new EvmSend1799580120000().up(runner);
-        await new EvmChainNonceIndex1799580180000().up(runner);
-        expect(await index()).toEqual([{ index: `"${CHAIN_NONCE_INDEX}"` }]);
         expect(await tables()).toEqual([{ count: 2, columns: 3 }]);
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
       } finally {

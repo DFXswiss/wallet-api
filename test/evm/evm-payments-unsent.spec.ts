@@ -334,7 +334,14 @@ describe('a replacement of a replacement', () => {
     ['is not estimated yet', { state: 'estimating' }],
     ['was refused by its estimate', { state: 'refused', refusal: { code: 'WouldRevert' } as EvmPaymentRow['refusal'] }],
   ])('that %s has the action of the payment that was sent', async (_name, rest) => {
-    const first = row({ id: FIRST, kind: 'payment', replacesId: null, version: 0, submitted: true, status: 'broadcast' });
+    const first = row({
+      id: FIRST,
+      kind: 'payment',
+      replacesId: null,
+      version: 0,
+      submitted: true,
+      status: 'broadcast',
+    });
     const named = row({ kind: 'speedUp', params: first.result, result: null, ...rest });
     const rows = new Map([first, named].map((each) => [each.id, each]));
     const inside = {
