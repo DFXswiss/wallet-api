@@ -5112,8 +5112,12 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
   49 `sh-wpkh`, 84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from
   `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the
   fingerprint `00000000` and the account number of the key, whose child number must then be hardened. 201 with the
-  `Wallet` and at least its first 20 addresses of each chain, more when the account already sees a used address of the
-  key in another wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and
+  `Wallet` and its first 20 addresses of each chain, more when the account already sees a used address of the
+  key (20 unused after it). One request derives at most 100 addresses; the sync service adds what is missing then right
+  after it, at most 100 per transaction (docs/sync-service.md, "Gaps of wallets"). Until then `syncState` is `syncing`
+  and `receive` is null with `receiveMissing` `scanning`, in every answer of the list as well, and each step sends the
+  live event `chain`. Where the account's cap of requested addresses does not leave room for the first 100 the answer is
+  409 `TooManyAddresses` and no wallet is added; where it stops a later step the wallet stays, with `address-cap`. An address another wallet of the account holds stays with that wallet and
   is added to the `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of
   this account on that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no
   wallet is added (also when the account is at its limit of wallets), so a device can register its account again and
@@ -5197,7 +5201,8 @@ account's request of a fixed address is kept while a wallet holds it: it never e
 pause, and never counts as a new request against the caps, and the sync service never stops watching the address
 (docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of a watch-only `xpub` wallet,
 `POST account` and `POST balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss
-coins.
+coins. While the sync service still adds addresses a request left to it (above, `POST /v1/wallet/wallets/xpub`), both
+answer `complete` false, and `prepare` of a device account 409 `AccountSyncPending`.
 
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the

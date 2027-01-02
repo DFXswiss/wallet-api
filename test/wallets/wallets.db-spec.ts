@@ -20,6 +20,7 @@ import {
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { WalletSettingsNames1799170000000 } from '../../src/migrations/1799170000000-WalletSettingsNames';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
+import { KeySets1799581200000 } from '../../src/migrations/1799581200000-KeySets';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -2025,6 +2026,28 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect((await named.rename(ACCOUNT, mine.id, { name: 'Mine' })).name).toBe('Mine');
     });
 
+    it('answers 404 when the wallet is removed between its write and the read of its view', async () => {
+      const topUp = store.topUpXpubWallets.bind(store);
+      const addresses = { blockchain: REGTEST, addresses: [wpkhOf(59)] };
+      const writes: (() => Promise<unknown>)[] = [
+        () => named.createAddressWallet(ACCOUNT, addresses),
+        () => named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(59) }),
+        () => named.createPrivateKeyWallet(ACCOUNT, privateKeyBody(33, COMPRESSED_G)),
+      ];
+      const { id: renamed } = await named.createAddressWallet(ACCOUNT, addresses);
+      for (const write of [() => named.rename(ACCOUNT, renamed, { name: 'x' }), ...writes]) {
+        const read = jest.spyOn(store, 'topUpXpubWallets').mockImplementationOnce(async (...args) => {
+          for (const { id } of await owner.query(`SELECT "id" FROM "account_wallet"`)) {
+            await named.remove(ACCOUNT, id);
+          }
+          return topUp(...args);
+        });
+        expect(await failure(write())).toBe('404 WalletNotFound');
+        expect(read).toHaveBeenCalled();
+        read.mockRestore();
+      }
+    });
+
     it('lets the column hold a name only for a watch-only wallet, of at most 64 characters', async () => {
       const key = await named.createPrivateKeyWallet(ACCOUNT, privateKeyBody(32, COMPRESSED_G));
       const address = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(58)] });
@@ -2043,7 +2066,8 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
   describe('the migration', () => {
     // A rollback of `1799010000000-WalletManagement` drops `account_wallet` with the name of a watch-only wallet, which
     // the later migration `1799170000000-WalletSettingsNames` added: it is put back as that migration adds it, and so
-    // are the device accounts (`1799470000000-DeviceAccounts`), which a test rolls back before it.
+    // are the device accounts (`1799470000000-DeviceAccounts`) and the key sets (`1799581200000-KeySets`), which a test
+    // rolls back before it.
     afterEach(async () => {
       const [{ count }] = await owner.query(
         `SELECT count(*)::int AS "count" FROM information_schema.columns
@@ -2054,6 +2078,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         try {
           await WalletSettingsNames1799170000000.addWalletNameColumn(runner);
           await new DeviceAccounts1799470000000().up(runner);
+          await new KeySets1799581200000().up(runner);
         } finally {
           await runner.release();
         }
@@ -2118,6 +2143,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await owner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}" CHECK ("purpose" IN (${list}))`);
       };
       try {
+        await new KeySets1799581200000().down(runner);
         await new DeviceAccounts1799470000000().down(runner);
         // After the wallet seed (`1798810000000-PasswordWallet`), the rollback removes only private-key; a second one
         // finds nothing to remove.
@@ -2174,6 +2200,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await expect(migration.down(runner)).rejects.toThrow('the rollback is refused');
         await owner.query(`DELETE FROM "encrypted_secret"`);
         await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(9) });
+        await new KeySets1799581200000().down(runner);
         await new DeviceAccounts1799470000000().down(runner);
         await migration.down(runner);
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);

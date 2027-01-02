@@ -14,7 +14,7 @@ import {
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import { blockedByRemoval, boundElsewhere } from './chain/device-account';
-import { fillXpubGap } from './chain/xpub-wallet';
+import { RequestAddresses, fillXpubGap } from './chain/xpub-wallet';
 import type { StoredDerivation } from './hardware-wallet';
 import {
   OpenCryptoPayKey,
@@ -1862,7 +1862,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   /**
    * What a payment of the bound device account `walletId` needs before it takes the spend lock, after a top-up when the
    * gap of the wallet is not full (`fillXpubGap`): `own`, whether the wallet holds the address `destination`, and
-   * `ready`, whether it can pay: no address of it still waits for its first sync or its public key, and at least one is
+   * `ready`, whether it can pay: its top-up is complete, no address of it still waits for its first sync or its public key, and at least one is
    * synced. An address refused for its long history does not count; none of its coins is known. Both from indexes,
    * whatever the number of its addresses.
    */
@@ -1871,7 +1871,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     walletId: string,
     destination: string,
   ): Promise<{ own: boolean; ready: boolean }> {
-    await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    const request = new RequestAddresses();
+    await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, request);
     // The condition of "waiting" is the one of the index `IDX_account_wallet_address_waiting`.
     const [row] = await this.dataSource.query(
       `SELECT EXISTS (SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "address" = $2) AS "own",
@@ -1882,7 +1883,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
            SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "sync_state" = 'synced') AS "ready"`,
       [walletId, destination],
     );
-    return row;
+    // Addresses the top-up left to the job `.gaps` may hold coins.
+    return { own: row.own, ready: row.ready && !request.cut.has(walletId) };
   }
 
   /** The addresses of `addresses` the wallet account may not spend from ({@link foreignAddressesOn}). */

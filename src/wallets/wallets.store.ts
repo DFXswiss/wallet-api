@@ -294,7 +294,8 @@ export class WalletsStore {
   /**
    * Keeps the gap limit of every `xpub` wallet of the account (`fillXpubGap`), each in a transaction of its own,
    * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
-   * its id is answered. What it derives stays in `derived` for the rest of the request.
+   * its id is answered. All of them together derive at most `MOST_DERIVED`; `derived` keeps that for the rest of the
+   * request and names the wallets that lack more (`cut`), which the job `.gaps` completes.
    */
   async topUpXpubWallets(walletAccountId: string, cap: number, derived = new RequestAddresses()): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
@@ -304,7 +305,10 @@ export class WalletsStore {
     );
     const stopped = new Set<string>();
     for (const { id } of rows) {
-      const added = await fillXpubGap(this.dataSource, walletAccountId, id, cap, derived.of(id));
+      // Nothing is left to derive for a wallet an earlier top-up of the request ended at the bound.
+      const added = derived.cut.has(id)
+        ? derived.cut.get(id) && 'too-many-addresses'
+        : await fillXpubGap(this.dataSource, walletAccountId, id, cap, derived);
       if (added === 'too-many-addresses') {
         stopped.add(id);
       }
@@ -467,7 +471,8 @@ export class WalletsStore {
    * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
    * key is neither checked nor told, so neither answer can name another account's wallet. `name` (feature
    * `walletNames`, null for none) is stored only with a new wallet: the existing one keeps its name. What it derives
-   * stays in `derived` for the rest of the request.
+   * stays in `derived` for the rest of the request; of a key with more known addresses than one request derives the job
+   * `.gaps` adds the rest, woken by this transaction.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -515,7 +520,7 @@ export class WalletsStore {
          VALUES ($1, 'xpub', $2, $3, $4, $5) RETURNING "id"`,
         [walletAccountId, blockchain, descriptor, accountKey, name],
       );
-      const added = await topUpXpubWallet(manager, walletAccountId, id, cap, derived.of(id));
+      const added = await topUpXpubWallet(manager, walletAccountId, id, cap, derived);
       return added === 'too-many-addresses' ? added : { id, created: true };
     });
   }

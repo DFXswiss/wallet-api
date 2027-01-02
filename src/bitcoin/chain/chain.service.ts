@@ -21,7 +21,7 @@ import { chainNetwork } from './chain-networks';
 import { ChainStore, FeeRow, PASSKEY_WALLET, WalletSelector } from './chain.store';
 import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
-import { AccountWallet, accountWallet, walletReads } from './xpub-wallet';
+import { AccountWallet, accountWallet, isPartial, walletReads } from './xpub-wallet';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
@@ -149,7 +149,8 @@ export class ChainService {
       const tip = await chain.tip(blockchain);
       const utxos = await reads.utxos();
       const history = await reads.history(historyLimit + 1);
-      const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
+      const built = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
+      const view = { ...built, complete: built.complete && !isPartial(stored) };
       const extra = alongside ? await alongside(db, wallet, view) : undefined;
       return { ...view, alongside: extra };
     });

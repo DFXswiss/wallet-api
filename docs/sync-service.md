@@ -794,8 +794,12 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
 - **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
   the transaction that brings an address its first transaction the account sees, or takes its last one away (a shorter
   gap may fit under the cap that stopped the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job,
-  which adds the missing addresses up to 20 unused ones with the top-up wallet-api runs in a request, one transaction
-  per wallet. The new addresses wake the address job, whose next first transaction wakes this one again, so no read of
+  which adds the missing addresses up to 20 unused ones with the top-up wallet-api runs in a request. A request and a
+  transaction of the job derive at most 100 addresses each (`MOST_DERIVED`), because deriving keeps the process and the
+  lock of the account's wallets busy: what a request leaves it marks for the job (`wallet_view_extend`), and the job adds
+  it one transaction after the other until the wallet lacks none. What one of them derived is stored, also where another
+  wallet of the account holds the address (`account_wallet_held_address`), so the next one goes on behind it. Such an
+  address adds no row to the wallet and a stop by the cap adds none either, so there the job sends the event itself. The new addresses wake the address job, whose next first transaction wakes this one again, so no read of
   the wallet drives the scan. It extends the wallets that hold the address and the `xpub` wallets of every account that
   sees it: it asked for the address, also for an address wallet or a private key or for none, or its own descriptor
   derives it. That is what a top-up counts as used. The trigger `wallet_view_gap_moved` marks every such address,

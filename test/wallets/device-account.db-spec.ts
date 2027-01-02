@@ -20,7 +20,15 @@ import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store'
 import { RELEASE_BATCH, keyProofMessage } from '../../src/bitcoin/chain/device-account';
 import { MAX_OPEN_PROOF_CHALLENGES } from '../../src/bitcoin/chain/key-proof';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
-import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
+import {
+  MOST_DERIVED,
+  XPUB_GAP_LIMIT,
+  accountWallet,
+  isPartial,
+  topUpXpubWallet,
+  walletReads,
+} from '../../src/bitcoin/chain/xpub-wallet';
+import { parseWalletSelector } from '../../src/bitcoin/chain/wallet-selector';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
@@ -2568,6 +2576,148 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const complete = await listed(id);
       expect(complete).toMatchObject({ syncState: 'synced', receive: answer.receive });
       expect(complete.addresses).toHaveLength(2 * XPUB_GAP_LIMIT + 1);
+    });
+  });
+
+  describe('a key with more used addresses than one request derives', () => {
+    const used = 250;
+    /** What is left to derive after two requests. */
+    const rest = used + 2 * XPUB_GAP_LIMIT - 2 * MOST_DERIVED;
+
+    /** The account sees `used` used addresses of the key, which its address wallets hold, or no wallet of it. */
+    const known = async (held: boolean) => {
+      const list = Array.from({ length: used }, (_v, index) => deviceAddress(0, index));
+      for (let start = 0; start < used; start += 50) {
+        const addresses = list.slice(start, start + 50);
+        const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses });
+        if (!held) {
+          await service.remove(ACCOUNT, wallet.id);
+        }
+      }
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         SELECT $1, a, lpad(to_hex(n), 64, 'a'), 1000, 0, 100 FROM unnest($2::text[]) WITH ORDINALITY AS l(a, n)`,
+        [REGTEST, list],
+      );
+      await syncPass();
+      await extendWalletGaps(syncDb, REGTEST);
+    };
+    const derived = async <T>(work: () => Promise<T>): Promise<[T, number]> => {
+      const derive = jest.spyOn(walletDescriptor, 'deriveAddress');
+      const answer = await work();
+      const count = derive.mock.calls.length;
+      derive.mockRestore();
+      return [answer, count];
+    };
+    const reading = { syncState: 'syncing', receive: null, receiveMissing: 'scanning' };
+    const accounts = () => new ChainService(config, new ChainStore(api), allFamiliesOn());
+
+    it.each([
+      ['which other wallets of the account hold', true],
+      ['which no wallet holds', false],
+    ])('is added with a bounded request and completed by the next ones: %s', async (_how, held) => {
+      await known(held);
+      const [wallet, first] = await derived(() => watch());
+      expect(first).toBe(MOST_DERIVED);
+      expect(wallet).toMatchObject(reading);
+      const id = wallet.id;
+      // Every request goes on behind the one before, and none names an address or looks complete meanwhile.
+      const [view, second] = await derived(() => listed(id));
+      expect(second).toBe(MOST_DERIVED);
+      expect(view).toMatchObject(reading);
+      const [account, third] = await derived(() => accounts().account(ACCOUNT, REGTEST, { importId: id }));
+      expect(third).toBe(rest);
+      expect(account.complete).toBe(false);
+      await syncPass();
+      await extendWalletGaps(syncDb, REGTEST);
+      const [complete, none] = await derived(() => listed(id));
+      expect(none).toBe(0);
+      expect(complete).toMatchObject({
+        syncState: 'synced',
+        receive: { index: used, address: deviceAddress(0, used) },
+        receiveMissing: null,
+      });
+      expect(complete.addresses).toHaveLength(2 * XPUB_GAP_LIMIT + (held ? 0 : used));
+      expect((await accounts().account(ACCOUNT, REGTEST, { importId: id })).complete).toBe(true);
+    });
+
+    it('is completed by the job alone, each transaction bounded, and tells the account', async () => {
+      await known(true);
+      const { id } = await watch();
+      // Synced as they are, so only the missing addresses keep the account view from being complete.
+      await syncPass();
+      const partial = await accountWallet(new ChainStore(api), REGTEST, ACCOUNT, parseWalletSelector({ importId: id }));
+      expect(isPartial(partial)).toBe(true);
+      const batches: number[] = [];
+      const events: string[] = [];
+      const counting = {
+        query: syncDb.query.bind(syncDb),
+        transaction: async (work: (tx: never) => Promise<unknown>) => {
+          const [answer, count] = await derived(() =>
+            syncDb.transaction((tx) => {
+              const query = (sql: string, params?: unknown[]) => {
+                if (sql.includes('pg_notify')) {
+                  events.push(String(params?.[0]));
+                }
+                return tx.query(sql, params);
+              };
+              return work({ query } as never);
+            }),
+          );
+          batches.push(count);
+          return answer;
+        },
+      } as unknown as typeof syncDb;
+      await extendWalletGaps(counting, REGTEST);
+      expect(batches[0]).toBe(rest);
+      expect(batches.slice(1).every((count) => count === 0)).toBe(true);
+      // The addresses of other wallets add no row that would send the event.
+      expect(events).toEqual([ACCOUNT]);
+      await syncPass();
+      expect(await listed(id)).toMatchObject({ syncState: 'synced', receive: { index: used } });
+
+      // All of it by the job: the wallet is added again, and what the last one stored went with it.
+      await service.remove(ACCOUNT, id);
+      const again = await watch();
+      batches.length = 0;
+      await extendWalletGaps(counting, REGTEST);
+      expect(batches.slice(0, 2)).toEqual([MOST_DERIVED, rest]);
+      expect(await listed(again.id)).toMatchObject({ syncState: 'synced', receive: { index: used } });
+    });
+
+    it('takes no payment of a device account while addresses are missing', async () => {
+      await known(true);
+      const { id } = await watch();
+      await bind(ACCOUNT, id);
+      const sending = new BitcoinSendStore(api);
+      expect(await sending.deviceState(ACCOUNT, id, DESTINATION)).toMatchObject({ ready: false });
+      const [state, count] = await derived(() => sending.deviceState(ACCOUNT, id, DESTINATION));
+      expect([state.ready, count]).toEqual([false, rest]);
+      await syncPass();
+      expect(await sending.deviceState(ACCOUNT, id, DESTINATION)).toMatchObject({ ready: true });
+    });
+
+    it('stays with address-cap when the cap stops a later part, and no request derives beyond its bound', async () => {
+      await known(true);
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'filler-' || n FROM generate_series(1, $3::int) AS n`,
+        [REGTEST, ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - used],
+      );
+      const wallet = await watch();
+      expect(wallet).toMatchObject(reading);
+      await extendWalletGaps(syncDb, REGTEST);
+      const capped = { syncState: 'error', receive: null, receiveMissing: 'address-cap' };
+      for (let read = 0; read < 2; read++) {
+        const [view, count] = await derived(() => listed(wallet.id));
+        expect(view).toMatchObject(capped);
+        expect(count).toBeLessThanOrEqual(MOST_DERIVED);
+      }
+      expect(await failure(accounts().account(ACCOUNT, REGTEST, { importId: wallet.id }))).toBe('409 TooManyAddresses');
+      await owner.query(`DELETE FROM "btc_address_request" WHERE "address" LIKE 'filler-%'`);
+      await extendWalletGaps(syncDb, REGTEST);
+      await syncPass();
+      expect(await listed(wallet.id)).toMatchObject({ syncState: 'synced', receive: { index: used } });
     });
   });
 

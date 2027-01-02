@@ -227,6 +227,15 @@ function pathId(raw: string, code: 'WalletNotFound' | 'SlotNotFound' = 'WalletNo
   }
 }
 
+/** The wallet `id` of a list; 404 `WalletNotFound` when it is not there any more. */
+function found({ items }: { items: WalletView[] }, id: string): WalletView {
+  const item = items.find((entry) => entry.id === id);
+  if (!item) {
+    throw walletError(404, 'WalletNotFound');
+  }
+  return item;
+}
+
 /** The script type of a decoded address: the address types of `bitcoin-network`. */
 function addressScriptType(type: string): FixedAddress['scriptType'] {
   return type as FixedAddress['scriptType'];
@@ -237,7 +246,8 @@ function addressScriptType(type: string): FixedAddress['scriptType'] {
  * (`receiveAddress`). `derived` holds what the request derived for the wallet, of both chains every address its top-up
  * found missing; without a top-up (`toppedUp` false) what an earlier one stored (`readHeld`), and the rest is derived here,
  * as far as its bound allows (`deriveLacking`). Then `waiting` says that the wallet lacks addresses a top-up will add or
- * look at; beyond the bound no address is named, because a used one may follow.
+ * look at; beyond the bound no address is named, because a used one may follow. The same holds for a wallet whose top-up ended at
+ * the bound of the request (`cut`).
  */
 function receiveOf(
   row: WalletRow,
@@ -246,6 +256,7 @@ function receiveOf(
   stopped: boolean,
   derived: DerivedAddresses,
   toppedUp: boolean,
+  cut: boolean,
 ): ReceiveView & { scanEnded: boolean; keyId: string; waiting: boolean } {
   // The descriptor was checked when the wallet was stored, on its blockchain.
   const network = bitcoinNetwork(row.blockchain) as BitcoinNetwork;
@@ -256,12 +267,16 @@ function receiveOf(
   const ofChain = (chain: 0 | 1) =>
     new Map(addresses.filter((entry) => entry.chain === chain).map((entry) => [entry.index as number, entry]));
   const own = ofChain(0);
-  const lacking = toppedUp ? 'held' : deriveLacking(descriptor, [own, ofChain(1)], elsewhere, derived);
+  const lacking = cut
+    ? 'too-many'
+    : toppedUp
+      ? 'held'
+      : deriveLacking(descriptor, [own, ofChain(1)], elsewhere, derived);
   if (lacking === 'too-many') {
     const failed = addresses.some((entry) => readFailed(entry, row.bound));
     return {
       receive: null,
-      receiveMissing: failed ? 'sync-error' : 'scanning',
+      receiveMissing: failed ? 'sync-error' : stopped ? 'address-cap' : 'scanning',
       scanEnded: false,
       keyId,
       waiting: true,
@@ -464,6 +479,7 @@ export class WalletsService {
         stopped.has(row.id),
         derived.of(row.id),
         toppedUp,
+        derived.cut.has(row.id),
       );
       receives.set(row.id, { receive, receiveMissing });
       if (waiting) {
@@ -584,10 +600,12 @@ export class WalletsService {
     return parseWalletName(value);
   }
 
-  /** The view of one wallet of the account, right after it was stored, as the list shows it. */
+  /**
+   * The view of one wallet of the account, right after it was stored, as the list shows it. 404 `WalletNotFound` when
+   * another request removed it after that.
+   */
   private async one(walletAccountId: string, id: string, derived?: RequestAddresses): Promise<WalletView> {
-    const { items } = await this.all(walletAccountId, derived);
-    return items.find((item) => item.id === id) as WalletView;
+    return found(await this.all(walletAccountId, derived), id);
   }
 
   /**
@@ -596,12 +614,7 @@ export class WalletsService {
    */
   private async proven(walletAccountId: string, id: string, derived: RequestAddresses): Promise<WalletView> {
     await this.store.readHeld(id, derived);
-    const { items } = await this.all(walletAccountId, derived, false, id);
-    const bound = items.find((item) => item.id === id);
-    if (!bound) {
-      throw walletError(404, 'WalletNotFound');
-    }
-    return bound;
+    return found(await this.all(walletAccountId, derived, false, id), id);
   }
 
   /**
@@ -643,8 +656,8 @@ export class WalletsService {
 
   /**
    * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with at least the first 20
-   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`); `created`
-   * true. For a key that is an `xpub` wallet of the account on the blockchain with the same account descriptor already,
+   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`; the job `.gaps`
+   * adds what one request does not derive of them, and the wallet is `syncing` until then); `created` true. For a key that is an `xpub` wallet of the account on the blockchain with the same account descriptor already,
    * it answers that wallet with `created` false and adds no wallet (the answer is read like the list, which tops up the
    * account's `xpub` wallets). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
    * `DescriptorRegisteredInAccount` (the passkey wallet, an imported seed, or an `xpub` wallet with another descriptor),

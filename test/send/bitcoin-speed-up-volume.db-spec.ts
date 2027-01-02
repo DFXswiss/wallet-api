@@ -12,15 +12,19 @@ import {
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { multisigKeyId, parseMultisigDescriptor } from '../../src/bitcoin/chain/multisig-descriptor';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { MAX_INPUTS, MAX_MULTISIG_INPUTS } from '../../src/bitcoin/coin-selection';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
-import { API_ROLE } from '../../src/database/database-roles';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { fillKeySetAddresses } from '../../src/sync/bitcoin/key-sets';
+import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
 import { SyncDatabase } from '../../src/sync/database';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { proofOf } from '../key-set.fixtures';
+import { syncWrites } from '../wallets/device.fixtures';
+import { testAccount } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import {
@@ -1290,6 +1294,190 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         expect(prepared.answer.body.inputs).toHaveLength(MAX_MULTISIG_INPUTS);
         figures[`POST ultra prepare, 60,000 outputs, ${state}`] = only(prepared);
       }
+    }, 600_000);
+  });
+
+  // README.md, "Wallets": an `xpub` wallet whose key has as many used addresses as the cap of the account leaves room
+  // for, each with a transaction. A request derives a part of them and the job `.gaps` the rest.
+  describe('the wallets of an account that knows many addresses', () => {
+    const WALLETS = '/v1/wallet/wallets';
+    const key = testAccount(Buffer.alloc(32, 0x62));
+    const used = MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 40;
+    /** Addresses per wallet that holds some of them: the new wallet is the 20th watch-only one, the most an account has. */
+    const HELD = Math.ceil(used / 19);
+    const known = Array.from({ length: used }, (_, index) => key.address(0, index));
+    let sync: SyncDatabase;
+
+    beforeAll(() => {
+      sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    });
+
+    afterAll(() => sync?.close());
+
+    const forget = async () => {
+      await owner.query(`DELETE FROM "account_wallet" WHERE "wallet_account_id" = $1`, [accountId]);
+      await owner.query(
+        `DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1 AND "address" <> ALL($2::text[])`,
+        [accountId, [RECEIVE, CHANGE]],
+      );
+    };
+
+    /** The account asks for these addresses, the sync service has synced them. */
+    const ask = async (addresses: string[]) => {
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at", "synced_tip_height")
+         SELECT $1, a, 'synced', now(), 200 FROM unnest($2::text[]) a ON CONFLICT DO NOTHING`,
+        [REGTEST, addresses],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+         SELECT $1, $2, a, now() - interval '1 hour' FROM unnest($3::text[]) a`,
+        [REGTEST, accountId, addresses],
+      );
+    };
+
+    const list = () => call('GET', WALLETS);
+    const create = () => call('POST', `${WALLETS}/descriptor`, { blockchain: REGTEST, descriptor: key.descriptor });
+    const xpubOf = (answer: Answer) =>
+      (answer.body.items as { id: string; kind: string; syncState: string }[]).find((item) => item.kind === 'xpub');
+
+    /** The gaps of every wallet, filled by the job, and what it asked for synced. */
+    const finish = async () => {
+      await extendWalletGaps(sync, REGTEST);
+      const rows = await owner.query(
+        `SELECT "address" FROM "btc_address_request" WHERE "wallet_account_id" = $1 AND "address" <> ALL($2::text[])`,
+        [accountId, [RECEIVE, CHANGE]],
+      );
+      for (const { address } of rows) {
+        await syncWrites(owner, true, address);
+      }
+      await extendWalletGaps(sync, REGTEST);
+    };
+
+    it.each([
+      ['held by address wallets', true],
+      ['of a wallet that was removed', false],
+    ])(
+      'adds a wallet of a key with 960 used addresses %s and answers the requests after it',
+      async (state, held) => {
+        await forget();
+        await ask(known);
+        await owner.query(
+          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+           "block_time")
+         SELECT $1, a, lpad(to_hex(n), 64, 'd'), 1000, 0, 100, now() FROM unnest($2::text[]) WITH ORDINALITY AS l(a, n)
+         ON CONFLICT DO NOTHING`,
+          [REGTEST, known],
+        );
+        await owner.query(
+          `UPDATE "btc_watched_address" SET "rows_synced_at" = "synced_at", "rows_tx_count" = 1
+           WHERE "address" = ANY($1::text[])`,
+          [known],
+        );
+        await extendWalletGaps(sync, REGTEST);
+        for (let start = 0; held && start < used; start += HELD) {
+          const [{ id }] = await owner.query(
+            `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2) RETURNING "id"`,
+            [accountId, REGTEST],
+          );
+          await owner.query(
+            `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address",
+             "script_type", "sync_state", "used")
+           SELECT $1, $2, $3, a, 'wpkh', 'synced', true FROM unnest($4::text[]) a`,
+            [id, accountId, REGTEST, known.slice(start, start + HELD)],
+          );
+        }
+        for (const table of ['btc_watched_address', 'btc_address_request', 'account_wallet_address']) {
+          await owner.query(`VACUUM (ANALYZE) "${table}"`);
+        }
+        // As before the key was ever added: no address carries it, and the account did not ask for the unused ones.
+        const reset = async () => {
+          await owner.query(`DELETE FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub'`, [
+            accountId,
+          ]);
+          await owner.query(
+            `DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1 AND "address" <> ALL($2::text[])`,
+            [accountId, [RECEIVE, CHANGE, ...known]],
+          );
+          await owner.query(`DELETE FROM "account_key_address"`);
+          await owner.query(`UPDATE "btc_watched_address" SET "key_id" = NULL WHERE "key_id" IS NOT NULL`);
+          await owner.query(`DELETE FROM "account_gap_work"`);
+        };
+        const added = async () => {
+          await reset();
+          expect((await create()).status).toBe(201);
+        };
+
+        const created = await timed(create, 201, reset);
+        expect(created.answer.body).toMatchObject({ syncState: 'syncing', receive: null, receiveMissing: 'scanning' });
+        const next = await timed(list, 200, added);
+        expect(xpubOf(next.answer)).toMatchObject({ syncState: 'syncing' });
+        // The job runs in the process of this test, not in the app's, as the sync service runs beside wallet-api.
+        let job: Promise<unknown> = Promise.resolve();
+        const jobMs: number[] = [];
+        const meanwhile = await timed(list, 200, async () => {
+          await job;
+          await added();
+          const at = performance.now();
+          job = extendWalletGaps(sync, REGTEST).then(() => jobMs.push(performance.now() - at));
+        });
+        await job;
+        await finish();
+        const complete = await timed(list, 200);
+        expect(xpubOf(complete.answer)).toMatchObject({ syncState: 'synced', receive: { index: used } });
+        const id = xpubOf(complete.answer)?.id;
+        const view = await timed(() => call('POST', `${BITCOIN}/account`, { importId: id, historyLimit: 100 }), 200);
+        expect(view.answer.body.complete).toBe(true);
+        const again = await timed(create, 200);
+        let importId: string | undefined;
+        const partial = await timed(
+          () => call('POST', `${BITCOIN}/account`, { importId, historyLimit: 100 }),
+          200,
+          async () => {
+            await reset();
+            importId = (await create()).body.id;
+          },
+        );
+        expect(partial.answer.body.complete).toBe(false);
+        for (const [name, figure] of [
+          ['POST wallets/descriptor', created],
+          ['GET wallets right after it', next],
+          ['GET wallets while the job adds the rest', meanwhile],
+          ['GET wallets, complete', complete],
+          ['POST wallets/descriptor again, complete', again],
+          ['POST account right after it', partial],
+          ['POST account, complete', view],
+        ] as const) {
+          figures[`${name}: 960 used addresses ${state}`] = only(figure);
+        }
+        figures[`the job: 960 used addresses ${state}`] = {
+          slowestMs: Math.max(...jobMs),
+          fastestMs: Math.min(...jobMs),
+        };
+        await forget();
+      },
+      600_000,
+    );
+
+    it('lists 20 wallets the cap of requested addresses stopped', async () => {
+      await forget();
+      await ask(Array.from({ length: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT }, (_, index) => `bcrt1qfiller${index}`));
+      for (let index = 0; index < 20; index++) {
+        const { descriptor } = testAccount(Buffer.alloc(32, 0x70 + index));
+        await owner.query(
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+           VALUES ($1, 'xpub', $2, $3, $4)`,
+          [accountId, REGTEST, descriptor, `${index}`.padStart(130, '0')],
+        );
+      }
+      await extendWalletGaps(sync, REGTEST);
+      const stopped = await timed(list, 200);
+      const items = (stopped.answer.body.items as Record<string, unknown>[]).filter((item) => item.kind === 'xpub');
+      expect(items.map((item) => [item.syncState, item.receiveMissing])).toEqual(
+        Array.from({ length: 20 }, () => ['error', 'address-cap']),
+      );
+      figures['GET wallets: 20 wallets the cap stopped'] = only(stopped);
+      await forget();
     }, 600_000);
   });
 
