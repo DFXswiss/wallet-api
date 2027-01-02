@@ -931,19 +931,17 @@ function cases(context: Context): Case[] {
       json: () => context.ultraBody('submit'),
     },
     // The same routes with the `ultra` feature switched off: refused before the session and the body.
-    ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map(
-      (name): Case => ({
-        route: `POST ${ultraRoute}/${name}`,
-        label: `${name} while the ultra feature is off`,
-        status: 403,
-        code: 'WalletFeatureDisabled',
-        method: 'POST',
-        path: `${ultra}/${name}`,
-        session: true,
-        json: {},
-        featureOff: 'ultra',
-      }),
-    ),
+    ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
+      route: `POST ${ultraRoute}/${name}`,
+      label: `${name} while the ultra feature is off`,
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: `${ultra}/${name}`,
+      session: true,
+      json: {},
+      featureOff: 'ultra',
+    })),
 
     // Prices.
     {
@@ -1064,18 +1062,16 @@ function cases(context: Context): Case[] {
         ['recover/prepare', { changeAddress: KEEPER_PAY_ADDRESS, feeRateSatPerVb: 2 }],
         ['recover/submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
       ] as const
-    ).map(
-      ([action, json]): Case => ({
-        route: `POST /v1/wallet/open-crypto-pay/payments/:id/${action}`,
-        label: `OpenCryptoPay ${action} of an unknown id`,
-        status: 404,
-        code: 'OpenCryptoPayNotFound',
-        method: 'POST',
-        path: `${openCryptoPay}/00000000-0000-4000-8000-00000000abcd/${action}`,
-        session: true,
-        json,
-      }),
-    ),
+    ).map(([action, json]): Case => ({
+      route: `POST /v1/wallet/open-crypto-pay/payments/:id/${action}`,
+      label: `OpenCryptoPay ${action} of an unknown id`,
+      status: 404,
+      code: 'OpenCryptoPayNotFound',
+      method: 'POST',
+      path: `${openCryptoPay}/00000000-0000-4000-8000-00000000abcd/${action}`,
+      session: true,
+      json,
+    })),
 
     // Spark (spark family): the device's session, its sign requests, and the requests the sync service carries out.
     // The cases run in this order; the session ends last, so the sign requests are polled on a live session.
@@ -1956,17 +1952,15 @@ function cases(context: Context): Case[] {
         ['POST', 'the last reload of a minute', 9, { status: 202 }],
         ['POST', 'a reload over the budget', 10, { status: 429, code: 'ContractReloadRateLimited' }],
       ] as const
-    ).map(
-      ([method, label, recent, answer]): Case => ({
-        route: `${method} /v1/wallet/deuro-frankencoin/reload`,
-        label,
-        method,
-        path: '/v1/wallet/deuro-frankencoin/reload',
-        session: 'keeper',
-        json: () => context.reloadsWithin(recent),
-        ...answer,
-      }),
-    ),
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/deuro-frankencoin/reload`,
+      label,
+      method,
+      path: '/v1/wallet/deuro-frankencoin/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent),
+      ...answer,
+    })),
 
     // The reload of the balances (README.md, "Reload of the balances"): a request row of the account, no switch and no
     // family. The keeper has a row already, as above.
@@ -1976,17 +1970,15 @@ function cases(context: Context): Case[] {
         ['POST', 'the last reload of the balances of a minute', 3, { status: 202 }],
         ['POST', 'a reload of the balances over the budget', 4, { status: 429, code: 'BalanceReloadRateLimited' }],
       ] as const
-    ).map(
-      ([method, label, recent, answer]): Case => ({
-        route: `${method} /v1/wallet/balances/reload`,
-        label,
-        method,
-        path: '/v1/wallet/balances/reload',
-        session: 'keeper',
-        json: () => context.reloadsWithin(recent, 'balance_reload'),
-        ...answer,
-      }),
-    ),
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/balances/reload`,
+      label,
+      method,
+      path: '/v1/wallet/balances/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent, 'balance_reload'),
+      ...answer,
+    })),
 
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
@@ -2612,8 +2604,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
       const dataSource = app.get(DataSource);
       const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
-      // What the sync service writes. First the addresses of the wallet, which the binding leaves to the job `.gaps`: the
-      // case also runs when its endpoint is measured alone, after no request that stored them. Then a confirmed coin at a change address and the rows of every address of the wallet.
+      // What the sync service writes. First the addresses of the wallet, which the binding leaves to the job `.gaps`:
+      // the case also runs when its endpoint is measured alone, after no request that stored them. Then a confirmed
+      // coin at a change address and the rows of every address of the wallet.
       const [{ account }]: { account: string }[] = await dataSource.query(
         `SELECT wallet_account_id AS account FROM account_wallet WHERE id = $1`,
         [KEEPER_DEVICE_WALLET],
