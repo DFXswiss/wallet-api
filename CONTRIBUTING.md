@@ -85,9 +85,11 @@ interval of the matching is only their safety net, which logs every such write w
 Two sources provably send no event (point 7). One is the lowest fee rate the Bitcoin node relays: the Electrum protocol
 notifies only of block headers, scripts and outpoints, and its `blockchain.relayfee` only answers a request
 (<https://electrumx.readthedocs.io/en/latest/protocol-methods.html>,
-<https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html>). The fastest way that remains is the read at
-the moment a prepared payment is judged: wallet-api asks with a `NOTIFY`, the sync service reads the node for that
-question and answers with a `NOTIFY`, and no value read before the question ends or passes a payment
+<https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html>). The fastest way that remains is the read with
+every run of the sync service's tip job: at its start, after every (re)connect to the Electrum server, with every new
+block header, and otherwise at the interval of that job (`SYNC_BITCOIN_TIP_INTERVAL_SECONDS`, 5 seconds by default). The
+sync service stores the rate with the time it was read, wallet-api judges a prepared payment by that stored rate, and a
+rate read more than 60 seconds ago (`MAX_TIP_AGE_MS`) refuses no payment
 ([docs/sync-service.md](docs/sync-service.md#process)). The other is the public asset list of the DFX API (`GET /v1/asset`), from which the
 sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
 the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
