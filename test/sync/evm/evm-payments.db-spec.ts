@@ -1596,10 +1596,8 @@ describe('the payments of an EVM network', () => {
         funds: fundsText(await funds()),
       });
       const waiting = await answers();
-      expect(waiting.each).toMatchObject([
-        { state: 'broadcast', cancel: POSSIBLE },
-        { state: 'broadcast', cancel: no('AlreadyCancelling') },
-      ]);
+      const cancelling = { state: 'broadcast', speedUp: no('CancelPending'), cancel: POSSIBLE };
+      expect(waiting.each).toMatchObject([cancelling, cancelling]);
       // Both versions are held, and the balance, which was read in a block that is gone, is none until the next read.
       const { open, unread } = await funds();
       expect([open.map(({ nonce }) => nonce), unread.has('Base:ETH')]).toEqual([[0n, 0n], true]);
