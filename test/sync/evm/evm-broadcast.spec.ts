@@ -15,9 +15,14 @@ import { AlchemyProvider } from '../../../src/sync/evm/alchemy-provider';
 import type { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
 import { EvmUnfinished } from '../../../src/sync/evm/evm-hops';
-import type { EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
+import { EvmPaymentProof, EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
 import { SENDING_MS } from '../../../src/sync/evm/evm-payment-store';
-import type { EvmBroadcastAnswer, EvmProvider, EvmReceipt } from '../../../src/sync/evm/evm-provider';
+import {
+  EvmBroadcastAnswer,
+  EvmProvider,
+  EvmProviderUnavailable,
+  EvmReceipt,
+} from '../../../src/sync/evm/evm-provider';
 import { EvmRpcClient, REQUEST_START_MS } from '../../../src/sync/evm/evm-rpc-client';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
@@ -726,13 +731,35 @@ describe('what a look finds', () => {
     });
   });
 
-  it('is no gap when it was there before the service saw its first head', async () => {
+  // The service starts at the first head; then the timer alone finds the payment in a block at or below that height.
+  it.each<[string, object, number, boolean, number | undefined]>([
+    ['is no gap in the first head the service saw', {}, 100, true, undefined],
+    ['is no gap in a block below the first head, which is still on the chain', {}, 90, true, undefined],
+    ['is none either once later heads have come', { height: 95, hash: blockHash(95) }, 90, true, undefined],
+    ['is a gap in the block that replaced the first head', { hash: `0x${'bb'.repeat(32)}` }, 100, true, 1],
+    ['is a gap below a first head a reorg took', { height: 95, hash: `0x${'bb'.repeat(32)}` }, 90, true, 1],
+    ['is a gap when nobody can say whether that head is on the chain', {}, 90, false, 1],
+  ])('%s', async (_name, first, height, isKnown, gaps) => {
     const own = payment([original]);
+    const { follow } = own.job();
+    jest.spyOn(heads, 'head').mockResolvedValueOnce({ ...HEAD, ...first } as never);
+    await follow();
+    if (!isKnown) {
+      jest.spyOn(EvmPaymentProof.prototype, 'holds').mockRejectedValue(new EvmProviderUnavailable('no answer'));
+    }
+    own.options.receipts.push(receiptAt(height));
+    own.due.push('1');
+    await follow();
+    expect(own.versions).toMatchObject([{ height }]);
+    expect(gapsOf(own)).toBe(gaps);
+  });
+
+  it('fails on a defect while it asks whether the first head is still on the chain', async () => {
+    const own = payment([original]);
+    jest.spyOn(EvmPaymentProof.prototype, 'holds').mockRejectedValue(new Error('a defect'));
     own.options.receipts.push(receiptAt(90));
     own.due.push('1');
-    await own.job().follow();
-    expect(own.versions).toMatchObject([{ height: 90 }]);
-    expect(gapsOf(own)).toBeUndefined();
+    await expect(own.job().follow()).rejects.toThrow('a defect');
   });
 
   // What is found later without an event is a gap again, unless the look could not answer the news it came by.

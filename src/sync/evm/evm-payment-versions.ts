@@ -110,22 +110,37 @@ export async function changeVersions(
   return changes.length;
 }
 
-/** Payments one statement of a reorg takes back, so none of them takes long. */
+/** Payments or addresses one statement of a reorg takes back, so none of them takes long. */
 export const ROLL_BACK_PAYMENTS = 2_000;
 
 /**
- * Takes the payments back to the last block that is still valid: every version a block above it had decided, also the
- * ones another version or another transaction had replaced. All that are open again are due at once. It only opens: no
- * payment ends here and nothing reserved is released, so it needs no proof. What the history named above that block is
- * forgotten, so a payment it names again, also at the same height, is due again.
+ * Every column of a payment that holds the height of a block. `decided`: the block a version is in or ended by, taken
+ * back with its state (`reorganised`). `noted`: a block that only made it due or is being waited for. What an address
+ * counted for its payments stands beside them in `evm_address`, `chain_nonce` with `chain_nonce_height`.
+ */
+export const PAYMENT_BLOCK_COLUMNS = {
+  decided: ['height', 'ended_height'],
+  noted: ['nonce_height', 'named_height', 'ahead_height'],
+} as const;
+
+const isAnyAbove = (columns: readonly string[]): string =>
+  columns.map((column) => `o."${column}" > $2::bigint`).join(' OR ');
+
+/**
+ * The one place that takes back what the blocks above the last valid one said of the payments: every version one of them
+ * had decided, also the ones another version or another transaction had replaced, every note of such a block
+ * ({@link PAYMENT_BLOCK_COLUMNS}), and the nonce the chain counted there. Every live payment of an address it changes
+ * anything of has news and is looked for at once, but one that no node can have yet; the same news above that block, also
+ * at the same height, make it due again. It only opens: no payment ends here and nothing reserved is released, so it needs
+ * no proof.
  */
 export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   let rows: EvmNonce[];
   do {
     rows = await tx.query<EvmNonce>(
-      `SELECT "from", "nonce"::text AS "nonce" FROM "evm_outgoing_transaction"
-       WHERE "network_id" = $1 AND "status" <> 'rejected' AND ("height" > $2 OR "ended_height" > $2)
-       ORDER BY "id" LIMIT ${ROLL_BACK_PAYMENTS}`,
+      `SELECT o."from", o."nonce"::text AS "nonce" FROM "evm_outgoing_transaction" o
+       WHERE o."network_id" = $1 AND o."status" <> 'rejected' AND (${isAnyAbove(PAYMENT_BLOCK_COLUMNS.decided)})
+       ORDER BY o."id" LIMIT ${ROLL_BACK_PAYMENTS}`,
       [network, forkHeight],
     );
     if (rows.length > 0) {
@@ -135,12 +150,37 @@ export async function rollBackPayments(tx: Queryable, network: EvmNetworkId, for
       }));
     }
   } while (rows.length === ROLL_BACK_PAYMENTS);
+  const notes = PAYMENT_BLOCK_COLUMNS.noted.map(
+    (column) => `"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`,
+  );
+  // Before the nonces of the addresses go: by them it finds the payments something was counted for.
   await tx.query(
-    `WITH named AS MATERIALIZED (
-       SELECT "id" FROM "evm_outgoing_transaction"
-       WHERE "network_id" = $1 AND "status" IN (${LIVE_STATES_SQL}) AND "named_height" > $2 ORDER BY "id" FOR UPDATE
+    `WITH touched AS MATERIALIZED (
+       SELECT o."id" FROM "evm_outgoing_transaction" o
+       WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND (
+         ${isAnyAbove(PAYMENT_BLOCK_COLUMNS.noted)} OR EXISTS (
+           SELECT 1 FROM "evm_address" e
+           WHERE e."network_id" = $1 AND e."address" = o."from" AND e."chain_nonce_height" > $2::bigint
+         )
+       ) ORDER BY o."id" FOR UPDATE
      )
-     UPDATE "evm_outgoing_transaction" o SET "named_height" = NULL FROM named WHERE o."id" = named."id"`,
+     UPDATE "evm_outgoing_transaction" o SET ${notes.join(', ')},
+       "next_look_at" = CASE WHEN o."next_look_at" IS NOT NULL THEN ${newsAt('o."next_look_at"', '0')} END,
+       "is_told" = o."is_told" OR o."next_look_at" IS NOT NULL,
+       "updated_at" = greatest(o."updated_at", clock_timestamp())
+     FROM touched WHERE o."id" = touched."id"`,
     [network, forkHeight],
   );
+  // A nonce of the lost blocks can be too high: nothing is known of it until it is read again.
+  let addresses: unknown[];
+  do {
+    addresses = await tx.query(
+      `UPDATE "evm_address" SET "chain_nonce" = NULL, "chain_nonce_height" = NULL
+       WHERE "network_id" = $1 AND "address" IN (
+         SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "chain_nonce_height" > $2::bigint
+         LIMIT ${ROLL_BACK_PAYMENTS}
+       ) RETURNING 1`,
+      [network, forkHeight],
+    );
+  } while (addresses.length === ROLL_BACK_PAYMENTS);
 }

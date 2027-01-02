@@ -211,6 +211,11 @@ export class EvmPaymentProof {
     return transactions.includes(hash) ? { hash, block: { ...block, provenBelow: head.hash } } : null;
   }
 
+  /** Whether this very block is the head or below it on its chain. */
+  async holds(head: EvmBlock, { height, hash }: EvmBlockRef): Promise<boolean> {
+    return height <= head.height && (await this.hashAt(head, height)) === hash;
+  }
+
   /** Near the head the parents lead there, which the other jobs have read already; further below the hops. */
   private async hashAt(head: EvmBlock, height: number): Promise<Hex> {
     if (isFar(head, height)) {

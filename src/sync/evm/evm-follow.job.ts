@@ -70,7 +70,7 @@ export class EvmFollowJob implements SyncJob {
   private readonly proof: EvmPaymentProof;
   private readonly report: ReturnType<typeof paymentReport>;
   /** The first head this service followed the payments at. */
-  private firstHeight = Infinity;
+  private first: EvmBlock | null = null;
 
   /** `onLost`: a payment has to be sent again. */
   constructor(
@@ -108,7 +108,7 @@ export class EvmFollowJob implements SyncJob {
       // Nothing can be proven without one; the first head starts it again.
       return;
     }
-    this.firstHeight = Math.min(this.firstHeight, head.height);
+    this.first ??= head;
     const confirmed = this.confirmedHeight(head);
     await store.followBlocks(network.id, head, confirmed);
     await this.nonces.start(head);
@@ -132,7 +132,7 @@ export class EvmFollowJob implements SyncJob {
   }
 
   private async follow(head: EvmBlock, payment: EvmOutgoing): Promise<void> {
-    const store = this.storeOf(payment);
+    const store = this.storeOf(head, payment);
     try {
       await (payment.height === null ? this.look(store, head, payment) : this.confirm(store, head, payment));
     } catch (error) {
@@ -151,12 +151,12 @@ export class EvmFollowJob implements SyncJob {
    * The store of one look, the only one its branches get: each write that changes what became of the payment notes by
    * itself whether an event had brought the look or only the timer. No branch decides that, so none can leave it out.
    */
-  private storeOf(payment: EvmOutgoing): Store {
+  private storeOf(top: EvmBlock, payment: EvmOutgoing): Store {
     const { store } = this.deps;
     const noted = async <T extends number | boolean>(write: Promise<T>, height: number | null): Promise<T> => {
       const changed = await write;
       if (Number(changed) > 0) {
-        this.noteGap(payment, height);
+        await this.noteGap(top, payment, height);
       }
       return changed;
     };
@@ -175,16 +175,35 @@ export class EvmFollowJob implements SyncJob {
   /**
    * The safety net found what no event had told of: a gap of the event path. Told of is a payment that news made due,
    * and one the history names or whose nonce the chain counts as used, as long as its look does not find the block yet.
-   * What was there before this service saw its first head is no gap.
+   * What was on the chain before this service saw its first head is no gap.
    */
-  private noteGap(payment: EvmOutgoing, height: number | null): void {
+  private async noteGap(head: EvmBlock, payment: EvmOutgoing, height: number | null): Promise<void> {
     const isTold = payment.isTold || payment.isNamed || isNonceUsed(payment);
-    if (isTold || (height !== null && height <= this.firstHeight)) {
+    if (isTold || (height !== null && (await this.wasThere(head, height)))) {
       return;
     }
     const help = 'Payments whose block, end or replacement the safety net found without an event of it.';
     this.deps.metrics.inc('wallet_sync_evm_payment_event_gaps_total', help, { network: this.deps.network.id });
     this.report.note('evm payment event gap', payment);
+  }
+
+  /**
+   * Whether the proven block of this height was on the chain when this service saw its first head: that head or one below
+   * it, while that very head is still on the chain. The same height after a reorg is another block, which came later. When
+   * nobody can say, it does not count as there, so nothing is hidden.
+   */
+  private async wasThere(head: EvmBlock, height: number): Promise<boolean> {
+    if (height > this.first.height) {
+      return false;
+    }
+    try {
+      return await this.proof.holds(head, this.first);
+    } catch (error) {
+      if (!(error instanceof EvmProviderUnavailable)) {
+        throw error;
+      }
+      return false;
+    }
   }
 
   /** Decides the end of a payment whose block has the confirmed depth, by its receipt of now. */

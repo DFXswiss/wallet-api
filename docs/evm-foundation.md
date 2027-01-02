@@ -354,7 +354,9 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   at which the chain counted the nonce of a queued or sent row in no block as used: the payment is being checked since
   then (section 9, state 7). `named_height` is the block of the history the row was last made due for, and `ahead_height`
   a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
-  and no look has answered them yet (section 7, "Hard rule on events"). `sends` counts how
+  and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
+  valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
+  at once (`rollBackPayments`). `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
@@ -439,7 +441,8 @@ One set per effective network; a network that is switched off has none. Costs ar
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
 net of these finds without an event is logged and counted
 (`evm prepare event gap`, `evm outgoing event gap`, `evm payment event gap`). What waited before the service listened is
-no gap. For a payment that is a property of the look and not of what it finds: news make the payment due and are noted
+no gap: of a payment in a block that is the first head the service saw or a block below it, while that head is on the
+chain. A block that replaced it at the same height came later. For a payment that is a property of the look and not of what it finds: news make the payment due and are noted
 with it (`is_told`). A look without any, which the timer brought, and which stores a block, another block, an end or a
 replacement, is a gap. So is one that comes between a block and the answer to the read of its nonce, which is rare and
 harmless. That a node has a payment, or has it no longer, is told by no event, so the look finds it alone and that is no gap.
@@ -1138,7 +1141,7 @@ reserved is free. A reorg that takes the block opens the payment again like ever
 The end comes by events alone, as after another transaction, also when nothing else of the address moved. With each head
 `follow` reads the nonce of every address whose payment is in no block (section 7), and stores what the chain counts
 (`chain_nonce`) also while nothing explains it, beside the explained `nonce` the history of the address goes by (section
-8). A snapshot of the address stores it as well. So the payment is being checked from that read on (state 7), and the head
+8). That one never stands in for it here, as it can still count a transaction a reorg took. A snapshot of the address stores it as well. So the payment is being checked from that read on (state 7), and the head
 that gives its block the confirmed depth decides it. Such a read ends nothing by itself. One that fails is made again with
 the next head, and the look of each minute is only the safety net.
 

@@ -2306,7 +2306,7 @@ The run that is woken takes the payment up, whatever look was planned for it. No
 | a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce               |
 | a nonce read at a head                              | the same, also when nothing else of the address moved                                              |
 | a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`)  |
-| a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                     |
+| a roll-back                                         | the roll-back itself, for each payment a lost block said something of; it forgets all of that      |
 | a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before  |
 
 `test/sync/evm/evm-payments.db-spec.ts` has each of them with the next look a few seconds and nearly a minute away, and

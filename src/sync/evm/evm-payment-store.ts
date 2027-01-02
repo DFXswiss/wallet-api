@@ -65,7 +65,7 @@ export type EvmOutgoing = {
   isTold: boolean;
   /** The nonce the chain counts for the address, as it was read last, whatever used the ones before. */
   addressNonce: string | null;
-  /** The history of an address names its transaction. Where to look, and no proof that it is in a block. */
+  /** The history of an address names its transaction in a block. Where to look, and no proof that it is there. */
   isNamed: boolean;
   /** When it is looked for the next time, as the database writes it; null for one that only waits for a node. */
   lookAt: string | null;
@@ -84,19 +84,20 @@ export type EvmVersionOf = EvmNonce & { id: string };
 export const SENDING_MS = REQUEST_START_MS + REQUEST_TIMEOUT_MS + REQUEST_START_MS;
 
 /**
- * The nonce the chain counts for an address, and the block it was read at. An address that was not read since the
- * payments have their tables has only the explained one.
+ * The nonce the chain counts for an address, and the block it was read at; null until it is read, at the start and after
+ * a reorg, which {@link EvmPaymentSyncStore.unreadNonces} has done with the next head. Never the explained `nonce` in its
+ * place: after a reorg that can still count a transaction of the lost blocks.
  */
-const CHAIN_NONCE = `coalesce(e."chain_nonce", e."nonce")`;
-const CHAIN_NONCE_HEIGHT = `coalesce(e."chain_nonce_height", e."nonce_height")`;
+const CHAIN_NONCE = `e."chain_nonce"`;
+const CHAIN_NONCE_HEIGHT = `e."chain_nonce_height"`;
 
 const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."nonce"::text AS "nonce", p."kind",
     o."action", o."result", o."call_to" AS "callTo", o."call_value"::text AS "callValue", p."call_data" AS "callData",
     o."status", o."attempts", o."sends", o."height"::text AS "height",
     (extract(epoch FROM clock_timestamp() - o."created_at") * 1000)::float AS "ageMs",
     o."is_told" AS "isTold", ${CHAIN_NONCE}::text AS "addressNonce",
-    EXISTS (SELECT 1 FROM "evm_transaction" t WHERE t."network_id" = o."network_id" AND t."hash" = o."hash")
-      AS "isNamed", o."next_look_at"::text AS "lookAt"
+    EXISTS (SELECT 1 FROM "evm_transaction" t WHERE t."network_id" = o."network_id" AND t."hash" = o."hash"
+      AND t."height" IS NOT NULL) AS "isNamed",o."next_look_at"::text AS "lookAt"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
   LEFT JOIN "evm_address" e ON e."network_id" = o."network_id" AND e."address" = o."from"`;
 const UPDATED = `"updated_at" = greatest("updated_at", clock_timestamp())`;
@@ -725,13 +726,13 @@ const usedNonces = (
 
 /**
  * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
- * (`evm_address.chain_nonce_height` with the nonce read there): from then on the customer is told that it is being checked. It
- * is due at once, as it can be in that block itself, also where no read of the address names it. It is due again the
- * moment that height has the confirmed depth, which is when another transaction can have replaced it for
+ * (`evm_address.chain_nonce_height` with the nonce read there): from then on the customer is told that it is being
+ * checked. It is due at once, as it can be in that block itself, also where no read of the address names it. It is due
+ * again the moment that height has the confirmed depth, which is when another transaction can have replaced it for
  * good, so the head that can decide it also starts the search for that transaction. The note itself decides nothing. One
- * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg that
- * takes the nonce back takes the note with it once the address is read again. What was read above the head waits for the
- * next one, as in `followBlocks`, which has locked the versions.
+ * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg
+ * takes the note back with the block it names (`rollBackPayments`), so the nonce read after it is news again. What was
+ * read above the head waits for the next one, as in `followBlocks`, which has locked the versions.
  */
 async function followNonces(
   tx: Queryable,

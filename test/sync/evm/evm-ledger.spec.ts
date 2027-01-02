@@ -1,4 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
+import { EvmPayments1799580060000 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import {
   ADJUST_AFTER_MS,
@@ -13,7 +14,11 @@ import {
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
 import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
-import { ROLL_BACK_PAYMENTS, rollBackPayments } from '../../../src/sync/evm/evm-payment-versions';
+import {
+  PAYMENT_BLOCK_COLUMNS,
+  ROLL_BACK_PAYMENTS,
+  rollBackPayments,
+} from '../../../src/sync/evm/evm-payment-versions';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
 import { RecordingDb } from '../support/fakes';
 import { simulatedRegistry } from './support/accounts.fixtures';
@@ -204,8 +209,15 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [2_000, 3, 0, 2_000, 2_000, 1, 1];
-    const db = new RecordingDb((sql) => (sql.startsWith('WITH') ? [{ count: counts.shift() }] : []));
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
+    const nonces = [ROLL_BACK_PAYMENTS, 1];
+    const db = new RecordingDb((sql) =>
+      sql.startsWith('UPDATE "evm_address"')
+        ? Array.from({ length: nonces.shift() }, () => ({}))
+        : sql.startsWith('WITH')
+          ? [{ count: counts.shift() }]
+          : [],
+    );
     await rollBackAccounts(db, 'Base', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE|FROM) "(\w+)"/.exec(sql)[2])).toEqual([
       'evm_transfer',
@@ -214,12 +226,31 @@ describe('the statements of the account data', () => {
       'evm_address',
       'evm_address',
       'evm_address',
-      // What the chain counted above the block, which the payments read on their own.
+      'evm_outgoing_transaction',
+      'evm_outgoing_transaction',
+      // What the chain counted above the block, by which the payments before were found.
       'evm_address',
-      'evm_outgoing_transaction',
-      'evm_outgoing_transaction',
+      'evm_address',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+
+  it('know every column of a payment a block can set', async () => {
+    const created: string[] = [];
+    await new EvmPayments1799580060000().up({ query: async (sql: string) => void created.push(sql) } as never);
+    const table = created.find((sql) => sql.startsWith('CREATE TABLE "evm_outgoing_transaction"'));
+    const columns = [...table.matchAll(/"(\w*height)" bigint/g)].map(([, column]) => column);
+    expect(Object.values(PAYMENT_BLOCK_COLUMNS).flat().sort()).toEqual(columns.sort());
+  });
+
+  // What the statements do is tested in evm-payments.db-spec.ts, for each column too.
+  it.each(Object.values(PAYMENT_BLOCK_COLUMNS).flat())('find a payment by its %s above the block', async (column) => {
+    const db = new RecordingDb();
+    await rollBackPayments(db, 'Base', 50);
+    const [decided, noted] = db.calls.map(({ sql }) => sql);
+    const isNoted = PAYMENT_BLOCK_COLUMNS.noted.some((each) => each === column);
+    expect([decided, noted].map((sql) => sql.includes(`o."${column}" > $2::bigint`))).toEqual([!isNoted, isNoted]);
+    expect(noted.includes(`"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`)).toBe(isNoted);
   });
 
   it('take the payments back in parts, each with every version the block had decided', async () => {
@@ -237,7 +268,7 @@ describe('the statements of the account data', () => {
     const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => ({ from, nonce: '1' })), [{ from, nonce: '2' }]];
     const db = new RecordingDb((sql, params) => {
       if (sql.includes('LIMIT')) {
-        return parts.shift();
+        return parts.shift() ?? [];
       }
       if (!sql.includes('FOR UPDATE')) {
         return [];
@@ -252,7 +283,7 @@ describe('the statements of the account data', () => {
     });
     await rollBackPayments(db, 'Base', 50);
     const written = db.calls
-      .filter(({ sql }) => sql.startsWith('UPDATE'))
+      .filter(({ sql }) => sql.startsWith('UPDATE "evm_outgoing_transaction"'))
       .map(({ params }) => JSON.parse(`${params[0]}`));
     // What a node has is looked for at once, and what never was sent is sent at once: each is due for its own job.
     const open = { height: null as null, endedHeight: null as null, isChanged: true };
