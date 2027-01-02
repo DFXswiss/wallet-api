@@ -36,8 +36,8 @@ These paths are defects against the rule, to be repaired and never copied:
 - the final refusal of a Waystone transaction by the block producer, whose queue announces nothing (section "Events of the
   Waystone jobs");
 - the end of a claim that another wallet with the same seed makes: no source announces it, so only the next comparison or
-  the job `spark.incoming` finds it. The case is open and waits for the owner's decision under point 7 of the rule
-  ("End of a claim");
+  the job `spark.incoming` finds it. The rule for this case is an event; none was found, so it is open under point 7
+  of the rule ("End of a claim by another wallet with the same seed" lists the places looked at);
 - every change of a Spark wallet while `SPARK_STORAGE` is a directory: the operators offer the events, but the service
   cannot read the session their stream needs, so only `spark.sync` finds a change ("Without a stream");
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
@@ -1100,10 +1100,33 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     stream, a refresh the user starts, or the sync after another event. When none comes, the check `spark.incoming` finds
     it and logs the gap `claim`: within about `SPARK_CHECK_INTERVAL_SECONDS` (3) and the time of the answers with up to
     40 open wallets, within about 15 seconds with 200, and later while a sync of the wallet runs or the checks fail or
-    pause. That is slower than the rule allows, and the owner has not decided on it yet (point 7). The fastest way that
-    remains is to ask the coordinator again 500 ms after each answer while a transfer waits, at most 60 times after the
-    last arrival: measured 645 ms from the end of the claim to the stored balance, for at most 60 more
-    `query_pending_transfers` per arrival. It is a timer too, so it is not built without that decision.
+    pause. That is slower than the rule allows. The rule for this case is that an event has to report it; asking the
+    coordinator again every 500 ms while a transfer waits is a timer and is not built. No such event was found. Looked
+    at on 2027-01-02, on the hosted regtest network with an observer that claims nothing and a second wallet with the
+    same seed that claims:
+    - **The stream of every operator, in both modes.** `subscribe_to_events` on the coordinator and on the two other
+      signing operators, each once for the own identity only and once with `include_all_participants`: all six name the
+      arrival (`SENDER_KEY_TWEAKED`) within 0.3 s and send nothing when the claim ends, neither
+      `RECEIVER_KEY_TWEAKED`, `RECEIVER_REFUND_SIGNED` nor `COMPLETED`, in five claims of 1 to 517 sats. The sender's
+      streams get no `COMPLETED` either.
+    - **Other subscriptions of the operators.** The published protocol (`@buildonspark/spark-sdk` 0.17.1,
+      `spark.proto`) has one server stream, `subscribe_to_events`, whose request takes the identity and that one flag:
+      none per transfer or per leaf. The service provider's GraphQL API in that SDK has no subscription.
+    - **What follows a claim.** A wallet that tidies its leaves after a claim sends them into a leaf swap, which the
+      stream names 0.6 to 2.1 s after the end of the claim. It followed two of five claims (300 and 517 sats, not 1, 3
+      and 64), the balance is lower while it runs, and the claim that ends the swap is as silent as the first one. So it
+      tells neither every claim nor a balance that can be stored.
+    - **The SDK.** Versions 0.28.3 and 0.32.0 of `@breeztech/breez-sdk-spark` have the same events and webhook types,
+      none for a claim made elsewhere. Its real-time sync between instances of one seed is off in the server
+      configuration this service uses, and an instance that has it on sends it nothing when it claims a transfer.
+    - **A call or a signature of our own.** Every device of a DFX account signs for the one SDK instance this service
+      runs for its identity (one open session per identity, and a second account on it is refused), so a claim of such
+      a device is a claim of this service and is told by its own call ("End of a claim" above). The other wallet is one
+      outside this service: the same seed in another wallet program.
+    - **An explorer.** The public feed of Sparkscan named other wallets' payments on regtest and neither the transfer
+      nor the claim of the test wallet, whose address it lists no payment for.
+    So the case stays open, found by the check as before, until the operators send such an event or the owner decides
+    otherwise (point 7).
   - **Gaps.** Checks, comparisons and periodic syncs are only the safety net. What one of them finds although the stream
     was open since before the last sync or comparison, and no event has named by the end of the next sync, is logged as
     `spark event gap` with the account, `found` and `count`, without ids and amounts: a defect to look into. `found` is

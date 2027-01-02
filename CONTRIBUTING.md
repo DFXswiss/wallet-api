@@ -75,8 +75,9 @@ account's address ([README.md](README.md#reload-of-the-contract-state)) compares
 minute for one account and once a second for all, and nothing else of the account. The reload of the balances on the
 chains ([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again, and its
 Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat balances. No
-source announces the end of a claim that another wallet with the same seed makes, so a comparison finds it; that case
-waits for the owner's decision (point 7). And with a directory as `SPARK_STORAGE` the sync service has no session for the
+source announces the end of a claim that another wallet with the same seed makes, so a comparison finds it; the rule for
+that case is an event, and none was found in the places
+[docs/sync-service.md](docs/sync-service.md#process) names (point 7). And with a directory as `SPARK_STORAGE` the sync service has no session for the
 event stream of the operators, so a timer finds every change of a Spark wallet. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its

@@ -1755,7 +1755,8 @@ export class SparkWallets {
     const question = async (order: number) => {
       const [waits, balanceSats, moved] = await Promise.all([
         waiting(identityPublicKey, signal),
-        balance(identityPublicKey, signal),
+        // Without the balance the answer about what waits still counts: it alone names a claim made elsewhere.
+        balance(identityPublicKey, signal).catch((error) => this.notAnswered(wallet, error)),
         transfers,
       ]);
       // What waits shows now; the balance next to it takes another question.
@@ -1768,9 +1769,11 @@ export class SparkWallets {
         return { waits, moved, answer: { balanceSats, gone: [], order } };
       }
       const gone = this.goneOf(wallet, waits, order);
-      const answer = await this.balanceNow(wallet, signal, gone, waits.ids).catch((error) =>
-        this.notAnswered(wallet, error),
-      );
+      // A balance that was not answered a moment ago is not asked for again: the sync that follows tells it.
+      const answer =
+        balanceSats === undefined
+          ? undefined
+          : await this.balanceNow(wallet, signal, gone, waits.ids).catch((error) => this.notAnswered(wallet, error));
       return { waits, moved, answer: answer ?? { gone } };
     };
     this.ask<{
