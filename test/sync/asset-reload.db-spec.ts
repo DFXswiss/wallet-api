@@ -19,10 +19,19 @@ import {
   HISTORY_REQUESTS_PER_DAY,
   RELOAD_QUOTE_REQUESTS_PER_DAY,
   RELOAD_REQUESTS_PER_DAY,
+  UNLIMITED_RELOADS,
   historyBudget,
   reloadBudget,
 } from '../../src/sync/prices/history-budget';
-import { PriceReloadStore } from '../../src/sync/prices/price-reload';
+import { PriceStore } from '../../src/prices/price.store';
+import { PricesService } from '../../src/prices/prices.service';
+import { readPriceSyncConfig } from '../../src/sync/prices/price-config';
+import {
+  PendingReload,
+  PriceReloadDependencies,
+  PriceReloadJob,
+  PriceReloadStore,
+} from '../../src/sync/prices/price-reload';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
 import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
@@ -519,6 +528,126 @@ describe('the reloads of an asset', () => {
     expect(await writer.quoteState('ETH')).toBe(before);
     await save(3000.6, '2026-12-01T10:02:00Z');
     expect(await writer.quoteState('ETH')).not.toBe(before);
+  });
+
+  it('renew no sync time without an answer of the source: the Bitcoin price route answers as without them', async () => {
+    const writer = new PriceWriter(sync);
+    const route = new PricesService(new PriceStore(source));
+    const started = Date.now();
+    const second = Math.floor(started / 1000);
+    let now = started;
+    let isDown = false;
+    let pending: PendingReload[] = [];
+    const price = { chf: 71_000, eur: 76_000, usd: 88_000, last_updated_at: second };
+    const chart = {
+      prices: [
+        [(second - 900) * 1000, 70_000],
+        [(second - 600) * 1000, 70_500],
+      ],
+    };
+    const getJson = jest.fn(async (url: URL) => {
+      if (isDown) {
+        throw new Error('503');
+      }
+      return url.pathname.endsWith('market_chart') ? chart : { bitcoin: price };
+    });
+    const config = readPriceSyncConfig({
+      WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd',
+      WALLET_PRICE_HISTORY_URL:
+        'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
+      WALLET_PRICE_HOSTS: 'prices.example',
+    });
+    const contracts = { store: { read: async () => null, save: async () => undefined }, writer };
+    const ended: string[] = [];
+    const job = new PriceReloadJob({
+      reloads: {
+        pending: async () => pending,
+        end: async (keys, { result }) => {
+          pending = [];
+          ended.push(result);
+          return [...keys];
+        },
+      },
+      source: { config, client: { getJson }, writer, budget: UNLIMITED_RELOADS, contracts } as unknown as NonNullable<
+        PriceReloadDependencies['source']
+      >,
+      log: new MemoryLogger(),
+      stopping: () => false,
+      now: () => now,
+    });
+    const reload = async (key: string) => {
+      pending = [{ key, currency: 'chf', period: '1d', priceAsset: 'btc', source: 'market', quoteAsset: null }];
+      await job.run();
+    };
+    /** Lets `ms` pass for the job and for what is stored. */
+    const pass = async (ms: number) => {
+      now += ms;
+      for (const table of ['price_quote', 'price_point']) {
+        await source.query(
+          `UPDATE "${table}" SET "synced_at" = "synced_at" - $1::double precision * interval '1 millisecond'
+           WHERE "asset" = 'btc'`,
+          [ms],
+        );
+      }
+    };
+    const clear = async () => {
+      await source.query(`DELETE FROM "price_quote" WHERE "asset" = 'btc'`);
+      await source.query(`DELETE FROM "price_point" WHERE "asset" = 'btc'`);
+    };
+    const points = () =>
+      source.query(
+        `SELECT "resolution", "currency", "time", "synced_at" FROM "price_point" WHERE "asset" = 'btc'
+         ORDER BY "resolution", "currency", "time"`,
+      );
+    await clear();
+    try {
+      // The source answers: the price is read and fresh.
+      await reload('1');
+      expect(getJson).toHaveBeenCalledTimes(2);
+      expect(await route.prices()).toMatchObject({ bitcoin: { chf: 71_000 }, stale: false });
+      // 59 seconds later the provider is down. What the route says 110 seconds after the answer, without a reload:
+      await pass(59_000);
+      isDown = true;
+      const at110 = Date.now() + 51_000;
+      const without = await route.prices(at110);
+      expect(without.stale).toBe(true);
+      expect(without.ageSeconds).toBeGreaterThanOrEqual(110);
+      expect((await points()).length).toBeGreaterThan(0);
+      // A reload inside the pause of the cache asks the source for nothing, and renews nothing: the route says what it
+      // said. The clock of the database went on for the moments of this test, which is all the sync time may differ by.
+      await reload('2');
+      expect(getJson).toHaveBeenCalledTimes(2);
+      const withReload = await route.prices(at110);
+      expect(withReload).toEqual({ ...without, syncedAt: withReload.syncedAt, ageSeconds: withReload.ageSeconds });
+      expect(Date.parse(withReload.syncedAt) - Date.parse(without.syncedAt)).toBeLessThan(30_000);
+      expect(withReload.ageSeconds).toBeGreaterThan(80);
+      // Nor is a point of the history fresher than the answer it came with.
+      const newest = Math.max(...(await points()).map((point) => new Date(point.synced_at).getTime()));
+      expect(newest).toBeLessThan(Date.now() - 30_000);
+      // One after the pause asks, fails, and writes nothing.
+      await pass(1_000);
+      const after = await route.prices(at110);
+      await reload('3');
+      expect(getJson.mock.calls.length).toBeGreaterThan(2);
+      expect(ended).toEqual(['changed', 'unchanged', 'failed']);
+      expect(await route.prices(at110)).toEqual(after);
+      // A later sync time stays: an answer read earlier never takes a row back.
+      const sourceTime = new Date(second * 1000);
+      const quotes = [{ currency: 'chf' as const, price: 71_000 }];
+      const synced = async (): Promise<number> => {
+        const [row] = await source.query(
+          `SELECT "synced_at" FROM "price_quote" WHERE "asset" = 'btc' AND "currency" = 'chf'`,
+        );
+        return new Date(row.synced_at).getTime();
+      };
+      await writer.saveQuotes([{ asset: 'btc', quotes, sourceTime }]);
+      const fresh = await synced();
+      expect(fresh).toBeGreaterThan(Date.parse(after.syncedAt) + 30_000);
+      await writer.saveQuotes([{ asset: 'btc', quotes, sourceTime }], undefined, 40_000);
+      expect(await synced()).toBe(fresh);
+    } finally {
+      await clear();
+    }
   });
 
   it('go with their migration and come back', async () => {

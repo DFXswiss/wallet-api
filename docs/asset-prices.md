@@ -529,7 +529,9 @@ job `price-reload`:
 - A market price: one request for the current prices, the same `price-quotes` sends, and one for the history. Each is sent
   at most once within 60 s, whoever asks: the proxy would answer the same from its cache, and the answer just stored
   stands. When the limit of the day has no request for the current prices left, the last answer of `price-quotes` takes
-  its place if it is not older than that.
+  its place if it is not older than that. An answer that is stored again, by a reload that sent no request, keeps the
+  time it was read at as its sync time: only an answer of the source renews the time by which a route judges a price as
+  fresh, and a reload whose request fails writes nothing.
 - FPS and WFPS: the market price of ZCHF is compared like that, and their price derived anew from the stored contract
   state, which the EVM jobs keep with every block. No source has a history of them.
 - On the simulator the same runs without a limit of the day.

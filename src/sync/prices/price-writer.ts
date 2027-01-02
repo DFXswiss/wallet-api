@@ -143,13 +143,29 @@ export class PriceWriter {
    * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
    * then replaces the stored one, also as the newest point. No history of it can be asked for: its series start with it.
    *
-   * Answers the time of the write, which is the sync time of the rows unless `derivedSync` is set.
+   * `readAgoMs` is set for an answer of the source that is stored again later than it was read (a reload that made no
+   * request of its own, `price-reload.ts`): so many milliseconds ago it was read. The rows then get that time as their
+   * sync time, and a row with a later one keeps it: only an answer of the source renews the time by which a route judges
+   * a price as fresh, never a second write of the same answer.
+   *
+   * Answers the time of the write, which is the sync time of the rows unless `derivedSync` is set, or the time the answer
+   * was read where `readAgoMs` is.
    */
-  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date, readAgoMs?: number): Promise<Date> {
     const derived = derivedSync !== undefined;
-    const sync = derived ? [derivedSync] : [];
-    /** The sync time of the rows, where `derivedSync` is the parameter `index`. */
-    const syncedAt = (index: number) => (derived ? `least(now(), $${index}::timestamptz)` : 'now()');
+    const aged = !derived && readAgoMs !== undefined;
+    const ago = aged ? Math.max(0, readAgoMs) : 0;
+    const sync = derived ? [derivedSync] : aged ? [ago] : [];
+    /** The sync time of the rows, where `derivedSync` or `readAgoMs` is the parameter `index`. */
+    const syncedAt = (index: number) => {
+      if (derived) {
+        return `least(now(), $${index}::timestamptz)`;
+      }
+      return aged ? `now() - $${index}::double precision * interval '1 millisecond'` : 'now()';
+    };
+    /** The sync time a stored row of `table` gets. */
+    const keptSync = (table: string) =>
+      aged ? `greatest("${table}"."synced_at", EXCLUDED."synced_at")` : 'EXCLUDED."synced_at"';
     const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
     return this.db.transaction(async (tx) => {
       const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
@@ -170,7 +186,7 @@ export class PriceWriter {
            "price" = CASE WHEN ${isNewer} THEN EXCLUDED."price" ELSE "price_quote"."price" END,
            "simulated" = CASE WHEN ${isNewer} THEN EXCLUDED."simulated" ELSE "price_quote"."simulated" END,
            "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
-           "synced_at" = EXCLUDED."synced_at"`,
+           "synced_at" = ${keptSync('price_quote')}`,
         [...current, this.simulated, ...sync],
       );
       await tx.query(
@@ -255,13 +271,13 @@ export class PriceWriter {
            SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", ${syncedAt(7)}, $6::boolean
            FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
              AS w("asset", "currency", "resolution", "time", "price")
-           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"${
+           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = ${keptSync('price_point')}${
              derived ? ', "price" = EXCLUDED."price"' : ''
            }`,
           [...columns(writes), writes.map((write) => write.price), this.simulated, ...sync],
         );
       }
-      return new Date(now);
+      return new Date(now - ago);
     });
   }
 

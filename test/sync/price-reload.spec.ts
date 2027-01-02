@@ -216,6 +216,28 @@ describe('the job of the reloads', () => {
     expect(asked().slice(3)).toEqual([QUOTES_ASKED, CHART_ASKED]);
   });
 
+  it('stores an answer it did not ask the source for with the time it was read, which renews no sync time', async () => {
+    const quotes = jest.fn(async () => QUOTES as unknown);
+    const { reload, writer, pass } = setup({ quotes });
+    // Both waited for the answer of the one request: it is stored as read now.
+    await reload(eth('1'), btc('2'));
+    expect(writer.saveQuotes.mock.calls.map((call) => call.length)).toEqual([1, 1]);
+    // The provider is down, and a reload inside the pause of the cache asks it for nothing.
+    quotes.mockRejectedValue(new Error('503'));
+    pass(59_000);
+    expect(await reload(btc('3'))).toEqual([['3', 'unchanged', null]]);
+    expect(quotes).toHaveBeenCalledTimes(1);
+    expect(writer.saveQuotes.mock.calls[2].slice(1)).toEqual([undefined, 59_000]);
+    // Neither does the answer of the quote job, which stands in without the budget.
+    const budget = { quotes: async () => false, history: async () => true };
+    const limited = setup({ budget });
+    limited.job.answered(QUOTES);
+    limited.pass(20_000);
+    await limited.reload(btc('1'));
+    expect(limited.getJson.mock.calls.map(([url]) => url.pathname.endsWith('market_chart'))).toEqual([true]);
+    expect(limited.writer.saveQuotes.mock.calls[0].slice(1)).toEqual([undefined, 20_000]);
+  });
+
   it('shares one request for the current prices between the series it compares at once', async () => {
     const { reload, asked } = setup();
     const many = (['chf', 'eur', 'usd'] as const).flatMap((currency) => [

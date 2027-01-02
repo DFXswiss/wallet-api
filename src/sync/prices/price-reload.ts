@@ -42,6 +42,11 @@ export type PendingReload = {
 
 type Outcome = { result: AssetReloadResult; reason: AssetReloadReason | null };
 
+/** An answer with the current prices, when it was read from the source, and whether the quote job read it. */
+type ReadQuotes = { body: unknown; readAt: number; polled: boolean };
+/** A request for the current prices, when it began, and whether its answer is there. */
+type AskedQuotes = { answer: Promise<ReadQuotes>; at: number; answered: boolean };
+
 const KEY = microsecondsOf('r."requested_at"');
 
 /** The requests for the part `price` in `asset_reload`. */
@@ -133,7 +138,7 @@ export class PriceReloadJob implements SyncJob {
   /** The newest answer to the request of the quote job. */
   private polled: { body: unknown; at: number } | null = null;
   /** The last request of this job for the current prices. */
-  private quotes: { body: Promise<unknown>; at: number } | null = null;
+  private quotes: AskedQuotes | null = null;
   /** When the history of each series was last compared. */
   private readonly compared = new Map<string, number>();
 
@@ -244,14 +249,18 @@ export class PriceReloadJob implements SyncJob {
     currency: PriceCurrency,
     sources: readonly PriceSource[],
   ): Promise<void> {
-    const body = await this.currentQuotes(sources);
+    const { body, readAgoMs } = await this.currentQuotes(sources);
     const parsed = await failingAs('source_failed', async () =>
       parseSimplePrice(body, marketId, asset !== PRICE_ASSET, this.now()),
     );
     if (parsed) {
       const { quotes, sourceTime } = parsed;
+      const { writer } = this.deps.source;
+      const prices = [{ asset, quotes, sourceTime }];
+      // Only an answer of the source renews the sync time, by which the routes judge a price as fresh: an answer that
+      // was read earlier is stored with the time it was read.
       const syncedAt = await failingAs('not_stored', () =>
-        this.deps.source.writer.saveQuotes([{ asset, quotes, sourceTime }]),
+        readAgoMs === null ? writer.saveQuotes(prices) : writer.saveQuotes(prices, undefined, readAgoMs),
       );
       if (asset !== PRICE_ASSET) {
         this.deps.stored?.(syncedAt);
@@ -262,14 +271,26 @@ export class PriceReloadJob implements SyncJob {
     }
   }
 
-  /** The current prices of every coin, not older than `SOURCE_CACHE_MS`. Reloads that run at once share one request. */
-  private async currentQuotes(sources: readonly PriceSource[]): Promise<unknown> {
+  /**
+   * The current prices of every coin, not older than `SOURCE_CACHE_MS`. Reloads that run at once share one request.
+   * `readAgoMs` is null for the reloads that waited for the answer of that request, and else how long ago the answer
+   * was read: by an earlier reload, or by the quote job.
+   */
+  private async currentQuotes(sources: readonly PriceSource[]): Promise<{ body: unknown; readAgoMs: number | null }> {
     if (this.quotes === null || this.now() - this.quotes.at >= SOURCE_CACHE_MS) {
-      this.quotes = { body: this.askQuotes(sources), at: this.now() };
+      const asking: AskedQuotes = { answer: this.askQuotes(sources), at: this.now(), answered: false };
+      const answered = () => {
+        asking.answered = true;
+      };
+      asking.answer.then(answered, answered);
+      this.quotes = asking;
     }
     const asked = this.quotes;
+    // Read before the wait: whoever finds the answer there did not ask the source for it.
+    const waited = !asked.answered;
     try {
-      return await asked.body;
+      const { body, readAt, polled } = await asked.answer;
+      return { body, readAgoMs: waited && !polled ? null : Math.max(0, this.now() - readAt) };
     } catch (error) {
       // A reload after a failure asks again.
       if (this.quotes === asked) {
@@ -279,20 +300,21 @@ export class PriceReloadJob implements SyncJob {
     }
   }
 
-  private async askQuotes(sources: readonly PriceSource[]): Promise<unknown> {
+  private async askQuotes(sources: readonly PriceSource[]): Promise<ReadQuotes> {
     const { source } = this.deps;
     if (await source.budget.quotes()) {
-      return failingAs('source_failed', () =>
+      const body = await failingAs('source_failed', () =>
         askQuotes(
           source,
           sources.map(({ marketId }) => marketId),
         ),
       );
+      return { body, readAt: this.now(), polled: false };
     }
     if (this.polled !== null && this.now() - this.polled.at < SOURCE_CACHE_MS) {
       // It has an age already, so the next reload looks for a newer one.
       this.quotes = null;
-      return this.polled.body;
+      return { body: this.polled.body, readAt: this.polled.at, polled: true };
     }
     throw new ReloadFailure('limit', 'the requests for reloads of this day are used up');
   }
