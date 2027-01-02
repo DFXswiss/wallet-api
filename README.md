@@ -5258,7 +5258,8 @@ that address):
   than the node can answer at once (docs/sync-service.md, "Welcome grant"), or the sync service has not run yet; `reason`
   is null;
 - `queued`: signed, on its way to or at the block producer, with its `txid`. When the producer refuses it because a
-  reserve output it spends is gone, it is `pending` again and gets another `txid` (docs/sync-service.md, "A refusal");
+  reserve output it spends is gone, it stays `queued`; it gets another `txid` only once a block proves that the first
+  transaction can never stand beside the new one (docs/sync-service.md, "A refusal");
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
 - `failed`: the producer refused the transaction for any other reason, the account was deleted before it was signed, or its rules
@@ -5370,8 +5371,8 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey`,
-`1799561400000-WaystoneAddressScan` and `1799561961000-WaystoneRulesVersion` (`1799578260000-WaystoneScanRights` says
-which roles may call the functions of a scan); they go with their account, except a grant,
+`1799561400000-WaystoneAddressScan`, `1799561961000-WaystoneRulesVersion` and `1799578270000-WaystoneGrantEarlier`
+(`1799578260000-WaystoneScanRights` says which roles may call the functions of a scan); they go with their account, except a grant,
 which keeps its row without the account (its reserve outputs stay held while its transaction may be mined), and the proof
 that a scan read an address, which the next scan of all live addresses removes once its registration is gone.
 

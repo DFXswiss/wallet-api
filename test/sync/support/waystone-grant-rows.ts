@@ -88,6 +88,10 @@ export class WaystoneGrantRows {
   }
 
   answer(sql: string, params: readonly unknown[]): unknown[] {
+    if (sql.startsWith('SELECT e."txid"')) {
+      // No test of this table has a grant that was signed anew.
+      return [];
+    }
     const queuedOnly = sql.includes(`"status" = 'queued'`);
     if (sql.startsWith('INSERT INTO "waystone_grant_input"')) {
       const [id, txid, vout] = params as [string, string, number];

@@ -64,6 +64,9 @@ function roleUrl(role: string): string {
   return url.toString();
 }
 
+/** The refusal of a transaction whose input is missing or spent, also of one that is in a block already. */
+const GONE = 'bad-txns-inputs-missingorspent';
+
 /** A reserve output as `scantxoutset` answers it (amount in BTC). */
 const reserveOutput = (txid: string, btcAmount: number, height: number, coinbase = true, vout = 0) => ({
   txid,
@@ -199,6 +202,23 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       }
     }
     return waiting.length;
+  };
+
+  /**
+   * Mines a transaction that is no grant: somebody spends these outputs with the key of the reserve, and pays `back` (in
+   * BTC) to it as output 1. Answers the hash of its block.
+   */
+  const spendOutside = (name: string, outputs: { txid: string; vout: number }[], back = 0): string => {
+    node.inputs.set(
+      mockTxid(name),
+      outputs.map(({ txid, vout }) => ({ txid, vout })),
+    );
+    node.unspents = node.unspents.filter(({ txid, vout }) => !outputs.some((o) => o.txid === txid && o.vout === vout));
+    const hash = node.mineTxids([name]);
+    if (back > 0) {
+      node.unspents.push(reserveOutput(mockTxid(name), back, node.height, false, 1));
+    }
+    return hash;
   };
 
   /** The recipients of every transaction the producer has, one per grant. */
@@ -773,18 +793,6 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect((await grant()).status).toBe('queued');
     });
 
-    /** Mines a transaction that is no grant: the operator spends these outputs with the key of the reserve. */
-    const spendOutside = (name: string, outputs: { txid: string; vout: number }[]) => {
-      node.inputs.set(
-        mockTxid(name),
-        outputs.map(({ txid, vout }) => ({ txid, vout })),
-      );
-      node.unspents = node.unspents.filter(
-        ({ txid, vout }) => !outputs.some((o) => o.txid === txid && o.vout === vout),
-      );
-      return node.mineTxids([name]);
-    };
-
     /** The first grant is mined, and others paid so much to the reserve that it never fits an answer. Answers its change. */
     const firstMined = async () => {
       node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
@@ -850,28 +858,28 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await grant(SECOND)).toMatchObject({ status: 'queued' });
     });
 
-    it('signs a grant again from other change once the blocks show that its output was spent, and never fails it', async () => {
-      const STAYS = 'waystone grant refused for a reserve output no scanned block spends: stays queued';
-      const AGAIN = 'waystone grant refused, its reserve outputs are gone: pending again';
+    it('signs a grant anew from the consolidation that spent its output, and never from its other change', async () => {
       await firstMined();
       await announce(SECOND);
       await woke();
       const before = await grant(SECOND);
       const [gone] = await inputs(SECOND);
       await knowTxids();
-      // The producer has a block with the spend which this node does not have yet.
-      queue.reject.set(before.signed_tx, 'bad-txns-inputs-missingorspent');
+      queue.reject.set(before.signed_tx, GONE);
+      // The output is spent, and known change is left, but a transaction from that could be mined beside the first one.
+      spendOutside('sweep', [gone]);
+      await woke();
       await woke();
       expect(await grant(SECOND)).toMatchObject({ status: 'queued', txid: before.txid, reason: null });
-      expect(log.messages('warn').filter((message) => [STAYS, AGAIN].includes(message))).toEqual([STAYS]);
 
-      spendOutside('consolidation', [gone]);
+      // The operator puts all outputs together, with what the first transaction left.
+      spendOutside('consolidation', [{ txid: mockTxid('sweep'), vout: 0 }, ...node.unspents], 0.5);
       await woke();
       const after = await grant(SECOND);
-      expect(after).toMatchObject({ status: 'queued', reason: null, submit_count: 0, attempt_height: 102 });
-      expect(after.txid).not.toBe(before.txid);
-      expect(await inputs(SECOND)).toHaveLength(2);
-      expect(log.messages('warn').filter((message) => [STAYS, AGAIN].includes(message))).toEqual([STAYS, AGAIN]);
+      expect(after).toMatchObject({ status: 'queued', reason: null, submit_count: 0, attempt_height: 101 });
+      expect((await inputs(SECOND)).map((input: { txid: string }) => input.txid).sort()).toEqual(
+        [gone.txid, mockTxid('consolidation')].sort(),
+      );
       await knowTxids();
       await woke();
       expect(produce()).toBe(1);
@@ -879,25 +887,6 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       // Paid once: the producer mined the second transaction alone.
       expect(await grant(SECOND)).toMatchObject({ status: 'confirmed', txid: after.txid });
       expect([...queue.entries.values()].map((entry) => entry.status)).toEqual(['mined', 'rejected', 'mined']);
-    });
-
-    it('signs a grant again an hour later when no block ever explains its refusal', async () => {
-      await firstMined();
-      await announce(SECOND);
-      await woke();
-      const before = await grant(SECOND);
-      await knowTxids();
-      queue.reject.set(before.signed_tx, 'bad-txns-inputs-missingorspent');
-      await woke();
-      expect(await grant(SECOND)).toMatchObject({ status: 'queued', txid: before.txid });
-      await owner.query(`UPDATE "waystone_grant" SET "signed_at" = now() - interval '61 minutes' WHERE "id" = $1`, [
-        SECOND,
-      ]);
-      time += FULL_PAUSE_MS;
-      await woke();
-      const after = await grant(SECOND);
-      expect(after).toMatchObject({ status: 'queued', reason: null });
-      expect(after.txid).not.toBe(before.txid);
     });
 
     it('knows as its change only what no confirmed grant spent and no failed one named', async () => {
@@ -931,6 +920,17 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         { txid: second.txid, vout: 1, amountSats: 18_668, height: 100, held: false },
         free,
       ]);
+      // An output only an earlier transaction of a grant spends is known like any other.
+      await owner.query(
+        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats") VALUES ($1, $2, 3, 29666)`,
+        [SECOND, first.txid],
+      );
+      expect(await store.ownChange(RESERVE)).toHaveLength(1);
+      await owner.query(
+        `INSERT INTO "waystone_grant_earlier" ("txid", "grant_id", "signed_tx", "inputs") VALUES ($1, $2, '00', $3)`,
+        ['ee'.repeat(32), SECOND, [`${first.txid}:3`]],
+      );
+      expect(await store.ownChange(RESERVE)).toHaveLength(2);
       // The chain of an earlier generation has other outputs.
       await owner.query(`UPDATE "waystone_grant" SET "rules_version" = 2`);
       expect(await store.ownChange(RESERVE)).toEqual([]);
@@ -1010,28 +1010,270 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant()).toMatchObject({ status: 'failed' });
   });
 
-  it('signs a grant again when a reorg replaced the block it was signed at and the producer refused its output', async () => {
-    // Block 100 is scanned first and stays on the chain, so the run after the reorg goes on from it.
-    await run();
-    node.mineTxids([]);
-    await addGrant();
-    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
-    await run();
-    const before = await grant();
-    knowTxid(before);
-    queue.reject.set(before.signed_tx, 'bad-txns-inputs-missingorspent');
-    node.invalidate(101);
-    node.mineTxids([]);
-    await run();
-    // From the same output, which the node has: another transaction, because the producer never mines the first one.
-    const after = await grant();
-    expect(after).toMatchObject({ status: 'queued', reason: null, submit_count: 0 });
-    expect(after.txid).not.toBe(before.txid);
-    expect(await inputs()).toEqual([{ txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000' }]);
-    knowTxid(after);
-    await run();
-    expect(await grant()).toMatchObject({ status: 'queued', txid: after.txid, submit_count: 1 });
-    expect(queue.submitted()).toEqual([before.signed_tx, after.signed_tx]);
+  describe('a grant the producer refuses because an input is missing or spent', () => {
+    const SECOND = '00000000-0000-4000-8000-00000000d002';
+    const STAYS = 'waystone grant refused for its reserve outputs: stays queued';
+    const EXCLUDED = 'waystone grant refused, a block spends its reserve output: stays queued until it is signed anew';
+    const AA = { txid: 'aa'.repeat(32), vout: 0 };
+    const warned = () => log.messages('warn').filter((message) => [STAYS, EXCLUDED].includes(message));
+    const inputsOf = async (id = GRANT) =>
+      (await inputs(id)).map((row: { txid: string; vout: number }) => `${row.txid}:${row.vout}`).sort();
+    const earlier = () =>
+      owner.query(
+        `SELECT "txid", "grant_id", "signed_tx", "inputs" FROM "waystone_grant_earlier" ORDER BY "created_at"`,
+      );
+    const locked = () => new WaystoneGrantStore(owner.manager).lockedOutpoints();
+
+    /** A grant signed from `AA`, which the producer refuses, beside a larger output it must never be signed from. */
+    const refusedGrant = async () => {
+      await addGrant();
+      node.unspents = [reserveOutput(AA.txid, 1, 50, false)];
+      await run();
+      const signed = await grant();
+      knowTxid(signed);
+      queue.reject.set(signed.signed_tx, GONE);
+      node.unspents.push(reserveOutput('bb'.repeat(32), 50, 60, false));
+      return signed;
+    };
+
+    it('is never signed a second time when a block holds it already, and that block confirms it by its first txid', async () => {
+      // Block 100 is scanned first and stays on the chain, so the run after the reorg goes on from it.
+      await run();
+      node.mineTxids([]);
+      await addGrant();
+      node.unspents = [reserveOutput(AA.txid, 50, 1), reserveOutput('bb'.repeat(32), 50, 60, false)];
+      await run();
+      const first = await grant();
+      knowTxid(first);
+      await run();
+      expect(queue.submitted()).toEqual([first.signed_tx]);
+      const same = async () => {
+        expect(await grant()).toMatchObject({ status: 'queued', txid: first.txid, signed_tx: first.signed_tx });
+        expect(await earlier()).toEqual([]);
+        expect(new Set(queue.submitted())).toEqual(new Set([first.signed_tx]));
+      };
+      // The producer has mined it into a block this node does not have yet, and the queue has lost its state: the identical
+      // bytes go there again and are refused, because that block spent their inputs.
+      queue.forget();
+      queue.reject.set(first.signed_tx, GONE);
+      await run();
+      expect(queue.submitted()).toHaveLength(2);
+      await same();
+      // Older than an hour.
+      await owner.query(`UPDATE "waystone_grant" SET "signed_at" = now() - interval '61 minutes'`);
+      await run();
+      await same();
+      // The block it was signed at leaves the chain, which is shorter for a while and then another one.
+      node.invalidate(101);
+      await run();
+      await same();
+      node.mineTxids([]);
+      await run();
+      await same();
+      expect(new Set(warned())).toEqual(new Set([STAYS]));
+      // The block that held it all the time arrives.
+      const hash = node.mineTxids([first.txid]);
+      await run();
+      expect(await grant()).toMatchObject({ status: 'confirmed', txid: first.txid, block_hash: hash, height: 102 });
+      expect(await earlier()).toEqual([]);
+      expect(new Set(queue.submitted())).toEqual(new Set([first.signed_tx]));
+    });
+
+    it('is signed anew only once a block spends its input, and only from what that transaction paid back', async () => {
+      const before = await refusedGrant();
+      await run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid, submit_count: 1 });
+      expect(warned()).toEqual([STAYS]);
+
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      const after = await grant();
+      // The scan still looks for both from the block of the first signing on.
+      expect(after).toMatchObject({ status: 'queued', reason: null, submit_count: 0, attempt_height: 100 });
+      expect(after.txid).not.toBe(before.txid);
+      const consolidated = `${mockTxid('consolidation')}:1`;
+      expect(await inputsOf()).toEqual([`${AA.txid}:0`, consolidated].sort());
+      expect(await locked()).toEqual(new Set([consolidated]));
+      expect(await earlier()).toEqual([
+        { txid: before.txid, grant_id: GRANT, signed_tx: before.signed_tx, inputs: [`${AA.txid}:0`] },
+      ]);
+      expect(warned()).toEqual([STAYS, EXCLUDED]);
+
+      knowTxid(after);
+      await run();
+      expect(queue.submitted()).toEqual([before.signed_tx, after.signed_tx]);
+      expect(produce()).toBe(1);
+      await run();
+      expect(await grant()).toMatchObject({ status: 'confirmed', txid: after.txid });
+    });
+
+    it('waits for a descendant of the transaction that spent its input when that one paid nothing back', async () => {
+      const before = await refusedGrant();
+      await addGrant(SECOND, '00000000-0000-4000-8000-0000000000d2');
+      spendOutside('away', [AA]);
+      await run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      // The other output pays the grant that waits beside it.
+      expect(await inputsOf(SECOND)).toEqual([`${'bb'.repeat(32)}:0`]);
+      await knowTxids();
+      spendOutside('back', [{ txid: mockTxid('away'), vout: 0 }], 0.5);
+      await run();
+      expect(await inputsOf()).toEqual([`${AA.txid}:0`, `${mockTxid('back')}:1`].sort());
+      expect(await earlier()).toHaveLength(1);
+    });
+
+    it('frees the unspent inputs of its earlier transaction for other grants', async () => {
+      await addGrant();
+      const BB = { txid: 'bb'.repeat(32), vout: 0 };
+      node.unspents = [reserveOutput(AA.txid, 0.00006, 50, false), reserveOutput(BB.txid, 0.00006, 50, false)];
+      await run();
+      const before = await grant();
+      knowTxid(before);
+      queue.reject.set(before.signed_tx, GONE);
+      // No change pays the second grant: it needs the output the first transaction would have spent.
+      spendOutside('consolidation', [AA], 0.00011);
+      await run();
+      expect(await locked()).toEqual(new Set([`${mockTxid('consolidation')}:1`]));
+      await addGrant(SECOND, '00000000-0000-4000-8000-0000000000d2');
+      node.unspents.push(reserveOutput('cc'.repeat(32), 0.00005, 60, false));
+      await run();
+      expect(await inputsOf(SECOND)).toEqual([`${BB.txid}:0`, `${'cc'.repeat(32)}:0`]);
+    });
+
+    it('is confirmed by whichever of its transactions a reorg leaves in a block, and is never signed a third time', async () => {
+      const before = await refusedGrant();
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      const after = await grant();
+      expect(after.txid).not.toBe(before.txid);
+      knowTxid(after);
+      queue.reject.set(after.signed_tx, GONE);
+      await run();
+
+      // The block of the consolidation leaves the chain, and another one holds the first transaction.
+      node.invalidate(101);
+      node.unspents = [];
+      node.inputs.set(before.txid, [AA]);
+      const first = node.mineTxids([before.txid]);
+      await run();
+      expect(await grant()).toMatchObject({
+        status: 'confirmed',
+        txid: before.txid,
+        signed_tx: before.signed_tx,
+        block_hash: first,
+        fee_sats: null,
+      });
+      expect(log.messages('warn')).toContain('waystone shared chain holds refused payments after all: confirmed');
+      expect(await locked()).toEqual(new Set([`${AA.txid}:0`]));
+      expect((await earlier()).map((row: { txid: string }) => row.txid)).toEqual([before.txid, after.txid]);
+
+      // That block leaves as well, and the consolidation is back. A third transaction could stand beside the second one.
+      node.invalidate(101);
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      await run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      expect(await earlier()).toHaveLength(2);
+
+      node.unspents = [];
+      node.inputs.set(after.txid, [{ txid: mockTxid('consolidation'), vout: 1 }]);
+      const second = node.mineTxids([after.txid]);
+      await run();
+      expect(await grant()).toMatchObject({ status: 'confirmed', txid: after.txid, block_hash: second });
+      expect(await locked()).toEqual(new Set([`${mockTxid('consolidation')}:1`]));
+      expect(await earlier()).toHaveLength(2);
+      expect(new Set(queue.submitted())).toEqual(new Set([before.signed_tx, after.signed_tx]));
+    });
+
+    it('is signed anew also when the block of its signing is not known', async () => {
+      await refusedGrant();
+      await owner.query(`UPDATE "waystone_grant" SET "attempt_hash" = NULL`);
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      expect(await inputsOf()).toContain(`${mockTxid('consolidation')}:1`);
+    });
+
+    it('keeps nothing of a run in which the node fails while the blocks are read for it', async () => {
+      const before = await refusedGrant();
+      node.failBlock(100, new MockRpcError('broken'));
+      await run();
+      expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
+        { status: 'unavailable', reason: expect.stringContaining('broken') },
+      ]);
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid, submit_count: 0 });
+      await run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      expect(warned()).toEqual([STAYS]);
+    });
+
+    it('is not signed anew for an account that was deleted', async () => {
+      const before = await refusedGrant();
+      await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [ACCOUNT]);
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      expect(warned()).toEqual([STAYS]);
+    });
+
+    it.each([
+      ['reads no further block', 0.8],
+      ['has no time left for the scans', 0.95],
+    ])('is asked for again by the next run when this one %s', async (_case, share) => {
+      const before = await refusedGrant();
+      queue.reject.clear();
+      await run();
+      spendOutside('consolidation', [AA], 0.5);
+      node.mineTxids([]);
+      node.mineTxids([]);
+      await run();
+      Object.assign(queue.entries.get(before.txid) as object, { status: 'rejected', reason: GONE });
+      // A new process knows none of the blocks, and its time is used up with the first one it reads for the grant.
+      let used = 0;
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
+        used = WAYSTONE_RUN_LIMIT_MS * share;
+        return getblock(params);
+      };
+      const slow = job(RESERVE, { scanPauseMs: 0, clock: () => used });
+      await slow.run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      expect(warned()).toEqual([]);
+      await slow.run();
+      expect(await inputsOf()).toContain(`${mockTxid('consolidation')}:1`);
+    });
+
+    it('is asked for again when the node is too busy for the scan of the reserve', async () => {
+      const before = await refusedGrant();
+      spendOutside('consolidation', [AA], 0.5);
+      const scan = node.handlers.scantxoutset;
+      node.handlers.scantxoutset = () => {
+        throw new MockRpcError('Scan already in progress');
+      };
+      const wake = new WaystoneWake(jest.fn(), log, { timers: { setTimeout: jest.fn(), clearTimeout: jest.fn() } });
+      const patient = job(RESERVE, { clock: () => 0, scanPauseMs: 0 }, wake);
+      await patient.run();
+      expect(await grant()).toMatchObject({ status: 'queued', txid: before.txid });
+      node.handlers.scantxoutset = scan;
+      // The retry is a short run, which asks the queue only for what it still owes an answer.
+      expect(await patient.run()).toEqual({ partial: true });
+      expect(await inputsOf()).toContain(`${mockTxid('consolidation')}:1`);
+      wake.stop();
+    });
+
+    it('comes before the pending grants, and its new signature counts for the hour', async () => {
+      const before = await refusedGrant();
+      await addGrant(SECOND, '00000000-0000-4000-8000-0000000000d2');
+      await owner.query(
+        `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey", "status", "signed_at", "rules_version")
+         SELECT gen_random_uuid(), 'a', 's' || n, 'failed', now(), 3 FROM generate_series(1, $1) n`,
+        // The one of the refused grant is the last but one.
+        [GRANTS_PER_HOUR - 2],
+      );
+      spendOutside('consolidation', [AA], 0.5);
+      await run();
+      expect((await grant()).txid).not.toBe(before.txid);
+      expect(await grant(SECOND)).toMatchObject({ status: 'pending' });
+    });
   });
 
   it('confirms a refused grant once a block of the best chain holds it, and holds its reserve output again', async () => {
@@ -1393,19 +1635,27 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       // The change of its own grant, which pays the next one while the reserve does not fit one answer of the node.
       const store = new WaystoneGrantStore(narrow);
       expect(await store.ownChange(RESERVE)).toHaveLength(RESERVE_OUTPUTS);
-      // A refused grant may be read, put back and signed again from the same output.
+      // A refused grant may be read and signed anew, and confirmed by the transaction it had before.
       await owner.query(`UPDATE "waystone_grant" SET "status" = 'queued', "height" = NULL, "block_hash" = NULL`);
       expect(await store.signedFrom(GRANT)).toEqual({
         outpoints: [`${'aa'.repeat(32)}:0`],
-        at: { height: 100, hash: node.blockHash(100) },
-        old: false,
+        attempt_height: 100,
+        attempt_hash: node.blockHash(100),
+        script: SCRIPT,
+        renewable: true,
       });
-      await store.reopened(GRANT);
-      expect(await grant()).toMatchObject({ status: 'pending', txid: null, signed_tx: null, attempt_height: null });
-      const spent = [{ txid: 'aa'.repeat(32), vout: 0, amountSats: 5_000_000_000 }];
-      const again = RESERVE.sign(spent, SCRIPT);
-      expect(await store.signed(GRANT, SCRIPT, again, spent, { height: 101, hash: node.blockHash(101) })).toBe(true);
-      expect(await inputs()).toHaveLength(1);
+      const other = [{ txid: 'bb'.repeat(32), vout: 0, amountSats: 50_000 }];
+      const anew = RESERVE.sign(other, SCRIPT);
+      await store.replaced(GRANT, anew, other);
+      expect(await grant()).toMatchObject({ status: 'queued', txid: anew.txid, submit_count: 0 });
+      expect(await store.lockedOutpoints()).toEqual(new Set([`${'bb'.repeat(32)}:0`]));
+      const back = { height: 101, hash: node.blockHash(101) };
+      expect(await store.confirmedByEarlier([signed.txid], back)).toEqual([GRANT]);
+      expect(await grant()).toMatchObject({ status: 'confirmed', txid: signed.txid, signed_tx: signed.signed_tx });
+      expect(await store.signedFrom(GRANT)).toMatchObject({
+        outpoints: [`${'aa'.repeat(32)}:0`],
+        renewable: false,
+      });
       // The proof that its scan read the live address is written without a right on its table (the function
       // `waystone_scan_covered` of the migration `1799561400000-WaystoneAddressScan`), and so are the notifications.
       expect(
@@ -1443,6 +1693,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `UPDATE "waystone_grant" SET "address" = 'b'`,
         `UPDATE "waystone_payment" SET "signed_tx" = '00'`,
         `DELETE FROM "waystone_grant_input"`,
+        `DELETE FROM "waystone_grant_earlier"`,
+        `UPDATE "waystone_grant_earlier" SET "signed_tx" = '00'`,
       ]) {
         await expect(narrow.query(sql)).rejects.toThrow(/permission denied/);
       }

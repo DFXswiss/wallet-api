@@ -10,7 +10,7 @@ import { ADDRESS_SCAN_FUNCTIONS } from '../../../src/migrations/1799561400000-Wa
  * `src/sync/waystone/waystone-store.ts` `writeNodeState`, `waystone-shared-store.ts`, `waystone-grant-store.ts`): the
  * schema, the job state its runner writes, the node state, the scripts of the live addresses, the faucet requests it
  * fails, the payments and grants it submits, confirms or rejects, the scanned blocks, the UTXOs and incoming outputs of
- * the live addresses, and the reserve inputs of the grants. `SELECT` of a column is there because a statement reads it
+ * the live addresses, and the reserve inputs and earlier transactions of the grants. `SELECT` of a column is there because a statement reads it
  * (a `WHERE`, `ORDER BY`, `RETURNING`, `SET x = x + 1`, `COALESCE` with the old value or a conflict target).
  *
  * The one exception is `sync_job_state` (the state of the job and, in a row of its own, how the last scan of the live
@@ -104,6 +104,7 @@ export function waystoneWorkerGrants(role: string): string[] {
     )}) ON "waystone_grant" ${to}`,
     `GRANT SELECT (${columns('grant_id', 'txid', 'vout')}), INSERT (${columns('grant_id', 'txid', 'vout', 'amount_sats')}) ` +
       `ON "waystone_grant_input" ${to}`,
+    `GRANT SELECT, INSERT ON "waystone_grant_earlier" ${to}`,
     ...waystoneScanGrants(role),
   ];
 }

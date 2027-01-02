@@ -1,6 +1,7 @@
 import {
   BlockFacts,
   ChainSpends,
+  heirsOf,
   PROOF_BATCH,
   SearchUnfinished,
   WALK_BLOCKS,
@@ -464,7 +465,16 @@ describe('the way from a recorded block to the chain of the node', () => {
       const spends = new ChainSpends(client, new BlockFacts(client));
       spend('first', A, { txid: 'd'.repeat(64), vout: 0 });
       spend('second', B);
-      const first = { spent: new Set([A, B].map(outpoint)), lowest: 101, below: node.blockHash(100), whole: true };
+      const first = {
+        spent: new Set([A, B].map(outpoint)),
+        lowest: 101,
+        whole: true,
+        // In the order of the chain, without the coinbases.
+        transactions: [
+          { txid: mockTxid('first'), spends: [outpoint(A), `${'d'.repeat(64)}:0`] },
+          { txid: mockTxid('second'), spends: [outpoint(B)] },
+        ],
+      };
       expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
       expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
       expect(reads()).toBe(2);
@@ -476,8 +486,8 @@ describe('the way from a recorded block to the chain of the node', () => {
       expect(await spends.since(at(102), 103, WANTED, always)).toEqual({
         spent: new Set(),
         lowest: 103,
-        below: node.blockHash(102),
         whole: true,
+        transactions: [],
       });
     });
 
@@ -487,7 +497,7 @@ describe('the way from a recorded block to the chain of the node', () => {
       node.mineTxids([]);
       node.mineTxids([]);
       const short = await spends.since(at(103), 101, WANTED, () => false);
-      expect(short).toEqual({ spent: new Set(), lowest: 103, below: node.blockHash(102), whole: false });
+      expect(short).toEqual({ spent: new Set(), lowest: 103, whole: false, transactions: [] });
       await spends.since(at(103), 101, WANTED, () => false);
       const last = await spends.since(at(103), 101, WANTED, () => false);
       expect(last).toMatchObject({ spent: new Set([outpoint(A)]), lowest: 101, whole: true });
@@ -497,6 +507,22 @@ describe('the way from a recorded block to the chain of the node', () => {
       const long = await spends.since(at(node.height), 101, WANTED, always);
       expect(long).toMatchObject({ spent: new Set(), lowest: 105, whole: false });
       expect(reads()).toBe(3 + WALK_BLOCKS);
+    });
+
+    it('names the transactions no chain can hold together with the own one: the spender of an input and its descendants', () => {
+      const [OWN, F, CHILD, GRANDCHILD, OTHER] = ['1', '2', '3', '4', '5'].map((digit) => digit.repeat(64));
+      const spending = (txid: string, ...spends: string[]) => ({ txid, spends });
+      const chain = [
+        // Before the spender nothing descends from it, whatever it pays to.
+        spending(OTHER, outpoint(C)),
+        spending(F, `${OTHER}:0`, outpoint(B)),
+        spending(CHILD, `${F}:3`),
+        spending(GRANDCHILD, `${OTHER}:1`, `${CHILD}:0`),
+      ];
+      expect(heirsOf(chain, [A, B].map(outpoint), OWN)).toEqual(new Set([F, CHILD, GRANDCHILD]));
+      expect(heirsOf(chain, [outpoint(A)], OWN)).toEqual(new Set());
+      // A block that holds the own transaction excludes nothing, and neither does what spends its outputs.
+      expect(heirsOf([spending(OWN, outpoint(A)), spending(CHILD, `${OWN}:1`)], [outpoint(A)], OWN)).toEqual(new Set());
     });
 
     it('keeps a bounded number of blocks and spends', async () => {
@@ -510,6 +536,19 @@ describe('the way from a recorded block to the chain of the node', () => {
       spends.forget();
       await spends.since(at(102), 102, WANTED, always);
       expect(reads()).toBe(5);
+    });
+
+    it('counts a block it is handed twice once', async () => {
+      // Just large enough for two blocks with one spend each.
+      const spends = new ChainSpends(client, new BlockFacts(client), 4);
+      spend('first', A);
+      spend('second', B);
+      for (const height of [101, 101, 102]) {
+        spends.take(await client.getBlock(node.blockHash(height), height));
+      }
+      const before = reads();
+      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(new Set([A, B].map(outpoint)));
+      expect(reads()).toBe(before);
     });
   });
 

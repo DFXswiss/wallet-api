@@ -188,11 +188,37 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
  */
 export const MAX_FACTS = 200_000;
 
+/** A transaction and the outputs it spends (`txid:vout`). */
+export type Spending = { txid: string; spends: readonly string[] };
+
 /**
- * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read, the
- * hash of the block below that one, and whether it got down to the height it was asked for.
+ * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read,
+ * whether it got down to the height it was asked for, and the transactions of its blocks in the order of the chain.
  */
-export type SpentSince = { spent: ReadonlySet<string>; lowest: number; below: string | undefined; whole: boolean };
+export type SpentSince = { spent: ReadonlySet<string>; lowest: number; whole: boolean; transactions: Spending[] };
+
+/**
+ * The txids of `transactions` (in the order of their chain) that spend one of the `outpoints`, and of all that descend
+ * from those; the transaction `own` is none of them. Every chain that holds one of these holds a transaction other than
+ * `own` that spends an outpoint, so if `own` spends all the outpoints, no chain holds both it and one of these.
+ */
+export function heirsOf(
+  transactions: readonly Spending[],
+  outpoints: readonly string[],
+  own: string,
+): ReadonlySet<string> {
+  const wanted = new Set(outpoints);
+  const heirs = new Set<string>();
+  for (const { txid, spends } of transactions) {
+    if (txid !== own && spends.some((outpoint) => wanted.has(outpoint) || heirs.has(outpoint.split(':')[0]))) {
+      heirs.add(txid);
+    }
+  }
+  return heirs;
+}
+
+/** A block as `ChainSpends` keeps it: its transactions but the coinbase, which spends nothing, and how many outputs they spend. */
+type KeptBlock = { parent: NodeTip | undefined; transactions: readonly Spending[]; spends: number };
 
 /**
  * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
@@ -200,7 +226,7 @@ export type SpentSince = { spent: ReadonlySet<string>; lowest: number; below: st
  * longer kept is read again.
  */
 export class ChainSpends {
-  private readonly blocks = new Map<string, { parent: NodeTip | undefined; spends: readonly string[] }>();
+  private readonly blocks = new Map<string, KeptBlock>();
   private size = 0;
 
   constructor(
@@ -214,15 +240,16 @@ export class ChainSpends {
     if (this.blocks.has(block.hash)) {
       return;
     }
-    const spends = block.tx.flatMap((tx) => tx.spends);
-    this.blocks.set(block.hash, { parent: parentOf(block), spends });
-    this.size += 1 + spends.length;
+    const transactions = block.tx.filter((tx) => tx.spends.length > 0).map(({ txid, spends }) => ({ txid, spends }));
+    const spends = transactions.reduce((sum, tx) => sum + tx.spends.length, 0);
+    this.blocks.set(block.hash, { parent: parentOf(block), transactions, spends });
+    this.size += 1 + spends;
     for (const [hash, old] of this.blocks) {
       if (this.size <= this.limit || hash === block.hash) {
         break;
       }
       this.blocks.delete(hash);
-      this.size -= 1 + old.spends.length;
+      this.size -= 1 + old.spends;
     }
   }
 
@@ -240,6 +267,8 @@ export class ChainSpends {
   async since(tip: NodeTip, first: number, wanted: readonly string[], goesOn: () => boolean): Promise<SpentSince> {
     const open = new Set(wanted);
     const spent = new Set<string>();
+    /** The transactions of each block of the way, from the top down. */
+    const way: (readonly Spending[])[] = [];
     let lowest = tip.height + 1;
     let at: NodeTip | undefined = tip;
     let asked = 0;
@@ -253,12 +282,15 @@ export class ChainSpends {
         this.facts.block(block);
         this.take(block);
       }
-      const { parent, spends } = this.blocks.get(at.hash) as { parent: NodeTip | undefined; spends: readonly string[] };
-      spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
+      const block = this.blocks.get(at.hash) as KeptBlock;
+      for (const { spends } of block.transactions) {
+        spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
+      }
+      way.push(block.transactions);
       lowest = at.height;
-      at = parent;
+      at = block.parent;
     }
-    return { spent, lowest, below: at?.hash, whole: at === undefined || at.height < first };
+    return { spent, lowest, whole: at === undefined || at.height < first, transactions: way.reverse().flat() };
   }
 }
 

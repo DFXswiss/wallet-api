@@ -12,6 +12,7 @@ import {
   WaystoneAddressScan1799561400000,
 } from '../../../src/migrations/1799561400000-WaystoneAddressScan';
 import { WaystoneScanRights1799578260000 } from '../../../src/migrations/1799578260000-WaystoneScanRights';
+import { WaystoneGrantEarlier1799578270000 } from '../../../src/migrations/1799578270000-WaystoneGrantEarlier';
 import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
@@ -1780,6 +1781,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     it('drops the tables of the welcome grant on the way down and creates them again', async () => {
       const runner = owner.createQueryRunner();
       try {
+        // The table of a later migration refers to these.
+        await new WaystoneGrantEarlier1799578270000().down(runner);
         await new WaystoneWelcomeGrant1799270000000().down(runner);
         expect(await owner.query(`SELECT to_regclass('waystone_grant') AS "t"`)).toEqual([{ t: null }]);
         await new WaystoneWelcomeGrant1799270000000().up(runner);
@@ -1787,8 +1790,45 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           { t: 'waystone_grant' },
         ]);
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_grant_state"`)).toEqual([{ n: 1 }]);
+        await new WaystoneGrantEarlier1799578270000().up(runner);
       } finally {
         await runner.release();
+      }
+    });
+
+    it('keeps the earlier transactions of a grant in a table only the roles of the sync job read and add to', async () => {
+      const worker = 'waystone_earlier_worker_test';
+      const bystander = 'waystone_earlier_bystander_test';
+      const migration = new WaystoneGrantEarlier1799578270000();
+      const rights = async (role: string): Promise<string[]> =>
+        (
+          await owner.query(
+            `SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) WITH ORDINALITY u(p, n)
+              WHERE has_table_privilege($1, 'waystone_grant_earlier', p) ORDER BY n`,
+            [role],
+          )
+        ).map((row: { p: string }) => row.p);
+      const runner = owner.createQueryRunner();
+      try {
+        await migration.down(runner);
+        expect(await owner.query(`SELECT to_regclass('waystone_grant_earlier') AS "t"`)).toEqual([{ t: null }]);
+        for (const role of [worker, bystander]) {
+          await owner.query(`CREATE ROLE "${role}" NOLOGIN`);
+        }
+        // The worker as the host set it up before the migration, and a role that only reads the blocks.
+        await owner.query(`GRANT SELECT, DELETE ON "waystone_chain_block" TO "${worker}"`);
+        await owner.query(`GRANT SELECT ON "waystone_chain_block" TO "${bystander}"`);
+        await migration.up(runner);
+        expect(await rights(SYNC_ROLE)).toEqual(['SELECT', 'INSERT']);
+        expect(await rights(worker)).toEqual(['SELECT', 'INSERT']);
+        expect(await rights(API_ROLE)).toEqual([]);
+        expect(await rights(bystander)).toEqual([]);
+      } finally {
+        await runner.release();
+        for (const role of [worker, bystander]) {
+          await owner.query(`DROP OWNED BY "${role}"`);
+          await owner.query(`DROP ROLE "${role}"`);
+        }
       }
     });
   });

@@ -69,16 +69,13 @@ export class GrantReserve {
    * Signs a grant: the inputs (reserve outputs), exactly `GRANT_AMOUNT_SATS` to `recipientScript` as output 0, the
    * change back to the reserve from output 1 on, unless it is below `GRANT_MIN_CHANGE_SATS` (then it goes to the fee).
    * The change is one output, or up to `changeOutputs` equal ones (the first takes the remainder) as long as each can
-   * pay a grant of its own. Version 2, lock time 0. The `sequence` of the inputs is `0x80000000` or above, so it locks
-   * nothing (BIP 68); another one gives the same payment another txid, because the producer refuses a txid for good.
+   * pay a grant of its own. Version 2, lock time 0. The time `signedAt` (ms) goes into the sequence of the inputs, so the
+   * same inputs signed at another time give another txid, because the producer refuses a txid for good; the sequence is
+   * always `0x80000000` or above, so it locks nothing (BIP 68).
    * Throws when the inputs do not cover amount and fee, or when one of them comes twice.
    */
-  sign(
-    inputs: readonly ReserveOutput[],
-    recipientScript: string,
-    changeOutputs = 1,
-    sequence = 0xffffffff,
-  ): SignedGrant {
+  sign(inputs: readonly ReserveOutput[], recipientScript: string, changeOutputs = 1, signedAt = 0): SignedGrant {
+    const sequence = 0xffffffff - (signedAt % 2 ** 31);
     if (new Set(inputs.map((input) => `${input.txid}:${input.vout}`)).size !== inputs.length) {
       throw new Error('a reserve output comes twice in the inputs of the grant');
     }

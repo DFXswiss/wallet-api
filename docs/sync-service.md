@@ -2105,8 +2105,10 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   the change of its 200 newest confirmed grants (`WaystoneGrantStore.ownChange`) that no `queued` or `confirmed` grant
   spends and no refused one named, as far as the blocks prove it unspent: the job reads every block from the one that
   created the output up to the scanned tip, and an output any transaction in them spends is never used, whoever made that
-  transaction. The blocks are kept in memory; after a restart they are read again, at most 200 a run, and a grant that
-  needs more of them waits for the next run. Change more than 1000 blocks deep counts as not known. The job logs
+  transaction. The blocks are kept in memory; after a restart they are read again, at most 200 in one walk down the
+  chain, and a grant that needs more of them waits for the next run. A run walks once for the known change and once for
+  each grant the producer refused for its inputs (see "A refusal"), as long as three quarters of its time are not used up.
+  Change more than 1000 blocks deep counts as not known. The job logs
   `waystone grant reserve not read: its outputs are more than one answer takes`
   with the reserve address, the number of outputs it knows and the number of grants it is about to sign. Each full run
   that has a grant to sign asks for the reserve once more. A short run does so only while the job does not know yet that
@@ -2121,8 +2123,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   - What the operator does then: spend the outputs of the address together into a few with the key of the reserve, or
     set a new key with a funded address (the grants wait and are signed from it). The job may run meanwhile, and the
     change of its grants may be spent as well: from the block of that transaction on no grant is signed from it. A grant
-    signed just before is refused by the producer and signed again from other outputs (see "A refusal"). The outputs of
-    the consolidation itself are used once the scan fits one answer again.
+    signed just before is refused by the producer and signed anew from what the consolidation paid back (see "A
+    refusal"), so the consolidation must pay back to the reserve address, or to an address whose outputs go there later.
+    Its outputs are used once the scan fits one answer again.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2155,24 +2158,39 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
-  exactly those again, and a grant is never signed again while the producer may still mine its transaction. Then
+  exactly those again, and a grant is never signed again while a block may still hold its transaction beside the new
+  one. Then
   submissions, confirmation by a block, reorgs and the queue's answers work as for a payment (step 3), with slots of their
   own besides the payments.
 - **A refusal.** A final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free
-  again), except one with `bad-txns-inputs-missingorspent`: an input was spent by a transaction that is no grant, or a
-  reorg removed it. The grant itself is not at fault and never fails for it:
-  - When a block above the one it was signed at spends an input, or that block is no longer on the chain, the grant is
-    `pending` again (`waystone grant refused, its reserve outputs are gone: pending again`) and is signed anew, in the same
-    run when the reserve allows it, as another transaction with another txid.
-  - While the scanned blocks show neither, the producer may be ahead of the node: the grant stays `queued`
-    (`waystone grant refused for a reserve output no scanned block spends: stays queued`) and each full run asks again. An
-    hour after its signing it is `pending` again in any case.
-  - That pays no grant twice, because the producer never mines a transaction it has refused and nobody else has its bytes.
+  again), except one with `bad-txns-inputs-missingorspent`: another transaction spent an input, a reorg removed it, or a
+  block holds the grant already and the queue, which had forgotten it, got the identical bytes again. The refusal does not
+  tell which, so the grant never fails for it. It stays `queued` with its txid, its bytes and its inputs, whatever its age
+  and whatever the chain did since it was signed, and the block that holds it confirms it
+  (`waystone grant refused for its reserve outputs: stays queued`; each full run asks again):
+  - It is signed anew only on proof: a scanned block of the best chain holds another transaction that spends one of its
+    inputs (`waystone grant refused, a block spends its reserve output: stays queued until it is signed anew`). The new
+    transaction spends only outputs of that other one, or of transactions that descend from it
+    (`waystone grant signed anew`, with both txids). While these leave nothing mature and free at the reserve address, the
+    grant waits. It counts for the hourly bound like any other signature and comes before the pending grants.
+  - **At most one transaction of a grant can ever be in the chain.** Every chain that holds the new transaction holds the
+    one that spent the input of the first, and no chain holds two spends of one output. That rests on the consensus rules
+    alone: not on what the producer or its queue does, and no reorg changes it. All inputs of the new transaction descend
+    from that other one, so the same holds for a third transaction and both before it.
+  - A replaced transaction is kept for good (`waystone_grant_earlier`), and the scan goes on looking for it. When a reorg
+    removes the one that excluded it and a block holds it after all, that block confirms the grant, which has its first
+    txid again. From then on it is never signed anew again. The grant of a deleted
+    account is not signed anew either.
+  - The inputs of a replaced transaction that are still unspent are free for other grants. Should a reorg make it valid
+    again, either it or the other grant's transaction is mined, and neither grant is paid twice.
+  - When the grant stays refused and no block explains it, the operator spends its inputs back to the reserve address:
+    that transaction is the proof, and its output pays the grant.
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when
   no scanned block is left, on whatever chain the node has then.
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
-  reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
+  reads and inserts `waystone_grant_input` and `waystone_grant_earlier` (migration
+  `1799578270000-WaystoneGrantEarlier`), and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
   `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. Grants go only to
   stable addresses, which never change within a rules generation, and only those of generation 3 are signed, submitted or
@@ -2183,7 +2201,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
   scanned blocks, the UTXOs (every column, which the scan is compared with; insert and delete, no update), the incoming
-  outputs and the reserve inputs of the grants, each
+  outputs and the reserve inputs and earlier transactions of the grants, each
   with its `rules_version` (and `rules_checked_at` of the node state, and to read and write `attempt_hash` of the
   payments and grants): a worker without the rights on these columns fails
   its run and changes nothing. `LISTEN` and the events of its writes need no right of their own;
@@ -2195,14 +2213,16 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   with the rights of their owner, and the rest are triggers; the role reads no proof, no registration and no account of
   an address. Only roles named for it may call these functions (migration `1799578260000-WaystoneScanRights`):
   `wallet_sync`, and each worker role that holds `DELETE` on `waystone_chain_block` when the migration runs, so a worker
-  set up before it needs no change. A worker role set up or created again after it gets, as the owner of the schema:
+  set up before it needs no change. The migration `1799578270000-WaystoneGrantEarlier` gives the same roles the rights on
+  its table in the same way. A worker role set up or created again after them gets, as the owner of the schema:
 
   ```sql
   GRANT EXECUTE ON FUNCTION waystone_scan_covered(text[]), waystone_scan_uncovered(text[]), waystone_scan_forget()
     TO <worker role>;
+  GRANT SELECT, INSERT ON waystone_grant_earlier TO <worker role>;
   ```
 
-  Without that right each of its full runs fails and is rolled back (`permission denied for function` in the job state).
+  Without these rights its full runs fail and are rolled back (`permission denied` in the job state).
   `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
