@@ -1645,7 +1645,7 @@ and where it stands:
 A missing configuration does not pass:
 
 - an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
-  compile (`npm run build`, `npm test`);
+  compile (`npm run build`, `npm run lint`; `npm test` only transpiles and finds no type error);
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
   `walletLookups`, a `walletLookups.lnurl` that is not a boolean, or a `walletLookups.ens` that is not `false`, stops
   boot;
