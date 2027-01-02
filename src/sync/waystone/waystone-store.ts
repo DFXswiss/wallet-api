@@ -82,6 +82,17 @@ export async function recordScannedScripts(tx: Queryable, scripts: readonly stri
   }
 }
 
+/**
+ * Removes in the transaction `tx` the proofs of the registrations of `scripts`, whose scan was left out: wallet-api
+ * answers their balances as old from the commit on, and their accounts are told (`waystone_scan_uncovered` of the
+ * migration `1799561400000-WaystoneAddressScan`). A script without a proof changes nothing and tells nobody.
+ */
+export async function forgetScanOf(tx: Queryable, scripts: readonly string[]): Promise<void> {
+  if (scripts.length > 0) {
+    await tx.query(`SELECT "waystone_scan_uncovered"($1::text[]) AS "uncovered"`, [scripts]);
+  }
+}
+
 /** Removes the proofs of registrations that are gone (`waystone_scan_forget` of the same migration). */
 export async function forgetScannedScripts(tx: Queryable): Promise<void> {
   await tx.query(`SELECT "waystone_scan_forget"() AS "gone"`);

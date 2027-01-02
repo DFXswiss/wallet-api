@@ -162,7 +162,8 @@ export const NODE_ANSWER_LIMIT_BYTES = 32 * 1024 * 1024;
 /**
  * The largest answer taken to one `scantxoutset`. An output takes about 420 bytes in it, so a scan of `SCAN_CHUNK`
  * (10,000) scripts with one output each is about 4 MB, and this limit takes about 40,000 outputs, four for each script.
- * At most about 80 MiB at the peak, as above. The shared job asks again for half of the scripts when it is not enough.
+ * At most about 80 MiB at the peak, as above. The shared job asks again for half of the scripts when it is not enough,
+ * and leaves out a script whose own outputs do not fit.
  */
 export const SCAN_ANSWER_LIMIT_BYTES = 16 * 1024 * 1024;
 

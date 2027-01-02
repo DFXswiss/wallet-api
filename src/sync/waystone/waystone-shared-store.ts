@@ -4,6 +4,7 @@ import {
   StoredAttempt,
   WAYSTONE_RUN_LOCK,
   WaystoneUtxo,
+  forgetScanOf,
   forgetScannedScripts,
   queuedAttempts,
   recordScannedScripts,
@@ -279,6 +280,24 @@ export class WaystoneSharedStore {
       await forgetScannedScripts(this.tx);
     }
     await recordScannedScripts(this.tx, scripts);
+  }
+
+  /** Takes the proof from the addresses of `scripts`, which a scan left out (`forgetScanOf`). */
+  unscanned(scripts: readonly string[]): Promise<void> {
+    return forgetScanOf(this.tx, scripts);
+  }
+
+  /**
+   * Removes the stored UTXOs of this generation whose script is no live address of it any more. A scan of all live
+   * addresses does that by itself; one that left an address out replaces only what it read.
+   */
+  async forgetUtxos(): Promise<void> {
+    await this.tx.query(
+      `DELETE FROM "waystone_utxo" u WHERE u."rules_version" = $1 AND NOT EXISTS (
+         SELECT 1 FROM "waystone_live_address" a
+          WHERE a."script_pubkey" = u."script_pubkey" AND a."rules_version" = $1)`,
+      [WAYSTONE_RULES_VERSION],
+    );
   }
 
   /** Records how the scan of all live addresses ended (`recordUtxoScan`), with everything else of the run. */

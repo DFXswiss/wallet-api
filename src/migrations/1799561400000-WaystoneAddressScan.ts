@@ -9,7 +9,11 @@ export const SCAN_STATE_ROW = 'waystone.utxos';
 export const SCAN_FRESH_SECONDS = 60;
 
 /** The functions the sync service calls in the transaction of a scan. */
-export const ADDRESS_SCAN_FUNCTIONS = ['waystone_scan_covered(text[])', 'waystone_scan_forget()'];
+export const ADDRESS_SCAN_FUNCTIONS = [
+  'waystone_scan_covered(text[])',
+  'waystone_scan_uncovered(text[])',
+  'waystone_scan_forget()',
+];
 
 /** The functions of the triggers: no role calls them. */
 export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = ['waystone_registration_set()', 'waystone_scan_state_changed()'];
@@ -33,6 +37,9 @@ export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = ['waystone_registration_set()', 'w
  *   the answer for `scripts`. It records the registrations of these scripts that have no proof yet, as that statement
  *   sees them, and tells the open app of each such account (`NOTIFY wallet_account_changed, '<account>:chain'`): its
  *   balance is current from the commit on. Answers how many it recorded.
+ * - `waystone_scan_uncovered(scripts)`: the opposite, for scripts a scan had to leave out because their own outputs are
+ *   more than one answer of the node takes. It removes the proofs of their registrations and tells each such account:
+ *   its balance is old from the commit on, while every other address stays current. Answers how many it removed.
  * - `waystone_scan_forget()`: removes the proofs of registrations that are gone; the scan calls it once per run.
  * - `waystone_scan_state_changed`: a trigger on the row `waystone.utxos` of `sync_job_state`. When a write of it
  *   changes whether the last scan counts as current (a scan missed after one that got through, or one that gets through
@@ -44,12 +51,12 @@ export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = ['waystone_registration_set()', 'w
  * to every open wallet by the trigger `waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`,
  * so this migration adds none for it.
  *
- * The two functions of the scan and the trigger of the scan state run with the rights of the owner of the schema
- * (`SECURITY DEFINER`, fixed `search_path`): the role of the sync service and the narrower role of an isolated Waystone
+ * The three functions of the scan and the trigger of the scan state run with the rights of the owner of the schema
+ * (`SECURITY DEFINER`, a fixed `search_path` that ends with `pg_temp`, so no temporary object of a session stands in): the role of the sync service and the narrower role of an isolated Waystone
  * worker read only the scripts of the live addresses and no account, and stay so; no role gets a new right on a table,
  * and a worker role the infrastructure set up before this migration keeps working without a change. `EXECUTE` of the
- * two scan functions stays with `PUBLIC`, as for every function of the schema without a `REVOKE`: they take scripts
- * and answer a number, change no balance and no output, and can only say of a live address that a scan read it. The
+ * three scan functions stays with `PUBLIC`, as for every function of the schema without a `REVOKE`: they take scripts
+ * and answer a number, change no balance and no output, and can only say of a live address that a scan read it or left it out. The
  * trigger functions are revoked from `PUBLIC`, which does not stop a trigger, only a direct call.
  *
  * A sync service that is stopped sends nothing: after `SCAN_FRESH_SECONDS` without a scan wallet-api answers
@@ -89,7 +96,7 @@ export class WaystoneAddressScan1799561400000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT ON "waystone_address_scan" TO "${API_ROLE}"`);
 
     await queryRunner.query(`CREATE FUNCTION "waystone_scan_covered"("scripts" text[]) RETURNS integer
-      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
       DECLARE
         "fresh" uuid[];
       BEGIN
@@ -110,8 +117,27 @@ export class WaystoneAddressScan1799561400000 implements MigrationInterface {
         RETURN cardinality("fresh");
       END
     $$`);
+    await queryRunner.query(`CREATE FUNCTION "waystone_scan_uncovered"("scripts" text[]) RETURNS integer
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+      DECLARE
+        "gone" uuid[];
+      BEGIN
+        WITH "uncovered" AS (
+          DELETE FROM "waystone_address_scan" s USING "waystone_live_address" a
+           WHERE a."registration" = s."registration" AND a."script_pubkey" = ANY("scripts")
+          RETURNING s."registration"
+        )
+        SELECT array_agg(u."registration") INTO "gone" FROM "uncovered" u;
+        IF "gone" IS NULL THEN
+          RETURN 0;
+        END IF;
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', a."wallet_account_id"::text || ':chain')
+          FROM "waystone_live_address" a WHERE a."registration" = ANY("gone");
+        RETURN cardinality("gone");
+      END
+    $$`);
     await queryRunner.query(`CREATE FUNCTION "waystone_scan_forget"() RETURNS integer
-      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
       DECLARE
         "gone" integer;
       BEGIN
@@ -129,7 +155,7 @@ export class WaystoneAddressScan1799561400000 implements MigrationInterface {
         AND ${row}."last_success_at" > clock_timestamp() - make_interval(secs => ${SCAN_FRESH_SECONDS})
         AND ${row}."last_success_at" <= clock_timestamp())`;
     await queryRunner.query(`CREATE FUNCTION "waystone_scan_state_changed"() RETURNS trigger
-      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
       DECLARE
         "was" boolean := false;
       BEGIN

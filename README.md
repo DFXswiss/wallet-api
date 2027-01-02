@@ -3926,6 +3926,7 @@ the session check and the body. Each one answers from the database only.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
   `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
   fields:
+
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
     keys, and the change output (change chain 1) with its witness script and derivations;
@@ -4991,6 +4992,7 @@ made with the reference implementations (`test/waystone/vectors/README.md`).
 - `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a whole public key of one of the key types of the standard
   in lower-case hex, else 400 `WaystonePublicKeyInvalid`. Every part must be usable: a point of its curve, and a SHRINCS
   key whose stateless root is not zero. Answers 200 with a two-leaf P2MR output of the key and a synthetic spend of it:
+
   - the `leaves`, in this order: leaf 0 `<public key> OP_CHECKSIG`, leaf 1 `029000b275`
     (`144 OP_CHECKSEQUENCEVERIFY OP_DROP`) and leaf 0. The key is one shortest push. Each leaf comes with its leaf
     version, its leaf hash and its control block;
@@ -5095,7 +5097,8 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   row; one of an earlier generation is history, with 0 confirmations.
   `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
   payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
-  the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet, or
+  the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet or
+  the last one had to leave it out (its own outputs are more than one answer of the node takes), or
   `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
   after the next scan that gets through, and without an address. `balanceSyncedAt` is when the last scan got through
   (ISO 8601), or null without one, without an address, or while no scan has read this address. A missed scan alone
@@ -6152,9 +6155,10 @@ and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAsset
 account of the contact for every row that is written or deleted. Those of
 `1799561400000-WaystoneAddressScan` send `chain` to the accounts with a live address of the Waystone test network
 whenever `balanceStale` of `GET /v1/wallet/waystone/regtest/live/account` changes by a run of the sync service: its
-triggers sit on the row `waystone.utxos` of `sync_job_state` (how the last scan of the live addresses ended) and on
-`waystone_node_state` and name every account with a live address, and its function `waystone_scan_covered` names the
-account of an address a scan read for the first time. A scan or a check that ends as the one before sends nothing.
+trigger sits on the row `waystone.utxos` of `sync_job_state` (how the last scan of the live addresses ended) and names
+every account with a live address, and its functions `waystone_scan_covered` and `waystone_scan_uncovered` name the
+account of an address a scan read for the first time or had to leave out. The state of the node is told by the trigger
+of `1799561961000-WaystoneRulesVersion` on `waystone_node_state`. A scan or a check that ends as the one before sends nothing.
 Each process of wallet-api holds one
 `LISTEN` connection for this channel, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all. The

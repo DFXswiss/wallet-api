@@ -1997,8 +1997,10 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
      tip `getblockchaininfo` answers then. When the node scanned at another block than the highest one of step 2, the next
      run starts at once (section "Events of the Waystone jobs"); a scan of the grant reserve at another block signs nothing.
-     An answer above 16 MiB is asked again for each half of its scripts, down to one script; a single script whose
-     outputs do not fit leaves the scan out. How the scan ended is written in the same transaction to the row
+     An answer above 16 MiB is asked again for each half of its scripts, down to one script. A single script whose
+     outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
+     below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
+     others counts. How the scan ended is written in the same transaction to the row
      `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was read,
      else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
@@ -2037,7 +2039,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   one of the queue up to 64 KiB; a larger one ends the call as an unreachable node or queue. An answer to a scan is read
   up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
   about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
-  many keeps its rows, and the scan counts as missed, while the other scripts go on. An answer takes about five times
+  many keeps its rows and loses the proof that a scan read it, so its balance alone is answered as stale, while the
+  scan of the other scripts counts. An answer takes about five times
   its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
   (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
@@ -2151,7 +2154,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
   `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. The proof that a scan read an address
   and the notifications of the open wallets need no right of the role (migration `1799561400000-WaystoneAddressScan`):
-  the job calls the functions `waystone_scan_covered` and `waystone_scan_forget`, which every role of the schema may
+  the job calls the functions `waystone_scan_covered`, `waystone_scan_uncovered` and `waystone_scan_forget`, which every role of the schema may
   execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
   registration and no account of an address. A worker role set up before that migration needs no change.
   `test/sync/waystone/waystone-grant.db-spec.ts`

@@ -1311,20 +1311,58 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(log.messages('warn')).toEqual([]);
     });
 
-    it('leaves the scan out when the outputs of one script alone are too many, and never calls the node unavailable for it', async () => {
-      await addresses(4);
-      await jobWith({}, db, narrow).run();
-      const many = Array.from({ length: 5 }, (_, n) => ({ ...unspent(3), vout: n + 1 }));
-      node.unspents = [unspent(1, 95), ...many];
-      const reason = `node unreachable: the answer is larger than ${NARROW_BYTES} bytes`;
-      await expect(jobWith({}, db, narrow).run()).rejects.toThrow(`${NOT_READ}: ${reason}`);
-      // Only answers of one tip are one scan: nothing of this one is stored, and every balance is marked as old.
-      expect(await storedNumbers()).toEqual([1, 2, 3, 4]);
-      expect(await owner.query(`SELECT DISTINCT "height" FROM "waystone_utxo"`)).toEqual([{ height: 90 }]);
-      expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
-      expect(
-        await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
-      ).toEqual([{ last_error: reason }]);
+    it('leaves out only an address whose own outputs are too many, marks its balance alone as old and reads the others', async () => {
+      const api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+      await api.initialize();
+      try {
+        const service = new WaystoneLiveService(api);
+        const stale = async () => {
+          const answers = [];
+          for (const n of [1, 2, 3, 4]) {
+            answers.push((await service.account(accountOf(n), null, 'shared')).balanceStale);
+          }
+          return answers;
+        };
+        const heights = () =>
+          owner.query(`SELECT "script_pubkey", "height" FROM "waystone_utxo" ORDER BY "script_pubkey", "vout"`);
+        await addresses(4);
+        const job = jobWith({}, db, narrow);
+        await job.run();
+        expect(await stale()).toEqual([false, false, false, false]);
+
+        // The third address gets more outputs than one answer takes; an address that is gone has outputs stored.
+        const many = Array.from({ length: 5 }, (_, n) => ({ ...unspent(3), vout: n + 1 }));
+        node.unspents = [unspent(1, 95), ...many];
+        await owner.query(`DELETE FROM "waystone_live_address" WHERE "script_pubkey" = $1`, [scriptOf(4)]);
+        await job.run();
+        // The others are those of the scan, the third keeps what it had, and the run is a success.
+        expect(await heights()).toEqual([
+          { script_pubkey: scriptOf(1), height: 95 },
+          { script_pubkey: scriptOf(3), height: 90 },
+        ]);
+        expect((await stale()).slice(0, 3)).toEqual([false, false, true]);
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+        expect(
+          await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
+        ).toEqual([{ last_error: null }]);
+        expect(log.messages('warn')).toEqual([
+          'waystone shared scan left addresses out: their outputs are more than one answer takes',
+        ]);
+
+        // From then on it is asked alone, and it is read again as soon as its outputs fit.
+        const before = scans().length;
+        await job.run();
+        expect(scans().slice(before)).toEqual([[scriptOf(1), scriptOf(2)], [scriptOf(3)]]);
+        node.unspents = [unspent(1, 95), unspent(3, 96)];
+        await job.run();
+        expect(await heights()).toEqual([
+          { script_pubkey: scriptOf(1), height: 95 },
+          { script_pubkey: scriptOf(3), height: 96 },
+        ]);
+        expect((await stale()).slice(0, 3)).toEqual([false, false, false]);
+      } finally {
+        await api.destroy();
+      }
     });
 
     it('forgets the outputs of an address that is no live one any more', async () => {

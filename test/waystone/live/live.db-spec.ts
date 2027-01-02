@@ -437,6 +437,15 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await scanned()).toBe(1);
       expect(await state()).toEqual([OWN.address, false, true]);
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_address_scan"`)).toEqual([{ n: 1 }]);
+      // A scan that had to leave the address out takes its proof, once: the balance is old again.
+      const uncover = () =>
+        owner.query(
+          `SELECT "waystone_scan_uncovered"(ARRAY(SELECT "script_pubkey" FROM "waystone_live_address")) AS "n"`,
+        );
+      expect(await uncover()).toEqual([{ n: 1 }]);
+      expect(await uncover()).toEqual([{ n: 0 }]);
+      expect(await state()).toEqual([OWN.address, true, false]);
+      expect(await scanned()).toBe(1);
       // Nobody sets a registration by hand: the row keeps the one it has.
       await owner.query(`UPDATE "waystone_live_address" SET "registration" = gen_random_uuid()`);
       expect(await state()).toEqual([OWN.address, false, true]);
@@ -1574,6 +1583,14 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await runAs(SYNC_ROLE, `SELECT "wallet_account_id" FROM "waystone_live_address"`)).toContain(denied);
       expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_covered"(ARRAY['${SCRIPT}'])`)).toBe('ok');
       expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_forget"()`)).toBe('ok');
+      expect(await runAs(SYNC_ROLE, `SELECT "waystone_scan_uncovered"(ARRAY['${SCRIPT}'])`)).toBe('ok');
+      // No temporary object of a session stands in for one the functions name.
+      expect(
+        await owner.query(
+          `SELECT count(*)::int AS "n" FROM pg_proc WHERE proname LIKE 'waystone\\_scan\\_%'
+             AND 'search_path=pg_catalog, public, pg_temp' = ANY(proconfig)`,
+        ),
+      ).toEqual([{ n: 4 }]);
     });
 
     it('goes down and up again over registered addresses, which then have no proof', async () => {
@@ -1593,7 +1610,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         );
         return row;
       };
-      const there = { table: 'waystone_address_scan', column: 1, triggers: 2, functions: 4 };
+      const there = { table: 'waystone_address_scan', column: 1, triggers: 2, functions: 5 };
       expect(await objects()).toEqual(there);
       const runner = owner.createQueryRunner();
       try {

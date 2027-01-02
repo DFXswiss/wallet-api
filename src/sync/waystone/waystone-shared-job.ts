@@ -165,6 +165,15 @@ class NodeGone extends Error {}
 /** A scan the node was too busy or too slow for: the step that needs it is left out, the rest of the run goes on. */
 class ScanLeftOut extends Error {}
 
+/** The outputs of the live scripts at one tip, and the scripts the scan left out: their own outputs do not fit an answer. */
+type LiveScan = NodeScan & { left: string[] };
+
+/** The scripts a scan read: all it was asked for but the ones it left out. */
+function readOf(scripts: readonly string[], { left }: LiveScan): string[] {
+  const out = new Set(left);
+  return scripts.filter((script) => !out.has(script));
+}
+
 /** A scan whose answer is larger than the client takes (`SCAN_ANSWER_LIMIT_BYTES`): it says nothing about the node. */
 class ScanTooLarge extends ScanLeftOut {}
 
@@ -305,6 +314,8 @@ export function waystoneSharedJob(
   let full = true;
   /** Whether the current run did nothing because another run holds the lock. */
   let skipped = false;
+  /** The live scripts whose own outputs were more than one answer takes at their last scan. */
+  const oversized = new Set<string>();
   /** When the next run is full (`clock`), and the pause before it after a full run that failed. */
   let fullAt = -Infinity;
   let failedPauseMs = RETRY_MIN_MS;
@@ -365,36 +376,74 @@ export function waystoneSharedJob(
     }
   };
 
+  /** What a scan of scripts read, and the scripts whose own outputs are more than one answer takes. */
+  type PartScan = { parts: NodeScan[]; left: string[] };
+
   /**
    * The scan of scripts whose answer may be larger than the client takes: it asks again for each half, down to a single
-   * script. One script with more outputs than an answer takes leaves the scan out (`ScanTooLarge`).
+   * script. A script whose own outputs do not fit is left out and named; it says nothing about the others.
    */
-  const scanHalved = async (scripts: readonly string[]): Promise<NodeScan[]> => {
+  const scanHalved = async (scripts: readonly string[]): Promise<PartScan> => {
     try {
-      return [await scan(scripts)];
+      const part = await scan(scripts);
+      scripts.forEach((script) => oversized.delete(script));
+      return { parts: [part], left: [] };
     } catch (error) {
-      if (!(error instanceof ScanTooLarge) || scripts.length === 1) {
+      if (!(error instanceof ScanTooLarge)) {
         throw error;
       }
+      if (scripts.length === 1) {
+        oversized.add(scripts[0]);
+        return { parts: [], left: [...scripts] };
+      }
       const half = Math.ceil(scripts.length / 2);
-      return [...(await scanHalved(scripts.slice(0, half))), ...(await scanHalved(scripts.slice(half)))];
+      const first = await scanHalved(scripts.slice(0, half));
+      const second = await scanHalved(scripts.slice(half));
+      return { parts: [...first.parts, ...second.parts], left: [...first.left, ...second.left] };
     }
   };
 
-  /** The scan of all scripts in calls of `scanChunk`. Only answers of one tip are one scan, so it begins again when it moves. */
-  const scanAll = async (scripts: readonly string[]): Promise<NodeScan> => {
+  /**
+   * The scan of all scripts in calls of `scanChunk`, and the scripts it had to leave out (`scanHalved`). Only answers of
+   * one tip are one scan, so it begins again when it moves. A script left out before is asked alone, so it costs one
+   * call and never the halving of a whole chunk again.
+   */
+  const scanAll = async (scripts: readonly string[]): Promise<LiveScan> => {
+    const alone = scripts.filter((script) => oversized.has(script));
+    const others = scripts.filter((script) => !oversized.has(script));
     for (let attempt = 1; attempt <= SCAN_ATTEMPTS; attempt++) {
       const parts: NodeScan[] = [];
+      const left: string[] = [];
       const atOneTip = () => parts.every((part) => part.hash === parts[0].hash);
-      for (let first = 0; first < scripts.length && atOneTip(); first += scanChunk) {
-        parts.push(...(await scanHalved(scripts.slice(first, first + scanChunk))));
+      const take = (read: PartScan) => {
+        parts.push(...read.parts);
+        left.push(...read.left);
+      };
+      for (let first = 0; first < others.length && atOneTip(); first += scanChunk) {
+        take(await scanHalved(others.slice(first, first + scanChunk)));
+      }
+      for (let n = 0; n < alone.length && atOneTip(); n++) {
+        take(await scanHalved([alone[n]]));
+      }
+      if (parts.length === 0) {
+        // Nothing was read: the tip is the node's own.
+        return { ...tipOf(await scanner.getBlockchainInfo()), unspents: [], left };
       }
       if (atOneTip()) {
         const [{ hash, height }] = parts;
-        return { hash, height, unspents: parts.flatMap((part) => part.unspents) };
+        return { hash, height, unspents: parts.flatMap((part) => part.unspents), left };
       }
     }
     throw new ScanLeftOut('the tip of the node moves between the scans of one run');
+  };
+
+  /** Says which addresses a scan left out; their stored outputs stay, and wallet-api marks their balances as old. */
+  const warnLeft = (left: readonly string[]) => {
+    if (left.length > 0) {
+      log.warn('waystone shared scan left addresses out: their outputs are more than one answer takes', {
+        addresses: left.length,
+      });
+    }
   };
 
   /** A proof about a scan, in the time of the scans: when that is used up, the step is left out. */
@@ -815,16 +864,27 @@ export function waystoneSharedJob(
     chain: ReadonlyMap<number, string>,
     scripts: readonly string[],
   ): Promise<string> => {
-    const found: NodeScan =
-      scripts.length === 0 ? { ...tipOf(await node.getBlockchainInfo()), unspents: [] } : await scanAll(scripts);
+    const found: LiveScan =
+      scripts.length === 0
+        ? { ...tipOf(await node.getBlockchainInfo()), unspents: [], left: [] }
+        : await scanAll(scripts);
     await inScanTime(() => facts.tip(found));
     const moved = tipMoved(run, block, found);
     await inScanTime(() => facts.coins(found.unspents, found, moved ? undefined : chain));
     // What wallet-api needs for a current balance: these addresses were read, and the scan of all of them got through.
     // Both are written with the outputs or not at all; the outputs and their height stay the last writes of the run.
-    await store.scanned(scripts, true);
+    // An address that was left out loses its proof instead: its balance alone is old, and the others are current.
+    const read = readOf(scripts, found);
+    warnLeft(found.left);
+    await store.scanned(read, true);
+    await store.unscanned(found.left);
     await store.utxosScanned(null);
-    await store.replaceUtxos(utxosOf(found));
+    if (found.left.length === 0) {
+      await store.replaceUtxos(utxosOf(found));
+    } else {
+      await store.forgetUtxos();
+      await store.replaceUtxos(utxosOf(found), read);
+    }
     await store.nodeUsable(found.height);
     return found.hash;
   };
@@ -848,8 +908,10 @@ export function waystoneSharedJob(
         return;
       }
       await inScanTime(() => facts.coins(found.unspents, found, chain));
-      await store.scanned(scripts, false);
-      await store.replaceUtxos(utxosOf(found), scripts);
+      const read = readOf(scripts, found);
+      warnLeft(found.left);
+      await store.scanned(read, false);
+      await store.replaceUtxos(utxosOf(found), read);
     }
     run.took('address', announced);
   };
