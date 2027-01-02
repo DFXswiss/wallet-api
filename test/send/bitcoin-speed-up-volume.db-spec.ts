@@ -1092,13 +1092,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
      */
     async function keySet(gap: number, coins: number): Promise<string> {
       await clean();
+      const descriptor = ultraDescriptor();
+      // By its keys: a removed key set belongs to no account.
       await owner.query(
         `DELETE FROM "btc_watched_address" WHERE "descriptor_id" IN
-           (SELECT "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1)`,
-        [accountId],
+           (SELECT "id" FROM "btc_wallet_descriptor" WHERE "account_key" = $1)`,
+        [ultraAccountKey(descriptor)],
       );
-      await owner.query(`DELETE FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1`, [accountId]);
-      const descriptor = ultraDescriptor();
+      await owner.query(`DELETE FROM "btc_wallet_descriptor" WHERE "account_key" = $1`, [ultraAccountKey(descriptor)]);
       const receive = ultraAddress(0, 0);
       await owner.query(`DELETE FROM "btc_utxo" WHERE "address" = $1`, [receive.address]);
       await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = ANY($1::text[])`, [
