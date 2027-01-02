@@ -22,9 +22,10 @@ import type { WalletFamily } from './wallet-families';
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
-//   `GET /v1/wallet/deuro-frankencoin/exchange/quote`, `GET /v1/wallet/deuro-frankencoin/savings/rates`, and `POST` and
-//   `GET /v1/wallet/deuro-frankencoin/reload` (README.md, "Exchange of ZCHF, FPS and WFPS", "dEURO savings" and "Reload
-//   of the contract state"), the kind `deuroFrankencoin` of the live events, and the sync job of the contract state. It
+//   `GET /v1/wallet/deuro-frankencoin/exchange/quote`, `GET /v1/wallet/deuro-frankencoin/savings/rates`,
+//   `GET /v1/wallet/deuro-frankencoin/account`, and `POST` and `GET /v1/wallet/deuro-frankencoin/reload` (README.md,
+//   "Exchange of ZCHF, FPS and WFPS", "dEURO savings", "dEURO savings, FPS and WFPS of the account" and "Reload of the
+//   contract state"), the kind `deuroFrankencoin` of the live events, and the sync job of the contract state. It
 //   takes effect only together with the wallet family `evm`: while the family is off, the switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").

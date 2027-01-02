@@ -12,12 +12,14 @@ import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { WalletNetworkGuard } from '../../src/config/wallet-network.guard';
 import { WalletNetworks } from '../../src/config/wallet-networks';
+import { AccountStateStore } from '../../src/deuro-frankencoin/account-state.store';
 import { ContractStateStore } from '../../src/deuro-frankencoin/contract-state.store';
 import { DeuroFrankencoinController } from '../../src/deuro-frankencoin/deuro-frankencoin.controller';
 import { DeuroFrankencoinModule } from '../../src/deuro-frankencoin/deuro-frankencoin.module';
 import { DeuroFrankencoinService } from '../../src/deuro-frankencoin/deuro-frankencoin.service';
 import { ReloadStore } from '../../src/deuro-frankencoin/reload.store';
 import { EXCHANGE_RISKS } from '../../src/deuro-frankencoin/risks';
+import { accruedInterest } from '../../src/deuro-frankencoin/savings';
 import { pollUntil } from '../support/poll';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -30,6 +32,7 @@ const ACCOUNTS: Record<string, string> = {
 };
 const BASE = '/v1/wallet/deuro-frankencoin';
 const RATES = `${BASE}/savings/rates`;
+const ACCOUNT = `${BASE}/account`;
 const RELOAD = `${BASE}/reload`;
 const ONE = 10n ** 18n;
 const quotePath = (query: Record<string, string>) => `${BASE}/exchange/quote?${new URLSearchParams(query)}`;
@@ -69,7 +72,27 @@ const rowsAged = (ageMs: number) => {
 };
 
 type Switches = { evm?: boolean; ethereum?: boolean; feature?: boolean };
-type Rows = { equity?: object[]; savings?: object[] };
+type Rows = { equity?: object[]; savings?: object[]; account?: object[] };
+
+const ADDRESS = '0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed';
+const CHECKSUMMED = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+/** The row of an address that was read at the block of the contract state and holds nothing. */
+const accountRow = (changes = {}) => ({
+  address: ADDRESS,
+  height: '26744281',
+  block_time: BLOCK_TIME,
+  can_redeem: true,
+  holding_duration: '1798650419',
+  balances_at: new Date(NOW - 5_000),
+  fps: '0',
+  wfps: '0',
+  fps_received: '0',
+  savings: [],
+  ...changes,
+});
+/** FPS that are held for 5379108 of the 7776000 seconds the contract asks for, as of one address on mainnet. */
+const HELD_TOO_SHORT = { fps: '100', can_redeem: false, holding_duration: '5379108' };
+const afterBlock = (added: number) => new Date(BLOCK_TIME.getTime() + added * 1000).toISOString();
 
 describe('/v1/wallet/deuro-frankencoin', () => {
   let app: INestApplication | undefined;
@@ -116,6 +139,9 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         }
         return reloads.has(account) ? [reloads.get(account)] : [];
       }
+      if (sql.includes('"evm_account_address"')) {
+        return rows.account ?? [];
+      }
       return sql.includes('"frankencoin_state"')
         ? (rows.equity ?? [EQUITY])
         : (rows.savings ?? [V2_ROW, savingsRow('v3')]);
@@ -128,6 +154,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         { provide: WalletFeatures, useValue: featuresWith({ dEUROFrankencoin: feature }) },
         { provide: SessionAccountService, useValue: { requireAccountId } },
         { provide: DataSource, useValue: { query } },
+        AccountStateStore,
         ContractStateStore,
         ReloadStore,
         DeuroFrankencoinService,
@@ -167,7 +194,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
   ])('answers 403 while %s, before the session, the query and the database', async (_case, switches, code) => {
     const { get, post, query, requireAccountId } = await start(switches);
     for (const token of [null, 'not-live', ...Object.keys(ACCOUNTS)]) {
-      for (const path of [PURCHASE, quotePath({ route: 'nonsense' }), RATES, RELOAD]) {
+      for (const path of [PURCHASE, quotePath({ route: 'nonsense' }), RATES, ACCOUNT, RELOAD]) {
         expect(await get(path, token)).toMatchObject({ status: 403, cache: 'no-store', body: { code } });
       }
       expect(await post(RELOAD, token)).toMatchObject({ status: 403, cache: 'no-store', body: { code } });
@@ -178,7 +205,8 @@ describe('/v1/wallet/deuro-frankencoin', () => {
 
   it('needs a live session', async () => {
     const { get, post, query } = await start();
-    for (const send of [...[PURCHASE, RATES, RELOAD].map((path) => get.bind(null, path)), post.bind(null, RELOAD)]) {
+    const paths = [PURCHASE, RATES, ACCOUNT, RELOAD];
+    for (const send of [...paths.map((path) => get.bind(null, path)), post.bind(null, RELOAD)]) {
       expect(await send(null)).toMatchObject({ status: 401, body: { code: 'SessionRequired' } });
       expect(await send('not-live')).toMatchObject({ status: 401, body: { code: 'SessionInvalid' } });
     }
@@ -427,5 +455,173 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       expect(body.rates).toMatchObject([{ pendingRateChange: { ratePpm: 0, state }, takesDeposits }]);
       await app.close();
     }
+  });
+
+  describe('GET account', () => {
+    it.each(Object.keys(ACCOUNTS))('answers the %s account its savings and its shares', async (token) => {
+      // A position of each contract on Ethereum mainnet at block 26744502 (deuro-frankencoin-accounts.fixtures.ts).
+      const savings = [
+        {
+          version: 'v3',
+          saved: '24998243000000000000',
+          accrued: '27687076085544140',
+          claimable: '315274547076671068',
+          nonCompounding: true,
+        },
+        {
+          version: 'v2',
+          saved: '105273873497640008',
+          accrued: '4291168183547789',
+          claimable: '0',
+          nonCompounding: false,
+        },
+      ];
+      const row = accountRow({ savings, ...HELD_TOO_SHORT, wfps: '7' });
+      const { get, query } = await start({}, { account: [row] });
+      const { status, cache, body } = await get(ACCOUNT, token);
+      const state = { block: 26744281, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false };
+      expect([status, cache]).toEqual([200, 'no-store']);
+      expect(body).toEqual({
+        address: CHECKSUMMED,
+        savings: [
+          {
+            version: 'v2',
+            saved: '105273873497640008',
+            interest: '4291168183547789',
+            claimableInterest: '0',
+            nonCompounding: false,
+            rate: {
+              version: 'v2',
+              ratePpm: 100_000,
+              pendingRateChange: { ratePpm: 0, from: '2026-08-11T02:33:11.000Z', state: 'blocked' },
+              takesDeposits: false,
+              actions: ['withdraw', 'collect'],
+              state,
+            },
+          },
+          {
+            version: 'v3',
+            saved: '24998243000000000000',
+            interest: '27687076085544140',
+            claimableInterest: '315274547076671068',
+            nonCompounding: true,
+            rate: {
+              version: 'v3',
+              ratePpm: 70_000,
+              pendingRateChange: null,
+              takesDeposits: true,
+              actions: ['deposit', 'withdraw', 'collect', 'reinvest'],
+              state,
+            },
+          },
+        ],
+        shares: {
+          fps: '100',
+          wfps: '7',
+          balancesReadAt: new Date(NOW - 5_000).toISOString(),
+          redeemable: false,
+          redeemableFrom: afterBlock(7_776_000 - 5_379_108),
+        },
+        state,
+      });
+      // What the contract answered is what its pinned arithmetic gives at that block.
+      for (const [index, ticks, currentTicks] of [
+        [0, 4331950800000n, 5617419600000n],
+        [1, 2034723120000n, 2069651160000n],
+      ] as const) {
+        const { saved, interest } = body.savings[index];
+        const pinned = accruedInterest({ saved: BigInt(saved), ticks }, currentTicks, 82144488975368048719314n);
+        expect(pinned).toEqual({ interest: BigInt(interest), uncovered: 0n });
+      }
+      expect(body.savings.map(({ rate }: { rate: object }) => rate)).toEqual((await get(RATES, token)).body.rates);
+      expect(query.mock.calls[0][1]).toEqual([ACCOUNTS[token]]);
+      // One read of the account, one of the rates, and that of the comparison above.
+      expect(query).toHaveBeenCalledTimes(3);
+    });
+
+    it('answers both contracts with zero to an address without a position', async () => {
+      const { get } = await start({}, { account: [accountRow()] });
+      const { body } = await get(ACCOUNT);
+      const none = { saved: '0', interest: '0', claimableInterest: '0', nonCompounding: false };
+      expect(body.savings).toMatchObject([
+        { version: 'v2', ...none },
+        { version: 'v3', ...none },
+      ]);
+      // The contract says that an address without FPS can redeem; there is nothing to redeem.
+      expect(body.shares).toMatchObject({ fps: '0', wfps: '0', redeemable: false, redeemableFrom: null });
+    });
+
+    it('answers nulls and no error without an EVM address, and before the address was read', async () => {
+      const nothing = { savings: null as null, shares: null as null, state: null as null };
+      const unread = {
+        height: null as null,
+        block_time: null as null,
+        can_redeem: null as null,
+        holding_duration: null as null,
+      };
+      for (const [account, address] of [
+        [[], null],
+        [[accountRow(unread)], CHECKSUMMED],
+      ] as const) {
+        const { get } = await start({}, { account: [...account] });
+        expect(await get(ACCOUNT)).toEqual({ status: 200, cache: 'no-store', body: { address, ...nothing } });
+        await app.close();
+      }
+    });
+
+    it('answers the positions without a rate while the rates were never read', async () => {
+      const { get } = await start({}, { account: [accountRow()], savings: [] });
+      const { status, body } = await get(ACCOUNT);
+      expect([status, body.savings.map(({ rate }: { rate: null }) => rate)]).toEqual([200, [null, null]]);
+    });
+
+    it.each([
+      [60_000, { ageSeconds: 60, stale: false }],
+      [60_001, { ageSeconds: 60, stale: true }],
+    ])('answers a state that is %i ms old by the age rule of the quote', async (ageMs, state) => {
+      const row = accountRow({ block_time: new Date(NOW - ageMs), fps: '1' });
+      const { get } = await start({}, { account: [row] });
+      const { status, body } = await get(ACCOUNT);
+      expect([status, body.state]).toMatchObject([200, { block: 26744281, ...state }]);
+      expect(body.shares).toMatchObject({ redeemable: true, redeemableFrom: null });
+    });
+
+    it('names no block once a reorg took it back', async () => {
+      const { get } = await start({}, { account: [accountRow({ height: '0' })] });
+      const { body } = await get(ACCOUNT);
+      expect(body.state).toEqual({ block: null, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false });
+    });
+
+    it('says nothing of the redemption while the balance was not read', async () => {
+      const unread: object = { fps: null, wfps: null, balances_at: null };
+      const { get } = await start({}, { account: [accountRow(unread)] });
+      expect((await get(ACCOUNT)).body.shares).toEqual({
+        fps: null,
+        wfps: null,
+        balancesReadAt: null,
+        redeemable: null,
+        redeemableFrom: null,
+      });
+    });
+
+    it.each<[string, object, boolean, number | null]>([
+      // The state still says what the contract says of an address without FPS.
+      ['the first FPS', { fps: '100', fps_received: '100' }, false, 7_776_000],
+      // The old half counts with its time, the new one with none.
+      [
+        'as many again',
+        { ...HELD_TOO_SHORT, can_redeem: true, holding_duration: '8000000', fps_received: '50' },
+        false,
+        7_776_000 - 4_000_000,
+      ],
+      ['a few more after years', { fps: '100', fps_received: '1' }, true, null],
+      // More came in than is left: some of it was sold or sent on since.
+      ['more than is left', { fps: '100', fps_received: '300' }, false, 7_776_000],
+      ['some, and all are gone', { fps: '0', fps_received: '300' }, false, null],
+    ])('counts %s received since the state as new', async (_case, changes, redeemable, added) => {
+      const { get } = await start({}, { account: [accountRow(changes)] });
+      const redeemableFrom = added === null ? null : afterBlock(added);
+      expect((await get(ACCOUNT)).body.shares).toMatchObject({ redeemable, redeemableFrom });
+    });
   });
 });

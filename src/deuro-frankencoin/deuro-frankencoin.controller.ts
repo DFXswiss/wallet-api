@@ -3,7 +3,12 @@ import { ApiAcceptedResponse, ApiBearerAuth, ApiOkResponse, ApiQuery, ApiTags } 
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
-import { ExchangeQuoteResponseDto, ReloadResponseDto, SavingsRatesResponseDto } from './deuro-frankencoin.dto';
+import {
+  AccountResponseDto,
+  ExchangeQuoteResponseDto,
+  ReloadResponseDto,
+  SavingsRatesResponseDto,
+} from './deuro-frankencoin.dto';
 import { DeuroFrankencoinService } from './deuro-frankencoin.service';
 import { EXCHANGE_ROUTES, SLIPPAGE_BPS } from './exchange-quote';
 
@@ -46,6 +51,14 @@ export class DeuroFrankencoinController {
   @ApiOkResponse({ type: SavingsRatesResponseDto })
   savingsRates(): Promise<SavingsRatesResponseDto> {
     return this.service.savingsRates();
+  }
+
+  /** What the account holds itself. Without an EVM address, or before it was read, the answer says so and is no error. */
+  @Get('account')
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ type: AccountResponseDto })
+  account(@Req() request: AuthenticatedRequest): Promise<AccountResponseDto> {
+    return this.service.account(request.walletAccountId as string);
   }
 
   /**

@@ -1,20 +1,29 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { checksumAddress } from '../evm/evm-address';
+import { AccountStateStore, StoredAccountState, StoredPosition, StoredShares } from './account-state.store';
 import { maxOf } from './calldata';
-import { ContractStateStore, StateBlock } from './contract-state.store';
+import { ContractStateStore, StateBlock, StoredRate } from './contract-state.store';
 import {
+  AccountResponseDto,
   ContractStateDto,
   ExchangeQuoteResponseDto,
   ReloadResponseDto,
+  SavingsPositionDto,
+  SavingsRateDto,
   SavingsRatesResponseDto,
+  SharesDto,
 } from './deuro-frankencoin.dto';
 import { EXCHANGE_ROUTES, ExchangeRoute, SLIPPAGE_BPS, largestAmount, quoteExchange } from './exchange-quote';
+import { redemptionAfterReceiving } from './holding-time';
 import { Reload, ReloadStore } from './reload.store';
 import { EXCHANGE_RISKS } from './risks';
-import { SAVINGS_ACTIONS, judgedAt, pendingRateChange, takesDeposits } from './savings';
+import { SAVINGS_ACTIONS, SavingsVersion, judgedAt, pendingRateChange, takesDeposits } from './savings';
 import { STATE_MAX_AGE_MS } from './state-age';
 
 const MAX_AMOUNT = maxOf('uint256');
+/** The former contract first, as in the rates. */
+const SAVINGS_VERSIONS: readonly SavingsVersion[] = ['v2', 'v3'];
 
 function parseRoute(route: unknown): ExchangeRoute {
   if (!(EXCHANGE_ROUTES as readonly unknown[]).includes(route)) {
@@ -52,6 +61,56 @@ function stateAt(block: StateBlock, now: number): ContractStateDto {
   };
 }
 
+const isoOf = (seconds: number): string => new Date(seconds * 1000).toISOString();
+
+function rateAt({ version, rate, block }: StoredRate, now: number): SavingsRateDto {
+  const at = judgedAt(rate, now);
+  const pending = pendingRateChange(rate, at);
+  return {
+    version,
+    ratePpm: rate.currentRatePpm,
+    pendingRateChange: pending && { ...pending, from: isoOf(pending.from) },
+    takesDeposits: takesDeposits(version, rate, at),
+    actions: SAVINGS_ACTIONS[version],
+    state: stateAt(block, now),
+  };
+}
+
+/** Of a contract without a stored position the address holds nothing. */
+const positionOf = (position?: StoredPosition): Omit<SavingsPositionDto, 'version' | 'rate'> => ({
+  saved: (position?.saved ?? 0n).toString(),
+  interest: (position?.accrued ?? 0n).toString(),
+  claimableInterest: (position?.claimable ?? 0n).toString(),
+  nonCompounding: position?.nonCompounding ?? false,
+});
+
+/**
+ * The shares and whether the FPS can be redeemed. The balance can be newer than the state, and the contract says of an
+ * address without FPS that it can redeem: what came in since the state counts as received after it, so FPS that were
+ * just bought never show as redeemable.
+ */
+function sharesOf({ fps, wfps, fpsReceivedSince, readAt }: StoredShares, state: StoredAccountState): SharesDto {
+  const amounts = {
+    fps: fps?.toString() ?? null,
+    wfps: wfps?.toString() ?? null,
+    balancesReadAt: readAt?.toISOString() ?? null,
+  };
+  if (fps === null) {
+    return { ...amounts, redeemable: null, redeemableFrom: null };
+  }
+  const received = fpsReceivedSince < fps ? fpsReceivedSince : fps;
+  const { redeemable, redeemableFrom } = redemptionAfterReceiving(
+    {
+      balance: fps - received,
+      canRedeem: state.canRedeem,
+      holdingDuration: state.holdingDuration,
+      readAt: Math.floor(state.block.time.getTime() / 1000),
+    },
+    received,
+  );
+  return { ...amounts, redeemable, redeemableFrom: redeemableFrom === null ? null : isoOf(redeemableFrom) };
+}
+
 const notSynced = () => walletError(503, 'ContractStateNotSynced');
 
 const progressOf = (reload: Reload | null): ReloadResponseDto => ({
@@ -60,14 +119,15 @@ const progressOf = (reload: Reload | null): ReloadResponseDto => ({
 });
 
 /**
- * The answers of the feature `dEUROFrankencoin` that belong to no account (README.md, "Exchange of ZCHF, FPS and WFPS"
- * and "dEURO savings"), computed from the contract state the sync service stored, and the reloads of that state an
- * account asks for ("Reload of the contract state").
+ * The answers of the feature `dEUROFrankencoin` from what the sync service stored: those that belong to no account
+ * (README.md, "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"), what an account holds itself ("dEURO savings, FPS
+ * and WFPS of the account"), and the reloads of that state an account asks for ("Reload of the contract state").
  */
 @Injectable()
 export class DeuroFrankencoinService {
   constructor(
     private readonly store: ContractStateStore,
+    private readonly accounts: AccountStateStore,
     private readonly reloads: ReloadStore,
   ) {}
 
@@ -109,19 +169,26 @@ export class DeuroFrankencoinService {
       throw notSynced();
     }
     const now = Date.now();
-    const rates = stored.map(({ version, rate, block }) => {
-      const at = judgedAt(rate, now);
-      const pending = pendingRateChange(rate, at);
-      return {
-        version,
-        ratePpm: rate.currentRatePpm,
-        pendingRateChange: pending && { ...pending, from: new Date(pending.from * 1000).toISOString() },
-        takesDeposits: takesDeposits(version, rate, at),
-        actions: SAVINGS_ACTIONS[version],
-        state: stateAt(block, now),
-      };
-    });
-    return { rates };
+    return { rates: stored.map((rate) => rateAt(rate, now)) };
+  }
+
+  async account(accountId: string): Promise<AccountResponseDto> {
+    const stored = await this.accounts.account(accountId);
+    if (!stored?.state) {
+      return { address: stored && checksumAddress(stored.address), savings: null, shares: null, state: null };
+    }
+    const { address, state, shares } = stored;
+    const rates = await this.store.savingsRates();
+    const now = Date.now();
+    return {
+      address: checksumAddress(address),
+      savings: SAVINGS_VERSIONS.map((version) => {
+        const rate = rates.find((candidate) => candidate.version === version);
+        return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };
+      }),
+      shares: sharesOf(shares, state),
+      state: { ...stateAt(state.block, now), block: state.isOnChain ? state.block.height : null },
+    };
   }
 
   async requestReload(accountId: string): Promise<ReloadResponseDto> {

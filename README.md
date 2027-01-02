@@ -257,7 +257,7 @@ The routes per family:
 - `evm`: `GET /v1/wallet/evm/:network/account`, `GET /v1/wallet/evm/:network/transactions`,
   `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
   `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain `ethereum`, and the
-  `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`,
+  `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`, `GET account`,
   `POST reload`, `GET reload`), which also need the feature
   `dEUROFrankencoin`; the EVM part of `POST /v1/wallet/destination` (section "Destination") answers only while the
   family is on. These named endpoints read the database; there is no JSON-RPC route, and `EVM_RPC_URLS` is no longer
@@ -515,6 +515,7 @@ The switches:
 - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
   `GET /v1/wallet/deuro-frankencoin/exchange/quote` (section "Exchange of ZCHF, FPS and WFPS"),
   `GET /v1/wallet/deuro-frankencoin/savings/rates` (section "dEURO savings"),
+  `GET /v1/wallet/deuro-frankencoin/account` (section "dEURO savings, FPS and WFPS of the account"),
   `POST` and `GET /v1/wallet/deuro-frankencoin/reload` (section "Reload of the contract state"), the live kind
   `deuroFrankencoin` (section "Live events") and the sync jobs of the contract state they answer from and of the state per address. It takes effect only together with the family `evm`: while the family is off, the switch changes nothing.
   `features.dEUROFrankencoin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only while
@@ -1901,10 +1902,75 @@ seconds are still answered, with `stale` true, because no minimum follows from t
 (section "Live events") tells an open app of a changed rate or pending change; that a pending change comes due is no
 event, the app knows the time from `from`.
 
+## dEURO savings, FPS and WFPS of the account
+
+`GET /v1/wallet/deuro-frankencoin/account` (feature `dEUROFrankencoin`, session) answers what the account itself holds at
+these contracts: its savings at both dEURO savings contracts, its FPS and WFPS, and whether its FPS can be redeemed. It
+reads what the sync service stored of the EVM address of the account and takes no parameter. A password account gets the
+same answer as a passkey account; the route needs no key.
+
+```json
+{
+  "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+  "savings": [
+    {
+      "version": "v3",
+      "saved": "24998243000000000000",
+      "interest": "27687076085544140",
+      "claimableInterest": "0",
+      "nonCompounding": false,
+      "rate": {
+        "version": "v3",
+        "ratePpm": 70000,
+        "pendingRateChange": null,
+        "takesDeposits": true,
+        "actions": ["deposit", "withdraw", "collect", "reinvest"],
+        "state": { "block": 26744502, "readAt": "2026-12-30T17:06:59.000Z", "ageSeconds": 12, "stale": false }
+      }
+    }
+  ],
+  "shares": {
+    "fps": "2000000000000000000",
+    "wfps": "0",
+    "balancesReadAt": "2026-12-30T17:07:00.000Z",
+    "redeemable": false,
+    "redeemableFrom": "2027-01-27T10:55:11.000Z"
+  },
+  "state": { "block": 26744502, "readAt": "2026-12-30T17:06:59.000Z", "ageSeconds": 12, "stale": false }
+}
+```
+
+- `savings` always has both contracts, `v2` first (the example leaves it out), with zeros where the address holds nothing.
+  `interest` is what the contract itself answered as the interest not settled yet, at the block of `state`; the service
+  adds nothing for the time since. `claimableInterest` is interest that is set aside, and `nonCompounding` says that
+  settled interest goes there instead of into the savings; `v2` knows neither, so they are 0 and false. `rate` is the
+  entry of the contract in `GET savings/rates`, with a state of its own and null while the rates were never read. Its
+  `actions` say what the contract is offered for: `v3` takes deposits, `v2` only pays out.
+- `shares`: `fps` and `wfps` are the balances, null while they could not be read, which is no balance of zero. They come
+  from the balances of the EVM networks, last read at `balancesReadAt`, so they can be of another block than `state`; a
+  token contract that does not answer keeps its last balance. `redeemable` is the answer of the FPS contract, which asks
+  for 90 days of holding on average. It is false without any FPS and null while that balance is not known.
+  `redeemableFrom` is when the 90 days are over if nothing changes: more FPS received move it to later, and only the
+  contract, not the time, turns `redeemable` to true. FPS received after the block of `state` count as new at once. WFPS
+  are not redeemed themselves: they are unwrapped first, and the FPS that gives count as received then.
+- `state`: the block the savings and the redemption were read at, its time (`readAt`) and its age. `stale` is true once it
+  is older than 60 seconds, the bound of the quote; the values are still answered. That is normal for a wallet that was
+  not open and ends once it is read again. `block` is null after a reorg took the block back, until the address is read
+  again; the values stay those of that block.
+
+An account without an EVM address gets `address`, `savings`, `shares` and `state` as null; one whose address was not read
+yet gets its `address`, and the others as null. Neither is an error. The refusals before the session and 401 are those of
+the quote above, and every answer carries `Cache-Control: no-store`.
+
+The live kind `deuroFrankencoin` tells the app of a changed position, redemption, or rate, of the first state and of one
+that is fresh again after 60 seconds, and the kind `chain` of a changed balance of FPS or WFPS (section "Live events"); on
+both the app reads the route again. A fresh comparison on demand is the section "Reload of the contract state", and for the
+balances of FPS and WFPS the section "Reload of the balances".
+
 ## Reload of the contract state
 
 `POST /v1/wallet/deuro-frankencoin/reload` (feature `dEUROFrankencoin`, session, no body) starts a fresh comparison of the
-stored state behind the two sections above with the chain, for an app whose user reloads. It answers 202 at once, and
+stored state behind the three sections above with the chain, for an app whose user reloads. It answers 202 at once, and
 `GET` of the same path answers 200 with the progress of the newest reload of the account:
 
 ```json
@@ -1933,7 +1999,8 @@ the latest 60 seconds after the end of the last one, so a run that is in flight 
 lost notification, unless the request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
-reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
+reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote, the rates or what the account
+holds again.
 
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
 after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
@@ -6071,7 +6138,8 @@ data: {"kinds":["chain","portfolio"]}
   none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
   reload has ended; the progress tells which (section "Reload of the contract state"). They also get it when what the
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
-  savings; no route answers these yet. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
+  savings, and when that state was read for the first time or is fresh again after more than 60 seconds (section "dEURO
+  savings, FPS and WFPS of the account", which answers all but the allowances). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
 - The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
   address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and

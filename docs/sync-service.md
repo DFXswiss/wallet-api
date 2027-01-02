@@ -2331,7 +2331,8 @@ them.
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
 A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
-open apps of every account with the address as the live kind `deuroFrankencoin`. No route answers this state yet.
+open apps of every account with the address as the live kind `deuroFrankencoin`. wallet-api answers this
+state, all but the allowances, with `GET /v1/wallet/deuro-frankencoin/account`.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |

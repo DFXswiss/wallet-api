@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { checksumAddress } from '../../../src/evm/evm-address';
 import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
@@ -218,6 +219,113 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       stream.close();
       otherStream.close();
     }
+  });
+
+  it.each(KINDS)('a %s account reads its own savings and shares, from nothing stored to a reorg', async (kind) => {
+    const { id, session } = await signUpAccount(kind);
+    const other = await signUp(KINDS.find((value) => value !== kind));
+    const read = async (token: string) => {
+      const { status, body } = await call('GET', `${BASE}/account`, token);
+      expect(status).toBe(200);
+      return body;
+    };
+    const nothing = { savings: null as null, shares: null as null, state: null as null };
+    expect(await read(session)).toEqual({ address: null, ...nothing });
+    const address = randomAddress();
+    await registerEvmAddress(owner, id, address);
+    expect(await read(session)).toEqual({ address: checksumAddress(address), ...nothing });
+
+    const block = {
+      height: 2,
+      hash: `0x${'cd'.repeat(32)}` as Hex,
+      time: new Date(Math.floor(Date.now() / 1000) * 1000),
+    };
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 2, $1) ON CONFLICT DO NOTHING`,
+      [block.hash],
+    );
+    const position = { saved: 100n, ticks: 7n, accruedInterest: 3n, claimableInterest: 0n, nonCompounding: false };
+    await new DeuroFrankencoinAccountsStore(db).save(block, [
+      {
+        address,
+        zchfAllowance: 0n,
+        fpsAllowance: 0n,
+        deuroAllowance: 0n,
+        canRedeem: true,
+        holdingDuration: 8_000_000n,
+        savings: [
+          { version: 'v2', ...position },
+          { version: 'v3', ...position, saved: 2n ** 191n, claimableInterest: 5n, nonCompounding: true },
+        ],
+      },
+    ]);
+    // The balances were not read yet: that is no balance of zero.
+    const first = await read(session);
+    expect(first).toMatchObject({
+      savings: [
+        { version: 'v2', saved: '100', interest: '3', claimableInterest: '0', nonCompounding: false },
+        { version: 'v3', saved: String(2n ** 191n), interest: '3', claimableInterest: '5', nonCompounding: true },
+      ],
+      shares: { fps: null, wfps: null, balancesReadAt: null, redeemable: null, redeemableFrom: null },
+      state: { block: 2, readAt: block.time.toISOString(), stale: false },
+    });
+
+    await owner.query(
+      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at", "incomplete_reads")
+       VALUES ('Ethereum', $1, 2, now(), 1)`,
+      [address],
+    );
+    await owner.query(
+      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
+       VALUES ('Ethereum', $1, 'Ethereum:FPS', 100, 2)`,
+      [address],
+    );
+    // A token could not be read, and WFPS has no row.
+    expect((await read(session)).shares).toMatchObject({ fps: '100', wfps: null, redeemable: true });
+    await owner.query(`UPDATE "evm_address" SET "incomplete_reads" = 0 WHERE "address" = $1`, [address]);
+    expect((await read(session)).shares).toEqual({
+      fps: '100',
+      wfps: '0',
+      balancesReadAt: expect.any(String),
+      redeemable: true,
+      redeemableFrom: null,
+    });
+
+    // FPS that came in by the block of the state are in its answer, and so is what went out after it.
+    const transfer = (name: string, assetId: string, amount: number, seconds: number) =>
+      owner.query(
+        `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
+           "block_time")
+         VALUES ('Ethereum', $1, $2, $3, $4, 'token', $5, 3, $6::timestamptz + make_interval(secs => $7))`,
+        [address, name, block.hash, assetId, amount, block.time, seconds],
+      );
+    await transfer('known', 'Ethereum:FPS', 50, 0);
+    await transfer('sent', 'Ethereum:FPS', -50, 12);
+    await transfer('wrapped', 'Ethereum:WFPS', 50, 12);
+    expect((await read(session)).shares.redeemable).toBe(true);
+    const from = (seconds: number) => new Date(block.time.getTime() + seconds * 1000).toISOString();
+    await transfer('received', 'Ethereum:FPS', 50, 12);
+    const received = { redeemable: false, redeemableFrom: from(7_776_000 - 4_000_000) };
+    expect((await read(session)).shares).toMatchObject(received);
+    await owner.query(`DELETE FROM "evm_transfer" WHERE "address" = $1`, [address]);
+    // The transfer is not found yet, but the balance has more than the transfers explain.
+    const unexplained = (height: number) =>
+      owner.query(
+        `UPDATE "evm_balance" SET "unexplained" = 50, "unexplained_height" = $2, "unexplained_since" = now()
+         WHERE "address" = $1`,
+        [address, height],
+      );
+    await unexplained(3);
+    expect((await read(session)).shares).toMatchObject(received);
+    await unexplained(2);
+    expect((await read(session)).shares.redeemable).toBe(true);
+
+    // What a reorg does with the state; the values stay until the address is read again.
+    await owner.query(`UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" = $1`, [address]);
+    const rolledBack = await read(session);
+    expect(rolledBack.state).toMatchObject({ block: null, readAt: block.time.toISOString(), stale: false });
+    expect(rolledBack.savings).toEqual(first.savings);
+    expect(await read(other)).toEqual({ address: null, ...nothing });
   });
 
   it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {

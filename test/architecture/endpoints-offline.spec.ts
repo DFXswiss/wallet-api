@@ -1810,6 +1810,8 @@ function cases(context: Context): Case[] {
       [
         ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
         ['GET', 'savings/rates', 200],
+        // An address with a position in both contracts and many transfers, among those of 20,000 others.
+        ['GET', 'account', 200],
         ['POST', 'reload', 202],
         ['GET', 'reload', 200],
       ] as const
@@ -2609,6 +2611,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       })
     ).token;
     await storeEvmHistory(dataSource);
+    await storeDeuroFrankencoinAccounts(dataSource);
     keeperToken = await registerPasskey(keeper);
     await storeKeeperRows(dataSource, keeper.credentialId);
     await post('/v1/wallet/waystone/regtest/live/address', KEEPER_WAYSTONE, keeperToken);
@@ -3086,6 +3089,56 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
        now() - (1000 - n) * interval '1 minute'
      FROM generate_series(1, 300) n`,
     [address],
+  );
+}
+
+/**
+ * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 20,000 others, as the sync service
+ * stores it: a position in both savings contracts, FPS and WFPS. That address has 5,000 transfers on Ethereum besides,
+ * half of them of FPS, 100 of those after the block of its state.
+ */
+async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
+  const height = 26744281;
+  const hash = `0x${'de'.repeat(32)}`;
+  const addresses = `SELECT '0x' || repeat('ab', 20) AS address
+    UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 20000) n`;
+  await dataSource.query(`INSERT INTO evm_block (network_id, height, hash) VALUES ('Ethereum', $1, $2)`, [
+    height,
+    hash,
+  ]);
+  await dataSource.query(
+    `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
+       holding_duration, height, block_hash, block_time)
+     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now() - interval '20 minutes' FROM (${addresses}) a`,
+    [height, hash],
+  );
+  await dataSource.query(
+    `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
+       non_compounding)
+     SELECT address, version, 24998243000000000000, 2034723120000, 27687076085544140, 0, false
+     FROM (${addresses}) a, unnest(ARRAY['v2', 'v3']) version`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
+     SELECT 'Ethereum', address, $1, now(), now() FROM (${addresses}) a`,
+    [height],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
+     SELECT 'Ethereum', address, asset, 2000000000000000000, $1
+     FROM (${addresses}) a, unnest(ARRAY['Ethereum:FPS', 'Ethereum:WFPS']) asset`,
+    [height],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_transfer (network_id, address, id, hash, asset_id, kind, amount, counterparty, height, block_time)
+     SELECT 'Ethereum', '0x' || repeat('ab', 20), 'fps:' || n, '0x' || lpad(to_hex(n), 64, '0'),
+       CASE WHEN n % 2 = 0 THEN 'Ethereum:FPS' ELSE 'Ethereum:WFPS' END, 'token', 1, '0x' || repeat('c', 40),
+       $1::bigint - n, now() - (n - 1) * interval '6 seconds'
+     FROM generate_series(1, 5000) n`,
+    [height],
+  );
+  await dataSource.query(
+    'ANALYZE deuro_frankencoin_account, deuro_savings_account, evm_address, evm_balance, evm_transfer',
   );
 }
 

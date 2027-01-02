@@ -1,4 +1,4 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, OmitType } from '@nestjs/swagger';
 import { EXCHANGE_ROUTES, ExchangeRoute, QuoteRefusal, SLIPPAGE_BPS } from './exchange-quote';
 import { RISKS, Risk } from './risks';
 import { PendingRateChange, SavingsAction, SavingsVersion } from './savings';
@@ -138,6 +138,96 @@ export class SavingsRateDto {
 export class SavingsRatesResponseDto {
   @ApiProperty({ type: SavingsRateDto, isArray: true })
   rates: SavingsRateDto[];
+}
+
+export class AccountStateDto extends OmitType(ContractStateDto, ['block']) {
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    description:
+      'The Ethereum block the contracts were asked at; null after a reorg took it back, until the address is read again.',
+    example: 26744281,
+  })
+  block: number | null;
+}
+
+export class SavingsPositionDto {
+  @ApiProperty({ enum: ['v2', 'v3'], description: '`v2` is the former savings contract, `v3` the current one.' })
+  version: SavingsVersion;
+
+  @ApiProperty({ description: `What is saved. ${AMOUNT}` })
+  saved: string;
+
+  @ApiProperty({ description: `What the contract answered as the interest not settled yet, at \`state\`. ${AMOUNT}` })
+  interest: string;
+
+  @ApiProperty({ description: `Interest that is set aside and can be claimed; always 0 at \`v2\`. ${AMOUNT}` })
+  claimableInterest: string;
+
+  @ApiProperty({
+    description: 'True when settled interest is set aside instead of added to the savings; always false at `v2`.',
+  })
+  nonCompounding: boolean;
+
+  @ApiProperty({
+    type: SavingsRateDto,
+    nullable: true,
+    description: 'The entry of this contract in `GET savings/rates`; null while the rates were never read.',
+  })
+  rate: SavingsRateDto | null;
+}
+
+export class SharesDto {
+  @ApiProperty({ type: String, nullable: true, description: `FPS; null while the balance was not read. ${AMOUNT}` })
+  fps: string | null;
+
+  @ApiProperty({ type: String, nullable: true, description: `WFPS; null while the balance was not read. ${AMOUNT}` })
+  wfps: string | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'When the balances were last read, ISO 8601; null before the first read.',
+  })
+  balancesReadAt: string | null;
+
+  @ApiProperty({
+    type: Boolean,
+    nullable: true,
+    description: 'Whether the FPS can be redeemed; false without any, null while the balance of FPS was not read.',
+  })
+  redeemable: boolean | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'From when the FPS can be redeemed if nothing changes, ISO 8601; null when they can or there are none.',
+  })
+  redeemableFrom: string | null;
+}
+
+export class AccountResponseDto {
+  @ApiProperty({ type: String, nullable: true, description: 'The EVM address; null while the account has none.' })
+  address: string | null;
+
+  @ApiProperty({
+    type: SavingsPositionDto,
+    isArray: true,
+    nullable: true,
+    description: 'Both savings contracts, the former one first, also without a position; null while `state` is null.',
+  })
+  savings: SavingsPositionDto[] | null;
+
+  @ApiProperty({ type: SharesDto, nullable: true, description: 'Null while `state` is null.' })
+  shares: SharesDto | null;
+
+  @ApiProperty({
+    type: AccountStateDto,
+    nullable: true,
+    description: 'What the savings and the redemption were read at; null while the address was never read.',
+  })
+  state: AccountStateDto | null;
 }
 
 export class ReloadResponseDto {

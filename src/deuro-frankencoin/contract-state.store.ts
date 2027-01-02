@@ -7,6 +7,9 @@ import { RateState, SavingsVersion } from './savings';
 /** The block a stored state was read at. */
 export type StateBlock = { height: number; time: Date };
 
+/** The rate of a savings contract. */
+export type StoredRate = { version: SavingsVersion; rate: RateState; block: StateBlock };
+
 type BlockRow = { height: string; block_time: Date };
 
 const blockOf = (row: BlockRow): StateBlock => ({ height: Number(row.height), time: new Date(row.block_time) });
@@ -32,7 +35,7 @@ export class ContractStateStore {
   }
 
   /** The rates of both savings contracts, the former one first; empty while the sync service has not stored them. */
-  async savingsRates(): Promise<{ version: SavingsVersion; rate: RateState; block: StateBlock }[]> {
+  async savingsRates(): Promise<StoredRate[]> {
     const rows: ({
       version: SavingsVersion;
       current_rate_ppm: number;
