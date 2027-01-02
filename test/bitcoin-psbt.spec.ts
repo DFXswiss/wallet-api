@@ -1,6 +1,7 @@
 import * as btc from '@scure/btc-signer';
 import { REGTEST_PARAMS, decodeWalletAddress, BITCOIN_NETWORKS } from '../src/bitcoin/bitcoin-network';
 import {
+  Bip32Derivation,
   FINAL_SEQUENCE,
   PsbtInput,
   PsbtOutput,
@@ -112,6 +113,59 @@ describe('unsigned PSBT', () => {
       expect(txidFromSerialization(raw)).toBe(input.txid);
       expect(previous?.outputs[input.vout].amount).toBe(BigInt(input.value));
     });
+  });
+
+  // btc-signer is the reference: the bytes this service writes are those of the library it wrote them with before.
+  it('writes byte for byte what btc-signer writes', () => {
+    const reference = (from: PsbtInput[], to: PsbtOutput[], sequence: number, withPrevious: boolean) => {
+      const field = (derivation: Bip32Derivation | undefined) =>
+        derivation
+          ? {
+              bip32Derivation: [
+                [derivation.publicKey, { fingerprint: derivation.fingerprint, path: derivation.path }] as [
+                  Uint8Array,
+                  { fingerprint: number; path: number[] },
+                ],
+              ],
+            }
+          : {};
+      const tx = new btc.Transaction({ version: 2, lockTime: 0 });
+      for (const input of from) {
+        tx.addInput({
+          txid: new Uint8Array(Buffer.from(input.txid, 'hex')),
+          index: input.vout,
+          sequence,
+          witnessUtxo: { script: input.script, amount: BigInt(input.value) },
+          ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
+          ...field(input.derivation),
+        });
+      }
+      for (const output of to) {
+        tx.addOutput({ script: output.script, amount: BigInt(output.value), ...field(output.derivation) });
+      }
+      return Buffer.from(tx.toPSBT()).toString('base64');
+    };
+    const derivation = (seed: number, index: number): Bip32Derivation => ({
+      publicKey: publicKey(seed),
+      fingerprint: index % 2 === 0 ? 0xe2867bb6 : 0x00000001,
+      path: [0x80000054, 0x80000001, 0x80000000, index % 2, index],
+    });
+    const p2tr = { value: 21_000_000_00000000, script: btc.p2tr(publicKey(5).subarray(1)).script };
+    // 300 inputs pass the first length of a varint that takes three bytes, in the transaction and in the PSBT.
+    for (const count of [1, 2, 3, 252, 253, 300]) {
+      const from = Array.from({ length: count }, (_, index) => {
+        const input = spending(10_000 + index, 'c', 1 + (index % 4), index % 3);
+        return index % 5 === 4 ? input : { ...input, derivation: derivation(1 + (index % 4), index) };
+      });
+      for (const to of [outputs, [{ ...outputs[0], derivation: derivation(3, 7) }, p2tr], [p2tr]]) {
+        for (const sequence of [RBF_SEQUENCE, FINAL_SEQUENCE]) {
+          const built = buildUnsignedPayment(from, to, sequence);
+          expect(built.psbt).toBe(reference(from, to, sequence, true));
+          expect(built.storedPsbt).toBe(reference(from, to, sequence, false));
+          expect(built.txid).toBe(unsignedTxid(from, to, sequence));
+        }
+      }
+    }
   });
 
   it('has the txid of the signed transaction', () => {

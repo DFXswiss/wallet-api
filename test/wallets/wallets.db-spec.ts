@@ -19,6 +19,7 @@ import {
 } from '../../src/encrypted-secret/encrypted-secret.format';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { WalletSettingsNames1799170000000 } from '../../src/migrations/1799170000000-WalletSettingsNames';
+import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -31,12 +32,14 @@ import {
 } from '../../src/wallets/wallets.service';
 import { WalletsStore } from '../../src/wallets/wallets.store';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
@@ -90,6 +93,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       secrets,
       featuresWith({ passwordWallet: false, walletNames: false }),
       allNetworksOn(),
+      lifetimesWith(),
     );
     chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
   });
@@ -145,7 +149,15 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       { id: ACCOUNT, seed_protection: 'prf' },
       { id: OTHER, seed_protection: 'password' },
     ]);
-    return new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
+    return new WalletsService(
+      config,
+      allFamiliesOn(),
+      store,
+      secrets,
+      allFeaturesOn(),
+      allNetworksOn(),
+      lifetimesWith(),
+    );
   };
 
   const privateKeyBody = (n: number, publicKey: string, overrides: Record<string, unknown> = {}) => ({
@@ -236,6 +248,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         secrets,
         featuresWith({ passwordWallet: false }),
         allNetworksOn(),
+        lifetimesWith(),
       );
       expect(await failure(off.list(ACCOUNT, { blockchain: REGTEST }))).toBe('403 WalletFamilyDisabled');
       expect((await off.list(ACCOUNT, { kind: 'passkey' })).items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID]);
@@ -391,6 +404,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         secrets,
         featuresWith({ passwordWallet: false }),
         allNetworksOn(),
+        lifetimesWith(),
       );
       expect(await failure(off.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
         '403 WalletFamilyDisabled',
@@ -463,13 +477,13 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     /** A confirmed transaction of `address` in the database, as the sync service writes it. */
     const used = async (address: string, txid: string) => {
       await owner.query(
-        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
-        [address],
-      );
-      await owner.query(
         `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, address, txid],
+      );
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
+        [address],
       );
     };
 
@@ -495,6 +509,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         chain: 0,
         index: 0,
         syncing: true,
+        used: false,
       });
       expect(wallet.addresses[XPUB_GAP_LIMIT]).toMatchObject({ address: derived(1, 0), chain: 1, index: 0 });
       // No descriptor is registered: the key reserves nothing, and the passkey wallet has none.
@@ -801,12 +816,12 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ).toBe(true);
       expect(wallet.addresses[0]).toMatchObject({ address: trOf(0, 0), scriptType: 'tr', chain: 0, index: 0 });
       expect(wallet.addresses.find((row) => row.chain === 1)).toMatchObject({ address: trOf(1, 0), index: 0 });
-      await syncPass();
       await owner.query(
         `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, trOf(0, 7), '7a'.repeat(32)],
       );
+      await syncPass();
       // The list and the account view top it up from the stored descriptor with its origin.
       const listed = (await service.list(ACCOUNT)).items.find((item) => item.id === wallet.id);
       expect(listed?.addresses.filter((row) => row.chain === 0)).toHaveLength(28);
@@ -830,6 +845,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         secrets,
         featuresWith({ passwordWallet: false }),
         allNetworksOn(),
+        lifetimesWith(),
       );
       expect(
         await failure(
@@ -1089,6 +1105,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         secrets,
         featuresWith({ passwordWallet: false }),
         allNetworksOn(),
+        lifetimesWith(),
       );
       expect(await refusal(tpub84(), off)).toBe('403 WalletFamilyDisabled');
       expect(await requests()).toBe(0);
@@ -1141,7 +1158,15 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
 
       // passwordWallet on: a user whose passkey has no PRF keeps the key under the personal password
-      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
+      const password = new WalletsService(
+        config,
+        allFamiliesOn(),
+        store,
+        secrets,
+        allFeaturesOn(),
+        allNetworksOn(),
+        lifetimesWith(),
+      );
       expect((await password.addSlot(ACCOUNT, prf.id, passphraseSlot({ id: uuid('e', 62) }))).kind).toBe('passphrase');
       await password.remove(ACCOUNT, prf.id);
       const key = await password.createPrivateKeyWallet(ACCOUNT, withPhrase(63));
@@ -1624,6 +1649,50 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ]);
     });
 
+    it('ends the payments of a deleted seed after its addresses are locked, as the release of a key does', async () => {
+      const { seed, descriptorId, addressOf } = await importOfOther();
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,
+        [descriptorId, addressOf(0)],
+      );
+      await owner.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+         VALUES ($1, $2, $3, 'x', '[]', '[]', 1, 1, 1, now() + interval '5 minutes', $4)`,
+        [OTHER, REGTEST, 'fb'.repeat(32), seed],
+      );
+      const release = owner.createQueryRunner();
+      await release.startTransaction();
+      let removal: Promise<unknown> = Promise.resolve();
+      try {
+        const [{ pid }] = await release.query(`SELECT pg_backend_pid() AS "pid"`);
+        await release.query(`UPDATE "btc_watched_address" SET "key_id" = gen_random_uuid() WHERE "address" = $1`, [
+          addressOf(0),
+        ]);
+        removal = service.remove(OTHER, seed);
+        removal.catch(() => undefined);
+        await pollUntil(async () => {
+          const [{ n }] = await owner.query(
+            `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids("pid"))`,
+            [pid],
+          );
+          return n > 0;
+        });
+        // The delete waits for the address and holds no payment yet, so the release goes on.
+        await release.query(`SELECT 1 FROM "bitcoin_prepared_payment" FOR UPDATE NOWAIT`);
+        await release.commitTransaction();
+      } finally {
+        if (release.isTransactionActive) {
+          await release.rollbackTransaction();
+        }
+        await release.release();
+      }
+      await removal;
+      expect(await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"`)).toEqual([
+        { ended: true },
+      ]);
+    });
+
     it('waits for a link of the sync service in progress and keeps the fixed address it links', async () => {
       const { seed, descriptorId, addressOf } = await importOfOther();
       const runner = owner.createQueryRunner();
@@ -1800,6 +1869,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         secrets,
         featuresWith({ passwordWallet: false }),
         allNetworksOn(),
+        lifetimesWith(),
       );
     });
 
@@ -1972,7 +2042,8 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
   describe('the migration', () => {
     // A rollback of `1799010000000-WalletManagement` drops `account_wallet` with the name of a watch-only wallet, which
-    // the later migration `1799170000000-WalletSettingsNames` added: it is put back as that migration adds it.
+    // the later migration `1799170000000-WalletSettingsNames` added: it is put back as that migration adds it, and so
+    // are the device accounts (`1799470000000-DeviceAccounts`), which a test rolls back before it.
     afterEach(async () => {
       const [{ count }] = await owner.query(
         `SELECT count(*)::int AS "count" FROM information_schema.columns
@@ -1982,6 +2053,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         const runner = owner.createQueryRunner();
         try {
           await WalletSettingsNames1799170000000.addWalletNameColumn(runner);
+          await new DeviceAccounts1799470000000().up(runner);
         } finally {
           await runner.release();
         }
@@ -2004,6 +2076,10 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         }
       };
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet_address"`)).toBe('ok');
+      // Of them it adds only the public key (migration `1799470000000-DeviceAccounts`).
+      expect(await asRole(SYNC_ROLE, `UPDATE "account_wallet_address" SET "address" = 'x'`)).toContain(
+        'permission denied',
+      );
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet"`)).toContain('permission denied');
       expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "kind" = 'xpub'`)).toContain('permission denied');
       // Of a wallet, the endpoints update only its name (migration `1799170000000-WalletSettingsNames`).
@@ -2042,6 +2118,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await owner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}" CHECK ("purpose" IN (${list}))`);
       };
       try {
+        await new DeviceAccounts1799470000000().down(runner);
         // After the wallet seed (`1798810000000-PasswordWallet`), the rollback removes only private-key; a second one
         // finds nothing to remove.
         await migration.down(runner);
@@ -2097,6 +2174,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await expect(migration.down(runner)).rejects.toThrow('the rollback is refused');
         await owner.query(`DELETE FROM "encrypted_secret"`);
         await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(9) });
+        await new DeviceAccounts1799470000000().down(runner);
         await migration.down(runner);
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
         // The check of the purposes carries the name the wallet-seed migration gave it.

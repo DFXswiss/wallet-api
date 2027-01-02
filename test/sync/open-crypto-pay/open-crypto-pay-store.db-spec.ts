@@ -194,6 +194,11 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
       [BLOCKCHAIN, seen],
     );
     expect(await store.takeHandover(MINUTE)).toBeUndefined();
+    // Nor does it count as a first attempt of the broadcaster that the chain ended.
+    const first: string[] = [];
+    await outbox.followChain(MINUTE, (ids) => first.push(...ids));
+    expect((await outgoingRow(seen)).status).toBe('broadcast');
+    expect(first).toEqual([]);
   });
 
   it('is never sent by the broadcaster, whatever its status, nor counted in its lag', async () => {
@@ -205,6 +210,8 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
       return { kind: 'broadcast' as const, nextAttemptMs: 0 };
     };
     expect(await outbox.counts()).toMatchObject({ queued: 1, broadcast: 0 });
+    const [{ id }] = await owner.query('SELECT id FROM btc_outgoing_transaction WHERE txid = $1', [ordinary]);
+    expect(await outbox.firstAttempts()).toEqual([id]);
     for (const status of ['queued', 'broadcast']) {
       await owner.query('UPDATE btc_outgoing_transaction SET status = $2 WHERE txid = $1', [handedOver, status]);
       await due();
