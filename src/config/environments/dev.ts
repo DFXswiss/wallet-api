@@ -30,6 +30,11 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: true, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
+  // Lifetimes in seconds, settings and no switches (README.md, "Configuration").
+  walletLifetimes: {
+    transactionConfirmationSeconds: 300, // the challenge of confirm/begin: passkey and password alike
+    keyProofChallengeSeconds: 300, // the challenge a key signs to bind its registration
+  },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. How a new
   // switch is set here is defined in the A38 method:
   // https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches

@@ -78,6 +78,9 @@ export class TransactionConfirmationBeginResponseDto extends TransactionConfirma
 
   @ApiPropertyOptional({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
   allowCredentials?: object[];
+
+  @ApiProperty({ format: 'date-time', description: 'The end of the challenge; a submit after it needs a new one.' })
+  expiresAt: string;
 }
 
 /**
@@ -138,9 +141,11 @@ export class BitcoinSubmitRequestDto {
   confirmation?: TransactionConfirmationDto;
 }
 
-export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
+export type BitcoinOutgoingStatus =
+  'prepared' | 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
 
 export const OUTGOING_STATUSES: readonly BitcoinOutgoingStatus[] = [
+  'prepared',
   'queued',
   'broadcast',
   'rejected',
@@ -205,7 +210,10 @@ export class BitcoinSubmitResponseDto {
   historyId?: string;
 }
 
-/** A signed transaction of the account in the outbox (`btc_outgoing_transaction`). */
+/**
+ * A signed transaction of the account in the outbox (`btc_outgoing_transaction`), or a live prepared payment of a bound
+ * device account that was not submitted yet (`prepared`).
+ */
 export class BitcoinOutgoingDto {
   @ApiProperty()
   txid: string;
@@ -220,7 +228,8 @@ export class BitcoinOutgoingDto {
   @ApiProperty({
     enum: OUTGOING_STATUSES,
     description:
-      '`queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
+      '`prepared`: only in the view of a bound device account (`importId` of an `xpub` wallet): prepared, not ' +
+      'submitted yet, and live until `expiresAt`; `queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
       'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere), or, for a replacement, ' +
       'ended because an older version of its payment is in a block; `failed`: could not be sent for 24 hours; ' +
       '`replaced`: a newer version of the payment is in a block, so this one never will be: a cancellation (the ' +
@@ -243,6 +252,9 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty()
   createdAt: string;
+
+  @ApiPropertyOptional({ description: 'Only with `prepared`: until when the payment can be submitted.' })
+  expiresAt?: string;
 
   @ApiProperty({ type: String, nullable: true })
   broadcastAt: string | null;
