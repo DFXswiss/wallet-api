@@ -26,6 +26,7 @@ import {
   SOURCES_TIMEOUT_MS,
   priceJobs,
   pricesModuleWith,
+  reloadStatus,
 } from '../../src/sync/prices/prices.module';
 import { ReadStatus, SOURCE_CACHE_MS } from '../../src/sync/prices/source-requests';
 import type { SyncContext } from '../../src/sync/sync-app';
@@ -393,6 +394,59 @@ describe('the quote job with reloads', () => {
     expect(reloads.unanswered).not.toHaveBeenCalled();
     expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS]]);
     expect(log.entries).toEqual([]);
+  });
+
+  it('ends none with a hit whose fill nobody noted: it has no read time, and is stored without one', async () => {
+    const { writer, reloads, requests, job, log } = setup([BTC, ETH], 'hit');
+    const answered = jest.spyOn(requests, 'answered');
+    await job(QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    // The record holds no answer of the source for the URL, so the read has no time.
+    await expect(answered.mock.results[0].value).resolves.toBeNull();
+    const stored = writer.saveQuotes.mock.calls.map(([[prices]]) => prices);
+    expect(stored.map(({ asset, readAt }) => [asset, readAt])).toEqual([
+      ['btc', null],
+      ['ETH', null],
+    ]);
+    expect(stored.map(({ filledAfter }) => filledAfter)).toEqual([
+      new Date(NOW - SOURCE_CACHE_MS),
+      new Date(NOW - SOURCE_CACHE_MS),
+    ]);
+    expect(reloads.answered.mock.calls).toEqual([[OPEN, 'hit']]);
+    expect(reloads.unanswered).not.toHaveBeenCalled();
+    expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS]]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it('ends none with a hit of a fill the service noted either: its read time is that of the fill', async () => {
+    const { getAnswer, writer, reloads, job } = setup([BTC], 'hit');
+    // The source answers the first run, which ends the reloads; the second run is answered out of that cache.
+    getAnswer.mockResolvedValueOnce({ body: ANSWER, cache: 'fresh' });
+    await job(QUOTE_JOB).run();
+    await job(QUOTE_JOB).run();
+    expect(writer.saveQuotes.mock.calls.map(([[{ readAt }]]) => readAt)).toEqual([new Date(NOW), new Date(NOW)]);
+    expect(reloads.answered.mock.calls).toEqual([
+      [OPEN, 'fresh'],
+      [OPEN, 'hit'],
+    ]);
+    expect(reloads.complete.mock.calls).toEqual([[RUN], [NO_RELOADS]]);
+  });
+
+  it('takes an answer without a read time as a hit whatever is said of it, and fails no late reload for it', async () => {
+    expect(reloadStatus({ cache: 'fresh', readAt: new Date(NOW) })).toBe('fresh');
+    expect(reloadStatus({ cache: 'hit', readAt: new Date(NOW) })).toBe('hit');
+    expect(reloadStatus({ cache: 'hit', readAt: null })).toBe('hit');
+    expect(reloadStatus({ cache: 'fresh', readAt: null })).toBe('hit');
+    // A record that has no time for the read of this run: the answer is no comparison, and it is no failure of the
+    // source either when its price cannot be stored.
+    const { writer, reloads, requests, job } = setup([BTC], 'fresh');
+    jest.spyOn(requests, 'answered').mockResolvedValue(null);
+    await job(QUOTE_JOB).run();
+    expect(reloads.answered.mock.calls).toEqual([[OPEN, 'hit']]);
+    expect(reloads.complete.mock.calls).toEqual([[NO_RELOADS]]);
+    writer.saveQuotes.mockRejectedValueOnce(new Error('database is gone'));
+    await expect(job(QUOTE_JOB).run()).rejects.toThrow('database is gone');
+    expect(reloads.unanswered).not.toHaveBeenCalled();
   });
 
   it('takes a stale copy of the price proxy as no answer: the run fails, and no reload is compared', async () => {

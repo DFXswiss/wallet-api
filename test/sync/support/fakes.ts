@@ -82,13 +82,14 @@ export class MemoryRequests implements SourceRequests {
     const request = requestKey(url);
     this.begun.push(url.toString());
     // The note of a request that is under way stays: this one has none of its own.
+    const begunAt = new Date(this.now());
     if (this.isUnderWay(request)) {
-      return { request, askedAt: null, recorded: true };
+      return { request, askedAt: null, recorded: true, begunAt };
     }
     this.claims += 1;
     const askedAt = `${this.now()}#${this.claims}`;
     this.rows.set(request, { askedAt, answeredAt: this.rows.get(request)?.answeredAt ?? null });
-    return { request, askedAt, recorded: true };
+    return { request, askedAt, recorded: true, begunAt };
   }
 
   async beginFresh(url: URL): Promise<RequestClaim | null> {
@@ -98,14 +99,17 @@ export class MemoryRequests implements SourceRequests {
     return isCached || this.isUnderWay(request) ? null : this.begin(url);
   }
 
-  async answered({ request, askedAt }: RequestClaim, cache: ReadStatus): Promise<Date> {
+  async answered({ request, askedAt }: RequestClaim, cache: ReadStatus): Promise<Date | null> {
     const row = this.rows.get(request);
     const at = this.now();
     const noted = row?.answeredAt ?? null;
     const note = row?.askedAt === askedAt ? null : (row?.askedAt ?? null);
-    // A hit notes no answer, and is read when the cache was filled, at the earliest its lifetime ago.
+    // A hit notes no answer, and is read when the cache was filled; a fill that is not noted has no time.
     this.rows.set(request, { askedAt: note, answeredAt: cache === 'fresh' ? at : noted });
-    return new Date(cache === 'fresh' ? at : Math.max(noted ?? -Infinity, at - SOURCE_CACHE_MS));
+    if (cache === 'fresh') {
+      return new Date(at);
+    }
+    return noted !== null && at - noted < SOURCE_CACHE_MS ? new Date(noted) : null;
   }
 
   async failed({ request, askedAt }: RequestClaim): Promise<void> {
