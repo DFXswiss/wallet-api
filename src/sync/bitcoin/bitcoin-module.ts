@@ -6,7 +6,6 @@ import {
   pgListenClient,
 } from '../database-listener';
 import type { JobResult, SyncJob } from '../job-runner';
-import { NextRun } from '../next-run';
 import type { SyncModuleFactory } from '../sync-app';
 import {
   ADDRESS_REQUESTED_CHANNEL,
@@ -29,7 +28,7 @@ import {
 } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { presentReleaseWork, releaseBoundKeys } from './key-releases';
-import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
+import { OUTGOING_CHANNEL, OutgoingStore, isFirstAttempt } from './outgoing-store';
 import { extendWalletGaps, presentGapWork } from './wallet-gaps';
 
 export type BitcoinModuleDependencies = {
@@ -138,27 +137,6 @@ export function bitcoinModule(
         () => trigger(broadcastJob),
         deps.broadcast ?? DEFAULT_BROADCAST_SETTINGS,
       );
-      const nextBroadcast = new NextRun(() => trigger(broadcastJob));
-      stops.push(() => nextBroadcast.stop());
-      const broadcast = async (): Promise<JobResult> => {
-        try {
-          const result = await broadcaster.run();
-          // A transaction the node did not take yet is sent again at its own time, whatever the interval, and one that came
-          // due while this run ended at once.
-          nextBroadcast.due(await outgoing.nextAttempt());
-          nextBroadcast.succeeded();
-          return result;
-        } catch (error) {
-          nextBroadcast.failed();
-          throw error;
-        }
-      };
-      // The payload names the blockchain; none (after a reconnect of the listener) wakes every broadcaster.
-      listener.on(OUTGOING_CHANNEL, (payload) => {
-        if (payload === undefined || payload === blockchain) {
-          trigger(broadcastJob);
-        }
-      });
       /** A job the channel wakes; its interval is the safety net. `present` answers the ids of all its work. */
       const woken = (
         kind: BitcoinJobKind,
@@ -180,9 +158,46 @@ export function bitcoinModule(
             job.connected();
           } else if (payload.startsWith(own)) {
             job.wake(payload.slice(own.length));
+          } else if (payload === blockchain) {
+            // Names no row (`btc_outgoing` of wallet-api): it wakes the job and announces nothing.
+            trigger(name);
           }
         });
         return () => job.run();
+      };
+      let broadcastResult: JobResult;
+      const runBroadcast = woken(
+        'broadcast',
+        OUTGOING_CHANNEL,
+        () => outgoing.firstAttempts(),
+        async (work, job) => {
+          // Before the status follows the chain: a payment the server knows already is no first attempt after it.
+          const first = new Set(await outgoing.firstAttempts());
+          const attempted: string[] = [];
+          try {
+            broadcastResult = await broadcaster.run((row) => {
+              attempted.push(row.id);
+              if (isFirstAttempt(row)) {
+                first.add(row.id);
+              }
+            });
+          } finally {
+            // Judged after the sending: no payment waits for the notifications that may still be on their way.
+            await work.read(
+              async () => [...first],
+              (id) => [id],
+            );
+            work.done(attempted);
+          }
+          work.readAll();
+          // A transaction the node did not take yet is sent again at its own time, whatever the interval, and one that came
+          // due while this run ended at once.
+          job.wakeDue(await outgoing.nextAttempt());
+        },
+      );
+      const broadcast = async (): Promise<JobResult> => {
+        await runBroadcast();
+        return broadcastResult;
       };
       const requested = async () => (await store.requestWork()).map(({ id }) => id);
       const syncAddresses = async (work: Work, job: WokenJob): Promise<void> => {

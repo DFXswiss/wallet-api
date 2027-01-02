@@ -84,7 +84,8 @@ export class BitcoinBroadcaster {
     return { blockchain: this.blockchain };
   }
 
-  async run(): Promise<JobResult> {
+  /** `attempted` gets every row this run tried to send, also when the run fails after it. */
+  async run(attempted: (row: DueTransaction) => void = () => undefined): Promise<JobResult> {
     const follow = await this.store.followChain(this.settings.rebroadcastMs);
     for (const [change, list] of Object.entries(follow)) {
       if (list.length > 0) {
@@ -103,7 +104,12 @@ export class BitcoinBroadcaster {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
     let sent = 0;
-    while (sent < this.settings.batch && (await this.store.sendNext((row) => this.send(electrum, row)))) {
+    while (sent < this.settings.batch) {
+      const row = await this.store.sendNext((due) => this.send(electrum, due));
+      if (!row) {
+        break;
+      }
+      attempted(row);
       sent++;
     }
     if (sent === this.settings.batch) {

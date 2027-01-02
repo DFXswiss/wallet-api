@@ -16,9 +16,19 @@ import { FakeListenClient, MemoryLogger } from '../support/fakes';
 
 function context(env: Record<string, string>) {
   const triggered: string[] = [];
-  // One transaction connection: the broadcaster finds one due row in it.
+  /** The payments nobody tried to send yet. */
+  const queued = ['row'];
+  // One transaction connection: the broadcaster finds its due rows in it.
   const client = {
     query: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FOR UPDATE SKIP LOCKED') && during.fails) {
+        during.fails = false;
+        throw new Error('the database is away');
+      }
+      if (sql.includes('UPDATE "btc_outgoing_transaction"') && queued.includes(params[0] as string)) {
+        queued.splice(queued.indexOf(params[0] as string), 1);
+        during.taken?.('queued');
+      }
       if (sql.includes('DELETE FROM "key_release_work"')) {
         const done = params[2] as string[];
         releaseWork.splice(0, Infinity, ...releaseWork.filter((id) => !done.includes(id)));
@@ -26,7 +36,9 @@ function context(env: Record<string, string>) {
       }
       return {
         rows: sql.includes('FOR UPDATE SKIP LOCKED')
-          ? [{ id: 'row', txid: 'ab'.repeat(32), rawHex: '00', status: 'queued', attempts: 0, ageMs: 1 }]
+          ? queued
+              .slice(0, 1)
+              .map((id) => ({ id, txid: 'ab'.repeat(32), rawHex: '00', status: 'queued', attempts: 0, ageMs: 1 }))
           : [],
       };
     }),
@@ -43,7 +55,7 @@ function context(env: Record<string, string>) {
   /** The wallets the job gaps has to extend (`extend_at`), and whether it planned their time itself. */
   const due = new Map<string, boolean>();
   /** Runs when a job takes its work away, with what it took. */
-  const during: { taken?: (what: string) => void } = {};
+  const during: { taken?: (what: string) => void; fails?: boolean } = {};
   const db = new SyncDatabase({
     query: jest.fn(async (sql: string, params: unknown[] = []) => {
       const read = /SELECT "address", "(\w+_left)" AS "mark"/.exec(sql)?.[1];
@@ -68,6 +80,9 @@ function context(env: Record<string, string>) {
       }
       if (sql.includes('"wallet_address_next"')) {
         return { rows: [{ last: null }] };
+      }
+      if (sql.includes('o."attempts" = 0')) {
+        return { rows: queued.map((id) => ({ id })) };
       }
       if (sql.includes('SELECT "id", "first_requested_at"')) {
         return { rows: [...requestWork] };
@@ -96,6 +111,7 @@ function context(env: Record<string, string>) {
   });
   return {
     triggered,
+    queued,
     requestWork,
     releaseWork,
     cursors,
@@ -127,7 +143,7 @@ describe('bitcoinModule', () => {
     expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
     mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
-    const { value, triggered, requestWork, releaseWork, cursors, marks, due, during } = context({
+    const { value, triggered, queued, requestWork, releaseWork, cursors, marks, due, during } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
@@ -190,10 +206,14 @@ describe('bitcoinModule', () => {
         listen.emit('notification', { channel, payload: 'BitcoinRegtest:work' });
         expect(wakes(kind)).toBe(before + 1);
       }
-      listen.emit('notification', { channel: 'btc_outgoing', payload: 'Bitcoin' });
-      expect(wakes()).toBe(1);
+      // A queued payment: the notification of its row, and the one of wallet-api that names only the blockchain.
+      for (const payload of ['Bitcoin', 'Bitcoin:row', '']) {
+        listen.emit('notification', { channel: 'btc_outgoing', payload });
+        expect(wakes()).toBe(1);
+      }
+      listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest:row' });
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
-      expect(wakes()).toBe(2);
+      expect(wakes()).toBe(3);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.tip'));
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
@@ -231,7 +251,8 @@ describe('bitcoinModule', () => {
       // The broadcaster sends over the chain connection (this mock does not know the method: tried again later); its
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
-      expect(wakes()).toBe(3);
+      expect(wakes()).toBe(4);
+      expect([queued, defects()]).toEqual([[], 1]);
       // The jobs of the public keys, of the gaps and of the bound keys need the database alone.
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
       await expect(module.jobs[5].run()).resolves.toBeUndefined();
@@ -240,6 +261,7 @@ describe('bitcoinModule', () => {
       // writes, or of a further request. The lost event is logged, and the notification announces the work it names.
       const work = {
         requests: [2, 'btc_address_requested', (id: string) => requestWork.push({ id, at: new Date() })],
+        queued: [3, 'btc_outgoing', (id: string) => queued.push(id)],
         wallets_left: [4, 'btc_wallet_keys', (id: string) => marks.set('wallets_left', id)],
         gaps_left: [5, 'btc_wallet_gaps', (id: string) => marks.set('gaps_left', id)],
         releases: [6, 'btc_key_releases', (id: string) => releaseWork.push(id)],
@@ -263,7 +285,7 @@ describe('bitcoinModule', () => {
         };
         await count();
         await count();
-        expect([requestWork.length, marks.size, releaseWork.length]).toEqual([0, 0, 0]);
+        expect([requestWork.length, queued.length, marks.size, releaseWork.length]).toEqual([0, 0, 0, 0]);
         // A notification still on its way when the job reads the work it announces arrives before the job judges it.
         leave('late');
         const query = listen.query.bind(listen);
@@ -276,15 +298,35 @@ describe('bitcoinModule', () => {
         // Work the listener finds when it connects, and work of another id, lost in a run a notification woke.
         leave('present');
         listen.emit('error', new Error('connection reset'));
-        const connects = wakes(['', '', 'addresses', '', 'keys', 'gaps', 'releases'][index]);
-        await pollUntil(() => wakes(['', '', 'addresses', '', 'keys', 'gaps', 'releases'][index]) > connects);
+        const kind = ['', '', 'addresses', 'broadcast', 'keys', 'gaps', 'releases'][index];
+        const connects = wakes(kind);
+        await pollUntil(() => wakes(kind) > connects);
         await count();
         leave('lost too');
         listen.emit('notification', { channel, payload: 'BitcoinRegtest:another' });
         await count();
       }
       const expected = [1, 1, 1, 1, 2];
-      expect(logged).toEqual({ requests: expected, wallets_left: expected, gaps_left: expected, releases: expected });
+      expect(logged).toEqual({
+        requests: expected,
+        queued: expected,
+        wallets_left: expected,
+        gaps_left: expected,
+        releases: expected,
+      });
+      // A run of the broadcaster that fails logs the lost event, and the next ones, each with room for one payment, do not
+      // log the same again.
+      value.log.entries.length = 0;
+      queued.push('lost', 'lost as well');
+      during.fails = true;
+      await expect(module.jobs[3].run()).rejects.toThrow('the database is away');
+      const broadcasterDefects = () =>
+        value.log.entries.filter(({ message }) => message.startsWith('work found without')).map(({ fields }) => fields);
+      expect(broadcasterDefects()).toEqual([{ job: 'bitcoin.BitcoinRegtest.broadcast', found: 2 }]);
+      await module.jobs[3].run();
+      await module.jobs[3].run();
+      expect(queued).toEqual([]);
+      expect(broadcasterDefects()).toHaveLength(1);
       // At the time a wallet was planned for, its row is no lost event; the one of a wallet that was added is.
       value.log.entries.length = 0;
       due.set('a-planned', true);

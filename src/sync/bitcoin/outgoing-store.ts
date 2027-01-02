@@ -2,8 +2,9 @@ import type { Queryable, SyncDatabase } from '../database';
 import type { NextDue } from '../next-run';
 
 /**
- * The channel wallet-api notifies after it queued a transaction (`NOTIFY btc_outgoing, '<blockchain>'`). The same
- * name as `OUTGOING_CHANNEL` of src/bitcoin/bitcoin-send.store.ts; the sync service does not import endpoint code.
+ * The channel that announces a queued transaction. The row itself notifies `<blockchain>:<id>` (trigger `payment_queued`),
+ * and wallet-api `<blockchain>` alone, which wakes and announces nothing. The same name as `OUTGOING_CHANNEL` of
+ * src/bitcoin/bitcoin-send.store.ts; the sync service does not import endpoint code.
  */
 export const OUTGOING_CHANNEL = 'btc_outgoing';
 
@@ -70,6 +71,13 @@ const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing
 
 /** SQL: the outbox row `o` may have to be sent, now or later: no end state, and not its provider's to broadcast. */
 const WAITING = `o."status" IN ('queued', 'broadcast') AND o."handover_until" IS NULL`;
+
+/** SQL: nobody tried to send the row `o` yet; the same as {@link isFirstAttempt}. */
+const FIRST_ATTEMPT = `o."status" = 'queued' AND o."attempts" = 0`;
+
+/** Nobody tried to send the row before this attempt. */
+export const isFirstAttempt = (row: Pick<DueTransaction, 'status' | 'attempts'>): boolean =>
+  row.status === 'queued' && row.attempts === 0;
 
 /** SQL: the waiting row `o` is sent once it is due: the chain sync has not seen it, nor is a newer version out. */
 const SENDABLE = `NOT EXISTS (SELECT 1 FROM "btc_transaction" t
@@ -239,6 +247,19 @@ export class OutgoingStore {
       }
       return row;
     });
+  }
+
+  /**
+   * The ids of the queued rows nobody tried to send yet. Each has its event, the one of its insert; a later attempt comes
+   * at a time known before (`next_attempt_at`) or follows the chain, and has none.
+   */
+  async firstAttempts(): Promise<string[]> {
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT o."id"::text AS "id" FROM "btc_outgoing_transaction" o
+       WHERE o."blockchain" = $1 AND ${WAITING} AND ${FIRST_ATTEMPT}`,
+      [this.blockchain],
+    );
+    return rows.map(({ id }) => id);
   }
 
   /**

@@ -144,6 +144,16 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect((await store.nextAttempt()).overdue).not.toBe(due.overdue);
   });
 
+  it('names the payments nobody tried to send yet, and none that waits for its next attempt', async () => {
+    await expect(store.firstAttempts()).resolves.toEqual([]);
+    await outgoing('a');
+    await outgoing('b', { attempts: 1 });
+    await outgoing('c', { status: 'broadcast' });
+    await outgoing('d', { status: 'rejected' });
+    await outgoing('e', {}, 'Bitcoin');
+    await expect(store.firstAttempts()).resolves.toEqual([(await row('a')).id]);
+  });
+
   it('does not send a payment again while its replacement is in the mempool or in a block', async () => {
     const sent: string[] = [];
     const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {

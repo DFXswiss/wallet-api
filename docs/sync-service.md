@@ -42,8 +42,8 @@ describe the intervals as they are today. These paths are defects against the ru
   event to this service: the provider's index is asked for it again with later blocks, after a pause of 2 s to 2 min,
   while the balance follows its block. Whether that stands is an open decision in DFXswiss/wallet-api#457
   ([evm-foundation.md](evm-foundation.md), section 7);
-- every safety net that picks up a lost event without logging that the event path failed (`.addresses`, `.keys`,
-  `.gaps` and `.releases` log it: `src/sync/woken-job.ts`).
+- every safety net that picks up a lost event without logging that the event path failed (`.addresses`, `.broadcast`,
+  `.keys`, `.gaps` and `.releases` log it: `src/sync/woken-job.ts`).
 
 The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
 still wait for the interval: a `NOTIFY` of wallet-api wakes it for a new welcome grant (section "Welcome grant", "Event
@@ -405,9 +405,9 @@ takes no change, a series keeps its past steps until they leave its period, and 
 Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and seven jobs:
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.keys`, `.gaps` and `.releases`, which need only
 the database. A notification wakes each of the last five with the commit that leaves it work: `btc_address_requested`,
-`btc_outgoing`, `btc_wallet_keys`, `btc_wallet_gaps`, and `btc_key_releases`. The payload names the blockchain and, but
-for `btc_outgoing`, the row of work ("Lost events of the woken jobs", below); `.gaps` also runs at a time it knows
-beforehand ("Gaps of wallets", below). The connection `chain` carries the tip, the fees, the broadcasts, and the control
+`btc_outgoing`, `btc_wallet_keys`, `btc_wallet_gaps`, and `btc_key_releases`. The payload names the blockchain and the
+row of work ("Lost events of the woken jobs", below); `.gaps` also runs at a time it knows beforehand ("Gaps of
+wallets", below). The connection `chain` carries the tip, the fees, the broadcasts, and the control
 request of the address work; the connection `addresses` carries the subscriptions and reads of the confirmed addresses;
 the connection `probe` reads the addresses on probation, without subscriptions. electrs answers the requests of a
 connection in order, and a request that times out closes its connection, so a timed-out address read never closes the
@@ -474,10 +474,12 @@ answers everything; fees, verbose transactions, and broadcasts it passes on to i
   so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
   request logs the warning `mempool fee histogram not read` with the method and the error's name.
 - **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
-  transaction to `btc_outgoing_transaction` (status `queued`) and sends `NOTIFY btc_outgoing, '<blockchain>'`. One
-  `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job
-  `.broadcast`; the job also runs every `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS`, and once after every connect of the
-  listener, so a lost notification only delays. Each run:
+  transaction to `btc_outgoing_transaction` (status `queued`). The row notifies `btc_outgoing` with the payload
+  `<blockchain>:<id>` (trigger `payment_queued`, whichever image of wallet-api writes it), and wallet-api with
+  `<blockchain>` alone, the only one a sync service of an earlier image knows. One `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job
+  `.broadcast` with either; the job also runs every `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS`, and once after every
+  connect of the listener, so a lost notification only delays, and is logged ("Lost events of the woken jobs"). Each
+  run:
   1. lets the status follow the chain sync (`btc_transaction`): in a block is `confirmed` (with the block's height and
      time, whatever the status was), in the mempool is `broadcast`; a confirmed transaction that a reorg took out of
      every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped; a
@@ -680,18 +682,23 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   `address_requested` and `address_requested_again`) with that time, and wakes it. The run reads the rows first, looks at
   the requests from the earliest of these times on, and deletes at its end the rows it read. A row whose
   notification did not arrive is a lost event the safety net logs (next point).
-- **Lost events of the woken jobs.** `.addresses`, `.keys`, `.gaps` and `.releases` are woken by the transaction that
-  leaves them work; their interval only finds what no event announced, and logs it as `work found without an event: a
+- **Lost events of the woken jobs.** `.addresses`, `.broadcast`, `.keys`, `.gaps` and `.releases` are woken by the
+  transaction that leaves them work; their interval only finds what no event announced, and logs it as `work found without an event: a
 defect of the event path` with the job and the number of rows (`src/sync/woken-job.ts`). Every row of work is judged
   by its own id, whatever started the run. The notification names it, one per row, with the payload `<blockchain>:<id>`:
   the `id` of `address_request_work`, `account_gap_work` and `key_release_work`, the mark `wallets_left` or `gaps_left`
-  (a new one with every change), the id of an added wallet (`extend_at`), and `<wallet id>:<address>` of a missing key.
+  (a new one with every change), the id of an added wallet (`extend_at`), the id of a queued payment, and
+  `<wallet id>:<address>` of a missing key.
   A row is expected only when its notification arrived, when it was there as the job started or the listener connected
   (nobody listened before), or when an earlier run read it and could not follow it: it was judged then. Every other row
   is logged, each one of a run, also when the run was woken, started at a planned time or follows a failed one, and a
   run that fails logs what it found as well. So neither a notification of other work, nor one the job's own work sends
   (a new window of a bound wallet, the note of `.keys`), nor a server that does not answer hides a lost event. A wallet
-  whose planned time came (`extend_at` later than its `created_at`) has no event and is never one. What a run followed
+  whose planned time came (`extend_at` later than its `created_at`) has no event and is never one. Of a payment only the
+  first attempt has one: the run judges the queued payments nobody tried to send, those it found before the status
+  followed the chain and those it sent, after it sent them, so no payment waits for a notification on its way. A later
+  attempt comes at its time (`next_attempt_at`) or follows the chain. The notification of `btc_outgoing` that names only
+  the blockchain wakes the job and announces no row. What a run followed
   needs a new event when it is found again. A change can be visible a moment before its notification arrives, so a read
   that finds such a row first waits until the listening connection has received everything committed until then
   (`DatabaseListener.caughtUp`: a notification to itself, which Postgres delivers in the order of the commits; a connect
@@ -787,7 +794,9 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   goes or changes (`wallet_view_disowned`; no role may do it), a deleted request, the expiry of the request or the watch
   row of a used address no wallet holds, 180 days after it was last asked for (the account sees it no more, so the gap
   may be shorter and fit; trigger `wallet_view_forgotten`), or of an address that still carries `gaps_left` (it lost its
-  transactions and expired before the job ran: the mark passes to the account), and a top-up that finds an address used
+  transactions and expired before the job ran: the mark passes to the account), an expired request of a wallet account
+  that starts again (trigger `address_requested_again`: the account sees the address again only after the next sync, so
+  until then the gap may be shorter and fit, also while that sync fails), and a top-up that finds an address used
   which was not when it measured the gap, because a sync committed in between. A new `xpub` wallet is marked by its own
   insert, whichever image writes it (`account_wallet.extend_at`, trigger `wallet_view_xpub_added`): what is committed
   while the wallet is being added reaches it with the job's first look after the commit. The migration

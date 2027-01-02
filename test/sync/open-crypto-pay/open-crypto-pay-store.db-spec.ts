@@ -205,6 +205,8 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
       return { kind: 'broadcast' as const, nextAttemptMs: 0 };
     };
     expect(await outbox.counts()).toMatchObject({ queued: 1, broadcast: 0 });
+    const [{ id }] = await owner.query('SELECT id FROM btc_outgoing_transaction WHERE txid = $1', [ordinary]);
+    expect(await outbox.firstAttempts()).toEqual([id]);
     for (const status of ['queued', 'broadcast']) {
       await owner.query('UPDATE btc_outgoing_transaction SET status = $2 WHERE txid = $1', [handedOver, status]);
       await due();

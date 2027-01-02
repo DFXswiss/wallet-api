@@ -1568,7 +1568,8 @@ export class SpendTransaction {
 
   /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
-   * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
+   * is delivered when this transaction commits. It names the blockchain alone, as a sync service of an earlier image
+   * knows it; the row announces itself with its id (trigger `payment_queued`). A row of another prepared payment with the same txid does not stop it.
    * Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {

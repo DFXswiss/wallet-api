@@ -744,8 +744,12 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       });
       expect(first).toBe(true);
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
-      await pollUntil(() => payloads.length >= 2);
-      expect(payloads).toEqual([undefined, REGTEST]);
+      await pollUntil(() => payloads.length >= 3);
+      // The row names itself, and the notification of an earlier image follows.
+      const [{ id }] = await owner.query(`SELECT "id" FROM "btc_outgoing_transaction" WHERE "prepare_id" = $1`, [
+        record.id,
+      ]);
+      expect(payloads).toEqual([undefined, `${REGTEST}:${id}`, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
       ).resolves.toBe(false);

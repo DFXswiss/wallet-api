@@ -57,11 +57,11 @@ const present = async (source: DataSource) => {
             to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
             (SELECT count(*)::int FROM pg_trigger
              WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched',
-               'key_bound', 'key_unbound') OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
+               'key_bound', 'key_unbound', 'payment_queued') OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
             (SELECT count(*)::int FROM pg_proc
              WHERE "proname" LIKE 'wallet_address_%' OR "proname" LIKE 'account_key_%'
                OR "proname" LIKE 'wallet_view_%' OR "proname" LIKE 'address_requested%'
-               OR "proname" IN ('bitcoin_payment_addresses', 'key_bound', 'key_unbound')) AS "functions",
+               OR "proname" IN ('bitcoin_payment_addresses', 'key_bound', 'key_unbound', 'payment_queued')) AS "functions",
             (SELECT count(*)::int FROM pg_constraint
              WHERE "conrelid" = 'account_wallet_address'::regclass AND NOT "convalidated") AS "unvalidated"`,
   );
@@ -110,8 +110,8 @@ const PRESENT = {
   indexes: 11,
   earlierIndex: false,
   keyAddresses: true,
-  triggers: 22,
-  functions: 24,
+  triggers: 23,
+  functions: 25,
   unvalidated: 0,
 };
 /** After the first migration alone: the index of its own new table, and the checks of the rows from before to come. */

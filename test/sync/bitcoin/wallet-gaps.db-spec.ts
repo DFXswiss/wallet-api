@@ -704,6 +704,36 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 
+    it('goes on when an expired request of a used address starts again, also while the server cannot read it', async () => {
+      const { id, address } = await counted(ask);
+      // 181 days later the account asks again, before the expiry deleted its request.
+      await owner.query(
+        `UPDATE "btc_address_request" SET "first_requested_at" = now() - interval '181 days',
+           "last_requested_at" = now() - interval '181 days' WHERE "address" = $1`,
+        [address],
+      );
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+      await ask(address);
+      // The read it asks for fails, so nothing marks the address, and the account does not see it.
+      await new BitcoinStore(syncDb, REGTEST).markAddressError(address, new Error('no answer'));
+      const [{ seen }] = await owner.query(
+        `SELECT w."synced_at" >= r."first_requested_at" AS "seen" FROM "btc_address_request" r
+         JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+         WHERE r."address" = $1`,
+        [address],
+      );
+      expect(seen).toBe(false);
+      expect(await marks()).toEqual([]);
+      // The work of the request stands all the same: without this address the gap fits.
+      expect(await owner.query(`SELECT "wallet_account_id" AS "account" FROM "account_gap_work"`)).toEqual([
+        { account: ACCOUNT },
+      ]);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(end);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
+
     /** As many recent requests of the account for other addresses. */
     const asked = (count: number) =>
       owner.query(
@@ -771,6 +801,9 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       });
       expect(await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "address" = $1`, [address])).toEqual([]);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(end);
+      // The request the seed left had expired, and the extension started it again: one more look, which ends there.
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(seed ? 1 : 0);
       expect(await last(id)).toBe(end);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });

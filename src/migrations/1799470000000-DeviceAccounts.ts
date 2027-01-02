@@ -13,17 +13,22 @@ export const WALLETS_AT_ONCE = 20;
  * key or moved it, or its binding was removed). The payload is `<blockchain>:<id>`, one notification per row of work: the `id` of `address_request_work`,
  * `account_gap_work` and `key_release_work`, the mark `wallets_left` or `gaps_left`, the id of a new wallet (`extend_at`), or
  * `<wallet id>:<address>` of a missing key. So the job knows of every single row whether its event arrived (`WokenJob`).
+ * The job `.broadcast` has a channel from before, on which the trigger `payment_queued` now names each queued payment.
  */
 export const ADDRESS_REQUESTED_CHANNEL = 'btc_address_requested';
 export const WALLET_KEYS_CHANNEL = 'btc_wallet_keys';
 export const WALLET_GAPS_CHANNEL = 'btc_wallet_gaps';
 export const KEY_RELEASES_CHANNEL = 'btc_key_releases';
+/** `OUTGOING_CHANNEL` of wallet-api and of the sync service. */
+const OUTGOING_CHANNEL = 'btc_outgoing';
 
 /**
  * Every table with rows this migration changes, with the strongest lock one of its statements takes there; `down` drops
  * triggers and a foreign key as well and needs the exclusive one everywhere.
  */
 const LOCKS: readonly TableLock[] = [
+  // Before the prepared payments, as a submit writes the two.
+  { table: 'btc_outgoing_transaction', mode: 'SHARE ROW EXCLUSIVE' },
   { table: 'bitcoin_prepared_payment', mode: 'SHARE ROW EXCLUSIVE' },
   { table: 'btc_address_request', mode: 'SHARE ROW EXCLUSIVE' },
   { table: 'btc_address_owner', mode: 'SHARE ROW EXCLUSIVE' },
@@ -164,6 +169,14 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
     fn: `FOR EACH ROW WHEN (NEW."first_requested_at" > OLD."first_requested_at")
          EXECUTE FUNCTION "address_requested_again"()`,
   },
+  {
+    // Also a payment its provider broadcasts (the column that tells comes with a later migration): the job \`.broadcast\`
+    // never finds it and forgets its name.
+    table: 'btc_outgoing_transaction',
+    name: 'payment_queued',
+    on: 'AFTER INSERT',
+    fn: `FOR EACH ROW WHEN (NEW."status" = 'queued') EXECUTE FUNCTION "payment_queued"()`,
+  },
 ];
 
 const EVENT_FUNCTIONS = [
@@ -183,6 +196,7 @@ const EVENT_FUNCTIONS = [
   'wallet_view_disowned',
   'address_requested',
   'address_requested_again',
+  'payment_queued',
 ];
 
 /** Has the job `.gaps` look at the `xpub` wallets of an account after the commit (`account_gap_work`). */
@@ -301,11 +315,13 @@ const GAP_GRANTS: readonly [string, string][] = [
  * a request leaves the count end without a transaction (`extend_at`).
  *
  * The other work of this kind is a used address the account forgets because its request or its watch row expired (also
- * one whose `gaps_left` the job did not follow yet), and a top-up that
+ * one whose `gaps_left` the job did not follow yet), an expired request that starts again (the account sees the address
+ * only after the next sync, so until then the gap may be shorter and fit, also when that sync fails), and a top-up that
  * finds an address used which was not when it measured the gap. Every `xpub` wallet is marked with its own insert
  * (`account_wallet.extend_at`), whoever writes it: work that is committed before the wallet finds none.
  * `1799578200000-DeviceAccountIndexes` leaves work for every account with an `xpub` wallet from before. A proof and
- * the removal of a binding wake the job `.releases` (`key_release_work`).
+ * the removal of a binding wake the job `.releases` (`key_release_work`). A queued payment wakes the job `.broadcast`, which
+ * sends it; the notification names the row (trigger `payment_queued`), whichever image of wallet-api queued it.
  * For the job `.gaps` the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
@@ -736,6 +752,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
+    // The account sees the address no more until a sync after this request (\`visiblyUsed\`), and that sync may fail for long.
+    // So the work for its wallets is left here and not with the sync. Whether the address was used is not asked: a first
+    // transaction that is being written beside it is not seen.
     await queryRunner.query(`CREATE FUNCTION "address_requested_again"() RETURNS trigger LANGUAGE plpgsql AS $$
       DECLARE
         "work" uuid := gen_random_uuid();
@@ -743,6 +762,13 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         INSERT INTO "address_request_work" ("blockchain", "id", "first_requested_at")
         VALUES (NEW."blockchain", "work", NEW."first_requested_at");
         PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', concat_ws(':', NEW."blockchain", "work"));
+        PERFORM "wallet_view_extend"(NEW."wallet_account_id", NEW."blockchain");
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "payment_queued"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM pg_notify('${OUTGOING_CHANNEL}', concat_ws(':', NEW."blockchain", NEW."id"));
         RETURN NULL;
       END
     $$`);

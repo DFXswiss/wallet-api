@@ -56,7 +56,7 @@ const REGTEST_GENESIS_HEX =
 const LIVE = 'wallet_account_changed';
 const MARKERS = 'wallet_events_test_marker';
 /** The channels that wake the jobs of the sync service. */
-const WORK = ['btc_address_requested', 'btc_wallet_keys', 'btc_wallet_gaps', 'btc_key_releases'];
+const WORK = ['btc_address_requested', 'btc_outgoing', 'btc_wallet_keys', 'btc_wallet_gaps', 'btc_key_releases'];
 
 const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
 
@@ -590,14 +590,17 @@ describe('the events of the wallets (Postgres)', () => {
   });
 
   describe('of a request for an address', () => {
-    it('wake the address job again when an expired request starts anew, and not for a renewed one', async () => {
+    it('wake the jobs of the addresses and of the gaps when an expired request starts anew, not for a renewed one', async () => {
       await watch();
       const renew = () => service.createAddressWallet(OTHER, { blockchain: REGTEST, addresses: [deviceAddress(0, 0)] });
       expect((await notified(renew)).work).toContain(`btc_address_requested ${REGTEST}`);
       const set = (column: string) =>
         notified(() => api.query(`UPDATE "btc_address_request" SET "${column}" = clock_timestamp()`));
       expect((await set('last_requested_at')).work).toEqual([]);
-      expect((await set('first_requested_at')).work).toEqual([`btc_address_requested ${REGTEST}`]);
+      expect((await set('first_requested_at')).work).toEqual([
+        `btc_address_requested ${REGTEST}`,
+        `btc_wallet_gaps ${REGTEST}`,
+      ]);
     });
   });
 
@@ -776,7 +779,7 @@ describe('the events of the wallets (Postgres)', () => {
           return false;
         }
       };
-      await pollUntil(() => listener.queries.length === WORK.length + 1);
+      await pollUntil(() => listener.queries.length === WORK.length);
       await pollUntil(succeeded('tip'));
       await new ChainStore(api).requestAddresses(REGTEST, OTHER, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
       await pollUntil(
@@ -995,6 +998,95 @@ describe('the events of the wallets (Postgres)', () => {
         expect(defects()).toHaveLength(1);
       }, 60_000);
 
+      describe('of a queued payment', () => {
+        /** A payment as wallet-api queues it: the row, and the notification that names only the blockchain. */
+        const queue = (byte: string) => () =>
+          owner.transaction(async (tx) => {
+            await tx.query(
+              `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+                 "amount", "fee", "destination") VALUES ($1, $2, $3, $2, '[]', 1000, 100, $4)`,
+              [REGTEST, byte.repeat(64), ACCOUNT, DESTINATION],
+            );
+            await tx.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
+          });
+
+        const states = async (): Promise<Record<string, string>> =>
+          Object.fromEntries(
+            (await owner.query(`SELECT "txid", "status" FROM "btc_outgoing_transaction"`)).map(
+              (row: { txid: string; status: string }) => [row.txid[0], row.status],
+            ),
+          );
+
+        /** The node takes every payment; the transaction is its own txid here. */
+        const accepting = () => {
+          pay([]);
+          mock.handlers['blockchain.transaction.broadcast'] = ([raw]) => raw;
+        };
+
+        it('are logged by the interval that sends it, and no announced one is', async () => {
+          accepting();
+          const run = await manual('broadcast');
+          await change(false, queue('a'));
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'broadcast' });
+          expect(defects()).toEqual([lost('broadcast')]);
+          await change(true, queue('b'));
+          await run('broadcast');
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'broadcast', b: 'broadcast' });
+          expect(defects()).toHaveLength(1);
+        }, 60_000);
+
+        it('are logged one by one, also in a run another payment wakes or that the notification without a row wakes', async () => {
+          accepting();
+          const run = await manual('broadcast');
+          await change(false, queue('a'));
+          await change(false, queue('b'));
+          await change(true, queue('c'));
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'broadcast', b: 'broadcast', c: 'broadcast' });
+          expect(defects()).toEqual([lost('broadcast', 2)]);
+          await change(false, queue('d'));
+          await owner.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
+          await run('broadcast');
+          expect(defects()).toEqual([lost('broadcast', 2), lost('broadcast')]);
+        }, 60_000);
+
+        it('are no later attempts: a payment sent again at its time, or after it dropped out, is never one', async () => {
+          accepting();
+          const taken = mock.handlers['blockchain.transaction.broadcast'];
+          mock.handlers['blockchain.transaction.broadcast'] = () => {
+            throw new Error('the node is starting');
+          };
+          const run = await manual('broadcast');
+          await change(true, queue('a'));
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'queued' });
+          mock.handlers['blockchain.transaction.broadcast'] = taken;
+          for (let attempt = 2; attempt <= 3; attempt += 1) {
+            await owner.query(`UPDATE "btc_outgoing_transaction" SET "next_attempt_at" = now()`);
+            await run('broadcast');
+            const [row] = await owner.query(`SELECT "attempts", "status" FROM "btc_outgoing_transaction"`);
+            expect(row).toEqual({ attempts: attempt, status: 'broadcast' });
+          }
+          expect(defects()).toEqual([]);
+        }, 60_000);
+
+        it('are logged though the payment came into the mempool before the run sent it', async () => {
+          accepting();
+          const run = await manual('broadcast');
+          await change(false, queue('a'));
+          await owner.query(
+            `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+             VALUES ($1, $2, '00', 1, 'mempool', now())`,
+            [REGTEST, 'a'.repeat(64)],
+          );
+          await run('broadcast');
+          expect(await states()).toEqual({ a: 'broadcast' });
+          expect(defects()).toEqual([lost('broadcast')]);
+        }, 60_000);
+      });
+
       it('are logged in the run at the time a wallet was planned for, whose own row is no lost event', async () => {
         pay([]);
         const id = await watch();
@@ -1161,11 +1253,15 @@ describe('the events of the wallets (Postgres)', () => {
         before = {
           part: '::text ORDER BY o."next_attempt_at" DESC',
           act: () =>
-            owner.query(
-              `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
-                 "amount", "fee", "destination") VALUES ($1, $2, $3, '00', '[]', 1000, 100, $4)`,
-              [REGTEST, txid, ACCOUNT, DESTINATION],
-            ),
+            owner.transaction(async (tx) => {
+              await tx.query(`ALTER TABLE "btc_outgoing_transaction" DISABLE TRIGGER "payment_queued"`);
+              await tx.query(
+                `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+                   "amount", "fee", "destination") VALUES ($1, $2, $3, '00', '[]', 1000, 100, $4)`,
+                [REGTEST, txid, ACCOUNT, DESTINATION],
+              );
+              await tx.query(`ALTER TABLE "btc_outgoing_transaction" ENABLE TRIGGER "payment_queued"`);
+            }),
         };
         await owner.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
         await pollUntil(
@@ -1175,6 +1271,11 @@ describe('the events of the wallets (Postgres)', () => {
         );
         expect(before).toBeUndefined();
         expect(log.messages('error')).toEqual([]);
+        // Sent at once, and its lost event is logged after that.
+        await pollUntil(() => log.messages('warn').length > 0, 20);
+        expect(log.entries.filter(({ level }) => level === 'warn').map(({ fields }) => fields)).toEqual([
+          { job: `bitcoin.${REGTEST}.broadcast`, found: 1 },
+        ]);
       }, 60_000);
 
       it('of no run: an address whose pause ends while a run of the address job ends is read', async () => {
