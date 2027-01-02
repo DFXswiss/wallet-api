@@ -4,6 +4,7 @@ import {
   WAYSTONE_PORTFOLIO_TRIGGERS,
   WaystonePortfolio1799581500000,
 } from '../../src/migrations/1799581500000-WaystonePortfolio';
+import { WAYSTONE_RUN_LOCK } from '../../src/sync/waystone/waystone-store';
 
 // The statements of the migration; on a database, also beside a scan: test/portfolio/portfolio-waystone.db-spec.ts.
 describe('the migration of the Waystone balance in the portfolio', () => {
@@ -47,7 +48,16 @@ describe('the migration of the Waystone balance in the portfolio', () => {
         'INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING; ' +
           "PERFORM pg_notify('waystone_portfolio', txid_current()::text);",
       );
-      expect(sql.match(/pg_notify/g)).toHaveLength(1);
+      expect(sql.match(/pg_notify\('waystone_portfolio', /g)).toHaveLength(1);
     }
+    // A check and a scan also tell, without a mark, that they only moved the time the balances become old at.
+    expect(triggers.filter((sql) => sql.includes("pg_notify('waystone_portfolio_check', '')"))).toHaveLength(2);
+  });
+
+  it('waits on the way down for the run of the Waystone job first, by the lock every run takes, then for its tables', async () => {
+    const [run, tables, ...rest] = await statementsOf('down');
+    expect(run).toBe(`SELECT pg_advisory_xact_lock(${WAYSTONE_RUN_LOCK})`);
+    expect((await statementsOf('up')).filter((sql) => sql.startsWith('LOCK TABLE'))).toEqual([tables]);
+    expect(rest.filter((sql) => /LOCK/i.test(sql))).toEqual([]);
   });
 });

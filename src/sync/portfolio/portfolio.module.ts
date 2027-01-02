@@ -3,7 +3,10 @@ import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { effectiveWalletNetworks, readWalletNetworks } from '../../config/wallet-networks';
-import { WAYSTONE_PORTFOLIO_CHANNEL } from '../../migrations/1799581500000-WaystonePortfolio';
+import {
+  WAYSTONE_PORTFOLIO_CHANNEL,
+  WAYSTONE_PORTFOLIO_CHECK_CHANNEL,
+} from '../../migrations/1799581500000-WaystonePortfolio';
 import { sparkHoldings } from '../spark/spark-portfolio-source';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
@@ -16,11 +19,16 @@ import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { SyncModuleFactory } from '../sync-app';
 import {
+  WaystonePortfolioDeadline,
+  WaystonePortfolioDeadlineOptions,
+  waystonePortfolioDeadline,
+} from '../waystone/waystone-portfolio-deadline';
+import {
   WaystonePortfolioNet,
   WaystonePortfolioNetOptions,
   waystonePortfolioNet,
 } from '../waystone/waystone-portfolio-net';
-import { waystoneHoldings } from '../waystone/waystone-portfolio-source';
+import { waystoneHoldings, waystoneTime } from '../waystone/waystone-portfolio-source';
 import { TipState, bitcoinHoldings, readTips } from './bitcoin-portfolio-source';
 import { HoldingInput, computePortfolio, seriesVersions } from './portfolio-series';
 import { PortfolioStore } from './portfolio-store';
@@ -134,6 +142,8 @@ export function portfolioJob(
   now: () => number = Date.now,
   /** The safety net of the event of Waystone; absent: a change without its notification is not logged. */
   net?: WaystonePortfolioNet,
+  /** The timer for the end of the current state of Waystone; absent: only the interval finds that it ended. */
+  deadline?: WaystonePortfolioDeadline,
 ): SyncJob {
   const fiat = config.fiat === true;
   const spark = config.spark === true;
@@ -157,8 +167,9 @@ export function portfolioJob(
         `step:${Math.floor(started / 1000 / 900)}`,
         `blockchains:${[...blockchains].sort().join(',')}`,
       ]);
-      // Before the keys, so the run reads every write whose mark it takes.
+      // Before the keys, so the run reads every write whose mark it takes, and a state that ends from now on has its timer.
       await net?.judge(db);
+      await deadline?.look();
       const live = await store.accountKeys(started);
       const stored = await store.storedAccounts();
       await store.remove(
@@ -178,7 +189,8 @@ export function portfolioJob(
         await db.transaction(async (tx) => {
           await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           // The fiat balances count as current or stale at the time of the run, as in its keys.
-          const keys = await store.accountKeysOf(tx, account, started);
+          const waystoneAt = waystone ? await waystoneTime(tx) : undefined;
+          const keys = await store.accountKeysOf(tx, account, started, waystoneAt);
           if (!keys) {
             await store.remove(tx, [account]);
             return;
@@ -192,8 +204,8 @@ export function portfolioJob(
           if (spark) {
             inputs.push(...(await sparkHoldings(tx, account)));
           }
-          if (waystone) {
-            inputs.push(...(await waystoneHoldings(tx, account)));
+          if (waystoneAt !== undefined) {
+            inputs.push(...(await waystoneHoldings(tx, account, waystoneAt)));
           }
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
@@ -242,11 +254,16 @@ export function portfolioJob(
  * stored BTC prices, so the fiat holdings are valued like any other asset; without fiat holdings its rows would only
  * make every account due, so it does not run then. While the Waystone test network is part of it (`waystone`), the job
  * also runs at once when the database announces a change of one of its balances (`WAYSTONE_PORTFOLIO_CHANNEL`): the event
- * comes from the database and not from the Waystone job, which may run in a process of its own. The interval of the job is
- * then only the safety net of these changes: one it finds without its notification is logged ({@link waystonePortfolioNet}).
+ * comes from the database and not from the Waystone job, which may run in a process of its own. It also runs at the moment
+ * at which the balances become old because nobody checked the node or scanned for 60 s, by a timer every check sets again
+ * (`WAYSTONE_PORTFOLIO_CHECK_CHANNEL`, {@link waystonePortfolioDeadline}). The interval of the job is then only the safety
+ * net of these changes: one it finds without its event is logged ({@link waystonePortfolioNet}).
  */
 export const portfolioModuleOf =
-  (listenClient: ListenClientFactory = pgListenClient, netOptions?: WaystonePortfolioNetOptions): SyncModuleFactory =>
+  (
+    listenClient: ListenClientFactory = pgListenClient,
+    options?: WaystonePortfolioNetOptions & WaystonePortfolioDeadlineOptions,
+  ): SyncModuleFactory =>
   ({ env, config, db, metrics, log, trigger }) => {
     const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
     if (!portfolio.enabled) {
@@ -256,7 +273,8 @@ export const portfolioModuleOf =
     if (!portfolio.waystone) {
       return { jobs: portfolioJobs(db, portfolio, run, log) };
     }
-    const net = waystonePortfolioNet(log, netOptions);
+    const net = waystonePortfolioNet(log, options);
+    const deadline = waystonePortfolioDeadline(db, log, run, options);
     const listener = new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient);
     // Without a payload the listener has just connected: the run it starts catches up with what was sent meanwhile.
     listener.on(WAYSTONE_PORTFOLIO_CHANNEL, (payload) => {
@@ -267,11 +285,18 @@ export const portfolioModuleOf =
       }
       run();
     });
+    // After a connect the run above looks itself.
+    listener.on(WAYSTONE_PORTFOLIO_CHECK_CHANNEL, (payload) => {
+      if (payload !== undefined) {
+        void deadline.checked();
+      }
+    });
     return {
-      jobs: portfolioJobs(db, portfolio, run, log, net),
+      jobs: portfolioJobs(db, portfolio, run, log, net, deadline),
       start: async () => listener.start(),
       stop: async () => {
         net.stop();
+        deadline.stop();
         await listener.stop();
       },
     };
@@ -287,7 +312,8 @@ export function portfolioJobs(
   trigger: () => void,
   log: SyncLogger,
   net?: WaystonePortfolioNet,
+  deadline?: WaystonePortfolioDeadline,
 ): SyncJob[] {
-  const job = portfolioJob(db, config, trigger, log, undefined, undefined, net);
+  const job = portfolioJob(db, config, trigger, log, undefined, undefined, net, deadline);
   return config.fiat === true ? [job, fiatRateJob(db, FIAT_RATES_INTERVAL_MS)] : [job];
 }

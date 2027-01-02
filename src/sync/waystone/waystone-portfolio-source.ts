@@ -10,12 +10,13 @@ const WAYSTONE_DECIMALS = 8;
 /**
  * SQL parts of the portfolio's input key for the live address of Waystone (`accountKeysSql` of
  * src/sync/portfolio/portfolio-store.ts): the balance, whether a scan read the address, whether the node and the scan are
- * current, and every change of the balance. Not the time of a scan: a scan without news makes no account due.
+ * current at the time `at` (SQL), and every change of the balance. Not the time of a scan: a scan without news makes no
+ * account due.
  */
-export const waystoneKeyPartsSql = (filter: string): string => `
+export const waystoneKeyPartsSql = (filter: string, at: string): string => `
     SELECT s."account", false, v."part"
     FROM "waystone_portfolio_state"(${filteredAccountSql(filter)}, ${PORTFOLIO_RULES_SQL}) s
-    CROSS JOIN "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}) n
+    CROSS JOIN "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}, ${at}) n
     CROSS JOIN LATERAL (VALUES (concat_ws(',', 'yb', s."balance_sats", s."scanned", s."known_at" IS NULL)),
       (concat_ws(',', 'nc', n."current"))) v("part")
     UNION ALL
@@ -32,21 +33,47 @@ export async function takeWaystoneMarks(db: Queryable): Promise<string[]> {
 }
 
 /**
+ * The time of the database for which one computation of an account reads whether its Waystone balance is current: its key
+ * and its holding must agree, also when the 60 s end between the two. The first statement of a transaction that sees one
+ * snapshot: the time is taken after that, so no check or scan it sees is newer. As text, which keeps the microseconds.
+ */
+export async function waystoneTime(db: Queryable): Promise<string> {
+  const [{ at }] = await db.query<{ at: string }>(`SELECT clock_timestamp()::text AS "at"`);
+  return at;
+}
+
+/**
+ * Whether the node and the last scan are current at the time `at` of the database, and when that changes without a write
+ * (null: it does not); both in milliseconds.
+ */
+export type WaystoneCurrent = { current: boolean; at: number; changesAt: number | null };
+
+export async function readWaystoneCurrent(db: Queryable): Promise<WaystoneCurrent | undefined> {
+  const rows = await db.query<WaystoneCurrent>(
+    `SELECT c."current", extract(epoch FROM t."at")::float8 * 1000 AS "at",
+       extract(epoch FROM c."changes_at")::float8 * 1000 AS "changesAt"
+     FROM (SELECT clock_timestamp() AS "at") t
+     CROSS JOIN LATERAL "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}, t."at") c`,
+  );
+  return rows[0];
+}
+
+/**
  * The holding of the account's live address of Waystone for the pre-computed portfolio (source `waystone`, asset
  * `Waystone:BTC`, a test value priced as BTC), none without a live address of this rules generation. Its balance is the
  * one `GET live/account` answers, its ledger the changes of it the database recorded.
  *
  * It is not known (`data` null), never 0, until a scan read the address. It is complete while `balanceStale` of that
- * route is false: else the last known balance is kept and answered as `stale`.
+ * route is false at the time `at` (`waystoneTime`): else the last known balance is kept and answered as `stale`.
  */
-export async function waystoneHoldings(db: Queryable, walletAccountId: string): Promise<HoldingInput[]> {
+export async function waystoneHoldings(db: Queryable, walletAccountId: string, at: string): Promise<HoldingInput[]> {
   const [state] = await db.query<{ balance: string; complete: boolean; current_at: string | null }>(
     `SELECT s."balance_sats"::text AS "balance", s."scanned" AND n."current" AS "complete",
        floor(extract(epoch FROM CASE WHEN s."scanned" THEN greatest(s."known_at", n."scanned_at") ELSE s."known_at" END)
          * 1000)::bigint::text AS "current_at"
      FROM "waystone_portfolio_state"($1, ${PORTFOLIO_RULES_SQL}) s
-     CROSS JOIN "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}) n`,
-    [walletAccountId],
+     CROSS JOIN "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}, $2::timestamptz) n`,
+    [walletAccountId, at],
   );
   if (!state) {
     return [];

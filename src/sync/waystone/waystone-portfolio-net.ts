@@ -10,7 +10,12 @@ import { takeWaystoneMarks } from './waystone-portfolio-source';
 export const WAYSTONE_CHANGE_MISSED = 'change of Waystone found by the portfolio without its notification';
 /** How long the notification of a change a run has found may still arrive before the change is logged as missed. */
 export const WAYSTONE_CHANGE_WAIT_MS = 2_000;
-/** The marks of notifications the net keeps at most until a run takes them; the oldest goes first. */
+/**
+ * The log line of the writes a run found without their notification after more notifications than the net keeps
+ * (`WAYSTONE_MARKS_KEPT`), with their number: whether theirs were among the ones dropped cannot be told.
+ */
+export const WAYSTONE_CHANGE_UNJUDGED = 'changes of Waystone found by the portfolio, their notifications not judged';
+/** The marks of notifications the net keeps at most between two runs; the oldest goes first. */
 export const WAYSTONE_MARKS_KEPT = 10_000;
 
 export type WaystonePortfolioNetOptions = { waitMs?: number; kept?: number; timers?: Timers };
@@ -36,7 +41,11 @@ export type WaystonePortfolioNet = {
  *   and the arrival of the notification. If its own notification does not arrive within `waitMs`, it is logged as a
  *   defect of the event path, once, with the number of such writes alone. The notification of another write stands for
  *   none, whenever it arrives and whatever it changed.
- * - That the node or the scan is missing for more than 60 s is no write: it has no event, no mark and no log line.
+ * - The net keeps the newest `kept` notifications between two runs. When more came, the run after that cannot tell a lost
+ *   one from a dropped one: it logs the number of the writes it has no notification of as not judged
+ *   ({@link WAYSTONE_CHANGE_UNJUDGED}) and never as missed.
+ * - That the node or the scan is missing for more than 60 s is no write and has no mark: its event is the timer of
+ *   `waystonePortfolioDeadline` (src/sync/waystone/waystone-portfolio-deadline.ts), which has a net of its own.
  * - The run after a connect of the listener is the catch-up of the event path and is not judged, the first one included;
  *   the lost connection is logged by the listener. Runs while the connection is down are judged like every other.
  * - Not logged: a write whose mark no run took within an hour, because the next scan removes it, and one whose 2 s the end
@@ -50,11 +59,21 @@ export function waystonePortfolioNet(
     timers = realTimers,
   }: WaystonePortfolioNetOptions = {},
 ): WaystonePortfolioNet {
-  /** The marks that were notified and that no run has taken; the oldest first. */
-  const told = new Set<string>();
+  /** The marks that were notified since the last run took its marks; the oldest first. */
+  let told = new Set<string>();
+  /** More than `kept` were: the oldest are dropped. */
+  let dropped = false;
   /** The marks each run took without their notification, by the timer that ends their wait. */
   const waiting = new Map<unknown, Set<string>>();
   let catchUp = true;
+
+  const tell = (mark: string): void => {
+    told.add(mark);
+    if (told.size > kept) {
+      told.delete(told.values().next().value as string);
+      dropped = true;
+    }
+  };
 
   return {
     notified: (mark) => {
@@ -63,10 +82,7 @@ export function waystonePortfolioNet(
           return;
         }
       }
-      told.add(mark);
-      if (told.size > kept) {
-        told.delete(told.values().next().value as string);
-      }
+      tell(mark);
     },
     connected: () => {
       catchUp = true;
@@ -74,16 +90,28 @@ export function waystonePortfolioNet(
     judge: async (db) => {
       const judged = !catchUp;
       catchUp = false;
+      // A notification comes after the commit of its write, so what was told before has its mark taken now or before.
+      const before = { told, dropped };
+      told = new Set();
+      dropped = false;
       let taken: string[];
       try {
         taken = await takeWaystoneMarks(db);
       } catch (error) {
-        // Nothing was taken, so the next run is still the catch-up this one was.
+        // Nothing was taken, so the next run is still the catch-up this one was, and judges what was told until then.
         catchUp ||= !judged;
+        const since = told;
+        told = before.told;
+        dropped ||= before.dropped;
+        since.forEach(tell);
         throw error;
       }
-      const missing = new Set(taken.filter((mark) => !told.delete(mark)));
+      const missing = new Set(taken.filter((mark) => !before.told.has(mark) && !told.delete(mark)));
       if (!judged || missing.size === 0) {
+        return;
+      }
+      if (before.dropped || dropped) {
+        log.warn(WAYSTONE_CHANGE_UNJUDGED, { changes: missing.size });
         return;
       }
       const handle = timers.setTimeout(() => {

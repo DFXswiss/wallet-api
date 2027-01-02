@@ -939,14 +939,16 @@ describe('the key and the rules generations of the live path in the database', (
     };
     try {
       await owner.query(`DELETE FROM "waystone_node_state"`);
+      // In a transaction, as the runner of the migrations has it: both ways lock its tables.
+      await runner.startTransaction();
       await portfolio.down(runner);
+      await runner.commitTransaction();
       await rules.down(runner);
       down = true;
       await test(up);
       if (down) {
         await up();
       }
-      // In a transaction, as the runner of the migrations has it: it locks its tables.
       await runner.startTransaction();
       await portfolio.up(runner);
       await runner.commitTransaction();

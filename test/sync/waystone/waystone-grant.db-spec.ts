@@ -1088,7 +1088,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `SELECT 1 FROM "waystone_portfolio_wallets"(NULL, 3::smallint)`,
         `SELECT 1 FROM "waystone_portfolio_state"(NULL, 3::smallint)`,
         `SELECT 1 FROM "waystone_portfolio_changes"(NULL, 3::smallint)`,
-        `SELECT 1 FROM "waystone_portfolio_current"(3::smallint)`,
+        `SELECT 1 FROM "waystone_portfolio_current"(3::smallint, now())`,
         `UPDATE "waystone_utxo" SET "amount_sats" = 1`,
         `SELECT "address" FROM "waystone_faucet_request"`,
         `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey") VALUES (gen_random_uuid(), 'a', 's')`,

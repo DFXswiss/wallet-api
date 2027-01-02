@@ -1,4 +1,7 @@
-import { WAYSTONE_PORTFOLIO_CHANNEL } from '../../../src/migrations/1799581500000-WaystonePortfolio';
+import {
+  WAYSTONE_PORTFOLIO_CHANNEL,
+  WAYSTONE_PORTFOLIO_CHECK_CHANNEL,
+} from '../../../src/migrations/1799581500000-WaystonePortfolio';
 import { walletsKeySql } from '../../../src/portfolio/portfolio-model';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
@@ -7,6 +10,7 @@ import {
   readPortfolioSyncConfig,
 } from '../../../src/sync/portfolio/portfolio.module';
 import type { SyncContext } from '../../../src/sync/sync-app';
+import { WAYSTONE_CHANGE_UNJUDGED } from '../../../src/sync/waystone/waystone-portfolio-net';
 import { waystoneHoldings } from '../../../src/sync/waystone/waystone-portfolio-source';
 import { filteredAccountSql } from '../../../src/waystone/waystone-portfolio';
 import { withSwitches, withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -136,6 +140,8 @@ describe('the safety net of the event', () => {
       } as unknown as SyncContext),
     );
     const run = () => module.jobs[0].run();
+    const logged = (line: string) =>
+      log.entries.filter(({ message }) => message === line).map(({ level, fields }) => [level, fields]);
     await module.start?.();
     await pollUntil(() => triggered === 1);
     if (options.caughtUp !== false) {
@@ -160,8 +166,11 @@ describe('the safety net of the event', () => {
           planned.delete(handle);
           callback();
         }
-        return log.entries.filter(({ message }) => message === MISSED).map(({ level, fields }) => [level, fields]);
+        return logged(MISSED);
       },
+      unjudged: () => logged(WAYSTONE_CHANGE_UNJUDGED),
+      check: () => listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHECK_CHANNEL, payload: '' }),
+      triggered: () => triggered,
     };
   };
   const lost = (changes: number) => ['warn', { changes }];
@@ -250,31 +259,57 @@ describe('the safety net of the event', () => {
     expect(missed()).toEqual([]);
   });
 
-  it('keeps a bounded number of notifications, the newest', async () => {
-    const { write, run, stop, notify, missed } = await connected({ kept: 2 });
+  it('keeps a bounded number of notifications between two runs, and judges no write after more of them', async () => {
+    const { read, write, run, stop, notify, missed, unjudged } = await connected({ kept: 2 });
     for (const mark of ['701', '702', '703']) {
       notify(mark);
     }
     write('701', '702', '703');
+    // Also when the first run after them cannot take the marks.
+    read.fail = true;
+    await expect(run()).rejects.toThrow('read failed');
+    read.fail = false;
     await run();
-    expect(missed()).toEqual([lost(1)]);
+    expect([missed(), unjudged()]).toEqual([[], [lost(1)]]);
+    // The next ones are judged again; what an earlier run has settled does not count.
+    for (const mark of ['704', '705']) {
+      write(mark);
+      notify(mark);
+      await run();
+    }
+    write('706', '707');
+    notify('707');
+    await run();
+    expect([missed(), unjudged()]).toEqual([[lost(1)], [lost(1)]]);
+    await stop();
+  });
+
+  it('reads when the state ends after every check it is told of, and starts no run for it', async () => {
+    const { db, stop, check, triggered } = await connected();
+    const before = triggered();
+    db.calls.length = 0;
+    check();
+    await pollUntil(() => db.calls.length === 1);
+    expect(db.calls[0].sql).toContain('"waystone_portfolio_current"(3::smallint, t."at")');
+    expect(triggered()).toBe(before);
     await stop();
   });
 });
 
 describe('the holding of the live address', () => {
   const holding = { assetId: 'Waystone:BTC', source: 'waystone', decimals: 8, testValue: true, priceAsset: 'btc' };
+  const AT = '2027-01-02 08:00:00.123456+00';
   const dbOf = (state: object[], changes: object[] = []) =>
     new RecordingDb((sql) => (sql.includes('waystone_portfolio_state') ? state : changes));
 
   it('is none without a live address', async () => {
-    expect(await waystoneHoldings(dbOf([]), ACCOUNT)).toEqual([]);
+    expect(await waystoneHoldings(dbOf([]), ACCOUNT, AT)).toEqual([]);
   });
 
   it('is not known before a scan read the address, and holds no other holding of the account back', async () => {
     const db = dbOf([{ balance: '0', complete: false, current_at: null }]);
-    expect(await waystoneHoldings(db, ACCOUNT)).toEqual([{ ...holding, data: null, refused: true }]);
-    expect(db.calls).toHaveLength(1);
+    expect(await waystoneHoldings(db, ACCOUNT, AT)).toEqual([{ ...holding, data: null, refused: true }]);
+    expect(db.calls.map(({ params }) => params)).toEqual([[ACCOUNT, AT]]);
   });
 
   it('has the balance and its changes, and says since when they may be old', async () => {
@@ -290,10 +325,10 @@ describe('the holding of the live address', () => {
       ],
     };
     const state = { balance: '30000', current_at: '250500' };
-    expect(await waystoneHoldings(dbOf([{ ...state, complete: true }], changes), ACCOUNT)).toEqual([
+    expect(await waystoneHoldings(dbOf([{ ...state, complete: true }], changes), ACCOUNT, AT)).toEqual([
       { ...holding, data: { ...data, complete: true } },
     ]);
-    expect(await waystoneHoldings(dbOf([{ ...state, complete: false }], changes), ACCOUNT)).toEqual([
+    expect(await waystoneHoldings(dbOf([{ ...state, complete: false }], changes), ACCOUNT, AT)).toEqual([
       { ...holding, data: { ...data, complete: false, currentAt: 250_500 } },
     ]);
   });

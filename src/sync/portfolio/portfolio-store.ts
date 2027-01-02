@@ -45,9 +45,9 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * `FIAT_STALE_AFTER_MS` before `now` (`nowParam`, Unix milliseconds). Neither the time of each fiat sync nor the source
  * time of each answer, so a sync that changes nothing makes no account due, but one that turns the balances stale (or
  * current again) does. With `spark` and `waystone` it holds what their sources read (`sparkKeyPartsSql`,
- * `waystoneKeyPartsSql`).
+ * `waystoneKeyPartsSql`, whose time is `waystoneAt`).
  */
-const accountKeysSql = (filter: string, wallets: PortfolioWallets, nowParam: string) => `
+const accountKeysSql = (filter: string, wallets: PortfolioWallets, nowParam: string, waystoneAt: string) => `
   WITH "parts" AS (
     SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, wallets)}) p${
       wallets.spark
@@ -57,7 +57,7 @@ const accountKeysSql = (filter: string, wallets: PortfolioWallets, nowParam: str
     }${
       wallets.waystone
         ? `
-    UNION ALL${waystoneKeyPartsSql(filter)}`
+    UNION ALL${waystoneKeyPartsSql(filter, waystoneAt)}`
         : ''
     }${
       wallets.fiat
@@ -269,7 +269,7 @@ export class PortfolioStore {
   async accountKeys(now: number): Promise<Map<string, AccountKeys>> {
     const params = this.wallets.fiat ? [...WINDOWS, now] : WINDOWS;
     const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(
-      accountKeysSql('IS NOT NULL', this.wallets, '$3'),
+      accountKeysSql('IS NOT NULL', this.wallets, '$3', 'clock_timestamp()'),
       params,
     );
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));
@@ -277,11 +277,19 @@ export class PortfolioStore {
 
   /**
    * The keys of one account at `now` (Unix milliseconds), inside the transaction `db`; undefined when it has no wallet
-   * any more.
+   * any more. `waystoneAt` is the time its Waystone holding is read for as well (`waystoneTime`), undefined while Waystone
+   * is no part of the portfolio.
    */
-  async accountKeysOf(db: Queryable, walletAccountId: string, now: number): Promise<AccountKeys | undefined> {
-    const params = this.wallets.fiat ? [...WINDOWS, walletAccountId, now] : [...WINDOWS, walletAccountId];
-    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.wallets, '$4'), params);
+  async accountKeysOf(
+    db: Queryable,
+    walletAccountId: string,
+    now: number,
+    waystoneAt?: string,
+  ): Promise<AccountKeys | undefined> {
+    const params: unknown[] = [...WINDOWS, walletAccountId];
+    const nowParam = `$${this.wallets.fiat ? params.push(now) : 0}`;
+    const atParam = `$${this.wallets.waystone ? params.push(waystoneAt) : 0}::timestamptz`;
+    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.wallets, nowParam, atParam), params);
     return row ? toKeys(row) : undefined;
   }
 

@@ -778,8 +778,10 @@ sync role may not read which account an address belongs to; they answer no scrip
   holdings of the account; `stale` while the node or the last scan is not current, by the rule of `balanceStale` of `GET
 live/account`, also when a later scan had to leave the address out: `waystone_address_read` keeps that it was read, so a
   last balance of 0 stays known. A stale balance was last known current at the end of the last scan that got through; once
-  a later scan left the address out, at the later of the first scan that read it and the last change of its balance
-  (`known_at` of `waystone_portfolio_state`).
+  a later scan left the address out, at the later of the first scan since the address was last left out (or registered) and
+  the last change of its balance (`known_at` of `waystone_portfolio_state`). The key and the holding of an account are read
+  for one time of the database, taken first in the transaction that computes it (`waystoneTime`), so both say the same when
+  the 60 s end between the two.
 - History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
   trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. Its time is the start
   of that transaction, which one change per transaction needs, so it may lie before the outputs were stored by as long as
@@ -791,17 +793,30 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
 - Event: triggers send `NOTIFY waystone_portfolio` in the transaction of a write that changes an output,
   the live address, the proof of its scan, or whether the node or the last scan counts. The payload is the mark of the
   write, the number of its transaction, which also stays in `waystone_portfolio_mark`. The module listens
-  (`DatabaseListener`) and requests the job `portfolio`. A check or a scan that ends as the one before sends nothing. The
-  event comes from the database, so it also arrives when an isolated worker runs the Waystone job (section "Welcome grant",
-  "Isolated worker"). That a check or a scan is missing for more than 60 s sends no event; the next interval finds it.
+  (`DatabaseListener`) and requests the job `portfolio`. The event comes from the database, so it also arrives when an
+  isolated worker runs the Waystone job (section "Welcome grant", "Isolated worker").
+- End of a current balance (`src/sync/waystone/waystone-portfolio-deadline.ts`): a balance becomes old 60 s after the last
+  check of the node or the last scan, whichever is earlier, and nobody writes anything then. That time is known beforehand,
+  so the module has one timer for exactly that time, which requests the job `portfolio`; it is no poll. A check or a scan
+  that ends as the one before sends `NOTIFY waystone_portfolio_check`, without a payload and without a mark; the module
+  then reads from the database when the state ends now (`changes_at` of `waystone_portfolio_current`) and sets the timer
+  again, and so does every run of the job. So `stale` reaches the open wallet when `GET live/account` begins to answer
+  `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
+  counted, but committed after that had ended, is no change for the triggers; the same read finds that the balance is
+  current again and requests the job.
 - Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
   takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
   arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such writes and no
   account, address or amount: `change of Waystone found by the portfolio without its notification`. The notification of
   another write stands for none, whenever it arrives. Not judged: the first run and the run after a connect of the
-  listener (the catch-up). Not logged: a mark no run took within an hour, which the next scan of all addresses removes,
-  and one whose 2 s the end of the process cuts off. A state that only grew old is no write and has no mark, and neither
-  has a write the triggers do not take for a change.
+  listener (the catch-up), and the changes without a notification after more than 10,000 notifications between two runs: the
+  net keeps the newest 10,000 (`WAYSTONE_MARKS_KEPT`) and logs the number of these changes as
+  `changes of Waystone found by the portfolio, their notifications not judged`. Not logged: a mark no run took within an
+  hour, which the next scan of all addresses removes, and one whose 2 s the end of the process cuts off. A write the
+  triggers do not take for a change has no mark. The end of a current balance has none either: when a run finds that it has
+  passed and its timer does not fire within 2 s, that is logged as
+  `end of the current state of Waystone found by the portfolio without its timer`. A lost `waystone_portfolio_check` is not
+  logged: the timer of the check before then starts a run that changes nothing and sets the next one.
 
 **A run.**
 
