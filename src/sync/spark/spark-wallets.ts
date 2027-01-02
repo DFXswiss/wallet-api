@@ -417,11 +417,6 @@ type LiveWallet = {
   /** The last question put before a sync stored a balance nobody explains (`holdWaiting`). */
   unsureFrom: number;
   /**
-   * The balance the last sync stored is not what the payments explain: it may hold a transfer whose arrival is named only
-   * later, so such an arrival is not shown until the operators say that it still waits (`eventTaken`).
-   */
-  unexplained: boolean;
-  /**
    * Transfers that were claimed and whose sats the stored balance holds, until a sync tells the same: with their sats, or
    * 0 where `syncedSats` holds them. None of them is waiting any more, and none is counted a second time.
    */
@@ -471,7 +466,6 @@ const newLiveWallet = (): LiveWallet => ({
   incoming: new Map(),
   waitingFrom: 0,
   unsureFrom: 0,
-  unexplained: false,
   counted: new Map(),
   claimedAt: 0,
   signed: new Set(),
@@ -1416,25 +1410,27 @@ export class SparkWallets {
       }
     } else if (isClaimable(event) && !live.counted.has(event.id)) {
       const waited = live.incoming.has(event.id);
-      // An arrival named after a balance nobody explains may be in that balance already, its payment not listed yet: it
-      // is not shown beside it until the operators say that it still waits.
-      const unsure = !waited && live.unexplained;
+      // An event may come late: its transfer may be claimed and in the stored balance already, its payment not listed
+      // yet. So an arrival is not shown on the word of its event, but once the operators answer a question put after it
+      // that nobody has begun to claim it (`askWaiting`).
       live.incoming.set(event.id, {
         ...live.incoming.get(event.id),
         sats: event.sats,
         since: live.questions,
-        ...(unsure ? { held: live.questions } : {}),
+        ...(waited ? {} : { held: live.questions }),
       });
       this.write(wallet, async () => {
         // A check may have found the transfer before its event came, and a sync may have claimed it since. One that waits
         // still goes only with the balance that holds it, also when its payment is stored already (`outcomeTaken`).
-        if (!waited && (await this.deps.store.finalPaymentIds(wallet.accountId, [event.id])).has(event.id)) {
+        if (waited) {
+          await this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet));
+        } else if ((await this.deps.store.finalPaymentIds(wallet.accountId, [event.id])).has(event.id)) {
+          // It was not shown yet, so nothing that is shown changes.
           live.incoming.delete(event.id);
         }
-        await this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet));
       });
-      if (unsure) {
-        void this.askBalance(wallet);
+      if (!waited) {
+        this.askWaiting(wallet, event.id);
       }
     } else if (status === 'failed') {
       // The operators say of this very transfer that it went back.
@@ -1470,6 +1466,31 @@ export class SparkWallets {
     if (type === 'paymentSucceeded' && live.incoming.has(payment.id)) {
       this.askBalance(wallet, [payment.id]);
     }
+  }
+
+  /**
+   * Asks which transfers wait, after an event named the arrival of the transfer `id`: when nobody has begun to claim it,
+   * it shows from this answer on (`releaseHeld`). When the answer does not name it, it was claimed before its event came,
+   * or went back: the balance is asked for, and it goes with the balance that holds it. Without an answer it stays out of
+   * what is shown until a check or the sync the event started tells.
+   */
+  private askWaiting(wallet: Wallet, id: string): void {
+    const { waiting } = this.events as OperatorEventSource;
+    void this.ask(
+      wallet,
+      () => waiting(wallet.identityPublicKey, AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS)),
+      async (waits, order) => {
+        if (!waits) {
+          return;
+        }
+        if (this.releaseHeld(wallet, waits, order)) {
+          await this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet));
+        }
+        if (this.goneOf(wallet, waits, order).includes(id)) {
+          void this.askBalance(wallet);
+        }
+      },
+    );
   }
 
   /** A claim call of this service: once it has ended, the transfer it claimed waits no longer. */
@@ -1857,12 +1878,8 @@ export class SparkWallets {
           left.forEach((id) => live.uncounted.delete(id));
           if (exact) {
             received.forEach((_sats, id) => live.counted.set(id, 0));
-          } else {
-            // It may hold a transfer whose arrival is named only later (`eventTaken`).
-            live.unexplained = true;
-            if (followed && live.eventAt < checkedAt) {
-              this.logGap(wallet, 'balance', 1);
-            }
+          } else if (followed && live.eventAt < checkedAt) {
+            this.logGap(wallet, 'balance', 1);
           }
           // Before the first sync of this open there is no balance to compare with; that sync stores its own.
           if (wallet.balanceSats !== undefined) {
@@ -2258,8 +2275,7 @@ export class SparkWallets {
         live.syncedSats ??= (await this.deps.store.lastSync(wallet.accountId))?.balanceSats ?? null;
       }
       // A balance of the SDK that is not what the payments explain: a transfer that still counts as waiting may be in it.
-      const least = this.leastSats(wallet, [...paid]);
-      const explained = least === syncedSats;
+      const explained = this.leastSats(wallet, [...paid]) === syncedSats;
       const claimed = [...paid].filter((id) => live.incoming.has(id));
       this.suspectClaims(wallet, claimed);
       // A payment left after this sync began, or a transfer was claimed whose leaves this sync had not read: its balance
@@ -2281,12 +2297,6 @@ export class SparkWallets {
         }
         // Hidden in the statement that stores this balance (`incomingOf`).
         uncertain = !explained && this.holdWaiting(live) && this.events !== undefined;
-        // It stays so until the payment that explains it is listed: the next sync with the same balance explains nothing.
-        if (!explained && least !== null) {
-          live.unexplained = this.events !== undefined;
-        } else if (explained && changed.size > 0) {
-          live.unexplained = false;
-        }
         live.syncedSats = syncedSats;
         live.sent = new Map(live.uncounted);
         live.counted.clear();

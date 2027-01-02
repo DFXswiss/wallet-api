@@ -1033,7 +1033,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 
   | Event                                               | Stored at once                                                                                | Then                                                                                               |
   | --------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-  | a Spark transfer or Lightning payment arrived       | `incoming` of the wallet state: count and sats of what waits to be claimed                    | a sync claims it (the device signs); balance and payment are stored, `incoming` falls in one write |
+  | a Spark transfer or Lightning payment arrived       | `incoming` of the wallet state, once the operators answer that it still waits (see below)     | a sync claims it (the device signs); balance and payment are stored, `incoming` falls in one write |
   | a payment left or a Lightning payment is on its way | the payment (`completed` or `pending`) and the balance the operators answer (`query_balance`) | a completed one: a sync stores fee, invoice and description                                        |
   | an outgoing payment completed, failed or expired    | its new status and the balance                                                                | a sync                                                                                             |
   | a leaf swap                                         | nothing: it changes no balance                                                                | nothing                                                                                            |
@@ -1055,10 +1055,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     them out of `incoming`, and the operators are asked at once. A transfer shows as waiting again only when an answer to
     a question put after that balance says that nobody has begun to claim it (`SENDER_KEY_TWEAKED`); until then, or when
     it was claimed, it does not show beside the balance. When the operators do not answer, the next check asks again.
-    The same holds for a transfer whose arrival is named only after such a balance was stored, by a sync or by a quick
-    comparison that raised the balance: it is asked for at once and shows when the answer says that it still waits.
-    That caution ends when a sync lists the payment that explains the balance, not with a sync that only reads the same
-    balance again. A sync whose balance is older than the stored one, because a payment left or a claim ended after it
+    An event may also come late, after its transfer was claimed and a balance that holds it was stored by a sync, by a
+    quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds a transfer
+    nobody named yet. So no arrival shows on the word of its event alone: with every event of a new arrival the
+    operators are asked what waits (one question, answered in a fraction of a second), and the transfer shows when the
+    answer says that nobody has begun to claim it. When the answer does not name it, the balance is asked for and the
+    transfer goes with the balance that holds it, without having been shown. Without an answer within 2 seconds it
+    stays out of `incoming` until a check or the sync the event started tells. A sync whose balance is older than the stored one, because a payment left or a claim ended after it
     began, stores none; it answers no reload of the balances and ends no refresh, unless it failed or its claim was
     refused, which ends the refresh with that code. The sync that follows does both with its own balance.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
