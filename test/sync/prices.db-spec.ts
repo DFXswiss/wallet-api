@@ -834,6 +834,86 @@ describe('price tables (step 4)', () => {
     ).rejects.toThrow('check constraint');
   });
 
+  // `wallet_asset_identity.price_asset` (migration `1799577480000-AssetPriceLink`).
+  describe('the price source of an asset of the registry', () => {
+    const links = (): Promise<{ id: string; price_asset: string | null }[]> =>
+      source.query(`SELECT "id", "price_asset" FROM "wallet_asset_identity" ORDER BY "sort_order"`);
+
+    it('is named by its identity, and every asset with a source of its own key has it', async () => {
+      const stored = await links();
+      expect(stored.slice(0, 3).map(({ id }) => id)).toEqual(['BTC', 'test:BTC', 'ETH']);
+      const withoutSource = stored.filter(({ price_asset }) => price_asset === null).map(({ id }) => id);
+      expect(withoutSource.sort()).toEqual(['DGC', 'DSC', 'dEURO']);
+      for (const { id, price_asset } of stored.filter((row) => row.price_asset !== null)) {
+        expect(price_asset).toBe(id);
+      }
+      // A later migration that adds an asset names its source too: no price disappears because it was forgotten.
+      expect(
+        await source.query(
+          `SELECT i."id" FROM "wallet_asset_identity" i JOIN "price_source" s ON s."asset" = i."id"
+           WHERE i."price_asset" IS NULL AND s."source" IS NOT NULL`,
+        ),
+      ).toEqual([]);
+      await expect(
+        source.query(`UPDATE "wallet_asset_identity" SET "price_asset" = 'XYZ' WHERE "id" = 'ETH'`),
+      ).rejects.toThrow('wallet_asset_identity_price_asset_fkey');
+    });
+
+    it('decides for an asset of the registry; any other listed asset keeps the source of its key', async () => {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        // As wallet-api reads it; the owner of the tables changes them in between.
+        const read = async (asset: string) => {
+          await runner.query(`SET LOCAL ROLE "${API_ROLE}"`);
+          const row = await new PriceStore(runner as unknown as DataSource).source(asset);
+          await runner.query('RESET ROLE');
+          return row;
+        };
+        const btc = { priceAsset: 'btc', source: 'market', quoteAsset: null };
+        expect(await read('BTC')).toEqual({ ...btc, testValue: false });
+        expect(await read('test:BTC')).toEqual({ ...btc, testValue: true });
+        // Listed for prices, but no asset of the registry.
+        await runner.query(`INSERT INTO "price_source" ("asset", "price_asset", "source", "contract_network",
+            "contract_address", "contract_decimals", "quote_asset", "simulated_usd")
+          SELECT 'XTEST', "price_asset", "source", "contract_network", "contract_address", "contract_decimals",
+            "quote_asset", "simulated_usd" FROM "price_source" WHERE "asset" = 'WFPS'`);
+        expect(await read('XTEST')).toEqual({
+          priceAsset: 'FPS',
+          source: 'contract',
+          quoteAsset: 'ZCHF',
+          testValue: false,
+        });
+        expect(await read('XYZ')).toBeNull();
+        // Another key than its own, and none.
+        await runner.query(`UPDATE "wallet_asset_identity" SET "price_asset" = 'WBTC' WHERE "id" = 'ETH'`);
+        expect(await read('ETH')).toMatchObject({ priceAsset: 'WBTC', source: 'market' });
+        await runner.query(`UPDATE "wallet_asset_identity" SET "price_asset" = NULL WHERE "id" IN ('ETH', 'test:BTC')`);
+        const none = { priceAsset: null, source: null, quoteAsset: null };
+        expect(await read('ETH')).toEqual({ ...none, testValue: false });
+        expect(await read('test:BTC')).toEqual({ ...none, testValue: true });
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    });
+
+    it('goes with its migration and comes back', async () => {
+      const before = await links();
+      while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'AssetPriceLink%'`)).length > 0) {
+        await source.undoLastMigration();
+      }
+      expect(
+        await source.query(
+          `SELECT 1 FROM information_schema.columns
+           WHERE "table_name" = 'wallet_asset_identity' AND "column_name" = 'price_asset'`,
+        ),
+      ).toEqual([]);
+      await source.runMigrations();
+      expect(await links()).toEqual(before);
+    });
+  });
+
   it('names each price to keep once, Bitcoin first, and those of contracts only on the simulator', async () => {
     const db = syncDatabase();
     try {

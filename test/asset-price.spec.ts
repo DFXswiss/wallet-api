@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { AssetPriceService, changeOf } from '../src/prices/asset-price.service';
+import { QUOTE_FRESH_MS } from '../src/prices/price-periods';
 import { PriceQuoteRow, PriceStore } from '../src/prices/price.store';
 import { walletCodeAsync } from './bitcoin-fixtures';
 import { assetStore, pricePoints } from './price-history.fixtures';
@@ -7,6 +8,8 @@ import { assetStore, pricePoints } from './price-history.fixtures';
 const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+/** The age of a sync time that is one millisecond beyond the limit of a market price. */
+const STALE = QUOTE_FRESH_MS + 1;
 const ago = (ms: number) => new Date(NOW - ms);
 
 const quote = (
@@ -45,6 +48,27 @@ describe('the current price of an asset', () => {
     const rows = [quote('usd', 3, { source: HOUR - 5000 })];
     const price = await service(assetStore({}, { quotes: rows })).current('ETH', NOW);
     expect(price).toMatchObject({ state: 'known', chf: null, eur: null, usd: 3 });
+  });
+
+  it('answers one currency alone with its own state, reason and times', async () => {
+    const quotes = [quote('chf', 1, { source: 25 * HOUR }), quote('eur', 2, { synced: STALE }), quote('usd', 3)];
+    const of = (currency?: 'chf' | 'eur' | 'usd') => service(assetStore({}, { quotes })).current('ETH', NOW, currency);
+    expect(await of('chf')).toMatchObject({ ...NO_PRICE, state: 'unknown', reason: 'outdated' });
+    expect((await of('chf')).sourceTime).toBe(ago(25 * HOUR).toISOString());
+    expect(await of('eur')).toMatchObject({ ...NO_PRICE, eur: 2, state: 'stale', reason: null });
+    expect(await of('usd')).toMatchObject({ ...NO_PRICE, usd: 3, state: 'known', reason: null });
+    // All of them together are as old as the oldest one answered.
+    expect(await of()).toMatchObject({ chf: null, eur: 2, usd: 3, state: 'stale' });
+    // At the limit itself the one currency is still known.
+    const atLimit = [quote('eur', 2, { synced: QUOTE_FRESH_MS })];
+    expect(await service(assetStore({}, { quotes: atLimit })).current('ETH', NOW, 'eur')).toMatchObject({
+      ...NO_PRICE,
+      eur: 2,
+      state: 'known',
+      reason: null,
+    });
+    const price = await service(assetStore({}, { quotes: [quote('usd', 3)] })).current('ETH', NOW, 'chf');
+    expect(price).toMatchObject({ ...NO_PRICE, state: 'unknown', reason: 'not_synced', sourceTime: null });
   });
 
   it.each([
@@ -377,7 +401,8 @@ describe('PriceStore, per asset', () => {
       quoteAsset: 'ZCHF',
       testValue: false,
     });
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_source"'), ['WFPS']);
+    // The registry's own source first (test/sync/prices.db-spec.ts runs the statement).
+    expect(query).toHaveBeenCalledWith(expect.stringMatching(/"wallet_asset_identity"[^]*"price_source"/), ['WFPS']);
     await expect(store([]).store.source('XYZ')).resolves.toBeNull();
   });
 
@@ -399,9 +424,11 @@ describe('PriceStore, per asset', () => {
     expect(query).toHaveBeenCalledTimes(1);
     const [[sql, params]] = query.mock.calls as unknown as [[string, unknown[]]];
     expect(params).toEqual(['WFPS']);
-    for (const table of ['price_source', 'price_quote', 'price_contract_quote']) {
+    for (const table of ['price_quote', 'price_contract_quote']) {
       expect(sql).toContain(`FROM "${table}"`);
     }
+    // The listing is the one `source` reads: the registry's own source first.
+    expect(sql).toMatch(/"wallet_asset_identity"[^]*"price_source"/);
     // Without a contract, and an asset that is not listed.
     const market = store([{ ...listing, source: 'market', quote_asset: null, quotes: [], contract: null }]);
     await expect(market.store.current('ETH')).resolves.toMatchObject({ quotes: [], contract: null });

@@ -66,13 +66,18 @@ function visibleTotal(holdings: readonly PortfolioHoldingRow[]): number | null {
   return sumValues(countedHoldings(holdings).map((holding) => holding.value));
 }
 
-type Stored = {
+export type StoredPortfolio = {
   state: PortfolioState;
   syncedAt: string | null;
   holdings: PortfolioHoldingRow[];
   account: PortfolioAccountRow | undefined;
   /** No wallet at all: an empty portfolio. */
   empty: boolean;
+  /**
+   * The state of an asset without a holding: `syncing` while the account has wallets the stored data was not computed
+   * from (one of them may hold it), `stale` while the sync service has not looked at the account in time, else `synced`.
+   */
+  notHeld: PortfolioState;
 };
 
 /**
@@ -198,19 +203,20 @@ export class PortfolioService {
    * sync service computed from (then every holding is answered `syncing` with balance and value null) or a holding
    * syncs; `stale` while the sync service has not looked at the account within `PORTFOLIO_STALE_AFTER_MS` (then
    * every `synced` holding is answered `stale` as well) or a holding is stale; `synced` otherwise, also for an account
-   * without any wallet.
+   * without any wallet. The position of one asset reads it as well (`AssetPositionService`).
    */
-  private async stored(
+  async stored(
     store: PortfolioStore,
     walletAccountId: string,
     currency: PortfolioCurrency,
     now: number,
-  ): Promise<Stored> {
+  ): Promise<StoredPortfolio> {
     const walletsKey = await store.walletsKey(walletAccountId, this.fiat(), this.spark());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;
-      return { state: empty ? 'synced' : 'syncing', syncedAt: null, holdings: [], account, empty };
+      const state = empty ? 'synced' : 'syncing';
+      return { state, syncedAt: null, holdings: [], account, empty, notHeld: state };
     }
     let holdings = await store.holdings(walletAccountId, currency);
     // While a stored asset is stale (a wallet synced again, or data not complete), looking at the account confirms
@@ -230,7 +236,8 @@ export class PortfolioService {
         value: null,
       }));
     }
-    if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS) {
+    const behind = now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS;
+    if (behind) {
       // The sync service has not looked at the account in time: no asset is known to be current.
       holdings = holdings.map((holding): PortfolioHoldingRow =>
         holding.state === 'synced' ? { ...holding, state: 'stale' } : holding,
@@ -240,9 +247,13 @@ export class PortfolioService {
     // Changed wallets sync also when the stored portfolio has no holding at all (its stored total of 0 leaves them out).
     if (walletsChanged || holdings.some((holding) => holding.state === 'syncing')) {
       state = 'syncing';
-    } else if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS || staleHolding) {
+    } else if (behind || staleHolding) {
       state = 'stale';
     }
-    return { state, syncedAt: syncedAt.toISOString(), holdings, account, empty: false };
+    let notHeld: PortfolioState = behind ? 'stale' : 'synced';
+    if (walletsChanged) {
+      notHeld = 'syncing';
+    }
+    return { state, syncedAt: syncedAt.toISOString(), holdings, account, empty: false, notHeld };
   }
 }

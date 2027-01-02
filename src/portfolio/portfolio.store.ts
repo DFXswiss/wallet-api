@@ -128,6 +128,15 @@ export class PortfolioStore {
     }));
   }
 
+  /**
+   * The entries of an asset in the registry, one per network; none for a key that is no asset of the registry or has no
+   * entry.
+   */
+  async entries(asset: string): Promise<{ assetId: string; decimals: number }[]> {
+    const rows = await this.db.query(`SELECT "id", "decimals" FROM "wallet_asset" WHERE "asset" = $1`, [asset]);
+    return rows.map((row: { id: string; decimals: number }) => ({ assetId: row.id, decimals: Number(row.decimals) }));
+  }
+
   /** The stored total of the account over the period, oldest first. */
   async totalPoints(
     walletAccountId: string,

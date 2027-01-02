@@ -21,15 +21,15 @@ import {
 } from './price-periods';
 import { ContractQuoteRow, PriceQuoteRow, PriceSourceRow, PriceStore } from './price.store';
 
-/** The keys `price_source` can hold; anything else is no asset and is not looked up. */
+/** The keys the registry and `price_source` can hold; anything else is no asset and is not looked up. */
 const ASSET_KEY = /^(test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}$/;
 
 /** A history that starts at most this share of its period late covers the whole period: points are some steps apart. */
 const WHOLE_PERIOD_TOLERANCE = 1 / 50;
 
 /**
- * The price and the price history of every asset listed in `price_source` (docs/asset-prices.md), from the database
- * only. A price that is not known is null with its reason, never 0.
+ * The price and the price history of every asset of the registry or listed in `price_source` (docs/asset-prices.md),
+ * from the database only. A price that is not known is null with its reason, never 0.
  */
 @Injectable()
 export class AssetPriceService {
@@ -38,16 +38,18 @@ export class AssetPriceService {
   /**
    * The current price of one unit of `asset` in every currency. Every code that needs a current price of an asset reads
    * it here. The current price of a real asset is `unknown` while only a simulated one is stored: an amount could be
-   * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed. The prices and the answer of the
+   * computed with it. With `only`, the answer is that of this one currency: its state, reason and times, the other two
+   * null. Answers 404 `AssetNotFound` for an asset that is not listed. The prices and the answer of the
    * contract they are derived from are read as one state of the database (`PriceStore.current`): the answer never
    * shows the prices of one answer of the contract beside another.
    */
-  async current(asset: string, now: number = Date.now()): Promise<AssetPriceDto> {
+  async current(asset: string, now: number = Date.now(), only?: PriceCurrency): Promise<AssetPriceDto> {
     const rows = ASSET_KEY.test(asset) ? await this.store.current(asset) : null;
     if (!rows) {
       throw walletError(404, 'AssetNotFound');
     }
-    return priceAnswer(asset, rows.listed, rows.quotes, rows.contract, now);
+    const quotes = rows.quotes.filter((row) => only === undefined || row.currency === only);
+    return priceAnswer(asset, rows.listed, quotes, rows.contract, now);
   }
 
   /**

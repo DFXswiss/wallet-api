@@ -1,8 +1,9 @@
-# Prices and charts of the assets
+# Prices, charts and positions of the assets
 
 Every asset listed for prices has one price model: the current price and a price history in CHF, EUR and USD, per asset
 and never per network. The same routes answer the price and the chart with its change for every asset, Bitcoin included.
-This is a base feature: it has no feature switch and does not depend on `walletFamilies.evm`.
+A third route answers what the signed-in account holds of an asset, summed over all networks. This is a base feature: it
+has no feature switch and does not depend on `walletFamilies.evm`.
 
 The rule of [architecture-rule.md](architecture-rule.md) holds: the routes read the database only, and only the sync
 service asks a price source.
@@ -10,7 +11,12 @@ service asks a price source.
 ## Asset key
 
 The key of an asset is a text such as `BTC`, `ETH` or `test:BTC`. Clients treat it as opaque and compare it exactly,
-upper and lower case included. An asset is listed for prices when `price_source` has a row with its key.
+upper and lower case included. It is the key of the asset registry (`wallet_asset_identity.id`, README.md, "Assets").
+
+An asset of the registry names its price source: `wallet_asset_identity.price_asset` (migration
+`1799577480000-AssetPriceLink`) is the key of a row of `price_source`, or null for an asset without a price source. An
+asset that is not in the registry is listed for prices when `price_source` has a row with its key. Two assets of the
+registry can so share a row, and `price_asset` there is the asset key `price_source.asset`, not the stored key below.
 
 The price tables name a price by its stored key, the column `asset` there and `price_source.price_asset`. It is the
 asset key, except for assets that share a price:
@@ -522,9 +528,11 @@ Every answer has a `state`, and `reason` says why a price is not known:
 
 ## Routes
 
-`:asset` is the asset key. A key that is not listed answers 404 `AssetNotFound`. The routes stand under `assets/` because
-paths are matched without regard to case: `prices/BTC/history` is already the Bitcoin route. The price and the history need
-no session; the answer is the same for every caller, whichever way an account signs in. Prices are numbers, times are ISO 8601, the times
+`:asset` is the asset key. A key that is neither in the registry nor listed for prices answers 404 `AssetNotFound`. The
+routes stand under `assets/` because paths are matched without regard to case: `prices/BTC/history` is already the
+Bitcoin route. The price and the history need no session, and their answer is the same for every caller; the position
+and the reload need the session of their account, whichever way it signed in. Prices are numbers, times are ISO 8601,
+the times
 of chart points Unix seconds.
 
 ### GET /v1/wallet/assets/:asset/price
@@ -721,6 +729,81 @@ balances behind the position of an asset can use the same table, limits, channel
 another value in the check `asset_reload_part`, a route beside the position writes it, and a job takes the notifications
 with its prefix. The job `price-reload` ignores other parts.
 
+### GET /v1/wallet/assets/:asset/position?currency=&period=
+
+What the account of the session holds of one asset over all of its wallets and networks, the price, and the change of
+the price over `period`. `currency` and `period` are those of the history:
+
+```json
+{
+  "asset": "BTC",
+  "currency": "chf",
+  "state": "synced",
+  "decimals": 8,
+  "amount": "171000",
+  "value": 124,
+  "networks": [
+    { "network": "Bitcoin", "amount": "150000", "decimals": 8, "value": 108.77, "share": 87.72, "state": "synced" },
+    { "network": "Spark", "amount": "21000", "decimals": 8, "value": 15.23, "share": 12.28, "state": "synced" }
+  ],
+  "price": {
+    "state": "known",
+    "reason": null,
+    "source": "market",
+    "price": 72514.31,
+    "sourceTime": "2026-12-30T16:10:11.000Z",
+    "change": {
+      "period": "1w",
+      "absolute": 812.1,
+      "percent": 1.13,
+      "from": 1798042800,
+      "to": 1798647331,
+      "wholePeriod": true
+    }
+  },
+  "syncedAt": "2026-12-30T16:10:14.000Z",
+  "simulated": false,
+  "testValue": false
+}
+```
+
+- **Holdings.** The amounts and values are the stored holdings of the portfolio, summed as `holdings` of
+  `GET /v1/wallet/portfolio` (README.md, "GET portfolio"), so both show the same; only a value below 1 is more exact
+  here. `networks` has one entry per network
+  that holds the asset, in the order of the registry; the Spark wallet, which Lightning is paid from, is `Spark`. A
+  network that is not effective is left out, also of the sum. Test coins and real money are never one position.
+- **`decimals`** is the unit of `amount`, the most decimals the asset has on any network of the registry. It is a number
+  in every state. The entries keep the decimals of their network.
+- **`amount`** is `"0"` with no entries when the account holds none. While a network syncs, or the account has a wallet
+  that is not computed yet, `amount`, `value` and every `share` are null: never a partial sum. The other networks keep
+  their own `amount` and `value`.
+- **`value`** is the sum of the values of the networks. It and the value of every network are null while `price.price` is
+  null, and until the portfolio job has valued the holding. The amounts and shares are answered all the same. So a
+  simulated price never values real coins; test coins are valued with it. The stored values have 2 decimals. A value
+  whose stored one is below 1, of a network or of the whole, is the amount at `price.price` with up to 12 significant
+  digits instead. So the value is 0 only for an amount of 0: one worth 0.0004 answers `0.0004`.
+- **`share`** is the percentage of the whole amount with 2 decimals. The shares add up to exactly 100: they are rounded
+  down, and the hundredths left go to the largest remainders. It is null when the whole amount is 0.
+- **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone, or `unavailable`: the
+  portfolio counts no balance of the asset. That is so while no network of the asset is effective, while the portfolio is off
+  (`portfolioHistory`), and while only networks of the family `evm` or `Waystone` are effective, whose balances the
+  portfolio does not count. Then `amount`, `value` and `syncedAt` are null and `networks` is empty; the price is answered.
+- **`price`** is the price of the price route in this one currency: `state`, `reason` and `sourceTime` are those of the
+  currency, and `price` is null exactly while `state` is `unknown`. `sourceTime` is null while no price is stored or only
+  a withheld simulated one. The position has no limit of freshness of its own: a market price is `known` up to the
+  120 s of `QUOTE_FRESH_MS` and `stale` beyond them ("Known, stale and unknown"), and a `stale` price still values the
+  holdings. While the contract of the asset has no price, the `reason` is `no_price` and `price` and every
+  `value` are null, whatever is still stored.
+  `change` is that of the history route, with its `period`; it is null with fewer than two
+  stored points. It is the change of the price. The answer has no profit, loss or cost basis, because no purchase price
+  is stored.
+- **`syncedAt`** is that of the portfolio: null before the sync service first computed the account.
+- **`simulated`** and **`testValue`** are those of the price route.
+- Errors: 401 without a session, then 400 `CurrencyInvalid`, 400 `PeriodInvalid`, and 404 `AssetNotFound` for a key that
+  has no entry in the registry. That includes an asset that is only listed for prices: its price and
+  history are answered, its position is not. The answer is sent with `Cache-Control: no-store`.
+- Nothing of the answer needs a key of the wallet, so a passkey and a password account get the same.
+
 ### Bitcoin routes
 
 `GET /v1/wallet/prices`, `GET /v1/wallet/prices/btc/history` and `GET /v1/wallet/prices/btc/value` read the same rows as
@@ -730,14 +813,17 @@ the routes above, with limits of their own that do not look at the source time; 
 
 Each route has the default maximum of 500 ms for the request and for every statement, and a row in
 [response-times.csv](response-times.csv). Statements are bounded by the primary keys: a price reads its source, at most 3
-prices and at most one contract answer, a chart its source, one series and the 3 current prices. A reload reads the source
+prices and at most one contract answer, a chart its source, one series and the 3 current prices. A position reads both,
+the entries of its asset and the portfolio rows of its account, in one read-only snapshot. A reload reads the source
 and the few rows of its account; its lock is held only for the one statement that writes the request. The sync service finds
 the newest point of each series by one index lookup, never by a scan of `price_point`.
 
 ## Adding an asset
 
 A migration inserts a row into `price_source`. Jobs, simulator and routes read the table; no code names the asset. An
-asset without a source gets a row with its key alone.
+asset without a source gets a row with its key alone. A migration that adds an asset to the registry names the row in
+`wallet_asset_identity.price_asset`; `test/sync/prices.db-spec.ts` fails when an asset with a source of its own key names
+none.
 
 Code that needs the current price of an asset does not choose one itself: it calls `AssetPriceService.current(asset)`
 (`src/prices/asset-price.service.ts`), which answers the state, reason and prices of the price route. Code that computes

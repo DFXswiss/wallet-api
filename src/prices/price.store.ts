@@ -52,8 +52,22 @@ export type PriceRows = { listed: PriceSourceRow; quotes: PriceQuoteRow[]; contr
 const MS = (column: string) => `floor(extract(epoch FROM ${column}) * 1000)::bigint`;
 
 /**
+ * SQL of the row of `price_source` (`s`) of the asset `$1`, at most one row and none for an asset that is neither in the
+ * registry nor listed for prices. An asset of the registry (`wallet_asset_identity`, `i`) has the row its `price_asset`
+ * names, and a row without a source when that is null; any other asset has the row under its own key.
+ */
+const LISTED_FROM = `FROM (SELECT $1::text AS "asset") AS k
+       LEFT JOIN "wallet_asset_identity" AS i ON i."id" = k."asset"
+       LEFT JOIN "price_source" AS s ON s."asset" = CASE WHEN i."id" IS NULL THEN k."asset" ELSE i."price_asset" END
+       WHERE i."id" IS NOT NULL OR s."asset" IS NOT NULL`;
+
+/** SQL of whether the asset of `LISTED_FROM` is a test coin: the registry says so for its assets. */
+const LISTED_TEST_VALUE = `coalesce(i."testnet", s."test_value") AS "test_value"`;
+
+/**
  * Reads the prices that the sync service keeps in `price_quote` and `price_point` (docs/sync-migration-plan.md, step
- * 4) and `price_contract_quote`, and the list of the priced assets, `price_source`. The endpoints only read these
+ * 4) and `price_contract_quote`, the list of the priced assets, `price_source`, and the source each asset of the
+ * registry names there (`wallet_asset_identity.price_asset`). The endpoints only read these
  * tables; the database role `wallet_api` may not write them. Built on the DataSource, or on the query runner of a read
  * snapshot (`readSnapshot`, used by `balance-history`). `priceAsset` is the key of the price tables, Bitcoin's without
  * one.
@@ -62,7 +76,11 @@ const MS = (column: string) => `floor(extract(epoch FROM ${column}) * 1000)::big
 export class PriceStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
-  /** The price source of an asset, or null when the asset is not listed for prices. */
+  /**
+   * The price source of an asset, or null when the asset is neither in the registry nor listed for prices. An asset of
+   * the registry (`wallet_asset_identity`) has the source its `price_asset` names, none when that is null; any other
+   * asset has the row of `price_source` under its own key.
+   */
   async source(asset: string): Promise<PriceSourceRow | null> {
     const [row]: {
       price_asset: string | null;
@@ -70,7 +88,7 @@ export class PriceStore {
       quote_asset: string | null;
       test_value: boolean;
     }[] = await this.dataSource.query(
-      `SELECT "price_asset", "source", "quote_asset", "test_value" FROM "price_source" WHERE "asset" = $1`,
+      `SELECT s."price_asset", s."source", s."quote_asset", ${LISTED_TEST_VALUE} ${LISTED_FROM}`,
       [asset],
     );
     return row
@@ -80,7 +98,8 @@ export class PriceStore {
 
   /**
    * Everything the answer of the current price of `asset` rests on, or null when the asset is not listed: how it is
-   * listed, its prices, and the newest answer of its price contract. One statement reads them, so they are of one
+   * listed (as `source` reads it, the registry first), its prices, and the newest answer of its price contract. One
+   * statement reads them, so they are of one
    * committed state: the sync service stores the answer of a contract and the prices derived from it in one
    * transaction, and a read of the two by two statements could show the prices of one answer beside another answer.
    */
@@ -94,7 +113,7 @@ export class PriceStore {
       quotes: Quote[];
       contract: { price: string | null; sourceMs: number; simulated: boolean } | null;
     }[] = await this.dataSource.query(
-      `SELECT s."price_asset", s."source", s."quote_asset", s."test_value",
+      `SELECT s."price_asset", s."source", s."quote_asset", ${LISTED_TEST_VALUE},
          (SELECT coalesce(json_agg(json_build_object('currency', q."currency", 'price', q."price",
               'sourceMs', ${MS('q."source_time"')}, 'syncedMs', ${MS('q."synced_at"')}, 'simulated', q."simulated")
               ORDER BY q."currency"), '[]'::json)
@@ -102,7 +121,7 @@ export class PriceStore {
          (SELECT json_build_object('price', c."price"::text, 'sourceMs', ${MS('c."source_time"')},
               'simulated', c."simulated")
             FROM "price_contract_quote" AS c WHERE c."price_asset" = s."price_asset") AS "contract"
-       FROM "price_source" AS s WHERE s."asset" = $1`,
+       ${LISTED_FROM}`,
       [asset],
     );
     if (!row) {

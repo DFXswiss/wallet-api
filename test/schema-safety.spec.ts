@@ -60,6 +60,7 @@ const migrations = [
   'src/migrations/1799573280000-SparkSendWait.ts',
   'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
   'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
+  'src/migrations/1799577480000-AssetPriceLink.ts',
   'src/migrations/1799578200000-DeviceAccountIndexes.ts',
   'src/migrations/1799580060000-EvmPayments.ts',
   'src/migrations/1799580120000-EvmSend.ts',
