@@ -493,6 +493,9 @@ named here were read on 2026-12-31.
   the sync service and the registration of customer addresses at the provider; the architecture has neither.
 - **What the customer sees meanwhile:** the new balance within a second, from the block, marked as not fully explained.
   Only the history row waits. It comes with the first look after the index has it: at most one pause and one block later.
+  That holds while the difference is open, so for 10 min: an index that answers but lags longer leaves an adjustment
+  (section 8), the difference is 0 with it, and no later look follows by itself. The row then comes only with a later
+  read of the index for the address that covers its block, and takes the place of the adjustment.
   On Arbitrum and Optimism no look can find it, and one adjustment stands for it with the first look after 10 min
   (section 8). That look is the only one there without a request of the user. It is kept because the index can also have
   had an ordinary transfer too late, at the end of the load of a gap.
@@ -672,7 +675,10 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   fiat balances does. It is written only when the history is complete and the look at the index after the same comparison does not explain
   a difference that has been the same for 10 minutes, because the index can lag behind the head; its height and time are
   those at which the difference was first seen. Until then the difference stays marked as open. A transfer found later
-  replaces it: its amount is taken off the adjustment.
+  replaces it: its amount is taken off the adjustment. Nothing looks for that transfer by itself once the adjustment is
+  written, also on the networks whose index names internal transfers: it is found when the index is read for the address
+  again over its block, for another difference within the overlap of a look (`OVERLAP_BLOCKS`) or in a load of the
+  history. So an index that lags more than 10 minutes behind leaves the adjustment in the history until then.
 - **`complete`** is true when `history_done_at` is set, `incomplete_reads` is 0, no balance has an `unexplained`
   difference and none was read above `synced_height`: a reorg takes that height back at once, and until the address is
   read again its balances are those of blocks that are gone. The write that reads the last of them again sends `chain`,

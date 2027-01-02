@@ -275,7 +275,11 @@ The routes per family:
   of the blocks in between is loaded after them. The history row of an internal transfer (coins a contract moves inside
   a call) comes by itself once the provider's index has it, which can take longer (docs/evm-foundation.md, section 7),
   and the next `GET /v1/wallet/portfolio` or `GET /v1/wallet/evm/:network/account` has the index asked for it at once;
-  until then the balance is marked as not fully explained by the history.
+  until then the balance is marked as not fully explained by the history. That holds for the first 10 minutes: an index
+  that still does not name the transfer then leaves one `adjustment` in its place, the balance counts as explained, and
+  no later look follows by itself. The row of the transfer replaces the adjustment only when a later read of the index
+  for the address finds it, as for another difference or in a load of its history (docs/evm-foundation.md, section 8,
+  "Adjustment").
 
 ### Wallet networks
 
