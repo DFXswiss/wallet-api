@@ -105,7 +105,7 @@ describe('PriceValueService', () => {
 
   it('values the amount and the fee of a payment in every stored currency, with the oldest freshness', async () => {
     const chf = quote('chf', 72_514.31, 10_000);
-    const usd = quote('usd', 90_233.5, 70_000);
+    const usd = quote('usd', 90_233.5, 130_000);
     const { values } = service([chf, usd]);
     await expect(values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toEqual({
       chf: { amount: '29.01', fee: '0.20' },
@@ -310,7 +310,7 @@ describe('GET /v1/wallet/prices/btc/value', () => {
     await start(true, [quote('eur', 77_810.2, 5_000, now), chf]);
     const response = await get('?sats=150000&currency=chf');
     expect(response.status).toBe(200);
-    expect(response.cacheControl).toBe('public, max-age=55');
+    expect(response.cacheControl).toBe('public, max-age=115');
     expect(response.body).toEqual({
       sats: '150000',
       currency: 'chf',
@@ -322,7 +322,7 @@ describe('GET /v1/wallet/prices/btc/value', () => {
   });
 
   it('answers a stale price with no-cache and stale true', async () => {
-    await start(true, [quote('usd', 90_233.5, 120_000, Date.now())]);
+    await start(true, [quote('usd', 90_233.5, 130_000, Date.now())]);
     await expect(get('?sats=0&currency=usd')).resolves.toMatchObject({
       status: 200,
       cacheControl: 'no-cache',

@@ -387,8 +387,11 @@ is a hole), before the check and after a fill; the newest point of a series alwa
 
 The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
 assets by their own job in one of their own. A series counts as fresh by the
-write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
-every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
+write of its newest point (a point filled from the source counts at its own time). Behind the pricing proxy only the
+read after the end of its 60 s cache gets an answer of the source and renews the sync time, so the limit of the current
+price is derived from that: the 60 s of the cache, the 30 s between two reads and 30 s for the run and its write, 120 s
+(`QUOTE_FRESH_MS` in `src/prices/price-periods.ts`). The price and every series (5 min, 15 min, and 1 h) stay within
+their limits while the source answers. A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
 (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
 

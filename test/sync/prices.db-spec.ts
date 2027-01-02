@@ -1186,9 +1186,9 @@ describe('price tables (step 4)', () => {
     });
 
     it('tells that a price is known again when its write is committed after it turned stale', async () => {
-      // Five seconds before its limit of a minute.
+      // Five seconds before its limit of two minutes.
       await source.query(`INSERT INTO "price_quote" VALUES
-        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
+        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '115 seconds')`);
       const states = new AssetStateStore(source);
       const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       const service = new AssetPriceService(new PriceStore(source));
@@ -1219,8 +1219,8 @@ describe('price tables (step 4)', () => {
     it('logs the event of a stored price that never came, and delivers its answer all the same', async () => {
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
       await source.query(`INSERT INTO "price_quote" VALUES
-        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '2 minutes'),
-        ('UNI', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
+        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '3 minutes'),
+        ('UNI', 'chf', 1, now() - interval '10 minutes', now() - interval '115 seconds')`);
       const states = new AssetStateStore(source);
       const read = jest.spyOn(states, 'read');
       const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
@@ -1605,9 +1605,9 @@ describe('price tables (step 4)', () => {
 
     it('tells every open stream of a price that turns stale while nothing is stored', async () => {
       await save(['ETH', 'UNI', 'btc'], 0);
-      // ETH reaches its limit of a minute in five seconds, the others much later.
+      // ETH reaches its limit of two minutes in five seconds, the others much later.
       await source.query(`UPDATE "price_quote" SET "source_time" = now() - interval '10 minutes',
-        "synced_at" = now() - CASE WHEN "asset" = 'ETH' THEN interval '55 seconds' ELSE interval '0' END`);
+        "synced_at" = now() - CASE WHEN "asset" = 'ETH' THEN interval '115 seconds' ELSE interval '0' END`);
       const states = new AssetStateStore(source);
       const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       try {

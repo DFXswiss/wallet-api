@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
 import type { Queryable } from '../database';
 import type { CacheStatus } from './http-json';
+import { SOURCE_CACHE_MS } from '../../prices/price-periods';
 import { MIGRATED, PriceSchemaState } from './price-schema';
 
 /**
  * How long the price proxy answers the same URL from its cache. Within it an answer is the one the proxy gave before,
- * whatever the source says now, whichever job or instance of the sync service asked first.
+ * whatever the source says now, whichever job or instance of the sync service asked first. Defined beside the limit of
+ * a current price, which is derived from it (`QUOTE_FRESH_MS`).
  */
-export const SOURCE_CACHE_MS = 60_000;
+export { SOURCE_CACHE_MS };
 
 /** Longer than the time limit of one request (`HttpJsonClient`). */
 const REQUEST_LIMIT_MS = 20_000;

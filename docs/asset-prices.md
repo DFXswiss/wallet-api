@@ -306,7 +306,7 @@ which have a fixed limit of their own for all customers together.
     that answer was read at: the time the record holds for the last answer of the source to that URL, and where the
     record holds none of the last 60 s (another service filled the cache) 60 s before now, the earliest the cache can
     have been filled. So a hit never makes a price look newer than the read it comes from, and a price that only hits
-    follow goes `stale` 60 s after that read. A reload ends the part it asked for as `failed` with `limit`. The points
+    follow goes `stale` 120 s after that read ("Known, stale and unknown"). A reload ends the part it asked for as `failed` with `limit`. The points
     of a history are stored for their own times whenever they are read, so the history jobs take a hit as it is.
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
@@ -389,7 +389,8 @@ that brings everything missed in between.
   `price_point` and `price_contract_quote` send
   `NOTIFY wallet_account_changed, 'asset:<price|history>:<asset key>'` in the transaction that stores the change. A price
   with a newer source time also moves the newest point of its series, so both lists name the asset then. A price that is
-  only written again, every 30 s, names no asset: `state` stays `known`, and `syncedAt` alone moves.
+  only written again, with the next answer of the source, names no asset: `state` stays `known`, and `syncedAt` alone
+  moves.
 - **When a price is known again.** A write of the same price that is committed only after the price turned `stale` does
   change the answer. The one who writes cannot know that, because the commit may come at any time later. So every write
   that moves the time of the sync also sends `asset:synced:<asset key>[,<asset key>]`, which Postgres hands out after the
@@ -482,7 +483,13 @@ alternative, and no exception for the timer path is recorded.
 
 Every answer has a `state`, and `reason` says why a price is not known:
 
-- `known`: synced within 60 s (market) or 15 min (contract), with a source time of at most 1 hour.
+- `known`: synced within 120 s (market) or 15 min (contract), with a source time of at most 1 hour. The 120 s are
+  derived, in one place (`QUOTE_FRESH_MS` in `src/prices/price-periods.ts`), from what the source can deliver: the
+  pricing proxy gives an answer of the source at most once in the 60 s of its cache, the read that gets it starts up to
+  30 s later (the interval of `price-quotes`), and 30 s are left for that run and its write. A read in between gets the
+  cached answer and renews no sync time, so the stored sync time is always the time the source answered at, and a price
+  stays `known` from one answer of the source to the next. The Bitcoin routes, the fiat values, the portfolio and the
+  conversion of a fiat amount for a send use the same limit, and so does a source without a cache (the simulator).
 - `stale`: older than that. The price is still answered.
 - `unknown`: every price is `null`, never 0. `reason` is one of:
   - `no_source`: the asset has no price source.

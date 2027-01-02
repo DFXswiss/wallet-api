@@ -1,4 +1,12 @@
-import { PRICE_CURRENCIES, PRICE_PERIODS, PricePeriod } from '../../src/prices/price-periods';
+import { AssetRows, answerStates, changedStates } from '../../src/prices/asset-states';
+import { priceFreshness } from '../../src/prices/price-freshness';
+import {
+  PRICE_CURRENCIES,
+  PRICE_PERIODS,
+  PricePeriod,
+  QUOTE_FRESH_MS,
+  QUOTE_RUN_MARGIN_MS,
+} from '../../src/prices/price-periods';
 import { SyncDatabase } from '../../src/sync/database';
 import {
   CacheStatus,
@@ -1266,8 +1274,11 @@ describe('price jobs', () => {
       ['price-quotes-assets', HISTORY_INTERVAL_MS, false],
       ['price-history-assets', HISTORY_INTERVAL_MS, false],
     ]);
-    // Read twice within the shortest freshness limit of a price (60 s) and of a series (5 min).
-    expect(QUOTE_INTERVAL_MS * 2).toBeLessThanOrEqual(60_000);
+    // The limit of a current price is what the source can deliver: its cache, one interval and the time of a run.
+    expect(QUOTE_FRESH_MS).toBe(SOURCE_CACHE_MS + QUOTE_INTERVAL_MS + QUOTE_RUN_MARGIN_MS);
+    expect([SOURCE_CACHE_MS, QUOTE_INTERVAL_MS, QUOTE_RUN_MARGIN_MS, QUOTE_FRESH_MS]).toEqual([
+      60_000, 30_000, 30_000, 120_000,
+    ]);
     expect(HISTORY_DAYS).toEqual({ '1d': '1', '1w': '7', '1m': '30', '1y': '365', all: 'max' });
   });
 
@@ -1360,6 +1371,65 @@ describe('price jobs', () => {
     now = NOW + 10 * SOURCE_CACHE_MS;
     await runQuotes();
     expect(writer.saveQuotes.mock.lastCall![0][0].readAt).toEqual(new Date(now - SOURCE_CACHE_MS));
+  });
+
+  it('keeps a price known from one answer of the source to the next behind the cache, and stale once it stops', async () => {
+    let now = NOW;
+    let cache: CacheStatus = 'fresh';
+    const { writer, runQuotes } = setup(() => ({ bitcoin: every(88_000) }), undefined, {
+      clock: () => now,
+      cache: () => cache,
+    });
+    /** The sync time the price of Bitcoin is stored with. */
+    const syncedAt = () =>
+      writer.saveQuotes.mock.calls.filter(([prices]) => prices[0]?.asset === 'btc').at(-1)![0][0].readAt!;
+    const isStale = (at: number) => priceFreshness(syncedAt(), QUOTE_FRESH_MS, at).stale;
+    /** What the watch of the asset states compares: an event `assets` is sent when it differs. */
+    const states = (at: number) => {
+      const quote = {
+        currency: 'chf',
+        price: 88_000,
+        sourceTime: new Date(NOW),
+        syncedAt: syncedAt(),
+        simulated: false,
+      };
+      const listed = { priceAsset: 'btc', source: 'market', quoteAsset: null, testValue: false } as const;
+      const rows: AssetRows = { asset: 'BTC', listed, quotes: [quote], contract: null, series: [] };
+      return answerStates([rows], at);
+    };
+    const unchanged = { price: [], history: [] };
+
+    // The source answers, and the proxy keeps that answer for 60 s.
+    await runQuotes();
+    const told = states(NOW);
+    // The run inside the cache gets the same answer again: nothing is renewed.
+    now = NOW + QUOTE_INTERVAL_MS;
+    cache = 'hit';
+    await runQuotes();
+    expect(syncedAt()).toEqual(new Date(NOW));
+    // The run after the end of the cache gets the next answer of the source, and may take its time to store it: the
+    // price stays known all the way, and no event tells of a state that came and went.
+    now = NOW + SOURCE_CACHE_MS + QUOTE_INTERVAL_MS;
+    for (const at of [NOW + QUOTE_INTERVAL_MS, NOW + SOURCE_CACHE_MS, NOW + SOURCE_CACHE_MS + 1, now, now + 29_999]) {
+      expect(isStale(at)).toBe(false);
+      expect(changedStates(told, states(at))).toEqual(unchanged);
+    }
+    cache = 'fresh';
+    await runQuotes();
+    const last = now;
+    expect(syncedAt()).toEqual(new Date(last));
+    expect(changedStates(told, states(last))).toEqual(unchanged);
+
+    // The source stops answering: the proxy gives its stale copy, every run fails, and the price goes stale at its limit.
+    cache = 'stale';
+    for (now = last + QUOTE_INTERVAL_MS; now <= last + QUOTE_FRESH_MS; now += QUOTE_INTERVAL_MS) {
+      await expect(runQuotes()).rejects.toThrow('answered a stale copy');
+    }
+    expect(syncedAt()).toEqual(new Date(last));
+    expect(isStale(last + QUOTE_FRESH_MS)).toBe(false);
+    expect(changedStates(told, states(last + QUOTE_FRESH_MS))).toEqual(unchanged);
+    expect(isStale(last + QUOTE_FRESH_MS + 1)).toBe(true);
+    expect(changedStates(told, states(last + QUOTE_FRESH_MS + 1))).toEqual({ price: ['BTC'], history: [] });
   });
 
   it('fills a series from a hit of the price proxy: its points are stored for their own times', async () => {

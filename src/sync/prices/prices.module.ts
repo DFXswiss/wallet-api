@@ -1,5 +1,12 @@
 import { ASSET_RELOAD_CHANNEL } from '../../migrations/1799561500000-AssetReload';
-import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import {
+  PRICE_ASSET,
+  PRICE_CURRENCIES,
+  PRICE_PERIODS,
+  PriceCurrency,
+  PricePeriod,
+  QUOTE_INTERVAL_MS,
+} from '../../prices/price-periods';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -44,8 +51,14 @@ import {
 import { AssetQuotes, PriceSource, PriceWriter } from './price-writer';
 import { SourceRequestStore, SourceRequests, UncachedRequests } from './source-requests';
 
-/** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
-export const QUOTE_INTERVAL_MS = 30 * 1000;
+/**
+ * The current price is read every 30 s. Behind the pricing proxy only the read after the end of its 60 s cache gets an
+ * answer of the source and renews the sync time; the read in between gets the cached answer and renews nothing. The
+ * limit of a current price is derived from exactly that (`QUOTE_FRESH_MS`, 120 s: cache, interval and the time of a
+ * run), so a price stays within it while the source answers, and one failed run after the end of the cache uses the
+ * margin up. The interval is defined beside the limit.
+ */
+export { QUOTE_INTERVAL_MS };
 
 /** The quote job waits this long for the list of the other assets, then it asks for Bitcoin alone. */
 export const SOURCES_TIMEOUT_MS = 1000;
