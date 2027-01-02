@@ -120,6 +120,7 @@ describe('the client of the Waystone regtest node', () => {
           txid: mockTxid(`coinbase-of-${hash}`),
           coinbase: true,
           feeSats: null,
+          spends: [],
           vout: [
             { valueSats: 5_000_000_000, script: '' },
             { valueSats: 0, script: '6a24aa21a9ed' },
@@ -504,12 +505,15 @@ describe('the client of the Waystone regtest node', () => {
         hash: HASH,
         height: 1,
         previousblockhash: HASH,
-        tx: [{ txid: TXID, coinbase: true, feeSats: null, vout: [{ valueSats: 100_000_000, script: '51' }] }],
+        tx: [
+          { txid: TXID, coinbase: true, feeSats: null, spends: [], vout: [{ valueSats: 100_000_000, script: '51' }] },
+        ],
       };
       expect(await answered('getblock', block)).toEqual(read);
       // An output may have an empty script and pay nothing.
       const empty = { ...spend, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
-      const other = { txid: HASH, coinbase: false, vout: [{ valueSats: 0, script: '' }] };
+      const spends = [`${mockTxid(`input-of-${HASH}`)}:0`];
+      const other = { txid: HASH, coinbase: false, spends, vout: [{ valueSats: 0, script: '' }] };
       expect(await answered('getblock', { ...block, nTx: 2, tx: [tx, empty] })).toEqual({
         ...read,
         tx: [...read.tx, { ...other, feeSats: 1_000 }],

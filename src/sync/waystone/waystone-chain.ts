@@ -187,6 +187,81 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
  * above the outputs of 100,000 accounts: their proof may take several runs, so what one run proved must last.
  */
 export const MAX_FACTS = 200_000;
+
+/**
+ * What a walk down the chain tells of the wanted outputs: those a block of the way spends, the lowest height it read, the
+ * hash of the block below that one, and whether it got down to the height it was asked for.
+ */
+export type SpentSince = { spent: ReadonlySet<string>; lowest: number; below: string | undefined; whole: boolean };
+
+/**
+ * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
+ * is kept over the runs, up to `limit` spends and blocks together, the blocks taken first going first; a block that is no
+ * longer kept is read again.
+ */
+export class ChainSpends {
+  private readonly blocks = new Map<string, { parent: NodeTip | undefined; spends: readonly string[] }>();
+  private size = 0;
+
+  constructor(
+    private readonly node: WaystoneNodeClient,
+    private readonly facts: BlockFacts,
+    private readonly limit = MAX_FACTS,
+  ) {}
+
+  /** Takes a block the node answered for its hash. */
+  take(block: NodeBlock): void {
+    if (this.blocks.has(block.hash)) {
+      return;
+    }
+    const spends = block.tx.flatMap((tx) => tx.spends);
+    this.blocks.set(block.hash, { parent: parentOf(block), spends });
+    this.size += 1 + spends.length;
+    for (const [hash, old] of this.blocks) {
+      if (this.size <= this.limit || hash === block.hash) {
+        break;
+      }
+      this.blocks.delete(hash);
+      this.size -= 1 + old.spends.length;
+    }
+  }
+
+  forget(): void {
+    this.blocks.clear();
+    this.size = 0;
+  }
+
+  /**
+   * Which of the `wanted` outputs the blocks from `tip` down to the height `first` spend. The way follows the parent each
+   * block names, so it is the one chain of `tip` whatever the node does meanwhile, and an output created at `lowest` or
+   * above it that is not `spent` is unspent on that chain. At most `WALK_BLOCKS` blocks are asked for, one at least, and
+   * none once `goesOn` says no; the next walk finds them kept and gets further.
+   */
+  async since(tip: NodeTip, first: number, wanted: readonly string[], goesOn: () => boolean): Promise<SpentSince> {
+    const open = new Set(wanted);
+    const spent = new Set<string>();
+    let lowest = tip.height + 1;
+    let at: NodeTip | undefined = tip;
+    let asked = 0;
+    while (at !== undefined && at.height >= first) {
+      if (!this.blocks.has(at.hash)) {
+        if (asked > 0 && (asked === WALK_BLOCKS || !goesOn())) {
+          break;
+        }
+        asked++;
+        const block = await this.node.getBlock(at.hash, at.height);
+        this.facts.block(block);
+        this.take(block);
+      }
+      const { parent, spends } = this.blocks.get(at.hash) as { parent: NodeTip | undefined; spends: readonly string[] };
+      spends.filter((outpoint) => open.has(outpoint)).forEach((outpoint) => spent.add(outpoint));
+      lowest = at.height;
+      at = parent;
+    }
+    return { spent, lowest, below: at?.hash, whole: at === undefined || at.height < first };
+  }
+}
+
 /** The blocks outputs are looked up in before the node is asked again for the tip they are proven at, which keeps them. */
 export const PROOF_BATCH = 10;
 /** The blocks `BlockFacts` goes back at most to find the tip its outputs were proven at; beyond it asks for them anew. */

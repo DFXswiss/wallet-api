@@ -10,8 +10,8 @@ export type PendingGrant = { id: string; script_pubkey: string };
 /** The newest confirmed grants whose change `ownChange` looks at. */
 export const OWN_CHANGE_GRANTS = 200;
 
-/** Reserve outputs known without a scan: how many no confirmed grant has spent, and those a grant may spend now. */
-export type OwnChange = { mature: number; spendable: ReserveOutput[] };
+/** Change of a confirmed grant: the height of the block it is in, and whether a queued grant spends it. */
+export type OwnChange = ReserveOutput & { height: number; held: boolean };
 
 /** The reason of a pending grant whose account was deleted before it was signed. */
 export const GRANT_ACCOUNT_DELETED = 'the account was deleted before the grant was signed';
@@ -112,14 +112,14 @@ export class WaystoneGrantStore {
   }
 
   /**
-   * The change of the `OWN_CHANGE_GRANTS` newest confirmed grants that is still unspent, from the stored rows alone: each
-   * grant is in a block of the scanned chain, and only grants spend the reserve, whose inputs are recorded. An output a
-   * queued grant holds counts as mature and is not spendable. One a failed grant named is left out altogether: the
-   * producer may have refused that grant because the output is gone, and the next one must not fail for the same reason.
+   * The change of the `OWN_CHANGE_GRANTS` newest confirmed grants that no confirmed grant has spent, from the stored rows
+   * alone: each grant is in a block of the scanned chain. An output a grant named that was refused is left out as well.
+   * The rows know nothing of a transaction that is no grant: whether the operator spent an output meanwhile, only the
+   * blocks since its height tell (`ChainSpends`).
    */
-  async ownChange(reserve: GrantReserve): Promise<OwnChange> {
-    const grants = await this.tx.query<{ txid: string; signed_tx: string }>(
-      `SELECT "txid", "signed_tx" FROM "waystone_grant" WHERE "status" = 'confirmed' AND "rules_version" = $1
+  async ownChange(reserve: GrantReserve): Promise<OwnChange[]> {
+    const grants = await this.tx.query<{ txid: string; signed_tx: string; height: number }>(
+      `SELECT "txid", "signed_tx", "height" FROM "waystone_grant" WHERE "status" = 'confirmed' AND "rules_version" = $1
         ORDER BY "height" DESC, "id" LIMIT $2`,
       [WAYSTONE_RULES_VERSION, OWN_CHANGE_GRANTS],
     );
@@ -130,14 +130,40 @@ export class WaystoneGrantStore {
       [grants.map((grant) => grant.txid), WAYSTONE_RULES_VERSION],
     );
     const held = new Map(inputs.map((input) => [`${input.txid}:${input.vout}`, input.held]));
-    const unspent = grants
-      .flatMap((grant) => reserve.changeOf(grant.txid, grant.signed_tx))
-      .map((output) => ({ output, held: held.get(`${output.txid}:${output.vout}`) }))
-      .filter((change) => change.held !== false);
-    return {
-      mature: unspent.length,
-      spendable: unspent.filter((change) => change.held === undefined).map((change) => change.output),
-    };
+    return grants.flatMap(({ txid, signed_tx, height }) =>
+      reserve
+        .changeOf(txid, signed_tx)
+        .filter((output) => held.get(`${txid}:${output.vout}`) !== false)
+        .map((output) => ({ ...output, height, held: held.has(`${txid}:${output.vout}`) })),
+    );
+  }
+
+  /**
+   * The outputs the signed grant spends, the block scanned last when it was signed, up to which none of them was spent,
+   * and whether that was more than an hour ago.
+   */
+  async signedFrom(id: string): Promise<{ outpoints: string[]; at: StoredBlock; old: boolean }> {
+    const rows = await this.tx.query<{ txid: string; vout: number; height: number; hash: string; old: boolean }>(
+      `SELECT i."txid", i."vout", g."attempt_height" AS "height", g."attempt_hash" AS "hash",
+           g."signed_at" < now() - interval '1 hour' AS "old"
+         FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id" WHERE g."id" = $1`,
+      [id],
+    );
+    const [{ height, hash, old }] = rows;
+    return { outpoints: rows.map((row) => `${row.txid}:${row.vout}`), at: { height, hash }, old };
+  }
+
+  /**
+   * A refused grant whose inputs are gone is pending again and will be signed from other outputs. The producer never
+   * mines a transaction it refused, so this is no second payment. Its time of signing stays and counts for the hour.
+   */
+  async reopened(id: string): Promise<void> {
+    await this.tx.query(
+      `UPDATE "waystone_grant" SET "status" = 'pending', "txid" = NULL, "signed_tx" = NULL, "fee_sats" = NULL,
+         "attempt_height" = NULL, "attempt_hash" = NULL, "submitted_at" = NULL, "submit_count" = 0, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued'`,
+      [id],
+    );
   }
 
   /**
@@ -163,8 +189,10 @@ export class WaystoneGrantStore {
       return false;
     }
     for (const input of inputs) {
+      // A grant that was pending again (`reopened`) may spend one of its earlier inputs, which are still recorded.
       await this.tx.query(
-        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats") VALUES ($1, $2, $3, $4)`,
+        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats") VALUES ($1, $2, $3, $4)
+         ON CONFLICT DO NOTHING`,
         [id, input.txid, input.vout, input.amountSats],
       );
     }
@@ -190,7 +218,8 @@ export class WaystoneGrantStore {
    * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
    * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
    * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
-   * transaction, never signed again with other inputs (which could pay the account twice). `all` and `owed` as for the payments.
+   * transaction, never signed again with other inputs (which could pay the account twice) unless the producer has refused
+   * it (`reopened`). `all` and `owed` as for the payments.
    */
   queued(all: boolean, owed: readonly string[]): Promise<SharedPayment[]> {
     return submissionSlots(this.tx, 'waystone_grant', all, owed, 'AND "signed_at" < now()');

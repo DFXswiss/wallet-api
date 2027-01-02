@@ -1,5 +1,6 @@
 import {
   BlockFacts,
+  ChainSpends,
   PROOF_BATCH,
   SearchUnfinished,
   WALK_BLOCKS,
@@ -444,6 +445,71 @@ describe('the way from a recorded block to the chain of the node', () => {
         await few.tip(at(height));
       }
       expect(reads()).toBe(3);
+    });
+  });
+
+  describe('which outputs its blocks spend', () => {
+    const [A, B, C] = ['a', 'b', 'c'].map((digit) => ({ txid: digit.repeat(64), vout: 1 }));
+    const outpoint = ({ txid, vout }: { txid: string; vout: number }) => `${txid}:${vout}`;
+    const WANTED = [A, B, C].map(outpoint);
+    const reads = () => node.calls.filter((call) => call.method === 'getblock').length;
+    /** Mines a block with a transaction that spends these outputs. */
+    const spend = (name: string, ...outputs: (typeof A)[]) => {
+      node.inputs.set(mockTxid(name), outputs);
+      return node.mineTxids([name]);
+    };
+    const always = () => true;
+
+    it('tells every spend of the chain of the tip, and reads each block once', async () => {
+      const spends = new ChainSpends(client, new BlockFacts(client));
+      spend('first', A, { txid: 'd'.repeat(64), vout: 0 });
+      spend('second', B);
+      const first = { spent: new Set([A, B].map(outpoint)), lowest: 101, below: node.blockHash(100), whole: true };
+      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
+      expect(await spends.since(at(102), 101, WANTED, always)).toEqual(first);
+      expect(reads()).toBe(2);
+      // Another chain of the same height is another one.
+      node.invalidate(102);
+      spend('third', C);
+      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(new Set([A, C].map(outpoint)));
+      // Nothing to read above the tip.
+      expect(await spends.since(at(102), 103, WANTED, always)).toEqual({
+        spent: new Set(),
+        lowest: 103,
+        below: node.blockHash(102),
+        whole: true,
+      });
+    });
+
+    it('says how far down it got when its time or its blocks are used up, and goes on from there', async () => {
+      const spends = new ChainSpends(client, new BlockFacts(client));
+      spend('first', A);
+      node.mineTxids([]);
+      node.mineTxids([]);
+      const short = await spends.since(at(103), 101, WANTED, () => false);
+      expect(short).toEqual({ spent: new Set(), lowest: 103, below: node.blockHash(102), whole: false });
+      await spends.since(at(103), 101, WANTED, () => false);
+      const last = await spends.since(at(103), 101, WANTED, () => false);
+      expect(last).toMatchObject({ spent: new Set([outpoint(A)]), lowest: 101, whole: true });
+      expect(reads()).toBe(3);
+      // One block more than a walk reads lies above the ones it knows.
+      node.height = 104 + WALK_BLOCKS;
+      const long = await spends.since(at(node.height), 101, WANTED, always);
+      expect(long).toMatchObject({ spent: new Set(), lowest: 105, whole: false });
+      expect(reads()).toBe(3 + WALK_BLOCKS);
+    });
+
+    it('keeps a bounded number of blocks and spends', async () => {
+      const spends = new ChainSpends(client, new BlockFacts(client), 3);
+      spend('first', A);
+      spend('second', B);
+      const all = new Set([A, B].map(outpoint));
+      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(all);
+      expect((await spends.since(at(102), 101, WANTED, always)).spent).toEqual(all);
+      expect(reads()).toBe(4);
+      spends.forget();
+      await spends.since(at(102), 102, WANTED, always);
+      expect(reads()).toBe(5);
     });
   });
 

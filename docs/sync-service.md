@@ -1869,7 +1869,8 @@ does the work, and a run that leaves some starts the next one itself.
   has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
   `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run. A reserve
-  with more outputs than one answer takes is scanned by full runs only, once each.
+  with more outputs than one answer takes is scanned by full runs only, once each, as soon as the job knows that: the run
+  that first meets it, or the first one after a restart, asks once, also when it is a short one.
 - **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
   whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
   starts the next run itself; that is no event, so the next run is judged like any other. When
@@ -2102,10 +2103,15 @@ The once-only grant of 10000 sats to the stable live address of every account (R
 - **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
   does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
   the change of its 200 newest confirmed grants (`WaystoneGrantStore.ownChange`) that no `queued` or `confirmed` grant
-  spends and no `failed` one named. It logs `waystone grant reserve not read: its outputs are more than one answer takes`
+  spends and no refused one named, as far as the blocks prove it unspent: the job reads every block from the one that
+  created the output up to the scanned tip, and an output any transaction in them spends is never used, whoever made that
+  transaction. The blocks are kept in memory; after a restart they are read again, at most 200 a run, and a grant that
+  needs more of them waits for the next run. Change more than 1000 blocks deep counts as not known. The job logs
+  `waystone grant reserve not read: its outputs are more than one answer takes`
   with the reserve address, the number of outputs it knows and the number of grants it is about to sign. Each full run
-  that has a grant to sign asks for the reserve once more, a short run never; as soon as the outputs fit, the scan counts
-  again.
+  that has a grant to sign asks for the reserve once more. A short run does so only while the job does not know yet that
+  the outputs do not fit (the first run that meets it, or the first after a restart). As soon as they fit, the scan
+  counts again.
   - The limits: outputs the job did not make itself (the funding of the operator, payments of others) are not known while
     the scan does not fit, and neither is the change of older grants. Without enough known change, for example when it
     happens before the first grant is confirmed, the grants stay `pending`, and each full run fails after its commit with
@@ -2113,8 +2119,10 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     `/health` becomes `degraded`. It starts no earlier next run. The node stays available, and payments, blocks and
     balances go on as always.
   - What the operator does then: spend the outputs of the address together into a few with the key of the reserve, or
-    set a new key with a funded address (the grants wait and are signed from it). While the job signs from known change,
-    nothing else may spend that change: the producer would refuse the grant, which then fails for good.
+    set a new key with a funded address (the grants wait and are signed from it). The job may run meanwhile, and the
+    change of its grants may be spent as well: from the block of that transaction on no grant is signed from it. A grant
+    signed just before is refused by the producer and signed again from other outputs (see "A refusal"). The outputs of
+    the consolidation itself are used once the scan fits one answer again.
 - **Event path.** The registration that creates a grant names it in a notification of its transaction, a run that signed
   grants starts the next one, which hands them out, and the block that confirms them starts the one that signs the next
   (section "Events of the Waystone jobs"). That chain ends as soon as a run signs nothing, so the limits of "Signing" bound
@@ -2147,9 +2155,19 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
-  exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
-  reorgs and the queue's answers work as for a payment (step 3), with slots of their own besides the payments; a
-  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+  exactly those again, and a grant is never signed again while the producer may still mine its transaction. Then
+  submissions, confirmation by a block, reorgs and the queue's answers work as for a payment (step 3), with slots of their
+  own besides the payments.
+- **A refusal.** A final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free
+  again), except one with `bad-txns-inputs-missingorspent`: an input was spent by a transaction that is no grant, or a
+  reorg removed it. The grant itself is not at fault and never fails for it:
+  - When a block above the one it was signed at spends an input, or that block is no longer on the chain, the grant is
+    `pending` again (`waystone grant refused, its reserve outputs are gone: pending again`) and is signed anew, in the same
+    run when the reserve allows it, as another transaction with another txid.
+  - While the scanned blocks show neither, the producer may be ahead of the node: the grant stays `queued`
+    (`waystone grant refused for a reserve output no scanned block spends: stays queued`) and each full run asks again. An
+    hour after its signing it is `pending` again in any case.
+  - That pays no grant twice, because the producer never mines a transaction it has refused and nobody else has its bytes.
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when
   no scanned block is left, on whatever chain the node has then.

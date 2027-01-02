@@ -81,6 +81,8 @@ export type NodeTransaction = {
   coinbase: boolean;
   /** What it pays the miner, as the node worked it out from the outputs it spends; null where the node does not say. */
   feeSats: number | null;
+  /** The outputs it spends, each as `<txid>:<vout>`; none of a coinbase. */
+  spends: string[];
   vout: { valueSats: number; script: string }[];
 };
 
@@ -368,10 +370,11 @@ export class WaystoneNodeClient {
         isUnique(block.tx.map(({ txid }) => txid)) &&
         isUnique(block.tx.slice(1).flatMap(({ vin }) => vin.map((input) => `${input.txid}:${input.vout}`))),
     );
-    const transaction = ({ txid, fee, vout }: TransactionAnswer, index: number): NodeTransaction => ({
+    const transaction = ({ txid, fee, vin, vout }: TransactionAnswer, index: number): NodeTransaction => ({
       txid,
       coinbase: index === 0,
       feeSats: fee ?? null,
+      spends: index === 0 ? [] : vin.map((input) => `${input.txid}:${input.vout}`),
       vout: vout.map(({ value, scriptPubKey }) => ({ valueSats: value as number, script: scriptPubKey.hex })),
     });
     return { hash, height: at, previousblockhash, tx: tx.map(transaction) };

@@ -5257,10 +5257,11 @@ that address):
 - `pending`: not signed yet: it waits its turn (the limits above), the reserve is low, not configured or has more outputs
   than the node can answer at once (docs/sync-service.md, "Welcome grant"), or the sync service has not run yet; `reason`
   is null;
-- `queued`: signed, on its way to or at the block producer; `txid` is final from here on;
+- `queued`: signed, on its way to or at the block producer, with its `txid`. When the producer refuses it because a
+  reserve output it spends is gone, it is `pending` again and gets another `txid` (docs/sync-service.md, "A refusal");
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
-- `failed`: the producer refused the transaction for good, the account was deleted before it was signed, or its rules
+- `failed`: the producer refused the transaction for any other reason, the account was deleted before it was signed, or its rules
   generation ended before its block was read (`reason`); a failed grant is never paid again. Only a block of the
   best chain that holds its transaction after all (after a reorg) makes it `confirmed`.
 
