@@ -809,7 +809,9 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   again, and so does every run of the job. So `stale` reaches the open wallet when `GET live/account` begins to answer
   `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
   counted, but committed after that had ended, is no change for the triggers; the same read finds that the balance is
-  current again and requests the job.
+  current again and requests the job. It also requests the job when the end before has passed and its timer has not fired
+  yet, even if the read before found the balance current as well: a run may have read an account as old in between. That
+  timer is not cancelled.
 - Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
   takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
   arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such notifications and no
@@ -827,21 +829,27 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   within 2 s, that is logged as `end of the current state of Waystone found by the portfolio without its timer`, whatever
   other runs and checks find within these 2 s.
 
-What each kind of transaction announces; "change" is `waystone_portfolio`, "check" is `waystone_portfolio_check`:
+What each kind of transaction announces; "change" is `waystone_portfolio`, "check" is `waystone_portfolio_check`. Each
+write of a transaction announces for itself, and the transaction sends each channel it used once. A check of the node
+announces a change when it is the first one (also of another rules generation), or when the node becomes unusable or usable
+again, also after more than 60 s without a check; else a check. The end of a scan announces a change when it is the first
+one, is left out the first time, gets through again, or comes after more than 60 s without one; else a check, and nothing
+when it is left out again. "The node changes" and "the scan changes" mean these changes:
 
-| Transaction                                                                                                               | Change | Check                                                      |
-| ------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------- |
-| registration of an address, another one or another rules generation                                                       | yes    | no                                                         |
-| the same address registered again                                                                                         | no     | no                                                         |
-| scan that finds nothing new, with its check of the node                                                                   | no     | yes                                                        |
-| scan that changes outputs (payment, grant, reorg), reads a new address, leaves one out or removes the proof of a gone one | yes    | yes                                                        |
-| short run for a new address                                                                                               | yes    | yes, by the check of the node                              |
-| scan left out, the first time; or the first that gets through again, or after more than 60 s without one                  | yes    | yes, by the check of the node, unless that changed as well |
-| scan left out again                                                                                                       | no     | yes, by the check of the node                              |
-| check of the node that makes it unusable or usable again                                                                  | yes    | no                                                         |
-| check of the node that ends as the one before, also unusable                                                              | no     | yes                                                        |
-| removal of an account: its stored portfolio goes with it                                                                  | no     | no                                                         |
-| a transaction that rolls back; `up` and `down` of the migration, after which the first run of the service catches up      | no     | no                                                         |
+| Transaction                                                                                                               | Change                                 | Check                                                  |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------ |
+| registration of an address, another one or another rules generation                                                       | yes                                    | no                                                     |
+| the same address registered again                                                                                         | no                                     | no                                                     |
+| scan that finds nothing new, with its check of the node                                                                   | only when the node or the scan changes | yes, unless the node and the scan both change          |
+| scan that changes outputs (payment, grant, reorg), reads a new address, leaves one out or removes the proof of a gone one | yes                                    | yes, unless the node and the scan both change          |
+| short run for a new address                                                                                               | yes                                    | yes, by the check of the node, unless the node changes |
+| short run for an address already read, without new outputs                                                                | only when the node changes             | yes, by the check of the node, unless the node changes |
+| scan left out, the first time; or the first that gets through again, or after more than 60 s without one                  | yes                                    | yes, by the check of the node, unless the node changes |
+| scan left out again                                                                                                       | only when the node changes             | yes, by the check of the node, unless the node changes |
+| check of the node that makes it unusable or usable again                                                                  | yes                                    | no                                                     |
+| check of the node that ends as the one before, also unusable                                                              | no                                     | yes                                                    |
+| removal of an account: its stored portfolio goes with it                                                                  | no                                     | no                                                     |
+| a transaction that rolls back; `up` and `down` of the migration, after which the first run of the service catches up      | no                                     | no                                                     |
 
 A payment or a grant changes no balance before a scan stores its outputs, so its own rows announce nothing here. What
 happens to a notification:

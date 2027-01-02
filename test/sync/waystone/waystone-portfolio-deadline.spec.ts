@@ -106,6 +106,22 @@ describe('the end of the current state of Waystone', () => {
     expect(runs).toHaveLength(2);
   });
 
+  it('starts the job by a check that replaces an end that has passed, also when its timer is late and both looks agree', async () => {
+    const { deadline, node, runs, logged } = build();
+    await deadline.look();
+    // The state has ended and its timer fires a moment later; no look has seen the end.
+    await pass(FRESH_MS);
+    node.checkedAt = START + FRESH_MS - 100;
+    await deadline.checked();
+    expect(runs).toEqual([FRESH_MS]);
+    // The late timer fires all the same, once, and the next end has its own.
+    await pass(FRESH_MS - 100);
+    expect(runs).toEqual([FRESH_MS, FRESH_MS + 1]);
+    await pass(1);
+    expect(runs).toEqual([FRESH_MS, FRESH_MS + 1, 2 * FRESH_MS - 99]);
+    expect(logged()).toEqual([]);
+  });
+
   it('waits for a time in the future after the clock of the database was set back', async () => {
     const { deadline, node, runs } = build();
     node.checkedAt = START + 5_000;
@@ -192,6 +208,25 @@ describe('the end of the current state of Waystone', () => {
       expect(runs).toEqual([75_000]);
       await pass(WAYSTONE_DEADLINE_WAIT_MS);
       expect(logged()).toEqual([['warn', WAYSTONE_DEADLINE_MISSED]]);
+    });
+
+    it.each([
+      ['a check, which starts the job', true, [65_000]],
+      ['a run, which starts no other', false, []],
+    ])('is logged once also when the state is current again by then, found by %s', async (_case, byCheck, started) => {
+      const { deadline, node, runs, logged } = build(lossy);
+      await deadline.look();
+      await pass(65_000);
+      node.checkedAt = START + FRESH_MS - 100;
+      await (byCheck ? deadline.checked() : deadline.look());
+      expect(runs).toEqual(started);
+      await deadline.look();
+      await pass(WAYSTONE_DEADLINE_WAIT_MS);
+      expect(logged()).toEqual([['warn', WAYSTONE_DEADLINE_MISSED]]);
+      await deadline.look();
+      await pass(WAYSTONE_DEADLINE_WAIT_MS);
+      expect(logged()).toHaveLength(1);
+      expect(runs).toEqual(started);
     });
 
     it('is logged for a state that becomes current at a known time, after the clock was set back', async () => {

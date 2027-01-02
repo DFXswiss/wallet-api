@@ -109,6 +109,8 @@ describe('the safety net of the event', () => {
       marks: [] as { channel: string; mark: string }[],
       fail: false,
       state: undefined as WaystoneCurrent | undefined,
+      /** What the reads of one due account answer; absent: there is no account. */
+      account: undefined as ((sql: string) => unknown[]) | undefined,
     };
     const leave = (channel: string, marks: string[]) =>
       void read.marks.push(...marks.map((mark) => ({ channel, mark })));
@@ -117,7 +119,7 @@ describe('the safety net of the event', () => {
         return read.state ? [read.state] : [];
       }
       if (!sql.includes('"waystone_portfolio_marks"()')) {
-        return [];
+        return read.account?.(sql) ?? [];
       }
       if (read.fail) {
         throw new Error('read failed');
@@ -129,7 +131,12 @@ describe('the safety net of the event', () => {
     /** The timers of the end of the current state. */
     const ends = new Map<object, () => void>();
     let triggered = 0;
-    const module = await withSwitchesAsync('dev', { walletFeatures: on, walletNetworks: { Waystone: true } }, () =>
+    const switches = {
+      walletFeatures: { ...on, fiatBalances: false },
+      walletNetworks: { Waystone: true },
+      walletFamilies: { spark: false },
+    };
+    const module = await withSwitchesAsync('dev', switches, () =>
       portfolioModuleOf(() => listen, {
         kept: options.kept,
         timers: {
@@ -184,9 +191,9 @@ describe('the safety net of the event', () => {
       check: (mark: string) =>
         listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHECK_CHANNEL, payload: mark }),
       triggered: () => triggered,
-      /** Lets the one timer of the end of the current state fire. */
-      end: () => {
-        expect(ends.size).toBe(1);
+      /** Lets the timer of the end of the current state fire, the oldest of `pending`. */
+      end: (pending = 1) => {
+        expect(ends.size).toBe(pending);
         const [[handle, callback]] = [...ends];
         ends.delete(handle);
         callback();
@@ -423,6 +430,47 @@ describe('the safety net of the event', () => {
       expect(warnings()).toEqual([]);
       await stop();
     });
+  });
+
+  // The run looks before the end and reads the account after it; the check was written before the end, is committed after
+  // that read and told before the late timer fires. Both looks find the balances current, only the account was stored old.
+  it('computes an account again that a run read as old, when a check replaces the passed end before its timer fires', async () => {
+    const { read, db, run, stop, writeCheck, check, end, missed, warnings, triggered } = await connected();
+    /** Whether the node and the scan are current in the snapshot of the account. */
+    let current = false;
+    read.account = (sql) => {
+      if (sql.includes('"parts"')) {
+        return [{ wallet_account_id: ACCOUNT, wallets_key: 'wallets', inputs_key: `current: ${current}` }];
+      }
+      if (sql.includes('clock_timestamp()::text')) {
+        return [{ at: '2027-01-02 08:01:00.0001+00' }];
+      }
+      return sql.includes('"waystone_portfolio_state"')
+        ? [{ balance: '21000', complete: current, current_at: '1798876800000' }]
+        : [];
+    };
+    /** The state of the holding each run stored. */
+    const states = () =>
+      db.calls.filter(({ sql }) => sql.includes('INSERT INTO "portfolio_holding"')).map(({ params }) => params[3]);
+
+    read.state = { current: true, at: 59_999, changesAt: 60_000 };
+    await run();
+    expect(states()).toEqual([['stale']]);
+
+    const before = triggered();
+    writeCheck('701');
+    current = true;
+    read.state = { current: true, at: 60_000.5, changesAt: 119_900 };
+    check('701');
+    await pollUntil(() => triggered() === before + 1);
+    await run();
+    expect(states()).toEqual([['stale'], ['synced']]);
+    // The late timer only asks once more, and nothing was lost.
+    end(2);
+    expect(triggered()).toBe(before + 2);
+    expect(missed()).toEqual([]);
+    expect(warnings()).toEqual([]);
+    await stop();
   });
 
   it('reads when the state ends after every check it is told of, and starts no run for it', async () => {

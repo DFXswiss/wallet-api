@@ -37,10 +37,14 @@ export type WaystonePortfolioDeadline = {
  *   counted, so it is no change for the triggers, and committed after that had ended. When its notification is lost, a run
  *   of the interval finds the balances current again. Like every check it left a mark, by which `waystonePortfolioNet`
  *   (src/sync/waystone/waystone-portfolio-net.ts) logs it.
+ * - So does a check that finds the same state as the last look, but only after the armed time has passed and before its
+ *   timer fired: a run that looked before that time may have read an account after it, as old, and the check replaces the
+ *   timer that would have started the next run. The passed timer is not cancelled; when it fires as well, the job runs once
+ *   more at most.
  * - Looks take their turn, so an older answer never replaces the timer of a newer one.
  *
- * The interval of the job is the safety net here too (point 6 of the rule): when a look finds that the state changed at a
- * time known beforehand and the timer for it does not fire within `deadlineWaitMs` either, that is logged as a defect of
+ * The interval of the job is the safety net here too (point 6 of the rule): when a look finds that the time known
+ * beforehand has passed, whatever the state is by then, and the timer for it does not fire within `deadlineWaitMs` either, that is logged as a defect of
  * the event path, whatever other looks find meanwhile.
  */
 export function waystonePortfolioDeadline(
@@ -103,12 +107,14 @@ export function waystonePortfolioDeadline(
       return;
     }
     const changed = known !== undefined && known.current !== state.current;
+    // Its timer is still pending. A run may have read accounts since then, also when this look finds the state as before.
+    const passed = armed !== undefined && armed.at <= state.at ? armed : undefined;
     known = state;
-    if (changed && !byRun) {
+    if (!byRun && (changed || passed !== undefined)) {
       start();
     }
-    if (changed && armed !== undefined && armed.at <= state.at) {
-      judge(armed);
+    if (passed !== undefined) {
+      judge(passed);
     }
     arm(state);
   };
