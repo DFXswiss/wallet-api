@@ -22,6 +22,9 @@ export const MAX_ADDRESS_LENGTH = 90;
  */
 export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 
+/** How long a prepared payment of an EVM network can be submitted (src/evm/evm-payment.store.ts); no Bitcoin payment. */
+export const PREPARE_TTL_MS = 10 * 60 * 1000;
+
 /**
  * Unsubmitted prepared payments are deleted once they ended this long ago; until then a submit of one answers 410
  * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, a submitted one neither, so its outcome

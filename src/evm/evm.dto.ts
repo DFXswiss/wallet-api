@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { EVM_TRANSACTION_KINDS } from './evm-api.types';
 import { EVM_NETWORK_IDS } from './evm-networks';
+import { EvmPaymentDto } from './evm-payment.dto';
 
 const WEI = 'a whole number of wei, decimal';
 const AMOUNT = 'a whole number in the smallest unit of the asset, decimal';
@@ -72,11 +73,12 @@ export class EvmAccountDto {
   balances: EvmBalanceDto[];
 
   @ApiProperty({
-    type: 'array',
-    items: { type: 'object' },
-    description: 'The payments of the account; empty as long as the service has no route that sends.',
+    type: [EvmPaymentDto],
+    description:
+      'The signed payments of the account, one entry per version: first those that are `queued` or `broadcast`, then ' +
+      'those that ended in the last 7 days, each newest first, at most 50.',
   })
-  outgoing: never[];
+  outgoing: EvmPaymentDto[];
 
   @ApiProperty({ description: 'True while a payment is `queued`.' })
   unresolved: boolean;

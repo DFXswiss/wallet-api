@@ -103,7 +103,10 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused. For ' +
+      'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
+      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale`, `PaymentCancelled`, ' +
+      '`PaymentNotBroadcast` and `PrepareNotFound`. There `evmPaymentInProgress` and `evmPaymentOvertaken` come with ' +
+      'any code of a version that was not sent while the payment itself may have been. On the Bitcoin routes, for ' +
       '`PrepareExpired`: why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, ' +
       '`feeTooLow`); absent when no cause was recorded. That answer is final: the payment has ended, and every later request for it answers the same. For ' +
       '`BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another ' +
@@ -129,6 +132,18 @@ export class WalletErrorResponseDto {
       'request itself names the address twice.',
   })
   contact?: WalletErrorContactDto;
+
+  @ApiPropertyOptional({ description: 'For `InsufficientFunds` of an EVM network: the asset that is missing.' })
+  assetId?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: what the payment needs, in the smallest unit of the asset.' })
+  required?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: the balance without what open payments take.' })
+  available?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: `required` less `available`.' })
+  missing?: string;
 
   @ApiPropertyOptional({
     description:

@@ -1,7 +1,7 @@
 /**
  * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel`,
- * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`) with the
- * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
+ * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`, and those of
+ * `/v1/wallet/evm/:network/`) with the sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
  * compare it. A code answers with its entry on every route that answers it, whichever route that is.
@@ -26,7 +26,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment was not sent. Nothing left your wallet.',
     retryable: false,
   },
-  // The prepared payment ended before it was sent, never because time passed; `reason` names the cause when it is known.
+  // The prepared payment ended before it was sent; `reason` names the cause when it is known. One of Bitcoin never ends
+  // because time passed, one of an EVM network does after 10 minutes.
   PrepareExpired: {
     userMessage: 'This payment can no longer be sent. Nothing left your wallet. Please start a new payment.',
     retryable: false,
@@ -384,6 +385,39 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This wallet has no address on this network yet.',
     retryable: false,
   },
+  AssetUnsupported: {
+    userMessage: 'The wallet cannot send this asset.',
+    retryable: false,
+  },
+  NonceTaken: {
+    userMessage: 'Another payment of this address was sent first. Nothing was sent. Please start a new payment.',
+    retryable: false,
+  },
+  // What became of a payment of an EVM network that cannot be sped up or cancelled anymore (docs/evm-foundation.md,
+  // section 9, "States and transitions"), beside the codes it shares with Bitcoin.
+  PaymentBeingChecked: {
+    userMessage: 'Your payment is being checked. Please do not send it again.',
+    retryable: false,
+  },
+  PaymentInBlock: {
+    userMessage:
+      'This payment is in a block but not final yet. It can no longer be changed. Please do not send it again.',
+    retryable: false,
+  },
+  CancellationInBlock: {
+    userMessage: 'The cancellation of this payment is in a block but not final yet. Please wait until it is final.',
+    retryable: false,
+  },
+  PaymentReverted: {
+    userMessage:
+      'This payment failed on the network. A network fee was charged. Please check your balance before you send it again.',
+    retryable: false,
+  },
+  // The coin of an EVM network that pays the fee, also of a token.
+  InsufficientFundsForFee: {
+    userMessage: 'Your balance is not enough for the network fee.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',
@@ -604,7 +638,15 @@ export const REPLACEMENT_NOT_SENT =
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
  * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
  * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
- * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10).
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10), and so are
+ * `evmAmountInvalid`, `evmBroadcastRejected`, `evmChainSyncStale` and `evmPaymentNotBroadcast`, each for the code it is
+ * named after: the sentence of that code names Bitcoin and is the translation key of released clients, so it stays.
+ * `evmReplacementRejected` (`BroadcastRejected`): a speed-up or a cancellation was refused, and the payment it was to
+ * replace is still on its way. `evmPaymentInProgress` and `evmPaymentOvertaken` come with any code whose own sentence
+ * says that nothing was sent, when that is not proven for the whole payment: another version of it can still be mined,
+ * or its nonce was used without it. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
+ * Bitcoin, and `evmPrepareNotFound` (`PrepareNotFound`) is for an id nobody knows anymore, which can have been that of a
+ * replacement.
  * `released`, `superseded`, `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent
  * (`PrepareExpired`, docs/payment-lifecycle.md). They may ask for a new payment because that answer ends the prepared
  * one. The last two also name why the node refused a payment (`BroadcastRejected`).
@@ -656,6 +698,44 @@ export const WALLET_ERROR_REASONS = {
   },
   evmAddressInvalid: {
     userMessage: 'This address is not valid. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  evmAmountInvalid: {
+    userMessage: 'This amount is not valid. Please enter another amount.',
+    retryable: false,
+  },
+  evmBroadcastRejected: {
+    userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  evmChainSyncStale: {
+    userMessage: 'The network data is not up to date. Please try again in a few seconds.',
+    retryable: true,
+  },
+  evmPaymentCancelled: {
+    userMessage: 'This payment was cancelled. It did not reach its destination. A network fee was charged.',
+    retryable: false,
+  },
+  evmPaymentInProgress: {
+    userMessage: 'Nothing new was sent. Your payment is still being processed. Please do not send it again.',
+    retryable: false,
+  },
+  evmPaymentOvertaken: {
+    userMessage:
+      'The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again.',
+    retryable: false,
+  },
+  evmPrepareNotFound: {
+    userMessage: 'This payment is not known. Please check your payments before you start a new one.',
+    retryable: false,
+  },
+  evmPaymentNotBroadcast: {
+    userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
+    retryable: true,
+  },
+  evmReplacementRejected: {
+    userMessage:
+      'The network refused this change. Your original payment is still on its way. Please do not send it again.',
     retryable: false,
   },
   hostNotAllowed: {
