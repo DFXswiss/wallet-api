@@ -1,4 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
+import { EvmPayments1799580060000 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import {
   ADJUST_AFTER_MS,
@@ -13,6 +14,12 @@ import {
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
 import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
+import {
+  PAYMENT_BLOCK_COLUMNS,
+  ROLL_BACK_PAYMENTS,
+  rollBackPayments,
+} from '../../../src/sync/evm/evm-payment-versions';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
 import { RecordingDb } from '../support/fakes';
 import { simulatedRegistry } from './support/accounts.fixtures';
@@ -204,17 +211,120 @@ describe('the statements of the account data', () => {
 
   it('take a reorg back in parts, until a part is not full', async () => {
     const counts = [2_000, 3, 0, 2_000, 2_000, 1];
-    const db = new RecordingDb(() => [{ count: counts.shift() }]);
+    const nonces = [ROLL_BACK_PAYMENTS, 1];
+    const db = new RecordingDb((sql) =>
+      sql.startsWith('UPDATE "evm_address"')
+        ? Array.from({ length: nonces.shift() }, () => ({}))
+        : sql.startsWith('WITH')
+          ? [{ count: counts.shift() }]
+          : [],
+    );
     await rollBackAccounts(db, 'Base', 50);
-    expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
+    expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE|FROM) "(\w+)"/.exec(sql)[2])).toEqual([
       'evm_transfer',
       'evm_transfer',
       'evm_transaction',
       'evm_address',
       'evm_address',
       'evm_address',
+      'evm_outgoing_transaction',
+      'evm_outgoing_transaction',
+      // What the chain counted above the block, by which the payments before were found.
+      'evm_address',
+      'evm_address',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+
+  it('know every column of a payment a block can set', async () => {
+    const created: string[] = [];
+    await new EvmPayments1799580060000().up({ query: async (sql: string) => void created.push(sql) } as never);
+    const table = created.find((sql) => sql.startsWith('CREATE TABLE "evm_outgoing_transaction"'));
+    const columns = [...table.matchAll(/"(\w*height)" bigint/g)].map(([, column]) => column);
+    expect(Object.values(PAYMENT_BLOCK_COLUMNS).flat().sort()).toEqual(columns.sort());
+  });
+
+  // What the statements do is tested in evm-payments.db-spec.ts, for each column too.
+  it.each(Object.values(PAYMENT_BLOCK_COLUMNS).flat())('find a payment by its %s above the block', async (column) => {
+    const db = new RecordingDb();
+    await rollBackPayments(db, 'Base', 50);
+    const [decided, noted] = db.calls.map(({ sql }) => sql);
+    const isNoted = PAYMENT_BLOCK_COLUMNS.noted.some((each) => each === column);
+    expect([decided, noted].map((sql) => sql.includes(`o."${column}" > $2::bigint`))).toEqual([!isNoted, isNoted]);
+    expect(noted.includes(`"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`)).toBe(isNoted);
+  });
+
+  it('take the notes of the payments back in parts, each behind the last payment of the one before', async () => {
+    const top = '9007199254740993';
+    const full = Array.from({ length: ROLL_BACK_PAYMENTS }, (_, at) => ({ id: at === 7 ? top : String(at + 1) }));
+    const parts = [full, [{ id: '9007199254740994' }]];
+    const db = new RecordingDb((sql) => (sql.startsWith('WITH touched') ? parts.shift() : []));
+    await rollBackPayments(db, 'Base', 50);
+    const statements = db.calls.map(({ sql }) => /^(WITH touched|SELECT|UPDATE "evm_address")/.exec(sql)[1]);
+    // The nonces of the addresses go after the last part: by them each part finds its payments.
+    expect(statements).toEqual(['SELECT', 'WITH touched', 'WITH touched', 'UPDATE "evm_address"']);
+    const noted = db.calls.filter(({ sql }) => sql.startsWith('WITH touched'));
+    expect(noted.map(({ params }) => params)).toEqual([
+      ['Base', 50, '0'],
+      ['Base', 50, top],
+    ]);
+    expect(noted.every(({ sql }) => sql.includes(`LIMIT ${ROLL_BACK_PAYMENTS} FOR UPDATE`))).toBe(true);
+  });
+
+  it('are taken up for a look only while the head of the run is on the chain', async () => {
+    const head = { height: 60, hash: HASH, time: TIME };
+    for (const isThere of [false, true]) {
+      const db = new RecordingDb((sql) => (sql.includes('FROM "evm_block"') && isThere ? [{}] : []));
+      const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+      const store = new EvmPaymentSyncStore({ query: db.query.bind(db), transaction } as never);
+      expect(await store.takeDue('Base', head, 50, 5_000, 10)).toEqual([]);
+      expect(db.calls[0].params).toEqual(['Base', 60, HASH]);
+      expect(db.calls.slice(1).map(({ sql }) => sql.startsWith('WITH due'))).toEqual(isThere ? [true] : []);
+    }
+  });
+
+  it('take the payments back in parts, each with every version the block had decided', async () => {
+    const from = ME;
+    const row = (nonce: number, version: number, rest: object) => ({
+      id: `${nonce * 10 + version}`,
+      from,
+      nonce: `${nonce}`,
+      version,
+      sent: true,
+      height: null as string | null,
+      endedHeight: '60',
+      ...rest,
+    });
+    const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => ({ from, nonce: '1' })), [{ from, nonce: '2' }]];
+    const db = new RecordingDb((sql, params) => {
+      if (sql.includes('LIMIT')) {
+        return parts.shift() ?? [];
+      }
+      if (!sql.includes('FOR UPDATE')) {
+        return [];
+      }
+      return String(params[1]).includes('"nonce":"1"')
+        ? [
+            row(1, 0, { status: 'replaced' }),
+            row(1, 1, { status: 'confirmed', height: '60' }),
+            row(1, 2, { status: 'replaced', sent: false }),
+          ]
+        : [row(2, 0, { status: 'broadcast', height: '40', endedHeight: null })];
+    });
+    await rollBackPayments(db, 'Base', 50);
+    const written = db.calls
+      .filter(({ sql }) => sql.startsWith('UPDATE "evm_outgoing_transaction"'))
+      .map(({ params }) => JSON.parse(`${params[0]}`));
+    // What a node has is looked for at once, and what never was sent is sent at once: each is due for its own job.
+    const open = { height: null as null, endedHeight: null as null, isChanged: true };
+    expect(written).toEqual([
+      [
+        { id: '10', version: 0, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '11', version: 1, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '12', version: 2, status: 'queued', sent: false, ...open, sendMs: 0 },
+      ],
+      [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40, isChanged: false, lookMs: 0 }],
+    ]);
   });
 
   it('take the states per address back in a reorg of Ethereum, each once and in the order of the addresses', async () => {
@@ -379,7 +489,12 @@ describe('the statements of the account data', () => {
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
     // No look and nothing pending; the index answered, and nothing is held.
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
+    const { sql: written, params } = db.calls.at(-1);
+    expect(params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
+    // What is missing holds back the explained nonce alone: the one of the chain is stored beside it, for the payments.
+    expect(written).toContain('"nonce" = CASE WHEN $10 THEN coalesce($11::bigint, "nonce") ELSE $3 END');
+    expect(written).toContain('"chain_nonce" = CASE WHEN "chain_nonce_height" > $4 THEN "chain_nonce" ELSE $3 END');
+    expect(params.slice(2, 4)).toEqual([5, 90]);
     // Above the last block up to which every payment is known.
     const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
     expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);

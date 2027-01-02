@@ -57,6 +57,8 @@ const migrations = [
   'src/migrations/1799573280000-SparkSendWait.ts',
   'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
   'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
+  'src/migrations/1799580060000-EvmPayments.ts',
+  'src/migrations/1799580120000-EvmSend.ts',
   'src/migrations/1799581500000-WaystonePortfolio.ts',
 ];
 const files = [
@@ -158,6 +160,8 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_reload',
       'deuro_frankencoin_account',
       'deuro_savings_account',
+      'evm_prepared_payment',
+      'evm_outgoing_transaction',
       'balance_reload',
       'waystone_balance_change',
       'waystone_address_read',

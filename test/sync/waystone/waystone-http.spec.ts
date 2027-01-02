@@ -1,5 +1,9 @@
 import { LoopbackRequest, WaystoneStopped, loopbackCall } from '../../../src/sync/waystone/waystone-http';
-import { NodeUnreachableError, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import {
+  NodeLateError,
+  NodeUnreachableError,
+  WaystoneNodeClient,
+} from '../../../src/sync/waystone/waystone-node-client';
 import { SubmitUnreachableError, WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { pollUntil } from '../../support/poll';
 import { CUT_OFF, RawServer, answerJson, headersOnly, trickle } from '../support/raw-server';
@@ -109,5 +113,38 @@ describe('the HTTP call of both Waystone clients', () => {
       expect(error).toBeInstanceOf(WaystoneStopped);
     }
     expect(server.asked).toBe(2);
+  });
+
+  describe('while the login file of a client does not answer', () => {
+    /** Both clients with a file that is read only once `arrive` is called, each with one call under way. */
+    const waiting = (timeoutMs: number, stop?: AbortSignal) => {
+      let arrive: () => void = () => undefined;
+      const file = new Promise<string>((resolve) => (arrive = () => resolve('a:b')));
+      const node = new WaystoneNodeClient(port, '/c', undefined, () => file, timeoutMs, undefined, stop);
+      const queue = new WaystoneSubmitClient(port, '/t', undefined, () => file, timeoutMs, stop);
+      return { arrive, calls: [failure(node.getBlockCount()), failure(queue.status('ab'.repeat(32)))] };
+    };
+
+    it('ends the call at its limit, and sends nothing when the file comes later', async () => {
+      const { arrive, calls } = waiting(20);
+      const [node, queue] = await Promise.all(calls);
+      expect(node).toBeInstanceOf(NodeLateError);
+      expect(node.message).toBe('node unreachable: the node did not answer in time');
+      expect(queue).toBeInstanceOf(SubmitUnreachableError);
+      expect(queue.message).toBe('submission queue unreachable: the submission queue did not answer in time');
+      arrive();
+      await call();
+      expect(server.asked).toBe(1);
+    });
+
+    it('ends the call at the stop of the service', async () => {
+      const stopping = new AbortController();
+      const { calls } = waiting(LONG_MS, stopping.signal);
+      stopping.abort();
+      for (const error of await Promise.all(calls)) {
+        expect(error).toBeInstanceOf(WaystoneStopped);
+      }
+      expect(server.asked).toBe(0);
+    });
   });
 });

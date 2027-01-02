@@ -16,10 +16,11 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
-// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-// `1799557300000-EvmLiveHeads`), of the reload of the balances (migration `1799561600000-BalanceReload`), of
-// OpenCryptoPay (routes, sync jobs, migrations `1799552160000-OpenCryptoPay` and
-// `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
+// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of the reload of the balances
+// (migration `1799561600000-BalanceReload`), of OpenCryptoPay (routes, sync jobs, migrations
+// `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the
+// dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
 // `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 // `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
@@ -286,6 +287,8 @@ module.exports = {
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
     // The proof that a scan read a live address, and the push of every change of `balanceStale`.
     'src/migrations/1799561400000-WaystoneAddressScan.ts',
+    // Only the roles of the sync job may call the functions of a scan.
+    'src/migrations/1799578260000-WaystoneScanRights.ts',
     // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',
@@ -293,6 +296,9 @@ module.exports = {
     // Their account data: addresses, balances, transactions, transfers.
     'src/migrations/1799541600000-EvmAccounts.ts',
     'src/migrations/1799557300000-EvmLiveHeads.ts',
+    // Their payments, and the assets the wallet sends.
+    'src/migrations/1799580060000-EvmPayments.ts',
+    'src/migrations/1799580120000-EvmSend.ts',
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',

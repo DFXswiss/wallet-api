@@ -98,8 +98,11 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused; ' +
-      '`userMessage` is then the sentence of that reason.',
+      'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
+      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale`, `PaymentCancelled`, ' +
+      '`PaymentNotBroadcast` and `PrepareNotFound`. There `evmPaymentInProgress` and `evmPaymentOvertaken` come with ' +
+      'any code of a version that was not sent while the payment itself may have been. `userMessage` is then the ' +
+      'sentence of that reason.',
   })
   reason?: string;
 
@@ -117,6 +120,18 @@ export class WalletErrorResponseDto {
       'request itself names the address twice.',
   })
   contact?: WalletErrorContactDto;
+
+  @ApiPropertyOptional({ description: 'For `InsufficientFunds` of an EVM network: the asset that is missing.' })
+  assetId?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: what the payment needs, in the smallest unit of the asset.' })
+  required?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: the balance without what open payments take.' })
+  available?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: `required` less `available`.' })
+  missing?: string;
 
   @ApiPropertyOptional({
     description:

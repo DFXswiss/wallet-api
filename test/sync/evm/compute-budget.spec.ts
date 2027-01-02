@@ -1,5 +1,17 @@
-import { ComputeBudget, UNITS_PER_MINUTE, UNITS_PER_SECOND } from '../../../src/sync/evm/compute-budget';
+import {
+  ComputeBudget,
+  PROOFS_PER_MINUTE,
+  NONCES_AT_A_HEAD,
+  NONCES_PER_SECOND,
+  NoncesCap,
+  ProofsCap,
+  SENDS_PER_MINUTE,
+  SendsCap,
+  UNITS_PER_MINUTE,
+  UNITS_PER_SECOND,
+} from '../../../src/sync/evm/compute-budget';
 import { EvmBudgetUsedUp } from '../../../src/sync/evm/evm-provider';
+import { EVM_METHOD_COSTS } from '../../../src/sync/evm/evm-rpc-client';
 
 const cost = (units: number, throughput = 0) => ({ units, throughput });
 
@@ -39,12 +51,75 @@ describe('the compute budget of the EVM provider', () => {
     await expect(budget.take('Polygon', cost(1), 'history')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.25), 'index');
     await expect(budget.take('Polygon', cost(1), 'index')).rejects.toThrow('used up');
-    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'accounts');
+    // Neither the histories nor the looks at the index keep a proof from going on.
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'proof');
+    await expect(budget.take('Polygon', cost(1), 'proof')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'accounts');
     await expect(budget.take('Polygon', cost(1), 'accounts')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'head');
     await expect(budget.take('Polygon', cost(1), 'head')).rejects.toThrow('used up');
-    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'payment');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.02), 'follow');
+    await expect(budget.take('Polygon', cost(1), 'follow')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.03), 'payment');
     await expect(budget.take('Polygon', cost(1), 'payment')).rejects.toThrow('used up');
+  });
+
+  it('leaves room to follow payments, however many wait to be sent', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new SendsCap('Base', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_sendRawTransaction;
+    const send = () => budget.take('Base', cost(units), 'payment', () => cap.take());
+    for (let count = 0; count < SENDS_PER_MINUTE; count += 1) {
+      await send();
+    }
+    await expect(send()).rejects.toThrow(EvmBudgetUsedUp);
+    await budget.take('Base', cost(UNITS_PER_MINUTE * 0.6), 'follow');
+    clock.now += 60_000;
+    await send();
+  });
+
+  it('leaves the balances their room, however far below the head the payments are', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new ProofsCap('Arbitrum', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_call;
+    const hop = () => budget.take('Arbitrum', cost(units), 'proof', () => cap.take());
+    for (let count = 0; count < PROOFS_PER_MINUTE; count += 1) {
+      await hop();
+    }
+    await expect(hop()).rejects.toThrow(EvmBudgetUsedUp);
+    await budget.take('Arbitrum', cost(24_360), 'accounts');
+    clock.now += 60_000;
+    await hop();
+  });
+
+  it('reads the nonces of many payments at once, and goes on every second when they are more than that', async () => {
+    const { budget, clock } = budgetAt();
+    const cap = new NoncesCap('Arbitrum', () => clock.now);
+    const { units } = EVM_METHOD_COSTS.eth_getTransactionCount;
+    const read = () => budget.take('Arbitrum', cost(units), 'follow', () => cap.take());
+    /** How many go through now. */
+    const all = async () => {
+      for (let count = 0; ; count += 1) {
+        try {
+          await read();
+        } catch (error) {
+          expect(error).toBeInstanceOf(EvmBudgetUsedUp);
+          return count;
+        }
+      }
+    };
+    let total = await all();
+    expect(total).toBe(NONCES_AT_A_HEAD);
+    for (let second = 1; second < 60; second += 1) {
+      clock.now += 1_000;
+      const count = await all();
+      expect(count).toBe(NONCES_PER_SECOND);
+      total += count;
+    }
+    // The balances keep the rest of their share in such a minute.
+    expect(total * units).toBeLessThanOrEqual(7_200);
+    clock.now += 3_600_000;
+    expect(await all()).toBe(NONCES_AT_A_HEAD);
   });
 
   it('never lets all networks together exceed the units of a second: the request waits', async () => {

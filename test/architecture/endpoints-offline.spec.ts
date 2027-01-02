@@ -21,6 +21,8 @@ import {
   signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
+import { decodeTransaction } from '../../simulators/evm/transaction';
+import { TestKey } from '../evm/support/evm.fixtures';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
@@ -211,6 +213,28 @@ const passphraseSlot = (id: string) => ({
   wrappedKey: 'Q'.repeat(64),
 });
 
+/** The key of the EVM address every account of the cases has, and a payment of it per session, each with its own nonce. */
+const EVM_KEY = new TestKey(11);
+const EVM_RECIPIENT = `0x${'c4'.repeat(20)}` as const;
+/** Above every nonce of the payments `storeEvmHistory` stores for the address. */
+const EVM_NONCE = 100_000;
+const evmPaymentFixture = (id: string, nonce: number) => {
+  const fields = {
+    to: EVM_RECIPIENT,
+    nonce,
+    value: 1_000n,
+    gasLimit: 21_000n,
+    maxFee: 3_000_000_000n,
+    priorityFee: 1_000_000_000n,
+  };
+  return { id, nonce, raw: EVM_KEY.sign('Base', fields) };
+};
+const EVM_PAYMENTS = {
+  stepUp: evmPaymentFixture('00000000-0000-4000-8000-0000000e0001', EVM_NONCE),
+  email: evmPaymentFixture('00000000-0000-4000-8000-0000000e0002', EVM_NONCE + 1),
+};
+type EvmPaymentFixture = 'none' | 'prepared' | 'broadcast';
+
 const UPSTREAMS = {
   // The local pair of the LNURL host list (loc only): the lookup route accepts a link of it and writes the lookup; only
   // the sync service would connect to its second origin.
@@ -317,6 +341,8 @@ type Context = {
    * success cases, which run last, use it: an earlier case needs mainnet not synced.
    */
   openCryptoPayBody: (step: 'prepare' | 'submit' | 'recover/prepare' | 'recover/submit') => Promise<unknown>;
+  /** Leaves the account of `session` with this one EVM payment, or with none, and gives `body`. */
+  evmPayment: (session: keyof typeof EVM_PAYMENTS, state: EvmPaymentFixture, body?: unknown) => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
@@ -1786,6 +1812,83 @@ function cases(context: Context): Case[] {
       session: 'email',
     },
 
+    // Sending on them, for a passkey and for an e-mail account: each case stores the payment it acts on, in the state the
+    // sync service left it.
+    ...(['stepUp', 'email'] as const).flatMap((session): Case[] => {
+      const evm = '/v1/wallet/evm/Base';
+      const route = '/v1/wallet/evm/:network';
+      const id = EVM_PAYMENTS[session].id;
+      const who = session === 'email' ? 'e-mail account' : 'passkey account';
+      const stored = (state: EvmPaymentFixture, body?: unknown) => () => context.evmPayment(session, state, body);
+      return [
+        {
+          route: `POST ${route}/prepare`,
+          label: `prepare an EVM payment, ${who}`,
+          status: 202,
+          method: 'POST',
+          path: `${evm}/prepare`,
+          session,
+          json: stored('none', { assetId: 'Base:USDC', recipient: EVM_RECIPIENT, amount: '1000', fee: 'normal' }),
+        },
+        {
+          route: `GET ${route}/payments/:prepareId`,
+          label: `state of an EVM payment, ${who}`,
+          status: 200,
+          method: 'GET',
+          path: `${evm}/payments/${id}`,
+          session,
+          json: stored('broadcast'),
+        },
+        {
+          route: `POST ${route}/prepare/:prepareId/cancel`,
+          label: `release a prepared EVM payment, ${who}`,
+          status: 204,
+          method: 'POST',
+          path: `${evm}/prepare/${id}/cancel`,
+          session,
+          json: stored('prepared'),
+        },
+        {
+          route: `POST ${route}/prepare/:prepareId/confirm/begin`,
+          label: `begin the confirmation of an EVM payment, ${who}`,
+          status: 200,
+          method: 'POST',
+          path: `${evm}/prepare/${id}/confirm/begin`,
+          session,
+          json: stored('prepared'),
+        },
+        {
+          route: `POST ${route}/submit`,
+          label: `submit a signed EVM payment, ${who}`,
+          // As for the submit of the Bitcoin routes: the signed transaction carries no confirmation.
+          featureOff: 'transactionPasskeyConfirmation',
+          status: 202,
+          method: 'POST',
+          path: `${evm}/submit`,
+          session,
+          json: stored('prepared', { prepareId: id, transaction: EVM_PAYMENTS[session].raw }),
+        },
+        {
+          route: `POST ${route}/payments/:prepareId/speed-up`,
+          label: `prepare the speed-up of a sent EVM payment, ${who}`,
+          status: 202,
+          method: 'POST',
+          path: `${evm}/payments/${id}/speed-up`,
+          session,
+          json: stored('broadcast', { fee: 'fast' }),
+        },
+        {
+          route: `POST ${route}/payments/:prepareId/cancel`,
+          label: `prepare the cancellation of a sent EVM payment, ${who}`,
+          status: 202,
+          method: 'POST',
+          path: `${evm}/payments/${id}/cancel`,
+          session,
+          json: stored('broadcast'),
+        },
+      ];
+    }),
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
@@ -2518,6 +2621,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const prepared = await post(`/v1/wallet/open-crypto-pay/payments/${path}`, body, keeperToken, 201);
       return { prepareId: prepared.prepareId, transactionHex: signedByKeeper(prepared.psbt) };
     },
+    evmPayment: async (session, state, body) => {
+      const [, payload] = sessionToken(session).split('.');
+      const { sub } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sub: string };
+      await storeEvmPayment(app.get(DataSource), sub, EVM_PAYMENTS[session], state);
+      return body;
+    },
   });
 
   beforeAll(async () => {
@@ -3051,10 +3160,11 @@ async function storeEvmFees(dataSource: DataSource): Promise<void> {
 
 /**
  * What the sync service stores for an address on Base: every balance of the registry, and a history that fills the
- * largest page. Every account so far has this address, the passkey and the e-mail account of the cases among them.
+ * largest page. Every account so far has this address, the passkey and the e-mail account of the cases among them; the
+ * test account and the e-mail account also have more signed payments than the account route answers.
  */
 async function storeEvmHistory(dataSource: DataSource): Promise<void> {
-  const address = `0x${'ab'.repeat(20)}`;
+  const { address } = EVM_KEY;
   await dataSource.query(
     `INSERT INTO evm_account_address (wallet_account_id, address) SELECT id, $1 FROM wallet_account`,
     [address],
@@ -3064,13 +3174,13 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
      VALUES ('Base', 900008453, 1000, '0x' || repeat('0', 64), now(), now())`,
   );
   await dataSource.query(
-    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
-     VALUES ('Base', $1, 1000, now(), now())`,
-    [address],
+    `INSERT INTO evm_address (network_id, address, nonce, synced_height, synced_at, history_done_at)
+     VALUES ('Base', $1, $2, 1000, now(), now())`,
+    [address, EVM_NONCE],
   );
   await dataSource.query(
     `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
-     SELECT 'Base', $1, id, 1000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
+     SELECT 'Base', $1, id, 1000000000000000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
     [address],
   );
   const hash = `'0x' || lpad(to_hex(n), 64, '0')`;
@@ -3087,17 +3197,72 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
      FROM generate_series(1, 300) n`,
     [address],
   );
+  await dataSource.query(
+    `WITH prepared AS (
+       INSERT INTO evm_prepared_payment (${EVM_PREPARED_COLUMNS})
+       SELECT gen_random_uuid(), a.id, ${evmPreparedValues('$1', 'a.at * 60 + n', '$2')}
+       FROM (SELECT id, row_number() OVER (ORDER BY id) - 1 AS at FROM wallet_account
+             WHERE id = $3 OR id IN (SELECT wallet_account_id FROM email_login)) a, generate_series(0, 59) n
+       RETURNING *
+     )
+     INSERT INTO evm_outgoing_transaction (${EVM_OUTGOING_COLUMNS}, height, ended_at, next_attempt_at)
+     SELECT id, wallet_account_id, network_id, "from", nonce, version, action, result, call_to, call_value,
+       '0x' || encode(sha256(id::text::bytea), 'hex'), '0x02', 63000000000000, 'confirmed', 900, now(), NULL FROM prepared`,
+    [address, EVM_RECIPIENT, ACCOUNT_ID],
+  );
+}
+
+const EVM_PREPARED_COLUMNS = `id, wallet_account_id, network_id, "from", kind, nonce, version, action, params, type, max_fee,
+  priority_fee, expires_at, submitted_at, state, result, call_to, call_value, call_data, gas_limit, l1_fee, signing_hash`;
+const EVM_OUTGOING_COLUMNS = `prepare_id, wallet_account_id, network_id, "from", nonce, version, action, result, call_to,
+  call_value, hash, raw, fee_ceiling, status`;
+
+/** A payment of 1,000 wei whose estimate is done, as `EVM_PAYMENTS` has it; `submitted` is SQL as well. */
+function evmPreparedValues(from: string, nonce: string, to: string, submitted = 'now()', signingHash?: string): string {
+  const action = `jsonb_build_object('assetId', 'Base:ETH', 'recipient', ${to}::text, 'amount', '1000')`;
+  return `'Base', ${from}, 'payment', ${nonce}, 0, 'transfer', ${action}, 'eip1559', 3000000000, 1000000000,
+    now() + interval '10 minutes', ${submitted}, 'prepared', ${action}, ${to}, 1000, '0x', 21000, 0,
+    ${signingHash ?? `'0x' || repeat('0', 64)`}`;
+}
+
+/** Leaves the account with this one EVM payment in this state, as the sync service left it, or with none. */
+async function storeEvmPayment(
+  dataSource: DataSource,
+  accountId: string,
+  { id, nonce, raw }: (typeof EVM_PAYMENTS)['email'],
+  state: EvmPaymentFixture,
+): Promise<void> {
+  await dataSource.query(`DELETE FROM evm_prepared_payment WHERE wallet_account_id = $1`, [accountId]);
+  if (state === 'none') {
+    return;
+  }
+  const submitted = state === 'broadcast' ? 'now()' : 'NULL';
+  await dataSource.query(
+    `INSERT INTO evm_prepared_payment (${EVM_PREPARED_COLUMNS})
+     VALUES ($1, $2, ${evmPreparedValues('$3', '$4', '$5', submitted)})`,
+    [id, accountId, EVM_KEY.address, nonce, EVM_RECIPIENT],
+  );
+  if (state === 'broadcast') {
+    await dataSource.query(
+      `INSERT INTO evm_outgoing_transaction (${EVM_OUTGOING_COLUMNS})
+       SELECT id, wallet_account_id, network_id, "from", nonce, version, action, result, call_to, call_value, $2, $3,
+         63000000000000, 'broadcast' FROM evm_prepared_payment WHERE id = $1`,
+      [id, decodeTransaction(raw).hash, raw],
+    );
+  }
 }
 
 /**
- * Renews, before each case, what the service refuses once it is too old: the chain tip and the state of the Waystone
- * node (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
- * by `GET /v1/wallet/seed`), which the app signals. So no case fails because the cases before it ran slowly. It stores
- * no new row: a case that needs a missing one still finds none.
+ * Renews, before each case, what the service refuses once it is too old: the chain tip, the state of the Waystone node
+ * and the head and fees of the EVM networks (one minute), which the sync service confirms all the time, and the last use
+ * of the sessions (15 minutes, asked by `GET /v1/wallet/seed`), which the app signals. So no case fails because the
+ * cases before it ran slowly. It stores no new row: a case that needs a missing one still finds none.
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
+  await dataSource.query(`UPDATE evm_chain_head SET synced_at = now()`);
+  await dataSource.query(`UPDATE evm_fee SET synced_at = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);
 }
 

@@ -12,6 +12,45 @@ export class WaystoneStopped extends Error {
 /** The answer was not complete within the time of the call. */
 export class AnswerLateError extends Error {}
 
+const CALL_ENDED = 'the call was ended';
+
+/**
+ * Everything a client does for one call, the read of its login file included, within `timeoutMs` and until `signal`. It
+ * settles at that moment with an error, whatever `work` still waits for, and ends the signal `work` got: an HTTP call
+ * under way closes its connection, and one that has not begun sends nothing any more.
+ */
+export function boundedCall<T>(
+  { timeoutMs, late, signal }: Pick<LoopbackRequest, 'timeoutMs' | 'late' | 'signal'>,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error(CALL_ENDED));
+      return;
+    }
+    const inner = new AbortController();
+    const settle = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', ended);
+    };
+    const fail = (error: Error) => {
+      settle();
+      reject(error);
+    };
+    const end = (error: Error) => {
+      fail(error);
+      inner.abort();
+    };
+    const ended = () => end(new Error(CALL_ENDED));
+    const timer = setTimeout(() => end(new AnswerLateError(late)), timeoutMs);
+    signal?.addEventListener('abort', ended);
+    work(inner.signal).then((value) => {
+      settle();
+      resolve(value);
+    }, fail);
+  });
+}
+
 export type LoopbackRequest = {
   port: number;
   method: 'GET' | 'POST';
@@ -39,7 +78,7 @@ export function loopbackCall(options: LoopbackRequest): Promise<LoopbackAnswer> 
   const { port, method, path, headers, body, timeoutMs, late, maxBytes, signal } = options;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('the call was ended'));
+      reject(new Error(CALL_ENDED));
       return;
     }
     let open = true;
@@ -56,7 +95,7 @@ export function loopbackCall(options: LoopbackRequest): Promise<LoopbackAnswer> 
         reject(error);
       }
     };
-    const ended = () => fail(new Error('the call was ended'));
+    const ended = () => fail(new Error(CALL_ENDED));
     const call = httpRequest({ host: WAYSTONE_NODE_HOST, port, path, method, headers }, (response) => {
       const done = (text: string) => {
         settle();
