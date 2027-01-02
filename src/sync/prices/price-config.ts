@@ -124,7 +124,8 @@ export const BITCOIN_MARKET_ID = 'bitcoin';
 const HISTORY_COIN = `/coins/${BITCOIN_MARKET_ID}/`;
 const QUOTE_IDS = /([?&]ids=)[^&]*/;
 const QUOTE_TIME = 'include_last_updated_at';
-const QUOTE_TIMES = new RegExp(`([?&]${QUOTE_TIME})(?:=[^&]*)?(?=&|$)`, 'g');
+/** Whether a parameter of a query is `QUOTE_TIME`, also when its name is percent-encoded. */
+const isQuoteTime = (parameter: string) => new URLSearchParams(`?${parameter}`).has(QUOTE_TIME);
 
 /** Whether both URLs name the coin at the place the jobs put another one; else they serve Bitcoin only. */
 export function servesEveryCoin(config: PriceSyncConfig): boolean {
@@ -137,11 +138,12 @@ export function servesEveryCoin(config: PriceSyncConfig): boolean {
  */
 export function quoteUrlOf(url: URL, marketIds: readonly string[]): URL {
   const asked = new URL(url);
-  const search = asked.search
-    .replace(QUOTE_IDS, (_match, name: string) => name + marketIds.join(','))
-    .replace(QUOTE_TIMES, '$1=true');
-  const asksTime = asked.searchParams.has(QUOTE_TIME);
-  asked.search = asksTime ? search : `${search}${search ? '&' : '?'}${QUOTE_TIME}=true`;
+  const configured = asked.search === '' ? [] : asked.search.slice(1).split('&');
+  const parameters = configured.map((parameter) => (isQuoteTime(parameter) ? `${QUOTE_TIME}=true` : parameter));
+  if (!configured.some(isQuoteTime)) {
+    parameters.push(`${QUOTE_TIME}=true`);
+  }
+  asked.search = `?${parameters.join('&')}`.replace(QUOTE_IDS, (_match, name: string) => name + marketIds.join(','));
   return asked;
 }
 

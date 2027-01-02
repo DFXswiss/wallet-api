@@ -97,6 +97,24 @@ describe('JobRunner', () => {
     await runner.stop();
   });
 
+  it('runs and records a job that is not part of the health like every other', async () => {
+    const run = async () => {
+      throw new Error('source down');
+    };
+    const { runner, db, metrics, log, timers, advance } = setup([
+      { name: 'main', intervalMs: 100, run: async () => undefined },
+      { name: 'beside', intervalMs: 100, inHealth: false, run },
+    ]);
+    runner.start();
+    await timers.fire();
+    advance(1000);
+    expect(runner.health().map(({ job, healthy }) => [job, healthy])).toEqual([['main', true]]);
+    expect(db.calls.map((call) => call.params)).toContainEqual(['beside', 'Error: source down']);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'beside', result: 'error' })).toBe(1);
+    expect(log.messages('error')).toEqual(['sync job failed']);
+    await runner.stop();
+  });
+
   it('keeps the last success and the last error of the whole runs over a partial one', async () => {
     const results = [async () => undefined, async () => Promise.reject(new Error('node busy'))];
     const { runner, db, metrics, timers, advance } = setup(
@@ -186,6 +204,23 @@ describe('JobRunner', () => {
     await stopped;
     runner.trigger('addresses');
     expect(timers.size).toBe(0);
+  });
+
+  it('tells a job of each trigger with its event, also during a run, and of none while it is stopped', async () => {
+    const triggered = jest.fn();
+    const { runner, timers } = setup([{ name: 'derived', intervalMs: 100, triggered, run: async () => undefined }]);
+    const event = (at: number) => ({ name: 'state', at });
+    runner.trigger('derived', event(1));
+    runner.start();
+    await timers.fire();
+    // The start and the interval are no event.
+    expect(triggered).not.toHaveBeenCalled();
+    runner.trigger('derived', event(2));
+    runner.trigger('derived');
+    expect(triggered.mock.calls).toEqual([[event(2)], [undefined]]);
+    await runner.stop();
+    runner.trigger('derived', event(3));
+    expect(triggered).toHaveBeenCalledTimes(2);
   });
 
   it('waits for a running job when stopping and schedules nothing after', async () => {

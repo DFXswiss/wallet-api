@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../../src/live-events/live-events.listener';
+import { AssetStateStore } from '../../../src/prices/asset-states';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { HealthServer } from '../../../src/sync/health-server';
 import { JobRunner } from '../../../src/sync/job-runner';
@@ -1239,7 +1240,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       };
       const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
       await source.initialize();
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+      const states = new AssetStateStore(source);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening, 10);
@@ -1259,8 +1261,9 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         let delivered: (kinds: readonly string[]) => void = () => undefined;
         const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
         const other = jest.fn();
-        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() });
-        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, close: jest.fn() });
+        const assets = jest.fn();
+        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), assets, close: jest.fn() });
+        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, assets, close: jest.fn() });
         const scan = node.handlers.scantxoutset;
         node.handlers.scantxoutset = busy;
         expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([first]);

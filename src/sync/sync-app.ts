@@ -8,7 +8,7 @@ import { dfxModule } from './dfx/dfx-module';
 import { dfxSwapModule } from './dfx/dfx-swap.module';
 import { evmModule } from './evm/evm-module';
 import { HealthCheck, HealthServer } from './health-server';
-import { JobRunner, SyncJob } from './job-runner';
+import { JobEvent, JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
@@ -26,8 +26,8 @@ export type SyncContext = {
   db: SyncDatabase;
   metrics: SyncMetrics;
   log: SyncLogger;
-  /** Runs a job now, for example after a notification. */
-  trigger(job: string): void;
+  /** Runs a job now, for example after a notification; `event` tells it which input is new. */
+  trigger(job: string, event?: JobEvent): void;
   /**
    * Ends the service while it runs, with exit code 1: for what no retry and no other part can repair, such as a
    * provider of the wrong chain. During the start a module throws instead. `startSync` always sets it.
@@ -141,6 +141,7 @@ export async function startSync(
   const db = deps.connect(config.databaseUrl, deps.log);
   const metrics = new SyncMetrics();
   const modules: SyncModule[] = [];
+  let jobs: SyncJob[] = [];
   let runner: JobRunner | undefined;
   let running: RunningSync | undefined = undefined;
   const trigger = (job: string) => runner?.trigger(job);
@@ -150,7 +151,7 @@ export async function startSync(
     db,
     metrics,
     log: deps.log,
-    trigger,
+    trigger: (job, event) => runner?.trigger(job, event),
     balanceReloads: new BalanceReloads(new BalanceReloadSyncStore(db), deps.log, trigger),
     fatal: (error) => {
       deps.log.error('sync service ends', { error });
@@ -163,13 +164,8 @@ export async function startSync(
     for (const factory of deps.modules) {
       modules.push(await factory(context));
     }
-    runner = new JobRunner(
-      modules.flatMap((module) => module.jobs),
-      new JobStateStore(db),
-      metrics,
-      deps.log,
-      config.staleAfterMs,
-    );
+    jobs = modules.flatMap((module) => module.jobs);
+    runner = new JobRunner(jobs, new JobStateStore(db), metrics, deps.log, config.staleAfterMs);
     for (const module of modules) {
       await module.start?.();
     }
@@ -190,7 +186,7 @@ export async function startSync(
   activeRunner.start();
   deps.log.info('sync service started', {
     environment: config.environment,
-    jobs: activeRunner.health().map((job) => job.job),
+    jobs: jobs.map((job) => job.name),
     port,
   });
   let stopping: Promise<void> | undefined;

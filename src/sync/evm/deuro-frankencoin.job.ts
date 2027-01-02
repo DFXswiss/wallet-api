@@ -93,6 +93,8 @@ export type DeuroFrankencoinDependencies = {
   store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReloads' | 'completeReloads'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
+  /** The state of the block of this time is stored: what is derived from it follows. */
+  onStored?(blockTime: Date): void;
   log: Pick<SyncLogger, 'warn'>;
   /**
    * Takes the reloads a run could end, for what else has to be read for them: whoever takes them ends them with
@@ -239,7 +241,7 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { confirmChain, provider, store, onCompared } = this.deps;
+    const { confirmChain, provider, store, onStored, onCompared } = this.deps;
     for (let left = this.untilTurn(); left > 0; left = this.untilTurn()) {
       await this.wait(left);
     }
@@ -252,6 +254,7 @@ export class DeuroFrankencoinJob implements SyncJob {
     await confirmChain();
     const state = await readContractState(provider);
     const stored = await store.save(state);
+    onStored?.(stored.time);
     this.judgeHead(stored.height, heads, asked);
     const ageMs = Math.max(0, this.now() - stored.time.getTime());
     if (ageMs > STATE_MAX_AGE_MS) {

@@ -2,35 +2,61 @@ import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../pr
 import type { Queryable } from '../database';
 import type { BudgetAnswer } from './history-budget';
 import type { Quote, SeriesPoint } from './price-parsers';
+import { MIGRATED, PriceSchemaState } from './price-schema';
 import { PERIOD_STEP_SECONDS, headWrite } from './price-series';
 
 /** Transaction-scoped lock under which the history requests are counted. */
 export const PRICE_REQUEST_ADVISORY_LOCK = 481201040;
+
+/** SQL of the times of the requests of the last minute in the row `d` of `price_request_day`, and of this one. */
+const RECENT_REQUESTS = `ARRAY(
+           SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
+         ) || now()`;
 
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
 
 type SeriesKey = { asset: string; currency: string; resolution: string; time: number };
 
+/** The newest point of a series. */
+type SeriesHead = { asset: string; currency: string; resolution: string; time: string | number; simulated: boolean };
+
 /** One price the jobs keep: its key in the price tables, its coin at the source, and the base price of the simulator. */
 export type PriceSource = { asset: string; marketId: string; simulatedUsd: number };
 
-/** The current prices of one asset, all with the same source time. */
-export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime: Date };
+/**
+ * The current prices of one asset, all with the same source time. `readAt` is when the answer that holds them was read
+ * from the source, by the clock of the sync service: every job sets it at the moment the answer arrives, also for the
+ * prices of an answer that are stored later. Without it the prices count as read at their write.
+ */
+export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime: Date; readAt?: Date };
+
+/** Prices derived from stored ones (`contract-prices.ts`): nothing was read from a source for them. */
+export type DerivedQuotes = Omit<AssetQuotes, 'readAt'>;
 
 /**
  * Writes `price_quote` and `price_point` (docs/sync-migration-plan.md, step 4) and `price_tick` (added after step 4)
- * of every asset, and counts the history requests in `price_request_day`. Only the sync service writes these tables;
- * the endpoints of wallet-api read them. An `asset` here is the key of the price tables, `price_source.price_asset`.
+ * of every asset, and counts the requests for histories and reloads in `price_request_day`. Only the sync service writes
+ * these tables; the endpoints of wallet-api read them. An `asset` here is the key of the price tables,
+ * `price_source.price_asset`.
  *
  * A series is kept, not fetched again: the current price extends every series (`saveQuotes`), and the source is asked
  * only for steps that have no point (`addPoints`). A point of a past step is never changed.
+ *
+ * Every point says whether the simulator invented it (`price_point.simulated`). A series of an asset other than Bitcoin
+ * never holds both kinds: once an environment changes its source, the series of the former one is dropped, and the
+ * history job fills it from the new one. The points of Bitcoin stay, as the routes of Bitcoin have always read them.
  */
 export class PriceWriter {
-  /** `simulated`: the prices of this writer are invented (`PriceSimulator`); `price_quote` keeps that with the price. */
+  /**
+   * `simulated`: the prices of this writer are invented (`PriceSimulator`); `price_quote` and `price_point` keep that
+   * with the price. `schema` tells whether the migration of the asset prices has run (`PriceSchema`): until it has,
+   * the prices of Bitcoin are written with the statements of the sync service before it, and no other price is.
+   */
   constructor(
     private readonly db: TransactionalDb,
     private readonly simulated = false,
+    private readonly schema: Pick<PriceSchemaState, 'prices'> = MIGRATED,
   ) {}
 
   /**
@@ -55,14 +81,15 @@ export class PriceWriter {
   /**
    * Counts one history request, or answers the limit it would break and counts nothing: `perDay` requests of the UTC
    * day, `perMinute` in any minute. Both are counted in the database, so a restart starts neither again, and one
-   * request at a time, because the jobs of the periods ask at the same time.
+   * request at a time, so two instances of the sync service share one budget.
    */
   async takeRequest(perDay: number, perMinute: number): Promise<BudgetAnswer> {
     return this.db.transaction(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [PRICE_REQUEST_ADVISORY_LOCK]);
       const [used]: { day: number; minute: number }[] = await tx.query(
         `SELECT
-           coalesce((SELECT "count" FROM "price_request_day" WHERE "day" = (now() AT TIME ZONE 'UTC')::date), 0) AS "day",
+           coalesce((SELECT "count" - "reloads" FROM "price_request_day"
+             WHERE "day" = (now() AT TIME ZONE 'UTC')::date), 0) AS "day",
            (SELECT count(*)::int FROM "price_request_day" AS d CROSS JOIN unnest(d."recent") AS r("time")
             WHERE d."day" >= (now() AT TIME ZONE 'UTC')::date - 1 AND r."time" > now() - interval '1 minute') AS "minute"`,
       );
@@ -75,12 +102,40 @@ export class PriceWriter {
       await tx.query(
         `INSERT INTO "price_request_day" AS d ("day", "count", "recent")
          VALUES ((now() AT TIME ZONE 'UTC')::date, 1, ARRAY[now()])
-         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ARRAY(
-           SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
-         ) || now()`,
+         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ${RECENT_REQUESTS}`,
       );
       return 'granted';
     });
+  }
+
+  /**
+   * Counts one request of a reload, or answers false and counts nothing once the reloads of the UTC day sent `perDay`.
+   * The history requests keep their own limit of the day. In their limit of a minute this request counts as well, but it
+   * does not wait for that one: a user waits for it.
+   */
+  async takeReloadRequest(perDay: number): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [PRICE_REQUEST_ADVISORY_LOCK]);
+      const counted = await tx.query(
+        `INSERT INTO "price_request_day" AS d ("day", "count", "recent", "reloads")
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 1, ARRAY[now()], 1)
+         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ${RECENT_REQUESTS},
+           "reloads" = d."reloads" + 1
+         WHERE d."reloads" < $1 RETURNING d."day"`,
+        [perDay],
+      );
+      return counted.length > 0;
+    });
+  }
+
+  /** The current prices of an asset as one text, which differs exactly when one of them does. */
+  async quoteState(asset: string): Promise<string> {
+    const [{ state }]: { state: string }[] = await this.db.query(
+      `SELECT coalesce(string_agg("currency" || '=' || "price" || '/' || "simulated", ',' ORDER BY "currency"), '')
+         AS "state" FROM "price_quote" WHERE "asset" = $1`,
+      [asset],
+    );
+    return state;
   }
 
   /**
@@ -88,106 +143,188 @@ export class PriceWriter {
    * as the current price (`price_quote`, which takes only a newer source time and otherwise keeps its price and only
    * refreshes its sync time), for good as the price at their source time (`price_tick`; a source time already stored
    * stays as it is), and into the series of every period that has a point (`headWrite`), in one database transaction.
-   * `price_tick` takes every price of Bitcoin, which the receipts read, and the first price of each hour of the other
-   * assets. A source time ahead of the database's clock is taken as its now, the sync time of the rows: a price is
-   * never stored for a time it was not yet known at, and `price_quote`, which takes only a newer source time, is not
-   * held by a time in the future. `simulated` always goes with the price it describes: it changes only when the price
-   * does.
+   * `price_tick` takes every price of Bitcoin, which the receipts read, and the first real price of each hour of the
+   * other assets: it has no mark for a simulated one and nothing is ever deleted there. `simulated` always goes with the
+   * price it describes: it changes only when the price does.
+   *
+   * Every answer has the time it was read at (`AssetQuotes.readAt`), and that time decides, not the time or the order
+   * of the writes. A source time ahead of it is taken as it: a price is never stored for a time it was not yet known at,
+   * and `price_quote`, which takes only a newer source time, is not held by a time in the future. So the time a price is
+   * stored for is the same at every write of its answer, however late and however often it is written, and an answer
+   * read earlier never counts as newer than a price whose time had come when it was read later. The read time is the
+   * sync time of the rows: the newest read that had an answer for the price, which a later write of an earlier read
+   * does not move. A read time ahead of the database's clock is taken as its now.
+   *
+   * `derivedSync` is set for prices derived from a contract (`contract-prices.ts`): the sync time of what they are
+   * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
+   * then replaces the stored one, also as the newest point. No history of it can be asked for: its series start with it.
+   *
+   * Before the migration of the asset prices has run (`schema`) only prices of Bitcoin are written, with the statements
+   * of the sync service before it; any other price is refused.
+   *
+   * Answers the sync time of the rows it wrote, unless `derivedSync` is set: then the time of the write.
    */
-  async saveQuotes(prices: readonly AssetQuotes[]): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
-      const now = new Date(clock.now).getTime();
-      const rows = prices.flatMap(({ asset, quotes, sourceTime }) => {
-        const stored = new Date(Math.min(sourceTime.getTime(), now));
-        return quotes.map(({ currency, price }) => ({ asset, currency, price, stored }));
-      });
-      const assets = rows.map((row) => row.asset);
-      const currencies = rows.map((row) => row.currency);
-      const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
-      await tx.query(
-        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
-         SELECT q."asset", q."currency", q."price", q."time", now(), $5
-         FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
-           AS q("asset", "currency", "price", "time")
-         ON CONFLICT ("asset", "currency") DO UPDATE SET
-           "price" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."price"
-             ELSE "price_quote"."price" END,
-           "simulated" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."simulated"
-             ELSE "price_quote"."simulated" END,
-           "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
-           "synced_at" = EXCLUDED."synced_at"`,
-        [...current, this.simulated],
-      );
-      await tx.query(
-        `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")
-         SELECT q."asset", q."currency", q."time", q."price", now()
-         FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
-           AS q("asset", "currency", "price", "time")
-         WHERE q."asset" = $5 OR NOT EXISTS (
-           SELECT 1 FROM "price_tick" AS t
-           WHERE t."asset" = q."asset" AND t."currency" = q."currency"
-             AND t."time" >= date_bin('1 hour', q."time", 'epoch')
-             AND t."time" < date_bin('1 hour', q."time", 'epoch') + interval '1 hour'
-         )
-         ON CONFLICT ("asset", "currency", "time") DO NOTHING`,
-        [...current, PRICE_ASSET],
-      );
-      // One lookup of the primary key per series, never a scan of the points.
-      const heads: { asset: string; currency: string; resolution: string; time: string | number }[] = await tx.query(
-        `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time"
-         FROM unnest($1::text[], $2::text[]) AS k("asset", "currency")
-         CROSS JOIN unnest($3::text[]) AS r("resolution")
-         CROSS JOIN LATERAL (
-           SELECT h."time" FROM "price_point" AS h
-           WHERE h."asset" = k."asset" AND h."currency" = k."currency" AND h."resolution" = r."resolution"
-           ORDER BY h."time" DESC LIMIT 1
-         ) AS p`,
-        [assets, currencies, PRICE_PERIODS],
-      );
-      const newest = new Map(
-        heads.map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
-      );
-      const removals: SeriesKey[] = [];
-      const writes: (SeriesKey & { price: number })[] = [];
-      for (const { asset, currency, price, stored } of rows) {
-        const time = Math.floor(stored.getTime() / 1000);
-        for (const resolution of PRICE_PERIODS) {
-          const write = headWrite(
-            newest.get(`${asset}/${currency}/${resolution}`),
-            time,
-            PERIOD_STEP_SECONDS[resolution],
-          );
-          if (!write) {
-            continue;
-          }
-          if (write.remove !== null) {
-            removals.push({ asset, currency, resolution, time: write.remove });
-          }
-          writes.push({ asset, currency, resolution, time, price });
-        }
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+    return this.db.transaction((tx) => this.write(tx, prices, derivedSync));
+  }
+
+  /**
+   * `saveQuotes` of derived prices in the transaction of `guard`, which runs first: when it answers false nothing is
+   * stored, and the answer is false. For what must only be written while what it was derived from still stands.
+   */
+  async saveGuarded(
+    prices: readonly DerivedQuotes[],
+    derivedSync: Date,
+    guard: (tx: Queryable) => Promise<boolean>,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await guard(tx))) {
+        return false;
       }
-      if (removals.length > 0) {
-        await tx.query(
-          `DELETE FROM "price_point" AS p
-           USING unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
-             AS r("asset", "currency", "resolution", "time")
-           WHERE p."asset" = r."asset" AND p."currency" = r."currency" AND p."resolution" = r."resolution"
-             AND p."time" = to_timestamp(r."time")`,
-          columns(removals),
-        );
+      if (prices.length > 0) {
+        await this.write(tx, prices, derivedSync);
       }
-      if (writes.length > 0) {
-        await tx.query(
-          `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", now()
-           FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
-             AS w("asset", "currency", "resolution", "time", "price")
-           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"`,
-          [...columns(writes), writes.map((write) => write.price)],
-        );
-      }
+      return true;
     });
+  }
+
+  /** What `saveQuotes` does, in the transaction `tx`. */
+  private async write(tx: Queryable, prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+    const derived = derivedSync !== undefined;
+    // Without the migration the table of the points has no mark for a simulated one, and no asset but Bitcoin is kept.
+    const isMigrated = await this.schema.prices();
+    if (!isMigrated && prices.some(({ asset }) => asset !== PRICE_ASSET)) {
+      throw new Error('the migration of the asset prices has not run: only prices of Bitcoin are stored');
+    }
+    const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
+    const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
+    const now = new Date(clock.now).getTime();
+    const rows = prices.flatMap(({ asset, quotes, sourceTime, readAt }) => {
+      const read = Math.min(readAt?.getTime() ?? now, now);
+      // The time the price is stored for follows from the answer and its read alone, whenever it is written.
+      const stored = new Date(Math.min(sourceTime.getTime(), read));
+      return quotes.map(({ currency, price }) => ({ asset, currency, price, stored, read: new Date(read) }));
+    });
+    const assets = rows.map((row) => row.asset);
+    const currencies = rows.map((row) => row.currency);
+    const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
+    // The sync time of each row: the older of the write and what the price is derived from, or the read of the answer.
+    const synced = derived ? derivedSync : rows.map((row) => row.read);
+    const syncedAt = derived ? 'least(now(), $6::timestamptz)' : 'q."read"';
+    const reads = derived ? '' : ', $6::timestamptz[]';
+    await tx.query(
+      `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
+       SELECT q."asset", q."currency", q."price", q."time", ${syncedAt}, $5
+       FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[]${reads})
+         AS q("asset", "currency", "price", "time"${derived ? '' : ', "read"'})
+       ON CONFLICT ("asset", "currency") DO UPDATE SET
+         "price" = CASE WHEN ${isNewer} THEN EXCLUDED."price" ELSE "price_quote"."price" END,
+         "simulated" = CASE WHEN ${isNewer} THEN EXCLUDED."simulated" ELSE "price_quote"."simulated" END,
+         "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
+         "synced_at" = ${derived ? 'EXCLUDED."synced_at"' : 'greatest("price_quote"."synced_at", EXCLUDED."synced_at")'}`,
+      [...current, this.simulated, synced],
+    );
+    await tx.query(
+      `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")
+       SELECT q."asset", q."currency", q."time", q."price", now()
+       FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
+         AS q("asset", "currency", "price", "time")
+       WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (
+         SELECT 1 FROM "price_tick" AS t
+         WHERE t."asset" = q."asset" AND t."currency" = q."currency"
+           AND t."time" >= date_bin('1 hour', q."time", 'epoch')
+           AND t."time" < date_bin('1 hour', q."time", 'epoch') + interval '1 hour'
+       ))
+       ON CONFLICT ("asset", "currency", "time") DO NOTHING`,
+      [...current, PRICE_ASSET, this.simulated],
+    );
+    // One lookup of the primary key per series, never a scan of the points.
+    const mark = isMigrated ? 'h."simulated"' : `${this.simulated} AS "simulated"`;
+    const heads: SeriesHead[] = await tx.query(
+      `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time", p."simulated"
+       FROM unnest($1::text[], $2::text[]) AS k("asset", "currency")
+       CROSS JOIN unnest($3::text[]) AS r("resolution")
+       CROSS JOIN LATERAL (
+         SELECT h."time", ${mark} FROM "price_point" AS h
+         WHERE h."asset" = k."asset" AND h."currency" = k."currency" AND h."resolution" = r."resolution"
+         ORDER BY h."time" DESC LIMIT 1
+       ) AS p`,
+      [assets, currencies, PRICE_PERIODS],
+    );
+    // The newest point tells the source of the whole series of an asset other than Bitcoin.
+    const isOther = (head: SeriesHead) => head.asset !== PRICE_ASSET && head.simulated !== this.simulated;
+    const others = heads.filter(isOther);
+    if (others.length > 0) {
+      await tx.query(
+        `DELETE FROM "price_point" AS p
+         USING unnest($1::text[], $2::text[], $3::text[]) AS s("asset", "currency", "resolution")
+         WHERE p."asset" = s."asset" AND p."currency" = s."currency" AND p."resolution" = s."resolution"`,
+        [others.map((head) => head.asset), others.map((head) => head.currency), others.map((head) => head.resolution)],
+      );
+    }
+    const newest = new Map(
+      heads
+        .filter((head) => !isOther(head))
+        .map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
+    );
+    const removals: SeriesKey[] = [];
+    const writes: (SeriesKey & { price: number; read: Date })[] = [];
+    for (const { asset, currency, price, stored, read } of rows) {
+      const time = Math.floor(stored.getTime() / 1000);
+      for (const resolution of PRICE_PERIODS) {
+        const write = headWrite(
+          newest.get(`${asset}/${currency}/${resolution}`),
+          time,
+          PERIOD_STEP_SECONDS[resolution],
+          derived,
+        );
+        if (!write) {
+          continue;
+        }
+        if (write.remove !== null) {
+          removals.push({ asset, currency, resolution, time: write.remove });
+        }
+        writes.push({ asset, currency, resolution, time, price, read });
+      }
+    }
+    if (removals.length > 0) {
+      await tx.query(
+        `DELETE FROM "price_point" AS p
+         USING unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+           AS r("asset", "currency", "resolution", "time")
+         WHERE p."asset" = r."asset" AND p."currency" = r."currency" AND p."resolution" = r."resolution"
+           AND p."time" = to_timestamp(r."time")`,
+        columns(removals),
+      );
+    }
+    if (writes.length > 0) {
+      // The mark of a simulated point is the parameter before the sync time, where the table has the column.
+      const at = isMigrated ? 7 : 6;
+      const pointSynced = derived ? `least(now(), $${at}::timestamptz)` : 'w."read"';
+      // A point of a step keeps the newest read that wrote it, as the current price does.
+      const kept = derived
+        ? '"synced_at" = EXCLUDED."synced_at", "price" = EXCLUDED."price"'
+        : '"synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at")';
+      await tx.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
+          isMigrated ? ', "simulated"' : ''
+        })
+         SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", ${pointSynced}${
+           isMigrated ? ', $6::boolean' : ''
+         }
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[]${
+           derived ? '' : `, $${at}::timestamptz[]`
+         }) AS w("asset", "currency", "resolution", "time", "price"${derived ? '' : ', "read"'})
+         ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET ${kept}`,
+        [
+          ...columns(writes),
+          writes.map((write) => write.price),
+          ...(isMigrated ? [this.simulated] : []),
+          derived ? derivedSync : writes.map((write) => write.read),
+        ],
+      );
+    }
+    return derived || rows.length === 0 ? new Date(now) : new Date(Math.max(...rows.map((row) => row.read.getTime())));
   }
 
   /** The stored series of (asset, currency, period), oldest first. */
@@ -217,9 +354,18 @@ export class PriceWriter {
     if (points.length === 0) {
       return;
     }
+    // Before the migration of the asset prices the points have no mark, and only those of Bitcoin are kept.
+    const isMigrated = await this.schema.prices();
+    if (!isMigrated && asset !== PRICE_ASSET) {
+      throw new Error('the migration of the asset prices has not run: only prices of Bitcoin are stored');
+    }
     await this.db.query(
-      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time"))
+      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
+        isMigrated ? ', "simulated"' : ''
+      })
+       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time"))${
+         isMigrated ? ', $7::boolean' : ''
+       }
        FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
        WHERE NOT EXISTS (
          SELECT 1 FROM "price_point" AS p
@@ -228,7 +374,53 @@ export class PriceWriter {
            AND p."time" < to_timestamp((floor(s."time" / $6::double precision) + 1) * $6::double precision)
        )
        ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
-      [asset, currency, period, points.map((point) => point.time), points.map((point) => point.price), step],
+      [
+        asset,
+        currency,
+        period,
+        points.map((point) => point.time),
+        points.map((point) => point.price),
+        step,
+        ...(isMigrated ? [this.simulated] : []),
+      ],
+    );
+  }
+
+  /**
+   * Drops the points of the simulator from a series of a real source, and the other way round, so a series never mixes
+   * the two after an environment changed its source. The points of Bitcoin stay.
+   */
+  async dropOtherSource(asset: string, currency: PriceCurrency, period: PricePeriod): Promise<void> {
+    if (asset === PRICE_ASSET) {
+      return;
+    }
+    await this.db.query(
+      `DELETE FROM "price_point"
+       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 AND "simulated" <> $4`,
+      [asset, currency, period, this.simulated],
+    );
+  }
+
+  /** Marks the points of Bitcoin that have no mark and that `isSimulated` tells as those of the simulator. */
+  async markSimulated(isSimulated: (currency: PriceCurrency, time: number, price: number) => boolean): Promise<void> {
+    const rows: { currency: PriceCurrency; resolution: string; time: string | number; price: number }[] =
+      await this.db.query(
+        `SELECT "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price" FROM "price_point"
+         WHERE "asset" = $1 AND NOT "simulated"`,
+        [PRICE_ASSET],
+      );
+    const found = rows
+      .filter((row) => isSimulated(row.currency, Number(row.time), Number(row.price)))
+      .map((row) => ({ ...row, asset: PRICE_ASSET, time: Number(row.time) }));
+    if (found.length === 0) {
+      return;
+    }
+    await this.db.query(
+      `UPDATE "price_point" AS p SET "simulated" = true
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) AS f("asset", "currency", "resolution", "time")
+       WHERE p."asset" = f."asset" AND p."currency" = f."currency" AND p."resolution" = f."resolution"
+         AND p."time" = to_timestamp(f."time")`,
+      columns(found),
     );
   }
 

@@ -1,6 +1,7 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of the
-// prices of every asset (routes, migrations `1799500000000-AssetPrice` and `1799577480000-AssetPriceLink`), of sending
+// prices of every asset (routes, migrations `1799535000000-AssetPrice` and `1799577480000-AssetPriceLink`) and their
+// reload (route, migration `1799561500000-AssetReload`), of sending
 // through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, the position of one asset, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
@@ -50,6 +51,8 @@ module.exports = {
     // The price and the price history of every asset (docs/asset-prices.md).
     '<rootDir>/test/asset-price.spec.ts',
     '<rootDir>/test/asset-price-http.spec.ts',
+    '<rootDir>/test/asset-price-states.spec.ts',
+    '<rootDir>/test/asset-price-reload-http.spec.ts',
     // The reload of the balances (README.md, "Reload of the balances"); the sync side is in test/sync/.
     '<rootDir>/test/balance-reload-http.spec.ts',
     '<rootDir>/test/balance-reload.db-spec.ts',
@@ -178,7 +181,9 @@ module.exports = {
     // The mark of a current price that the price simulator invented (sync side).
     'src/migrations/1799460000000-PriceQuoteSimulated.ts',
     // Where the price of each asset comes from.
-    'src/migrations/1799500000000-AssetPrice.ts',
+    'src/migrations/1799535000000-AssetPrice.ts',
+    // The requests for a reload of an asset.
+    'src/migrations/1799561500000-AssetReload.ts',
     // The price source each asset of the registry names.
     'src/migrations/1799577480000-AssetPriceLink.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).

@@ -24,7 +24,7 @@ its node (section "Events of the Waystone jobs"), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
 signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
-requested, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+requested, the reload of an asset's price, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -89,7 +89,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 | Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | all but the sync service's own `btc_probe_turn`, `evm_block` and `price_request_day`    | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
+| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`    | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
 | `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
@@ -116,6 +116,9 @@ for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and 
 (`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`). A reload of the
 balances is a request row of the same form, without that ID, in a table of its own (`balance_reload`, migration
 `1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
+The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
+`test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
+`reason`, and the trigger the rest, also the `request_id` that names a request to the job.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -163,7 +166,10 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
+history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
+`price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
+An accepted reload of an asset and its end do so for the account that asked (migration `1799561500000-AssetReload`).
+The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
@@ -298,33 +304,47 @@ WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin
 ```
 
 Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
-it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+it then has no price job but `price-reload`, which ends each reload as failed, and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
 stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
 The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
-`price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, the
-others within a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
-What this section says of a series holds for the series of every asset; where another asset differs from Bitcoin,
-asset-prices.md says so. The 503 answers below are those of the Bitcoin routes; the routes of the assets answer an
-unknown price as `null`.
+`price-quotes` asks for all of them in one request. Apart from that, Bitcoin and the other assets have jobs of their own,
+and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and 360 a UTC
+day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
+series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
+Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
+Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
+defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
+hard rule").
 
-| Job                 | Interval | Writes                                                                                                    |
-| ------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `price-quotes`      | 30 s     | `price_quote` per asset and currency, `price_tick`, and the newest point of every series of `price_point` |
-| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes                 |
+| Job                     | Interval             | Writes                                                                                                         |
+| ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `price-quotes`          | 30 s                 | Bitcoin: `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point`       |
+| `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes             |
+| `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
+| `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
+| `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF (asset-prices.md, "Contract")   |
+| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s     |
+| `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
 `last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
-a price without it is malformed. A source time ahead of the database's clock is taken as its
-now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
+a price without it is malformed, and so is one with a time before 2009 or more than an hour ahead. Any other source time
+ahead of the time its answer was read at is taken as that time, whenever the price is written, so no price is stored for
+a time it was not yet known at (asset-prices.md, "Sync jobs"). With the proxy's 60 s cache that is about one row a minute
 per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 
 `price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
-only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`.
+only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`,
+which is the time the answer was read at and never moves back.
+
+The service can start before the migrations of the asset prices have run. The jobs of Bitcoin then write as before
+them, and every other job of this table waits without a read or a write and ends its runs as `partial`, until the
+catalog shows the migrations (asset-prices.md, "Sync jobs", "Before the migrations").
 A series point at a source time it already holds keeps its price, so a current price fetched again for a source time
 already stored changes none of them.
 
@@ -345,7 +365,8 @@ for again only after a restart of the sync service or once the holes change. Eac
 before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
-The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the
+The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
+assets by their own job in one of their own. A series counts as fresh by the
 write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
 every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
@@ -377,8 +398,10 @@ changes only with it, and every path from a fiat amount to real sats treats such
 An amount in sats needs no price and is not affected.
 
 Both price URLs set on `dev` or `stg` turn the simulator off. A simulated current price keeps its mark until a newer price
-of the source replaces it. Points and prices it has already stored stay: `price_tick`
+of the source replaces it. Points and prices of Bitcoin it has already stored stay: `price_tick`
 takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
+`price_point.simulated` marks these points. The simulated series of the other assets are dropped and filled from the
+source ([asset-prices.md](asset-prices.md), "Simulator").
 
 `prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 
@@ -2315,7 +2338,9 @@ written in one transaction. A value that is missing or out of its range, and a `
 reserve, fail the run and store nothing; an older block than the stored one changes nothing. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
-kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
+kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). After each stored state the job
+`price-contracts` derives the price of FPS and WFPS from it ([asset-prices.md](asset-prices.md), "Contract"), and logs a state it
+finds without having been started for exactly that one as `contract price event missed`. While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 
@@ -2426,7 +2451,9 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
 
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
-    while a check is `unhealthy` (section "EVM networks");
+    while a check is `unhealthy` (section "EVM networks"). `jobs` has every job but those with `inHealth: false`
+    (`src/sync/job-runner.ts`): the price jobs of the assets other than Bitcoin and `price-simulated-marks` (section
+    "Prices");
   - `degraded` (200) while a job with `independent: true` in the answer, on which no other part of the service depends
     (section "Waystone regtest node"), has not succeeded within its limit, and while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
@@ -2454,7 +2481,7 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 
 - `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `partial` for a run that
   did only a part of its job's work and is no success of it), `wallet_sync_job_duration_seconds`,
-  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for the price history
+  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for `price-history-assets`
   `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,

@@ -36,7 +36,7 @@ describe('the price simulator', () => {
   });
 
   it('answers the current price of every currency at the start of the minute', async () => {
-    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl), 'bitcoin');
+    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl), 'bitcoin', false, NOW);
     expect(parsed).toEqual({
       quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
       sourceTime: new Date(NOW - 25_000),
@@ -48,7 +48,7 @@ describe('the price simulator', () => {
     const url = quoteUrlOf(SIMULATED_PRICE_CONFIG.quoteUrl, ['bitcoin', 'the-graph', 'unknown-coin']);
     const answer = (await simulator.getJson(url)) as Record<string, unknown>;
     expect(Object.keys(answer)).toEqual(['bitcoin', 'the-graph']);
-    expect(parseSimplePrice(answer, 'the-graph')?.quotes).toEqual(
+    expect(parseSimplePrice(answer, 'the-graph', false, NOW)?.quotes).toEqual(
       PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25, GRT) })),
     );
     await expect(simulator.getJson(new URL('/simple/price', url))).resolves.toEqual({});
@@ -69,7 +69,7 @@ describe('the price simulator', () => {
   });
 
   it('answers the series of the coin in the path, and refuses one it does not know', async () => {
-    const points = parseMarketChart(await simulator.getJson(chartUrl('usd', '7', 'FPS')));
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('usd', '7', 'FPS')), true, NOW);
     expect(points.every((point) => point.price === simulatedPrice('usd', point.time, FPS))).toBe(true);
     await expect(simulator.getJson(chartUrl('usd', '7', 'unknown-coin'))).rejects.toThrow(
       'the price simulator knows no such coin',
@@ -106,7 +106,7 @@ describe('the price simulator', () => {
   it.each(PRICE_PERIODS)('answers a series without a hole for period %s', async (period) => {
     const step = PERIOD_STEP_SECONDS[period];
     const days = HISTORY_DAYS[period] === 'max' ? SIMULATED_MAX_DAYS : Number(HISTORY_DAYS[period]);
-    const points = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
     expect(points).toHaveLength((days * DAY) / step + 1);
     expect(points[points.length - 1].time).toBe(Math.floor(NOW_S / step) * step);
     expect(points.every((point, index) => index === 0 || point.time - points[index - 1].time === step)).toBe(true);
@@ -137,6 +137,7 @@ describe('the price simulator', () => {
         stored.set(`${currency}/${period}`, [...points]);
       }),
       prune: jest.fn(async () => undefined),
+      dropOtherSource: jest.fn(async () => undefined),
     };
     const asked = jest.spyOn(simulator, 'getJson');
     const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), now: () => NOW };
@@ -149,6 +150,7 @@ describe('the price simulator', () => {
         asset: 'btc',
         quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
         sourceTime: new Date(NOW - 25_000),
+        readAt: new Date(NOW),
       },
     ]);
     asked.mockClear();

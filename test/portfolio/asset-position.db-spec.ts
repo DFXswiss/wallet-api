@@ -462,7 +462,7 @@ describe('the position of an account in an asset', () => {
         at(NOW - 20),
         at(NOW - 10),
       ]);
-      const { price } = await new AssetPriceService(new PriceStore(api)).current('XTEST');
+      const price = await new AssetPriceService(new PriceStore(api)).current('XTEST');
       expect(price).toMatchObject({ asset: 'XTEST', state: 'known', source: 'market', chf: 12.5 });
     } finally {
       await source.query(`DELETE FROM "price_source" WHERE "asset" = 'XTEST'`);

@@ -2085,7 +2085,8 @@ one that brought no newer price; `ageSeconds` the seconds since then. `stale` is
 "BTC value".
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the sync service reads the prices at an interval, and no live event tells the open app of a new price.
+the sync service reads the prices at an interval. The live event `assets` names `BTC` when a new price is stored, but it
+belongs to the routes of the next section: a cache may still answer the Bitcoin routes with the former price then.
 
 ## Prices of the assets
 
@@ -2093,8 +2094,19 @@ the sync service reads the prices at an interval, and no live event tells the op
 `GET /v1/wallet/assets/:asset/price/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` its price history with the
 change over the period, for every asset of the registry or listed in `price_source`, for example `BTC`, `ETH` or `ZCHF`.
 Both need no session and have no feature switch. Their `state` is `known`, `stale` or `unknown`; an unknown price is
-`null` with a `reason`, never 0 and never a 503. Errors: 404 `AssetNotFound` for any other asset, and for the history
-400 `CurrencyInvalid` and 400 `PeriodInvalid`.
+`null` with a `reason`, never 0 and never a 503. The live event `assets` (section "Live events") names an asset as soon
+as a new price or history of it is stored, or its `state` changes with time. Errors: 404 `AssetNotFound` for any other
+asset, and for the history 400 `CurrencyInvalid` and 400 `PeriodInvalid`.
+
+With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
+their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
+`changed` or `failed` with a `reason`; a reload within 60 seconds of the last comparison of the same thing is not compared
+and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
+it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`. No request waits for another
+account; one whose own account is locked for more than 200 ms, or that comes while another request of the account is
+still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing
+changes. Both routes need no key: a password account (e-mail login) gets the
+reload exactly as a PRF account does ([docs/asset-prices.md](docs/asset-prices.md#reload)).
 
 `GET /v1/wallet/assets/:asset/position?currency=chf|eur|usd&period=1d|1w|1m|1y|all` answers what the account of the
 session holds of one asset of the registry: amount and value summed over all networks as in `holdings` of
@@ -6091,6 +6103,9 @@ data: {}
 event: changed
 data: {"kinds":["chain","portfolio"]}
 
+event: assets
+data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
+
 : hb
 ```
 
@@ -6110,6 +6125,11 @@ data: {"kinds":["chain","portfolio"]}
   link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- `assets` names the assets whose answer of the price (`price`) or price history (`history`) route changed, by asset key
+  (section "Prices of the assets"): because a new one was stored, because time alone made it `stale` or `unknown`,
+  which this service tells at that instant, or because it is `known` again. Prices are the same for every account, so every open stream gets it, those
+  of 100 ms in one event. It carries no price; the client reads the routes of the assets it shows and ignores the other
+  keys ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 - The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
   stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
@@ -6133,6 +6153,9 @@ data: {"kinds":["chain","portfolio"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `assetReload` belongs to one account: a reload of an asset was accepted for it, or has ended. The app reads the
+  progress of the reload it shows (section "Prices of the assets"); it also does so after `ready`. What the reload found
+  new comes as `assets`.
 - The kind `balanceReload` belongs to one account: a reload of its balances was accepted, or has ended; the progress tells
   which (section "Reload of the balances"). An app that shows the reload as running reads the progress again; any other
   ignores it.
@@ -6185,6 +6208,13 @@ Each process of wallet-api holds one
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all. The
 waiting `GET /v1/wallet/spark/send/:id` have a channel and a connection of their own (section "Spark sends", "Waiting
 for a change"): its payloads name a send or a session, which no stream gets, and it does not depend on `liveUpdates`.
+The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
+`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
+`asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
+last told. Those of the migration `1799561500000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
+that asked. While a stream is open, each
+process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
+([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

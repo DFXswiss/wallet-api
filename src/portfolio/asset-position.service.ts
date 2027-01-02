@@ -43,14 +43,14 @@ export class AssetPositionService {
     const period = parsePeriod(rawPeriod);
     return readSnapshot(this.dataSource, async (db) => {
       const prices = new AssetPriceService(new PriceStore(db));
-      const { price } = await prices.current(asset, now, currency);
+      const price = await prices.current(asset, now, currency);
       const store = new PortfolioStore(db);
       const entries = await store.entries(asset);
       if (entries.length === 0) {
         // Listed for prices, but no asset of this wallet.
         throw walletError(404, 'AssetNotFound');
       }
-      const { history } = await prices.history(asset, currency, period, now);
+      const history = await prices.history(asset, currency, period, now);
       const held = entries.some(({ assetId }) => this.kept(assetId))
         ? this.held(asset, await this.portfolio.stored(store, walletAccountId, currency, now), price[currency])
         : UNAVAILABLE;

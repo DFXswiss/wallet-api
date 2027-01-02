@@ -1,6 +1,15 @@
+import { PRICE_CURRENCIES, PRICE_PERIODS, PricePeriod } from '../../src/prices/price-periods';
 import { SyncDatabase } from '../../src/sync/database';
 import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
-import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
+import {
+  BudgetAnswer,
+  HISTORY_REQUESTS_PER_DAY,
+  RELOAD_REQUESTS_PER_DAY,
+  RequestBudget,
+  UNLIMITED,
+  UNLIMITED_RELOADS,
+  historyBudget,
+} from '../../src/sync/prices/history-budget';
 import {
   PriceAccess,
   checkPriceUrl,
@@ -13,8 +22,15 @@ import {
   readPriceSyncConfig,
   servesEveryCoin,
 } from '../../src/sync/prices/price-config';
-import { SeriesPoint, parseMarketChart, parseSimplePrice } from '../../src/sync/prices/price-parsers';
 import {
+  SOURCE_TIME_AHEAD,
+  SOURCE_TIME_MIN,
+  SeriesPoint,
+  parseMarketChart,
+  parseSimplePrice,
+} from '../../src/sync/prices/price-parsers';
+import {
+  GAP_STEPS,
   PERIOD_STEP_SECONDS,
   headWrite,
   isAskedEveryRun,
@@ -24,24 +40,35 @@ import {
   seriesHoles,
   stepOf,
 } from '../../src/sync/prices/price-series';
-import { PRICE_REQUEST_ADVISORY_LOCK, PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
+import { AssetQuotes, PRICE_REQUEST_ADVISORY_LOCK, PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
+import { MIGRATED, PriceSchema, afterMigration } from '../../src/sync/prices/price-schema';
+import { simulatedPrice } from '../../src/sync/prices/price-simulator';
 import {
+  ASSET_HISTORY_JOB,
+  ASSET_QUOTE_JOB,
   BUDGET_RETRY_MS,
   FAILED_RETRY_MAX_MS,
   FAILED_RETRY_MS,
   HISTORY_DAYS,
   HISTORY_INTERVAL_MS,
   HISTORY_MAX_BYTES,
+  QUOTE_ANSWER_EVENT,
   QUOTE_INTERVAL_MS,
   QUOTE_JOB,
   QUOTE_MAX_BYTES,
+  SIMULATED_MARKS_JOB,
+  SOURCES_TIMEOUT_MS,
   UNFILLED_RETRY_MS,
   priceJobs,
   pricesModule,
 } from '../../src/sync/prices/prices.module';
+import { JobEvent, JobRunner, SyncJob } from '../../src/sync/job-runner';
+import { JobStateStore } from '../../src/sync/job-state.store';
+import { SyncMetrics } from '../../src/sync/metrics';
 import { SyncContext } from '../../src/sync/sync-app';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
 import { MemoryLogger, RecordingDb } from './support/fakes';
+import { ManualTimers, settle } from './support/timers';
 
 const QUOTE_URL = 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd';
 const ASKED_QUOTE_URL = `${QUOTE_URL}&include_last_updated_at=true`;
@@ -250,6 +277,12 @@ describe('price sync configuration', () => {
     ['is on already', '?ids=a&include_last_updated_at=true&x=1', '?ids=b&include_last_updated_at=true&x=1'],
     ['is off', '?include_last_updated_at=false&ids=a', '?include_last_updated_at=true&ids=b'],
     ['has no value', '?ids=a&include_last_updated_at', '?ids=b&include_last_updated_at=true'],
+    ['is off and encoded', '?include%5Flast_updated_at=false&ids=a', '?include_last_updated_at=true&ids=b'],
+    [
+      'is another one',
+      '?ids=a&include_last_updated_at_x=1',
+      '?ids=b&include_last_updated_at_x=1&include_last_updated_at=true',
+    ],
   ])('asks for the time of the prices when the parameter %s', (_case, configured, asked) => {
     expect(quoteUrlOf(new URL(`https://p.example/simple${configured}`), ['b']).search).toBe(asked);
   });
@@ -263,6 +296,10 @@ describe('price sync configuration', () => {
 });
 
 describe('price parsers', () => {
+  /** `count` hourly entries of a market chart, oldest first. */
+  const entries = (count: number) =>
+    Array.from({ length: count }, (_, index) => [1_710_000_000_000 + index * 3_600_000, index + 1]);
+
   it('reads the wallet currencies of a simple price answer and its time', () => {
     expect(
       parseSimplePrice(
@@ -311,8 +348,20 @@ describe('price parsers', () => {
     ['a string time', { bitcoin: { chf: 1, last_updated_at: '1' } }],
     ['a negative time', { bitcoin: { chf: 1, last_updated_at: -1 } }],
     ['a time that is not finite', { bitcoin: { chf: 1, last_updated_at: NaN } }],
+    ['a time no date can have', { bitcoin: { chf: 1, last_updated_at: 1e13 } }],
+    ['a time in milliseconds', { bitcoin: { chf: 1, last_updated_at: NOW } }],
+    ['a time more than an hour ahead', { bitcoin: { chf: 1, last_updated_at: NOW / 1000 + 3601 } }],
+    ['a time before the first block', { bitcoin: { chf: 1, last_updated_at: SOURCE_TIME_MIN - 1 } }],
   ])('refuses a simple price answer with %s', (_case, body) => {
-    expect(() => parseSimplePrice(body, 'bitcoin')).toThrow('malformed price answer');
+    expect(() => parseSimplePrice(body, 'bitcoin', false, NOW)).toThrow('malformed price answer');
+  });
+
+  it.each([
+    ['the first block', SOURCE_TIME_MIN],
+    ['an hour ahead', NOW / 1000 + SOURCE_TIME_AHEAD],
+  ])('takes a source time up to %s', (_case, time) => {
+    const parsed = parseSimplePrice({ bitcoin: { chf: 1, last_updated_at: time } }, 'bitcoin', false, NOW);
+    expect(parsed?.sourceTime).toEqual(new Date(time * 1000));
   });
 
   it('reads a market chart into seconds, oldest first, one point per second', () => {
@@ -324,10 +373,13 @@ describe('price parsers', () => {
           [1_700_000_000_999, 2],
         ],
       }),
-    ).toEqual([
-      { time: 1_700_000_000, price: 2 },
-      { time: 1_700_000_600, price: 3 },
-    ]);
+    ).toEqual({
+      points: [
+        { time: 1_700_000_000, price: 2 },
+        { time: 1_700_000_600, price: 3 },
+      ],
+      leftOut: 0,
+    });
   });
 
   it.each<[string, unknown]>([
@@ -343,13 +395,51 @@ describe('price parsers', () => {
     ['a string time', { prices: [['1', 1]] }],
     ['a time that is not finite', { prices: [[Infinity, 1]] }],
     ['a zero time', { prices: [[0, 1]] }],
+    ['a time in seconds', { prices: [[1_700_000_000, 1], ...entries(30)] }],
   ])('refuses a market chart with %s', (_case, body) => {
     expect(() => parseMarketChart(body)).toThrow('malformed price history');
   });
 
   it('takes an empty market chart where a coin may have no trades', () => {
-    expect(parseMarketChart({ prices: [] }, true)).toEqual([]);
+    expect(parseMarketChart({ prices: [] }, true)).toEqual({ points: [], leftOut: 0 });
     expect(() => parseMarketChart({}, true)).toThrow('malformed price history');
+  });
+
+  it.each<[string, unknown]>([
+    ['a time in seconds', [1_700_000_000, 1]],
+    ['a time before the first block', [SOURCE_TIME_MIN * 1000 - 1, 1]],
+    ['a time more than an hour ahead', [NOW + 3_600_001, 1]],
+    ['a time no date can have', [1e16, 1]],
+    ['a time that is no number', ['1', 1]],
+    ['a price that is not positive', [1_700_000_000_000, 0]],
+    ['no price', [1_700_000_000_000]],
+    ['no pair', null],
+  ])('leaves an entry with %s out of the chart of another coin, wherever it stands', (_case, bad) => {
+    const good = entries(9);
+    const { points } = parseMarketChart({ prices: good }, true, NOW);
+    for (const prices of [
+      [bad, ...good],
+      [...good, bad],
+    ]) {
+      expect(parseMarketChart({ prices }, true, NOW)).toEqual({ points, leftOut: 1 });
+    }
+    // More than a tenth of the entries: the whole answer is malformed.
+    expect(() => parseMarketChart({ prices: [bad, ...good.slice(1)] }, true, NOW)).toThrow('malformed price history');
+  });
+
+  it('refuses a chart with a malformed entry whose other entries are out of order', () => {
+    const prices = [[1_700_000_000, 1], ...entries(20).reverse()];
+    expect(() => parseMarketChart({ prices }, true, NOW)).toThrow('malformed price history');
+  });
+
+  it('takes the times of a chart up to the bounds of a source time', () => {
+    const prices = [
+      [SOURCE_TIME_MIN * 1000, 1],
+      [NOW + SOURCE_TIME_AHEAD * 1000, 2],
+    ];
+    const { points, leftOut } = parseMarketChart({ prices }, true, NOW);
+    expect(points.map((point) => point.time)).toEqual([SOURCE_TIME_MIN, NOW / 1000 + SOURCE_TIME_AHEAD]);
+    expect(leftOut).toBe(0);
   });
 });
 
@@ -479,7 +569,7 @@ describe('PriceWriter', () => {
             { asset: 'btc', currency: 'chf', resolution: '1y', time: T + 120 },
             { asset: 'btc', currency: 'usd', resolution: '1d', time: T - 300 },
             // Another asset's series is no series of this price.
-            { asset: 'ETH', currency: 'usd', resolution: '1w', time: T },
+            { asset: 'ETH', currency: 'usd', resolution: '1w', time: T, simulated: false },
           ]
         : [],
     );
@@ -506,13 +596,18 @@ describe('PriceWriter', () => {
       [1, 2],
       [sourceTime, sourceTime],
     ];
+    // An answer without a read time counts as read at its write: the clock of the database is its sync time.
+    const clock = new Date((T + 7200) * 1000);
+    // One statement decides and writes: the newer source time wins, and the sync time is never moved back.
     expect(tx.calls[1].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
-    expect(tx.calls[1].params).toEqual([...current, false]);
+    expect(tx.calls[1].sql).toContain('EXCLUDED."source_time" > "price_quote"."source_time"');
+    expect(tx.calls[1].sql).toContain('"synced_at" = greatest("price_quote"."synced_at", EXCLUDED."synced_at")');
+    expect(tx.calls[1].params).toEqual([...current, false, [clock, clock]]);
     // Every current price of Bitcoin is kept for good at its source time; a source time already stored stays.
     expect(tx.calls[2].sql).toContain('INSERT INTO "price_tick"');
-    expect(tx.calls[2].sql).toContain('WHERE q."asset" = $5 OR NOT EXISTS (');
+    expect(tx.calls[2].sql).toContain('WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (');
     expect(tx.calls[2].sql).toContain('ON CONFLICT ("asset", "currency", "time") DO NOTHING');
-    expect(tx.calls[2].params).toEqual([...current, 'btc']);
+    expect(tx.calls[2].params).toEqual([...current, 'btc', false]);
     expect(tx.calls[3].params).toEqual([
       ['btc', 'btc'],
       ['chf', 'usd'],
@@ -522,7 +617,9 @@ describe('PriceWriter', () => {
     // point (chf all, usd but 1d) is left to the history job.
     expect(tx.calls[4].params).toEqual([['btc'], ['chf'], ['1d'], [T + 60]]);
     // A point at a source time it already holds keeps its price, like price_quote and price_tick.
-    expect(tx.calls[5].sql).toContain('DO UPDATE SET "synced_at" = EXCLUDED."synced_at"');
+    expect(tx.calls[5].sql).toContain(
+      'DO UPDATE SET "synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at")',
+    );
     expect(tx.calls[5].sql).not.toContain('"price" = EXCLUDED."price"');
     expect(tx.calls[5].params).toEqual([
       Array(4).fill('btc'),
@@ -530,7 +627,50 @@ describe('PriceWriter', () => {
       ['1d', '1m', '1y', '1d'],
       Array(4).fill(T + 120),
       [1, 1, 1, 2],
+      false,
+      Array(4).fill(clock),
     ]);
+  });
+
+  it('drops a series of the other source instead of extending it, but never one of Bitcoin', async () => {
+    const { writer, tx } = writerWith((sql) =>
+      isHeads(sql)
+        ? [
+            { asset: 'btc', currency: 'chf', resolution: '1d', time: T, simulated: true },
+            { asset: 'ETH', currency: 'chf', resolution: '1d', time: T, simulated: true },
+            { asset: 'ETH', currency: 'chf', resolution: '1w', time: T, simulated: false },
+          ]
+        : [],
+    );
+    const quotes = [{ currency: 'chf' as const, price: 1 }];
+    const sourceTime = new Date((T + 300) * 1000);
+    await writer.prices.saveQuotes(['btc', 'ETH'].map((asset) => ({ asset, quotes, sourceTime })));
+    const deletes = tx.calls.filter((call) => call.sql.includes('DELETE FROM'));
+    expect(deletes.map((call) => call.params)).toEqual([
+      [['ETH'], ['chf'], ['1d']],
+      [['ETH'], ['chf'], ['1w'], [T]],
+    ]);
+    expect(tx.calls[tx.calls.length - 1].params).toEqual([
+      ['btc', 'ETH'],
+      ['chf', 'chf'],
+      ['1d', '1w'],
+      [T + 300, T + 300],
+      [1, 1],
+      false,
+      Array(2).fill(new Date((T + 7200) * 1000)),
+    ]);
+  });
+
+  it.each([
+    ['real', false],
+    ['simulated', true],
+  ])('drops the points of the other source than the %s one, but none of Bitcoin', async (_case, simulated) => {
+    const { writer, db } = writerWith(undefined, undefined, simulated);
+    await writer.prices.dropOtherSource('btc', 'chf', '1d');
+    expect(db.calls).toHaveLength(0);
+    await writer.prices.dropOtherSource('ETH', 'chf', '1d');
+    expect(db.calls[0].sql).toContain('"simulated" <> $4');
+    expect(db.calls[0].params).toEqual(['ETH', 'chf', '1d', simulated]);
   });
 
   it('marks the current prices of the simulator as simulated', async () => {
@@ -538,7 +678,7 @@ describe('PriceWriter', () => {
     const sourceTime = new Date(T * 1000);
     await writer.saveQuotes([{ currency: 'chf', price: 1 }], sourceTime);
     expect(tx.calls[1].sql).toContain('INSERT INTO "price_quote"');
-    expect(tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [sourceTime], true]);
+    expect(tx.calls[1].params).toEqual([['btc'], ['chf'], [1], [sourceTime], true, [new Date((T + 7200) * 1000)]]);
   });
 
   it('stores each asset with its own source time', async () => {
@@ -548,7 +688,15 @@ describe('PriceWriter', () => {
       { asset: 'btc', quotes: [{ currency: 'chf', price: 1 }], sourceTime: first },
       { asset: 'ETH', quotes: [{ currency: 'usd', price: 2 }], sourceTime: second },
     ]);
-    expect(tx.calls[1].params).toEqual([['btc', 'ETH'], ['chf', 'usd'], [1, 2], [first, second], false]);
+    const clock = new Date((T + 7200) * 1000);
+    expect(tx.calls[1].params).toEqual([
+      ['btc', 'ETH'],
+      ['chf', 'usd'],
+      [1, 2],
+      [first, second],
+      false,
+      [clock, clock],
+    ]);
   });
 
   it('reads the prices to keep, those of contracts only for the simulator', async () => {
@@ -571,10 +719,27 @@ describe('PriceWriter', () => {
     const { writer, tx, transaction } = writerWith((sql) => (sql.includes('AS "minute"') ? [used] : []));
     await expect(writer.prices.takeRequest(1000, 10)).resolves.toBe(answer);
     expect(transaction).toHaveBeenCalledTimes(1);
-    // The lock first: the jobs of the periods ask at the same time.
+    // The lock first: two instances of the sync service may ask at the same time.
     expect(tx.calls[0].params).toEqual([PRICE_REQUEST_ADVISORY_LOCK]);
     const counted = tx.calls.filter((call) => call.sql.includes('INSERT INTO "price_request_day"'));
     expect(counted).toHaveLength(answer === 'granted' ? 1 : 0);
+  });
+
+  it.each([
+    [true, [{ day: '2027-01-15' }]],
+    [false, []],
+  ])('answers %s for a request of a reload when the database counted %j', async (answer, counted) => {
+    const { writer, tx, transaction } = writerWith((sql) => (sql.includes('INSERT INTO') ? counted : []));
+    await expect(writer.prices.takeReloadRequest(240)).resolves.toBe(answer);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    // Under the lock of the history requests, which are counted in the same row.
+    expect(tx.calls.map((call) => call.params)).toEqual([[PRICE_REQUEST_ADVISORY_LOCK], [240]]);
+  });
+
+  it('reads the current prices of an asset as one text', async () => {
+    const { writer, db } = writerWith(() => [{ state: 'chf=1/false' }]);
+    await expect(writer.prices.quoteState('ETH')).resolves.toBe('chf=1/false');
+    expect(db.calls[0].params).toEqual(['ETH']);
   });
 
   it("takes a source time ahead of the database's clock as its now, for the price, the tick and the series", async () => {
@@ -586,6 +751,134 @@ describe('PriceWriter', () => {
     expect(tx.calls[1].params[3]).toEqual([new Date(T * 1000 + 500)]);
     expect(tx.calls[2].params[3]).toEqual([new Date(T * 1000 + 500)]);
     expect(tx.calls[4].params[3]).toEqual([T]);
+  });
+
+  it('stores an answer for the time it was read at, whenever and however often it is written', async () => {
+    const named = new Date((T + 3600) * 1000);
+    const readAt = new Date(T * 1000);
+    const quotes = [{ currency: 'chf' as const, price: 1 }];
+    // At once, 20 minutes after the read, and after the time the answer named: the same times each.
+    for (const clock of [T, T + 1200, T + 7200]) {
+      const { writer, tx } = writerWith(
+        (sql) => (isHeads(sql) ? [{ asset: 'btc', currency: 'chf', resolution: '1d', time: T - 300 }] : []),
+        new Date(clock * 1000),
+      );
+      const syncedAt = await writer.prices.saveQuotes([{ asset: 'btc', quotes, sourceTime: named, readAt }]);
+      // The source time is the read time, which is also the sync time: no later write makes the answer newer.
+      expect(tx.calls[1].params.slice(3)).toEqual([[readAt], false, [readAt]]);
+      expect(tx.calls[2].params[3]).toEqual([readAt]);
+      expect(tx.calls[4].params.slice(3)).toEqual([[T], [1], false, [readAt]]);
+      expect(syncedAt).toEqual(readAt);
+    }
+    // A source time that had come when the answer was read is stored as it is.
+    const { writer, tx } = writerWith(() => [], new Date((T + 7200) * 1000));
+    const real = new Date((T - 60) * 1000);
+    await writer.prices.saveQuotes([{ asset: 'btc', quotes, sourceTime: real, readAt }]);
+    expect(tx.calls[1].params.slice(3)).toEqual([[real], false, [readAt]]);
+  });
+
+  it("takes a read time ahead of the database's clock as its now", async () => {
+    const { writer, tx } = writerWith(() => [], new Date(T * 1000));
+    const ahead = new Date((T + 5) * 1000);
+    const quotes = [{ currency: 'chf' as const, price: 1 }];
+    const syncedAt = await writer.prices.saveQuotes([{ asset: 'btc', quotes, sourceTime: ahead, readAt: ahead }]);
+    expect(tx.calls[1].params.slice(3)).toEqual([[new Date(T * 1000)], false, [new Date(T * 1000)]]);
+    expect(syncedAt).toEqual(new Date(T * 1000));
+  });
+
+  describe('before the migration of the asset prices', () => {
+    const old = { prices: async () => false };
+    const head = { asset: 'btc', currency: 'chf', resolution: '1d', time: T - 300 };
+    const oldWriter = (simulated: boolean) => {
+      const tx = new RecordingDb((sql) => {
+        if (sql.includes('SELECT now()')) {
+          return [{ now: new Date(T * 1000) }];
+        }
+        // The literal the statement reads in place of the missing column.
+        return isHeads(sql) ? [{ ...head, simulated }] : [];
+      });
+      const transaction = async (work: (q: RecordingDb) => Promise<unknown>) => work(tx);
+      return {
+        tx,
+        writer: new PriceWriter(Object.assign(new RecordingDb(), { transaction }) as never, simulated, old),
+      };
+    };
+
+    it.each([false, true])('writes Bitcoin without the mark of a point, simulated: %s', async (simulated) => {
+      const { tx, writer } = oldWriter(simulated);
+      const quotes = [{ currency: 'chf' as const, price: 1 }];
+      await writer.saveQuotes([{ asset: 'btc', quotes, sourceTime: new Date(T * 1000) }]);
+      const [, , , heads, points] = tx.calls;
+      expect(heads.sql).not.toContain('h."simulated"');
+      expect(heads.sql).toContain(`${simulated} AS "simulated"`);
+      expect(points.sql).toContain('INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price",');
+      expect(points.sql).not.toContain('"simulated"');
+      expect(points.sql).not.toContain('$7');
+      expect(points.params).toEqual([['btc'], ['chf'], ['1d'], [T], [1], [new Date(T * 1000)]]);
+      // The series of Bitcoin is never dropped for the source of its newest point.
+      expect(tx.calls).toHaveLength(5);
+      await writer.addPoints('btc', 'chf', '1d', [{ time: T, price: 1 }], 300);
+    });
+
+    it('fills the series of Bitcoin without the mark, and refuses the price of any other asset', async () => {
+      const db = new RecordingDb();
+      const writer = new PriceWriter(Object.assign(db, { transaction: jest.fn() }) as never, true, old);
+      await writer.addPoints('btc', 'chf', '1d', [{ time: T, price: 1 }], 300);
+      expect(db.calls[0].sql).not.toContain('"simulated"');
+      expect(db.calls[0].params).toEqual(['btc', 'chf', '1d', [T], [1], 300]);
+      const refused = 'the migration of the asset prices has not run: only prices of Bitcoin are stored';
+      await expect(writer.addPoints('ETH', 'chf', '1d', [{ time: T, price: 1 }], 300)).rejects.toThrow(refused);
+      const { tx, writer: quotes } = oldWriter(false);
+      const eth = { asset: 'ETH', quotes: [{ currency: 'chf' as const, price: 1 }], sourceTime: new Date(T * 1000) };
+      await expect(quotes.saveQuotes([eth])).rejects.toThrow(refused);
+      expect(tx.calls).toEqual([]);
+    });
+  });
+
+  describe('the schema of the asset prices', () => {
+    it('asks the catalog until the migrations ran, and never again after that', async () => {
+      const columns = new Set<string>();
+      const db = new RecordingDb((_sql, [table, column]) => (columns.has(`${table}.${column}`) ? [{}] : []));
+      const schema = new PriceSchema(db);
+      await expect(Promise.all([schema.prices(), schema.reloads()])).resolves.toEqual([false, false]);
+      columns.add('price_point.simulated');
+      await expect(Promise.all([schema.prices(), schema.reloads()])).resolves.toEqual([true, false]);
+      columns.add('asset_reload.request_id');
+      await expect(Promise.all([schema.prices(), schema.reloads()])).resolves.toEqual([true, true]);
+      const asked = db.calls.length;
+      await expect(Promise.all([schema.prices(), schema.reloads()])).resolves.toEqual([true, true]);
+      expect(db.calls).toHaveLength(asked);
+      expect(db.calls[0].sql).toContain('"attrelid" = to_regclass($1)');
+      expect(db.calls[0].sql).toContain('NOT "attisdropped"');
+      await expect(Promise.all([MIGRATED.prices(), MIGRATED.reloads()])).resolves.toEqual([true, true]);
+    });
+
+    it('lets a job wait as itself: its name, its interval, its place beside /health and its events', async () => {
+      let isReady = false;
+      const job = {
+        name: 'price-x',
+        intervalMs: 5,
+        inHealth: false,
+        independent: true,
+        triggered: jest.fn(),
+        advancedAt: () => 7,
+        run: jest.fn(async () => ({ lagSeconds: 1 })),
+      };
+      const log = new MemoryLogger();
+      const waiting = afterMigration(job, async () => isReady, log);
+      expect(waiting).toMatchObject({ name: 'price-x', intervalMs: 5, inHealth: false, independent: true });
+      expect(waiting.advancedAt?.()).toBe(7);
+      expect(afterMigration({ ...job, advancedAt: undefined }, async () => true, log).advancedAt).toBeUndefined();
+      // An event that comes while it waits is not lost: the job is told, and finds it with its first run.
+      waiting.triggered?.({ name: 'answer', at: 1 });
+      expect(job.triggered).toHaveBeenCalledWith({ name: 'answer', at: 1 });
+      await expect(waiting.run()).resolves.toEqual({ partial: true });
+      await expect(waiting.run()).resolves.toEqual({ partial: true });
+      expect(job.run).not.toHaveBeenCalled();
+      expect(log.entries).toHaveLength(1);
+      isReady = true;
+      await expect(waiting.run()).resolves.toEqual({ lagSeconds: 1 });
+    });
   });
 
   it('takes the clock as a string, as a driver may give it', async () => {
@@ -637,7 +930,7 @@ describe('PriceWriter', () => {
     );
     expect(db.calls[0].sql).toContain('ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING');
     expect(db.calls[0].sql).toContain('WHERE NOT EXISTS (');
-    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2], 86_400]);
+    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2], 86_400, false]);
   });
 
   it('drops the points before the period but the newest of them close to its start', async () => {
@@ -670,6 +963,11 @@ describe('price series', () => {
     expect(headWrite(T, T + 4 * 300, 300)).toBeNull();
     // Measured in seconds, as the stale end of `seriesHoles`: three steps of the step index can be almost four in time.
     expect(headWrite(T, T + 4 * 300 - 1, 300)).toBeNull();
+    // A price without a history at its source starts its series and goes on after any gap, but never backwards.
+    expect(headWrite(undefined, T, 300, true)).toEqual({ remove: null });
+    expect(headWrite(T, T + 40 * 300, 300, true)).toEqual({ remove: null });
+    expect(headWrite(T, T + 299, 300, true)).toEqual({ remove: T });
+    expect(headWrite(T + 10, T + 9, 300, true)).toBeNull();
   });
 
   it('keeps each period from its length back, and all of `all`', () => {
@@ -762,11 +1060,19 @@ describe('price jobs', () => {
   const config = readPriceSyncConfig(ENV)!;
   const NOW_S = NOW / 1000;
   const chart = (times: readonly number[]) => ({ prices: times.map((time, index) => [time * 1000, index + 1]) });
-  const covered = (period: '1d' | '1w', count: number) =>
+  const covered = (period: PricePeriod, count: number, end = NOW_S) =>
     Array.from({ length: count }, (_, index) => ({
-      time: NOW_S - (count - 1 - index) * (period === '1d' ? 300 : 3600),
+      time: end - (count - 1 - index) * PERIOD_STEP_SECONDS[period],
       price: 1,
     }));
+  const FULL = { '1d': 289, '1w': 169, '1m': 721, '1y': 366, all: 366 };
+  /** Stored series without a hole but in `period`, whose series `stored` answers. */
+  const only =
+    (period: string, stored: (currency: string) => SeriesPoint[] = () => [], clock = () => NOW) =>
+    (currency: string, asked: string) =>
+      asked === period
+        ? stored(currency)
+        : covered(asked as PricePeriod, FULL[asked as PricePeriod], Math.floor(clock() / 1000));
 
   const BTC: PriceSource = { asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 };
   const ETH: PriceSource = { asset: 'ETH', marketId: 'ethereum', simulatedUsd: 3000 };
@@ -777,11 +1083,12 @@ describe('price jobs', () => {
   function setup(
     answer: (url: URL) => unknown,
     stored: (currency: string, period: string, asset: string) => SeriesPoint[] = () => [],
-    { sources = [BTC], budget = UNLIMITED, using = config, clock = () => NOW } = {} as {
+    { sources = [BTC], budget = UNLIMITED, using = config, clock = () => NOW, stopping } = {} as {
       sources?: PriceSource[];
       budget?: RequestBudget;
       using?: typeof config;
       clock?: () => number;
+      stopping?: () => boolean;
     },
   ) {
     const client = {
@@ -789,40 +1096,108 @@ describe('price jobs', () => {
     };
     const writer = {
       sources: jest.fn(async () => sources),
-      saveQuotes: jest.fn(async () => undefined),
+      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]) => new Date(clock())),
       series: jest.fn(async (asset: string, currency: string, period: string) => stored(currency, period, asset)),
       addPoints: jest.fn(async () => undefined),
       prune: jest.fn(async () => undefined),
+      dropOtherSource: jest.fn(async () => undefined),
     };
     const log = new MemoryLogger();
-    const retry = jest.fn();
-    const jobs = priceJobs(using, client, writer, { budget, log, retry, now: clock });
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
+    // The runner tells a job of each trigger; the tests run it by hand.
+    const retry = jest.fn((name: string, _afterMs: number, event?: JobEvent) => job(name).triggered?.(event));
+    const storedEvent = jest.fn();
+    const tools = { budget, log, retry, stopping, stored: storedEvent, now: clock };
+    const jobs = priceJobs(using, client, writer, tools);
     const paths = () => client.getJson.mock.calls.map(([url]) => `${url.pathname.split('/')[4]}${url.search}`);
-    return { client, writer, jobs, job, log, retry, paths };
+    /** The quote job, then the one it starts for the other assets; answers the result of the first. */
+    const runQuotes = async () => {
+      try {
+        return await job(QUOTE_JOB).run();
+      } finally {
+        await job(ASSET_QUOTE_JOB).run();
+      }
+    };
+    return { client, writer, jobs, job, log, retry, storedEvent, paths, runQuotes };
   }
 
-  it('has a quote job and one history job per period; the quote keeps every series fresh', () => {
+  it('has a quote job and one history job per period for Bitcoin, and two jobs beside /health for the others', () => {
     const { jobs } = setup(() => ({}));
-    expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
-      [QUOTE_JOB, QUOTE_INTERVAL_MS],
-      ['price-history-1d', HISTORY_INTERVAL_MS],
-      ['price-history-1w', HISTORY_INTERVAL_MS],
-      ['price-history-1m', HISTORY_INTERVAL_MS],
-      ['price-history-1y', HISTORY_INTERVAL_MS],
-      ['price-history-all', HISTORY_INTERVAL_MS],
+    expect(jobs.map((job) => [job.name, job.intervalMs, job.inHealth])).toEqual([
+      [QUOTE_JOB, QUOTE_INTERVAL_MS, undefined],
+      ['price-history-1d', HISTORY_INTERVAL_MS, undefined],
+      ['price-history-1w', HISTORY_INTERVAL_MS, undefined],
+      ['price-history-1m', HISTORY_INTERVAL_MS, undefined],
+      ['price-history-1y', HISTORY_INTERVAL_MS, undefined],
+      ['price-history-all', HISTORY_INTERVAL_MS, undefined],
+      ['price-quotes-assets', HISTORY_INTERVAL_MS, false],
+      ['price-history-assets', HISTORY_INTERVAL_MS, false],
     ]);
     // Read twice within the shortest freshness limit of a price (60 s) and of a series (5 min).
     expect(QUOTE_INTERVAL_MS * 2).toBeLessThanOrEqual(60_000);
     expect(HISTORY_DAYS).toEqual({ '1d': '1', '1w': '7', '1m': '30', '1y': '365', all: 'max' });
   });
 
-  it('hands a source time ahead of the clock to the writer, which bounds it, with no lag', async () => {
+  it('hands a source time ahead of the clock to the writer with the time it was read at, with no lag', async () => {
     const { writer, job } = setup(() => ({ bitcoin: { chf: 72_000, last_updated_at: NOW_S + 3600 } }));
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
     expect(writer.saveQuotes).toHaveBeenCalledWith([
-      { asset: 'btc', quotes: [{ currency: 'chf', price: 72_000 }], sourceTime: new Date((NOW_S + 3600) * 1000) },
+      {
+        asset: 'btc',
+        quotes: [{ currency: 'chf', price: 72_000 }],
+        sourceTime: new Date((NOW_S + 3600) * 1000),
+        readAt: new Date(NOW),
+      },
     ]);
+  });
+
+  it('stores the prices of the other assets with the time their answer was read at, however late it stores them', async () => {
+    let now = NOW;
+    const answer = { bitcoin: every(88_000), ethereum: { ...every(3000), last_updated_at: NOW_S + 3600 } };
+    const { writer, job } = setup(() => answer, undefined, { sources: [BTC, ETH], clock: () => now });
+    await job(QUOTE_JOB).run();
+    // The job of the other assets gets to the answer a minute later: the answer is as old as it was then.
+    now = NOW + 60_000;
+    await job(ASSET_QUOTE_JOB).run();
+    expect(writer.saveQuotes.mock.calls.map(([[price]]) => [price.asset, price.readAt])).toEqual([
+      ['btc', new Date(NOW)],
+      ['ETH', new Date(NOW)],
+    ]);
+  });
+
+  it('waits with the jobs of the other assets until the migration ran, and asks for Bitcoin alone until then', async () => {
+    let isMigrated = false;
+    const client = { getJson: jest.fn(async (_url: URL) => ({ bitcoin: every(88_000), ethereum: every(3000) })) };
+    const ids = () => client.getJson.mock.calls.map(([url]) => url.searchParams.get('ids'));
+    const writer = {
+      sources: jest.fn(async () => [BTC, ETH]),
+      saveQuotes: jest.fn(async () => new Date(NOW)),
+      series: jest.fn(async () => []),
+      addPoints: jest.fn(),
+      prune: jest.fn(),
+      dropOtherSource: jest.fn(),
+    };
+    const log = new MemoryLogger();
+    const tools = { budget: UNLIMITED, log, retry: jest.fn(), now: () => NOW, migrated: async () => isMigrated };
+    const jobs = priceJobs(config, client, writer as unknown as PriceWriter, tools);
+    const job = (name: string) => jobs.find((entry) => entry.name === name)!;
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    expect(ids()).toEqual(['bitcoin']);
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toEqual({ partial: true });
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ partial: true });
+    expect(writer.sources).not.toHaveBeenCalled();
+    expect(writer.dropOtherSource).not.toHaveBeenCalled();
+    expect([job(ASSET_QUOTE_JOB).inHealth, job(ASSET_HISTORY_JOB).intervalMs]).toEqual([false, HISTORY_INTERVAL_MS]);
+    // Logged once per job, not with every run.
+    await job(ASSET_HISTORY_JOB).run();
+    expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual([
+      ['price job waits for the migration of the asset prices', { job: ASSET_QUOTE_JOB }],
+      ['price job waits for the migration of the asset prices', { job: ASSET_HISTORY_JOB }],
+    ]);
+    isMigrated = true;
+    await job(QUOTE_JOB).run();
+    expect(ids()[1]).toBe('bitcoin,ethereum');
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
   });
 
   it('stores the current price with the time of the source and reports its lag', async () => {
@@ -831,19 +1206,264 @@ describe('price jobs', () => {
     // The configured URL does not ask for the time; the job does.
     expect(client.getJson).toHaveBeenCalledWith(new URL(ASKED_QUOTE_URL), config.access, QUOTE_MAX_BYTES);
     expect(writer.saveQuotes).toHaveBeenCalledWith([
-      { asset: 'btc', quotes: [{ currency: 'chf', price: 72_000 }], sourceTime: new Date(NOW - 30_000) },
+      {
+        asset: 'btc',
+        quotes: [{ currency: 'chf', price: 72_000 }],
+        sourceTime: new Date(NOW - 30_000),
+        readAt: new Date(NOW),
+      },
     ]);
+  });
+
+  it('hands each answer for the current prices on, also one without a price of Bitcoin', async () => {
+    const client = { getJson: jest.fn(async () => ({})) };
+    const writer = { sources: jest.fn(async () => [BTC]) } as unknown as PriceWriter;
+    const answered = jest.fn();
+    const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), answered };
+    await expect(priceJobs(config, client, writer, tools)[0].run()).rejects.toThrow('malformed price answer');
+    expect(answered.mock.calls).toEqual([[{}]]);
   });
 
   it('never takes the time of the request for a price without one: it stores no such price and logs that once', async () => {
     const answer = { bitcoin: every(88_000), ethereum: { ...every(3000), last_updated_at: undefined } };
-    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
-    await job(QUOTE_JOB).run();
-    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    const { writer, runQuotes, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await runQuotes();
+    await expect(runQuotes()).resolves.toEqual({ lagSeconds: 0 });
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'btc' })]);
     expect(log.entries.map((entry) => entry.fields)).toEqual([
-      { asset: 'ETH', error: 'malformed price answer: no source time' },
+      { asset: 'ETH', error: 'malformed price answer: no valid source time' },
     ]);
+  });
+
+  it.each<[string, unknown]>([
+    ['no date can have', 1e13],
+    ['is no number', NaN],
+    ['is negative', -1],
+    ['is a string', String(NOW / 1000)],
+    ['is a day ahead', NOW / 1000 + 86_400],
+  ])('stores Bitcoin and skips an asset whose source time %s, and logs it', async (_case, time) => {
+    const answer = {
+      bitcoin: every(88_000),
+      ethereum: { ...every(3000), last_updated_at: time },
+      'the-graph': every(1),
+    };
+    const { writer, runQuotes, log } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    await expect(runQuotes()).resolves.toEqual({ lagSeconds: 0 });
+    expect(writer.saveQuotes.mock.calls.map(([prices]) => prices.map((price) => price.asset))).toEqual([
+      ['btc'],
+      ['GRT'],
+    ]);
+    expect(log.entries.map((entry) => entry.fields)).toEqual([
+      { asset: 'ETH', error: 'malformed price answer: no valid source time' },
+    ]);
+  });
+
+  it('writes Bitcoin on its own, and the other assets one by one once the database refuses one of them', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000), 'the-graph': every(1) };
+    const { writer, runQuotes, log, storedEvent } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    const stored: string[] = [];
+    writer.saveQuotes.mockImplementation(async (prices) => {
+      if (prices.some((price) => price.asset === 'ETH')) {
+        throw new Error('check constraint');
+      }
+      stored.push(...prices.map((price) => price.asset));
+      return new Date(NOW);
+    });
+    await expect(runQuotes()).resolves.toEqual({ lagSeconds: 0 });
+    await runQuotes();
+    expect(stored).toEqual(['btc', 'GRT', 'btc', 'GRT']);
+    // With each write that was stored, not with the refused ones.
+    expect(storedEvent.mock.calls).toEqual(Array(2).fill([new Date(NOW)]));
+    // The same trouble once, not every 30 s.
+    const troubles = [{ error: 'check constraint' }, { asset: 'ETH', error: 'check constraint' }];
+    expect(log.entries.map((entry) => entry.fields)).toEqual(troubles);
+    // After a batch that was stored, the next one that is refused is a new trouble.
+    writer.saveQuotes.mockResolvedValueOnce(new Date(NOW)).mockResolvedValueOnce(new Date(NOW));
+    await runQuotes();
+    await runQuotes();
+    expect(log.entries.map((entry) => entry.fields)).toEqual([...troubles, ...troubles]);
+  });
+
+  it('fails the run of the other assets when every write was refused, and only then', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000), 'the-graph': every(1) };
+    const { writer, job } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    let refused = ['ETH', 'GRT'];
+    writer.saveQuotes.mockImplementation(async (prices) => {
+      if (prices.some((price) => refused.includes(price.asset))) {
+        throw new Error('read only');
+      }
+      return new Date(NOW);
+    });
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    await expect(job(ASSET_QUOTE_JOB).run()).rejects.toThrow('no price of 2 assets stored: read only');
+    refused = ['ETH'];
+    await job(QUOTE_JOB).run();
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toBeUndefined();
+  });
+
+  it('asks for Bitcoin alone when the list of the other assets cannot be read, and for all again after that', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { client, writer, job, log, retry } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    writer.sources.mockRejectedValueOnce(new Error('connection refused'));
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    expect(client.getJson.mock.calls[0][0].toString()).toBe(ASKED_QUOTE_URL);
+    expect(writer.saveQuotes.mock.calls.map(([prices]) => prices.map(({ asset }) => asset))).toEqual([['btc']]);
+    expect(retry).not.toHaveBeenCalled();
+    expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual([
+      ['prices of the other assets left out of a run', { error: 'connection refused' }],
+    ]);
+    await job(QUOTE_JOB).run();
+    expect(client.getJson.mock.calls[1][0].searchParams.get('ids')).toBe('bitcoin,ethereum');
+    expect(log.entries).toHaveLength(1);
+  });
+
+  it('asks for Bitcoin alone once the list of the other assets takes too long, and never reads it twice at once', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { client, writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    let answerList!: (sources: PriceSource[]) => void;
+    writer.sources.mockImplementationOnce(() => new Promise((resolve) => (answerList = resolve)));
+    const ids = () => client.getJson.mock.calls.map(([url]) => url.searchParams.get('ids'));
+    jest.useFakeTimers();
+    try {
+      for (let run = 1; run <= 2; run++) {
+        const running = job(QUOTE_JOB).run();
+        await jest.advanceTimersByTimeAsync(SOURCES_TIMEOUT_MS - 1);
+        expect(ids()).toHaveLength(run - 1);
+        await jest.advanceTimersByTimeAsync(1);
+        await expect(running).resolves.toEqual({ lagSeconds: 0 });
+      }
+      expect(ids()).toEqual(['bitcoin', 'bitcoin']);
+      expect(log.entries.map((entry) => entry.fields.error)).toEqual(
+        Array(2).fill('no list of the assets within 1000 ms'),
+      );
+      // The second run waited for the read of the first one.
+      expect(writer.sources).toHaveBeenCalledTimes(1);
+      answerList([BTC, ETH]);
+      await jest.advanceTimersByTimeAsync(0);
+      await job(QUOTE_JOB).run();
+      expect(ids()[2]).toBe('bitcoin,ethereum');
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('logs an answer that is left to the interval, and none whose start only comes a little later', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { writer, job, log, retry } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await job(QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    // The start comes while the run already stores the answer.
+    retry.mockImplementationOnce(() => undefined);
+    await job(QUOTE_JOB).run();
+    const start = (id: number) => async () => {
+      job(ASSET_QUOTE_JOB).triggered!({ name: QUOTE_ANSWER_EVENT, at: id });
+      return new Date(NOW);
+    };
+    writer.saveQuotes.mockImplementationOnce(start(2));
+    await job(ASSET_QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    expect(log.entries).toEqual([]);
+    // It never comes, but that of the next answer while this one is stored.
+    retry.mockImplementationOnce(() => undefined);
+    await job(QUOTE_JOB).run();
+    writer.saveQuotes.mockImplementationOnce(start(4));
+    await job(ASSET_QUOTE_JOB).run();
+    expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
+    expect(log.entries).toEqual([
+      { level: 'warn', message: 'price answer event missed', fields: { job: ASSET_QUOTE_JOB } },
+    ]);
+  });
+
+  it('hands the prices of the other assets to a job of their own, which stores the newest answer once', async () => {
+    let price = 1;
+    const answer = () => ({ bitcoin: every(88_000), ethereum: every(price) });
+    const { client, writer, job, retry } = setup(answer, undefined, { sources: [BTC, ETH] });
+    // Nothing to do before the first answer.
+    await job(ASSET_QUOTE_JOB).run();
+    await job(QUOTE_JOB).run();
+    price = 2;
+    await job(QUOTE_JOB).run();
+    expect(retry.mock.calls).toEqual([1, 2].map((at) => [ASSET_QUOTE_JOB, 0, { name: QUOTE_ANSWER_EVENT, at }]));
+    expect(writer.saveQuotes.mock.calls.map(([prices]) => prices.map(({ asset }) => asset))).toEqual([
+      ['btc'],
+      ['btc'],
+    ]);
+    await job(ASSET_QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(3);
+    const [eth] = writer.saveQuotes.mock.calls[2][0];
+    expect([eth.asset, eth.quotes[0].price]).toEqual(['ETH', 2]);
+    expect(client.getJson).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves a malformed point out of the history of another asset, and logs it', async () => {
+    const days = Array.from({ length: 20 }, (_, index) => NOW_S - (20 - index) * 86_400);
+    const { prices } = chart(days);
+    const { writer, job, log } = setup(() => ({ prices: [[1_700_000_000, 1], ...prices] }), only('all'), {
+      sources: [ETH],
+    });
+    await job(ASSET_HISTORY_JOB).run();
+    const points = days.map((time, index) => ({ time, price: index + 1 }));
+    expect(writer.addPoints).toHaveBeenCalledTimes(3);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('ETH', 'usd', 'all', points, 86_400);
+    expect(log.entries[0]).toMatchObject({
+      message: 'malformed points of a price history left out',
+      fields: { asset: 'ETH', currency: 'chf', period: 'all', leftOut: 1 },
+    });
+  });
+
+  it('stores nothing of a history with too many malformed points, and rests as after a failed request', async () => {
+    let now = NOW;
+    const answer = { prices: [[1_700_000_000, 1], ...chart([NOW_S - 86_400]).prices] };
+    const clock = () => now;
+    const stored = only('all', undefined, clock);
+    const { client, writer, job, log } = setup(() => answer, stored, { sources: [ETH], clock });
+    await job(ASSET_HISTORY_JOB).run();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(log.entries.map((entry) => entry.fields.error)).toEqual(Array(3).fill('malformed price history'));
+    now += FAILED_RETRY_MS - 1;
+    await job(ASSET_HISTORY_JOB).run();
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    now += 1;
+    await job(ASSET_HISTORY_JOB).run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+  });
+
+  it('stores nothing of a history of Bitcoin with a time in seconds, and never a point ahead of the clock', async () => {
+    let answer = { prices: [[1_700_000_000, 1], ...chart([NOW_S - 86_400]).prices] };
+    let now = NOW;
+    const { writer, job } = setup(() => answer, undefined, { clock: () => now });
+    await expect(job('price-history-all').run()).rejects.toThrow('malformed price history');
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    // As before this range: the point ahead is ignored and the others are stored.
+    answer = chart([NOW_S - 86_400, NOW_S + 10 * 86_400]);
+    now += HISTORY_INTERVAL_MS;
+    await job('price-history-all').run();
+    expect(writer.addPoints).toHaveBeenLastCalledWith(
+      'btc',
+      'usd',
+      'all',
+      [{ time: NOW_S - 86_400, price: 1 }],
+      86_400,
+    );
+  });
+
+  it('fails when the database refuses the prices of Bitcoin', async () => {
+    const { writer, job } = setup(() => ({ bitcoin: every(88_000) }));
+    writer.saveQuotes.mockRejectedValue(new Error('check constraint'));
+    await expect(job(QUOTE_JOB).run()).rejects.toThrow('check constraint');
+  });
+
+  it('drops the points of the other source before it looks for the holes of a series', async () => {
+    const { writer, job } = setup(() => chart([NOW_S - 86_400]), undefined, { sources: [BTC, ETH] });
+    await job(ASSET_HISTORY_JOB).run();
+    expect(writer.dropOtherSource.mock.calls).toEqual(
+      ['1d', '1w', '1m', '1y', 'all'].flatMap((period) =>
+        ['chf', 'eur', 'usd'].map((currency) => ['ETH', currency, period]),
+      ),
+    );
+    expect(writer.dropOtherSource.mock.invocationCallOrder[0]).toBeLessThan(writer.series.mock.invocationCallOrder[0]);
   });
 
   it.each([
@@ -858,7 +1478,7 @@ describe('price jobs', () => {
   });
 
   it('asks for the prices of every asset in one request and stores each at its own time', async () => {
-    const { client, writer, job, log } = setup(
+    const { client, writer, runQuotes, log } = setup(
       () => ({
         ethereum: { ...every(3000), last_updated_at: NOW_S - 90 },
         bitcoin: { ...every(88_000), last_updated_at: NOW_S - 10 },
@@ -867,25 +1487,24 @@ describe('price jobs', () => {
       { sources: [BTC, ETH] },
     );
     // The lag is that of Bitcoin.
-    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 10 });
+    await expect(runQuotes()).resolves.toEqual({ lagSeconds: 10 });
     expect(client.getJson).toHaveBeenCalledTimes(1);
     expect(client.getJson.mock.calls[0][0].searchParams.get('ids')).toBe('bitcoin,ethereum');
-    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
     const quotes = (price: number) => ['chf', 'eur', 'usd'].map((currency) => ({ currency, price }));
-    expect(writer.saveQuotes).toHaveBeenCalledWith([
-      { asset: 'btc', quotes: quotes(88_000), sourceTime: new Date(NOW - 10_000) },
-      { asset: 'ETH', quotes: quotes(3000), sourceTime: new Date(NOW - 90_000) },
+    // Bitcoin first and on its own.
+    expect(writer.saveQuotes.mock.calls).toEqual([
+      [[{ asset: 'btc', quotes: quotes(88_000), sourceTime: new Date(NOW - 10_000), readAt: new Date(NOW) }]],
+      [[{ asset: 'ETH', quotes: quotes(3000), sourceTime: new Date(NOW - 90_000), readAt: new Date(NOW) }]],
     ]);
     expect(log.entries).toEqual([]);
   });
 
   it('stores the prices of an asset that has none in one currency, and logs that once', async () => {
     const answer = { bitcoin: every(88_000), ethereum: { ...every(3000), eur: null } };
-    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
-    await job(QUOTE_JOB).run();
-    await job(QUOTE_JOB).run();
+    const { writer, runQuotes, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await runQuotes();
+    await runQuotes();
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([
-      expect.objectContaining({ asset: 'btc' }),
       expect.objectContaining({
         asset: 'ETH',
         quotes: [
@@ -901,9 +1520,9 @@ describe('price jobs', () => {
 
   it('keeps the other prices when an asset has none or a malformed one, and logs each trouble once', async () => {
     let answer: Record<string, unknown> = { bitcoin: every(88_000), 'the-graph': { usd: -1 } };
-    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
-    await job(QUOTE_JOB).run();
-    await job(QUOTE_JOB).run();
+    const { writer, runQuotes, log } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    await runQuotes();
+    await runQuotes();
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'btc' })]);
     expect(log.entries.map((entry) => entry.fields)).toEqual([
       { asset: 'ETH', error: 'the price source has no price' },
@@ -911,23 +1530,25 @@ describe('price jobs', () => {
     ]);
     // Once it has a price again, the next trouble is a new one.
     answer = { bitcoin: every(88_000), ethereum: every(1) };
-    await job(QUOTE_JOB).run();
+    await runQuotes();
     answer = { bitcoin: every(88_000) };
-    await job(QUOTE_JOB).run();
+    await runQuotes();
     expect(log.entries.map((entry) => entry.fields.asset)).toEqual(['ETH', 'GRT', 'GRT', 'ETH']);
     // Bitcoin without a price fails the job, and the others are stored all the same.
     answer = { ethereum: every(2) };
-    await expect(job(QUOTE_JOB).run()).rejects.toThrow('malformed price answer');
+    await expect(runQuotes()).rejects.toThrow('malformed price answer');
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
   });
 
   it('asks for Bitcoin alone while the configured URLs name no coin', async () => {
     const using = { ...config, historyTemplate: 'https://prices.example/{currency}/{days}' };
-    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: every(1) } : chart([1]));
-    const { client, job } = setup(answer, undefined, { sources: [BTC, ETH], using });
+    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: every(1) } : chart([NOW_S - 600]));
+    const { client, job, retry } = setup(answer, undefined, { sources: [BTC, ETH], using });
     await job(QUOTE_JOB).run();
     expect(client.getJson.mock.calls[0][0].searchParams.get('ids')).toBe('bitcoin');
+    expect(retry).not.toHaveBeenCalled();
     await job('price-history-all').run();
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
     expect(client.getJson).toHaveBeenCalledTimes(1 + 3);
   });
 
@@ -936,7 +1557,7 @@ describe('price jobs', () => {
       () => ({}),
       () => covered('1d', 289),
     );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
     expect(client.getJson).not.toHaveBeenCalled();
     expect(writer.addPoints).not.toHaveBeenCalled();
     expect(writer.prune.mock.invocationCallOrder[0]).toBeLessThan(writer.series.mock.invocationCallOrder[0]);
@@ -954,12 +1575,12 @@ describe('price jobs', () => {
       (currency) =>
         covered('1d', 289).map((point) => ({ ...point, time: point.time - (currency === 'eur' ? 1200 : 0) })),
     );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200, leftOut: 0 });
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200 });
   });
 
   it('fills an empty series of every currency from the source and reports the lag of its newest point', async () => {
     const { client, writer, job } = setup(() => chart([NOW_S - 86_400 * 2, NOW_S - 86_400]));
-    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400, leftOut: 0 });
+    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400 });
     expect(client.getJson.mock.calls.map(([url]) => (url as URL).toString())).toEqual([
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=chf&days=max',
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=eur&days=max',
@@ -1029,7 +1650,7 @@ describe('price jobs', () => {
   it('reports no lag while no series holds a point, and asks again for it on the next run', async () => {
     let now = NOW;
     const { client, writer, job } = setup(() => chart([NOW_S]), undefined, { clock: () => now });
-    await expect(job('price-history-all').run()).resolves.toEqual({ leftOut: 0 });
+    await expect(job('price-history-all').run()).resolves.toEqual({});
     expect(writer.addPoints).toHaveBeenCalledWith('btc', 'chf', 'all', [], 86_400);
     now += HISTORY_INTERVAL_MS;
     await job('price-history-all').run();
@@ -1054,54 +1675,54 @@ describe('price jobs', () => {
     expect(writer.addPoints).toHaveBeenLastCalledWith('btc', 'usd', '1d', [{ time: NOW_S - 600, price: 1 }], 300);
   });
 
-  it('fills the series of every asset, Bitcoin first, each from its own coin', async () => {
-    const { writer, job, paths } = setup(() => chart([NOW_S - 86_400]), undefined, { sources: [BTC, ETH] });
-    await job('price-history-1y').run();
+  it('fills the series of every other asset from its own coin, and none of Bitcoin', async () => {
+    const { writer, job, paths } = setup(() => chart([NOW_S - 86_400]), only('1y'), { sources: [BTC, GRT, ETH] });
+    await job(ASSET_HISTORY_JOB).run();
     expect(paths()).toEqual(
-      ['bitcoin', 'ethereum'].flatMap((coin) =>
+      ['the-graph', 'ethereum'].flatMap((coin) =>
         ['chf', 'eur', 'usd'].map((currency) => `${coin}?vs_currency=${currency}&days=365`),
       ),
     );
+    expect(writer.series).not.toHaveBeenCalledWith('btc', expect.anything(), expect.anything());
     expect(writer.addPoints).toHaveBeenLastCalledWith('ETH', 'usd', '1y', [{ time: NOW_S - 86_400, price: 1 }], 86_400);
   });
 
   it('asks once a day for a series the source has no points for, which is no failure', async () => {
     let now = NOW;
-    const { client, job, log } = setup(
-      (url) => (url.pathname.includes('bitcoin') ? chart([NOW_S - 600]) : { prices: [] }),
-      (_currency, _period, asset) => (asset === 'btc' ? covered('1d', 289) : []),
-      { sources: [BTC, GRT], clock: () => now },
-    );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
-    await job('price-history-1d').run();
+    const clock = () => now;
+    const stored = only('1d', undefined, clock);
+    const { client, job, log } = setup(() => ({ prices: [] }), stored, { sources: [GRT], clock });
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
+    now += UNFILLED_RETRY_MS - 1;
+    await job(ASSET_HISTORY_JOB).run();
     expect(client.getJson).toHaveBeenCalledTimes(3);
-    now += UNFILLED_RETRY_MS;
-    client.getJson.mockClear();
-    await job('price-history-1d').run();
-    const coins = client.getJson.mock.calls.filter(([url]) => url.pathname.includes('the-graph'));
-    expect(coins).toHaveLength(3);
+    now += 1;
+    await job(ASSET_HISTORY_JOB).run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
     expect(log.entries).toEqual([]);
   });
 
   it('logs a failing asset, keeps the job and the other assets, and asks for it again after an hour', async () => {
     let now = NOW;
+    const clock = () => now;
+    // A gap in the middle: such a hole is asked for again after a failure as well.
+    const gap = (currency: string) =>
+      covered('1w', 200).filter((_, index) => currency !== 'usd' || index < 9 || index > 19);
     const { client, job, log } = setup(
       () => {
         throw new Error('prices.example answered 500');
       },
-      // A gap in the middle: such a hole is asked for again after a failure as well.
-      (currency, _period, asset) =>
-        covered('1w', 200).filter((_, index) => asset === 'btc' || currency !== 'usd' || index < 9 || index > 19),
-      { sources: [BTC, ETH], clock: () => now },
+      only('1w', gap, clock),
+      { sources: [BTC, ETH], clock },
     );
-    await expect(job('price-history-1w').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 0 });
     expect(log.entries.map((entry) => entry.fields)).toEqual([
       { asset: 'ETH', currency: 'usd', period: '1w', error: 'prices.example answered 500' },
     ]);
-    await job('price-history-1w').run();
+    await job(ASSET_HISTORY_JOB).run();
     expect(client.getJson).toHaveBeenCalledTimes(1);
     now += FAILED_RETRY_MS;
-    await job('price-history-1w').run();
+    await job(ASSET_HISTORY_JOB).run();
     expect(client.getJson).toHaveBeenCalledTimes(2);
   });
 
@@ -1115,7 +1736,7 @@ describe('price jobs', () => {
         }
         return { prices: [] };
       },
-      undefined,
+      only('1d', undefined, () => now),
       { sources: [ETH], clock: () => now },
     );
     /** Runs the job every ten minutes until it asks again; answers the hours since the last request. */
@@ -1123,11 +1744,11 @@ describe('price jobs', () => {
       const [start, calls] = [now, client.getJson.mock.calls.length];
       while (client.getJson.mock.calls.length === calls) {
         now += HISTORY_INTERVAL_MS;
-        await job('price-history-1d').run();
+        await job(ASSET_HISTORY_JOB).run();
       }
       return (now - start) / 3_600_000;
     };
-    await job('price-history-1d').run();
+    await job(ASSET_HISTORY_JOB).run();
     const rests: number[] = [];
     for (let index = 0; index < 5; index++) {
       rests.push(await restHours());
@@ -1144,28 +1765,17 @@ describe('price jobs', () => {
 
   it('asks no more for a coin the source does not have, in no period, and logs it once', async () => {
     let now = NOW;
-    let requests = 0;
-    let answerBoth: (value: void) => void = () => undefined;
-    const bothAsked = new Promise<void>((resolve) => (answerBoth = resolve));
     const { client, job, log } = setup(
-      async () => {
-        requests += 1;
-        if (requests === 2) {
-          answerBoth();
-        }
-        await bothAsked;
+      () => {
         throw new CoinNotFoundError('prices.example answered 404: coin not found');
       },
       undefined,
       { sources: [GRT], clock: () => now },
     );
-    // The jobs run at the same time, as in the sync service: both ask before either has its answer.
-    await Promise.all([job('price-history-1y').run(), job('price-history-all').run()]);
-    expect(client.getJson).toHaveBeenCalledTimes(2);
+    await job(ASSET_HISTORY_JOB).run();
     now += 30 * 86_400_000;
-    await job('price-history-1y').run();
-    await job('price-history-1d').run();
-    expect(client.getJson).toHaveBeenCalledTimes(2);
+    await job(ASSET_HISTORY_JOB).run();
+    expect(client.getJson).toHaveBeenCalledTimes(1);
     expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual([
       [
         'the price source has no history of an asset',
@@ -1194,73 +1804,237 @@ describe('price jobs', () => {
     ['day', 0],
   ])('sends no request the budget of the %s refuses, and comes back for the minute only', async (by, retries) => {
     const take = jest.fn(async (): Promise<BudgetAnswer> => (take.mock.calls.length > 1 ? by : 'granted'));
-    const { client, job, log, retry, writer } = setup(() => chart([NOW_S - 600]), undefined, {
+    const { client, job, log, retry, writer } = setup(() => chart([NOW_S - 600]), only('1d'), {
       sources: [BTC, ETH, GRT],
       budget: { take },
     });
     // Five series of two assets are left out: the result says it, and one log entry.
-    await expect(job('price-history-1d').run()).resolves.toEqual({ leftOut: 5 });
-    expect(log.entries.map((entry) => entry.fields)).toEqual([{ period: '1d', budget: by, assets: 2, series: 5 }]);
-    // Bitcoin's three series need no grant; one of ETH has it; after the refusal none is asked for, all are pruned.
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 5 });
+    expect(log.entries.map((entry) => entry.fields)).toEqual([{ budget: by, assets: 2, series: 5 }]);
+    // One series of ETH has the grant; after the refusal none is asked for, all are pruned.
+    expect(take).toHaveBeenCalledTimes(2);
+    expect(client.getJson).toHaveBeenCalledTimes(1);
+    expect(writer.prune).toHaveBeenCalledWith('GRT', 'usd', '1d', NOW_S - 86_400, 900);
+    expect(retry.mock.calls).toEqual(Array(retries).fill([ASSET_HISTORY_JOB, BUDGET_RETRY_MS]));
+    // The history of Bitcoin asks for no grant.
+    await job('price-history-1d').run();
     expect(take).toHaveBeenCalledTimes(2);
     expect(client.getJson).toHaveBeenCalledTimes(4);
-    expect(writer.prune).toHaveBeenCalledWith('GRT', 'usd', '1d', NOW_S - 86_400, 900);
-    expect(retry.mock.calls).toEqual(Array(retries).fill(['price-history-1d']));
   });
 
-  it('fills the series of Bitcoin after an outage that used up the budget of the other assets', async () => {
+  /** The history requests for 36 assets without a stored point, per UTC day; the budget of the database, in memory. */
+  async function requestsPerDay(days: number, everyMs: number, answer: () => unknown) {
+    const DAY = 86_400_000;
+    const start = Math.floor(NOW / DAY) * DAY;
+    let now = start;
+    const used = Array<number>(days).fill(0);
+    const day = () => Math.floor((now - start) / DAY);
+    const filled = new Set<string>();
+    const counted: number[] = Array(days).fill(0);
+    const takeRequest = async (perDay: number): Promise<BudgetAnswer> => {
+      if (used[day()] >= perDay) {
+        return 'day';
+      }
+      used[day()] += 1;
+      return 'granted';
+    };
+    const { job } = setup(
+      (url) => {
+        counted[day()] += 1;
+        const body = answer();
+        filled.add(
+          `${url.pathname.split('/')[4]}/${url.searchParams.get('vs_currency')}/${url.searchParams.get('days')}`,
+        );
+        return body;
+      },
+      (currency, period, asset) =>
+        filled.has(`${asset}/${currency}/${HISTORY_DAYS[period as PricePeriod]}`)
+          ? covered(period as PricePeriod, FULL[period as PricePeriod], now / 1000)
+          : [],
+      {
+        sources: Array.from({ length: 36 }, (_, index) => ({
+          asset: `coin-${index}`,
+          marketId: `coin-${index}`,
+          simulatedUsd: 1,
+        })),
+        budget: historyBudget({ takeRequest }),
+        clock: () => now,
+      },
+    );
+    for (; now < start + days * DAY; now += everyMs) {
+      await job(ASSET_HISTORY_JOB).run();
+    }
+    return counted;
+  }
+
+  it('never sends more than the limit of a day while a first fill fails, on no day', async () => {
+    const failing = () => {
+      throw new Error('prices.example answered 503');
+    };
+    await expect(requestsPerDay(3, HISTORY_INTERVAL_MS, failing)).resolves.toEqual([360, 360, 360]);
+  });
+
+  it('ends the first fill on the second day, and asks for nothing after it', async () => {
+    const answers = () => chart([NOW_S - 30 * 86_400]);
+    await expect(requestsPerDay(3, 6 * 3_600_000, answers)).resolves.toEqual([360, 180, 0]);
+  });
+
+  it('ends the history of the other assets when the service stops', async () => {
+    const { client, job } = setup(() => chart([NOW_S - 600]), undefined, {
+      sources: [ETH, GRT],
+      stopping: () => client.getJson.mock.calls.length === 2,
+    });
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toBeUndefined();
+    expect(client.getJson).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * The price jobs in the runner of the sync service for 30 minutes, on a clock of their own: when Bitcoin is asked for,
+   * what `sync_job_state` gets of its jobs, and what `/health` says after every minute.
+   */
+  async function halfHour(
+    sources: PriceSource[],
+    broken: () => Promise<never> = () => Promise.reject(new Error('another asset')),
+  ) {
     let now = NOW;
-    let down = true;
-    const take = jest.fn(async (): Promise<BudgetAnswer> => (take.mock.calls.length > 5 ? 'day' : 'granted'));
-    const { client, job, paths } = setup(
+    let tasks: { at: number; callback: () => void }[] = [];
+    const timers = {
+      setTimeout: (callback: () => void, ms: number) => {
+        const task = { at: now + ms, callback };
+        tasks.push(task);
+        return task;
+      },
+      clearTimeout: (handle: unknown) => {
+        tasks = tasks.filter((task) => task !== handle);
+      },
+    };
+    const requests: string[] = [];
+    const { jobs, writer, retry } = setup(
+      (url) => {
+        if (url.pathname.endsWith('price')) {
+          requests.push(`${now - NOW} quotes`);
+          return { bitcoin: every(88_000), ethereum: every(3000), 'the-graph': every(1) };
+        }
+        if (!url.pathname.includes('bitcoin')) {
+          return broken();
+        }
+        requests.push(`${now - NOW} ${url.search}`);
+        return chart([NOW_S - 600]);
+      },
+      undefined,
+      { sources, clock: () => now },
+    );
+    writer.saveQuotes.mockImplementation(async ([{ asset }]) => (asset === 'btc' ? undefined : broken()));
+    const db = new RecordingDb(() => []);
+    const log = new MemoryLogger();
+    const clock = () => now;
+    const runner = new JobRunner(jobs, new JobStateStore(db), new SyncMetrics(), log, 60_000, clock, timers);
+    retry.mockImplementation((job: string, afterMs: number, event?: JobEvent) =>
+      timers.setTimeout(() => runner.trigger(job, event), afterMs),
+    );
+    runner.start();
+    const health = [];
+    for (let minute = 0; minute <= 30; minute++) {
+      const until = NOW + minute * 60_000;
+      for (;;) {
+        const [due] = tasks.filter((task) => task.at <= until).sort((a, b) => a.at - b.at);
+        if (!due) {
+          break;
+        }
+        tasks = tasks.filter((task) => task !== due);
+        now = due.at;
+        due.callback();
+        await settle();
+      }
+      now = until;
+      health.push(runner.health());
+    }
+    const states = health[0].map(({ job }) => db.calls.filter((call) => call.params[0] === job).map((c) => c.params));
+    return { requests, states, health };
+  }
+
+  it.each<[string, () => Promise<never>]>([
+    ['never answer', () => new Promise<never>(() => undefined)],
+    ['fail', () => Promise.reject(new Error('down'))],
+  ])('keeps Bitcoin exactly on schedule for 30 minutes while the other assets %s', async (_case, broken) => {
+    const alone = await halfHour([BTC]);
+    // The same requests at the same times, the same results and the same health.
+    await expect(halfHour([BTC, ETH, GRT], broken)).resolves.toEqual(alone);
+    // The price every 30 s, each of the 15 series every 10 minutes.
+    expect(alone.requests.filter((request) => request.endsWith('quotes'))).toHaveLength(61);
+    expect(alone.requests).toHaveLength(61 + 4 * 15);
+    expect(alone.health.flat().every((job) => job.healthy)).toBe(true);
+  });
+
+  /** Runs one job in the runner of the sync service, by hand, and shows what `/health` says of it. */
+  function inRunner(job: SyncJob, clock: () => number) {
+    const timers = new ManualTimers();
+    const db = new RecordingDb(() => []);
+    const log = new MemoryLogger();
+    const runner = new JobRunner([job], new JobStateStore(db), new SyncMetrics(), log, 60_000, clock, timers);
+    runner.start();
+    return async () => {
+      runner.trigger(job.name);
+      await timers.fire();
+      const [{ lastSuccessAt, lastError, healthy }] = runner.health();
+      return { lastSuccessAt: lastSuccessAt && Date.parse(lastSuccessAt), lastError, healthy };
+    };
+  }
+
+  it('keeps the quote job failed while only the other assets have a price', async () => {
+    let now = NOW;
+    let answer: Record<string, unknown> = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { writer, job } = setup(() => answer, undefined, { sources: [BTC, ETH], clock: () => now });
+    const run = inRunner(job(QUOTE_JOB), () => now);
+    expect(await run()).toEqual({ lastSuccessAt: NOW, lastError: null, healthy: true });
+    answer = { bitcoin: { ...every(88_000), eur: null }, ethereum: every(3000) };
+    for (let index = 0; index < 3; index++) {
+      now += QUOTE_INTERVAL_MS;
+      expect(await run()).toMatchObject({ lastSuccessAt: NOW, lastError: 'malformed price answer' });
+      await job(ASSET_QUOTE_JOB).run();
+      expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
+    }
+    answer = { bitcoin: every(88_000) };
+    expect(await run()).toEqual({ lastSuccessAt: now, lastError: null, healthy: true });
+  });
+
+  it('asks no more for a hole the source could not fill after a request for another hole failed', async () => {
+    let now = NOW;
+    let down = false;
+    let stored = [{ time: NOW_S - 600, price: 1 }];
+    const { client, job } = setup(
       () => {
         if (down) {
           throw new Error('prices.example answered 502');
         }
         return chart([NOW_S - 600]);
       },
-      undefined,
-      { sources: [BTC, ETH, GRT], budget: { take }, clock: () => now },
+      () => stored,
+      { clock: () => now },
     );
-    // Eight hours without the source: Bitcoin is asked for on every run and the others until their day is used up.
-    for (let run = 0; run < 48; run++) {
-      await expect(job('price-history-1d').run()).rejects.toThrow('price history 1d not synced');
-      now += HISTORY_INTERVAL_MS;
-    }
-    expect(paths().filter((path) => path.startsWith('bitcoin'))).toHaveLength(48 * 3);
-    expect(paths()).toHaveLength(48 * 3 + 5);
-    down = false;
-    client.getJson.mockClear();
-    await expect(job('price-history-1d').run()).resolves.toMatchObject({ leftOut: 6 });
-    expect(paths()).toEqual(['chf', 'eur', 'usd'].map((currency) => `bitcoin?vs_currency=${currency}&days=1`));
-  });
-
-  it('asks for Bitcoin no more often when the budget of the minute makes a job run every minute', async () => {
-    let now = NOW;
-    const { client, job } = setup(
-      () => {
-        throw new Error('prices.example answered 502');
-      },
-      undefined,
-      { sources: [BTC, ETH], budget: { take: async () => 'minute' }, clock: () => now },
-    );
-    for (let minute = 0; minute < 60; minute++) {
-      await job('price-history-1d')
-        .run()
-        .catch(() => undefined);
-      now += BUDGET_RETRY_MS;
-    }
-    expect(client.getJson).toHaveBeenCalledTimes(6 * 3);
+    // The source has nothing before the first point.
+    await job('price-history-1d').run();
+    down = true;
+    now += HISTORY_INTERVAL_MS;
+    await expect(job('price-history-1d').run()).rejects.toThrow('answered 502');
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    // The stale end is closed, and the start is the only hole left.
+    stored = Array.from({ length: 7 }, (_, index) => ({ time: NOW_S - 600 + index * 300, price: 1 }));
+    now += HISTORY_INTERVAL_MS;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
+    expect(client.getJson).toHaveBeenCalledTimes(6);
   });
 
   it('reads the current time by default', async () => {
-    const client = { getJson: jest.fn(async () => ({ bitcoin: every(1) })) };
+    const bitcoin = { ...every(1), last_updated_at: Math.floor(Date.now() / 1000) };
+    const client = { getJson: jest.fn(async () => ({ bitcoin })) };
     const writer = {
       sources: jest.fn(async () => [BTC]),
       saveQuotes: jest.fn(async () => undefined),
       series: jest.fn(),
       addPoints: jest.fn(),
       prune: jest.fn(),
+      dropOtherSource: jest.fn(),
     };
     const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn() };
     const [quotes] = priceJobs(config, client, writer, tools);
@@ -1269,14 +2043,39 @@ describe('price jobs', () => {
 });
 
 describe('the budget of the history requests', () => {
-  it('is 1,000 a day and 10 a minute, counted by the database', async () => {
+  it('is 10 a minute and 360 a day, whatever they are for', async () => {
     const takeRequest = jest.fn(async (): Promise<BudgetAnswer> => 'day');
     await expect(historyBudget({ takeRequest }).take()).resolves.toBe('day');
-    expect(takeRequest.mock.calls).toEqual([[1000, 10]]);
+    expect(takeRequest.mock.calls).toEqual([[360, 10]]);
+  });
+
+  it('holds the holes of a stop of two days with a margin, and the first fill within two days', () => {
+    const series = 36 * PRICE_CURRENCIES.length;
+    // The periods in which such a stop leaves a hole.
+    const holed = PRICE_PERIODS.filter((period) => 2 * 86_400 > GAP_STEPS * PERIOD_STEP_SECONDS[period]);
+    expect(holed).toEqual(['1d', '1w', '1m']);
+    expect(HISTORY_REQUESTS_PER_DAY).toBeGreaterThan(series * holed.length);
+    expect(2 * HISTORY_REQUESTS_PER_DAY).toBeGreaterThan(series * PRICE_PERIODS.length);
+  });
+
+  it('gives the bounds of docs/asset-prices.md, for a source that answers and for one that fails', () => {
+    const DAY = 86_400_000;
+    const bitcoin = (PRICE_CURRENCIES.length * PRICE_PERIODS.length * DAY) / HISTORY_INTERVAL_MS;
+    const history = bitcoin + HISTORY_REQUESTS_PER_DAY;
+    expect([bitcoin, history]).toEqual([2160, 2520]);
+    // The cache of the pricing proxy holds an answer for a minute, and no failure.
+    const [answers, fails] = [DAY / 60_000 + history, DAY / QUOTE_INTERVAL_MS + history];
+    expect([answers, fails]).toEqual([3960, 5400]);
+    expect([30 * answers, 30 * fails, 30 * HISTORY_REQUESTS_PER_DAY]).toEqual([118_800, 162_000, 10_800]);
+    // With the reloads of all accounts, whose share is never more than this.
+    const all = [answers, fails].map((requests) => requests + RELOAD_REQUESTS_PER_DAY);
+    expect(all).toEqual([4200, 5640]);
+    expect([...all, RELOAD_REQUESTS_PER_DAY].map((requests) => 30 * requests)).toEqual([126_000, 169_200, 7200]);
   });
 
   it('has no limit for the simulator', async () => {
     await expect(UNLIMITED.take()).resolves.toBe('granted');
+    await expect(Promise.all([UNLIMITED_RELOADS.quotes(), UNLIMITED_RELOADS.history()])).resolves.toEqual([true, true]);
   });
 });
 
@@ -1284,27 +2083,43 @@ describe('pricesModule', () => {
   const BTC_ROW = { asset: 'btc', market_id: 'bitcoin', simulated_usd: 88_000 };
   function context(env: Record<string, string | undefined>, environment = 'loc', listed = [BTC_ROW]) {
     const log = new MemoryLogger();
-    const query = jest.fn(async (sql: string) => ({ rows: sql.includes('"price_source"') ? listed : [] }));
-    const db = new SyncDatabase({ query, connect: jest.fn(), end: jest.fn() });
+    type Rows = { rows: Record<string, unknown>[] };
+    // Whether the migrations of the asset prices have run: what the catalog answers.
+    const schema = { migrated: true };
+    const answer = (sql: string): Record<string, unknown>[] => {
+      if (sql.includes('pg_attribute')) {
+        return schema.migrated ? [{}] : [];
+      }
+      if (sql.includes('SELECT now()')) {
+        return [{ now: new Date() }];
+      }
+      return sql.includes('"price_source"') ? listed : [];
+    };
+    const query = jest.fn(async (sql: string, _params?: readonly unknown[]): Promise<Rows> => ({ rows: answer(sql) }));
+    // A transaction runs on a connection of the pool, which answers as the pool does.
+    const connect = jest.fn(async () => ({ query, release: jest.fn() }));
+    const db = new SyncDatabase({ query, connect, end: jest.fn() } as never);
     const trigger = jest.fn();
     return {
       log,
+      query,
+      schema,
       trigger,
       value: { env, config: { environment }, db, log, trigger } as unknown as SyncContext,
     };
   }
 
-  it('runs a history job again a minute after the budget of the minute stopped it', async () => {
+  it('runs the history job of the other assets again a minute after the budget of the minute stopped it', async () => {
     jest.useFakeTimers();
     try {
       jest.spyOn(PriceWriter.prototype, 'takeRequest').mockResolvedValue('minute');
       const { value, trigger } = context(ENV, 'prd', [{ asset: 'ETH', market_id: 'ethereum', simulated_usd: 3000 }]);
       const { jobs } = await pricesModule(value);
-      await jobs.find((job) => job.name === 'price-history-1y')!.run();
+      await jobs.find((job) => job.name === ASSET_HISTORY_JOB)!.run();
       jest.advanceTimersByTime(BUDGET_RETRY_MS - 1);
       expect(trigger).not.toHaveBeenCalled();
       jest.advanceTimersByTime(1);
-      expect(trigger.mock.calls).toEqual([['price-history-1y']]);
+      expect(trigger.mock.calls).toEqual([[ASSET_HISTORY_JOB]]);
     } finally {
       jest.useRealTimers();
       jest.restoreAllMocks();
@@ -1324,12 +2139,65 @@ describe('pricesModule', () => {
       'price-history-1m',
       'price-history-1y',
       'price-history-all',
+      'price-quotes-assets',
+      'price-history-assets',
+      'price-contracts',
+      'price-reload',
     ]);
   });
 
-  it.each(['loc', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
+  it('sends no further request for the other assets once the service stops', async () => {
+    const getJson = jest.spyOn(HttpJsonClient.prototype, 'getJson');
+    const { value } = context(ENV, 'prd', [{ asset: 'ETH', market_id: 'ethereum', simulated_usd: 3000 }]);
+    const { jobs, stopping } = await pricesModule(value);
+    stopping!();
+    await jobs.find((job) => job.name === ASSET_HISTORY_JOB)!.run();
+    expect(getJson).not.toHaveBeenCalled();
+    getJson.mockRestore();
+  });
+
+  it.each([
+    ['a configured source', ENV, 'prd', ['price-contracts', 'price-reload']],
+    ['the simulator', {}, 'dev', ['price-simulated-marks', 'price-reload']],
+  ])(
+    'before the migration writes Bitcoin as before it with %s, and every job of the new schema waits',
+    async (_case, env, environment, others) => {
+      const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: Math.floor(Date.now() / 1000) };
+      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin });
+      try {
+        const { value, query, schema, log } = context(env, environment);
+        schema.migrated = false;
+        const { jobs } = await pricesModule(value);
+        const job = (name: string) => jobs.find((entry) => entry.name === name)!;
+        const waits = ['price-quotes-assets', 'price-history-assets', ...others];
+        for (const name of waits) {
+          await expect(job(name).run()).resolves.toEqual({ partial: true });
+        }
+        // Nothing but the catalog was read, and nothing written.
+        expect(query.mock.calls.every(([sql]) => sql.includes('pg_attribute'))).toBe(true);
+        expect(log.entries.filter((entry) => entry.message.includes('waits for the migration'))).toHaveLength(4);
+        await job(QUOTE_JOB).run();
+        const written = query.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('INSERT INTO'));
+        expect(written.length).toBeGreaterThan(0);
+        // No statement names what the migration adds: its tables, and the mark of a point.
+        const sent = query.mock.calls.map(([sql]) => sql).filter((sql) => !sql.includes('pg_attribute'));
+        const added = /h\."simulated"|price_source|price_contract_quote|price_request_day|asset_reload/;
+        expect(sent.filter((sql) => added.test(sql))).toEqual([]);
+        // Once the schema is there, the jobs run without a restart.
+        schema.migrated = true;
+        await expect(job('price-history-assets').run()).resolves.toEqual({ leftOut: 0 });
+        await job(QUOTE_JOB).run();
+        expect(query.mock.calls.some(([sql]) => sql.includes('h."simulated"'))).toBe(true);
+      } finally {
+        jest.restoreAllMocks();
+      }
+    },
+  );
+
+  it.each(['loc', 'prd'])('only ends the reloads, and warns, without a source on %s', async (environment) => {
     const { value, log } = context({}, environment);
-    await expect(pricesModule(value)).toEqual({ jobs: [] });
+    const { jobs } = await pricesModule(value);
+    expect(jobs.map((job) => job.name)).toEqual(['price-reload']);
     expect(log.messages('warn')).toEqual([
       'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
     ]);
@@ -1350,6 +2218,10 @@ describe('pricesModule', () => {
         'price-history-1m',
         'price-history-1y',
         'price-history-all',
+        'price-quotes-assets',
+        'price-history-assets',
+        'price-simulated-marks',
+        'price-reload',
       ]);
       expect(log.messages('warn')).toEqual([
         'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
@@ -1360,14 +2232,40 @@ describe('pricesModule', () => {
           asset: 'btc',
           quotes: ['chf', 'eur', 'usd'].map((currency) => ({ currency, price: expect.any(Number) })),
           sourceTime: expect.any(Date),
+          readAt: expect.any(Date),
         },
       ]);
       expect(saveQuotes.mock.contexts[0]).toHaveProperty('simulated', true);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    it('marks the points of Bitcoin the previous build stored without a mark, and no real one', async () => {
+      const { value, query } = context({}, environment);
+      const point = (currency: 'chf' | 'usd', time: number, price: number) => ({
+        currency,
+        resolution: '1d',
+        time: String(time),
+        price,
+      });
+      const NOW_S = NOW / 1000;
+      const real = point('usd', NOW_S, 1);
+      const rows = [real, point('chf', NOW_S - 300, simulatedPrice('chf', NOW_S - 300))];
+      query.mockImplementation(async (sql) => ({
+        rows: sql.includes('pg_attribute') ? [{}] : sql.includes('NOT "simulated"') ? rows : [],
+      }));
+      const { jobs } = await pricesModule(value);
+      const marks = jobs.find((job) => job.name === SIMULATED_MARKS_JOB)!;
+      await marks.run();
+      const updates = () => query.mock.calls.filter(([sql]) => sql.includes('UPDATE "price_point"'));
+      expect(updates().map(([, params]) => params)).toEqual([[['btc'], ['chf'], ['1d'], [NOW_S - 300]]]);
+      // Nothing left to mark, nothing written.
+      rows.pop();
+      await marks.run();
+      expect(updates()).toHaveLength(1);
+    });
+
     it('stores the prices of a configured source as real ones', async () => {
-      const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: NOW / 1000 };
+      const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: Math.floor(Date.now() / 1000) };
       jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin });
       const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
       const { jobs } = await pricesModule(context(ENV, environment).value);

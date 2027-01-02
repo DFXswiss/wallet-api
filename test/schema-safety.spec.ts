@@ -38,11 +38,11 @@ const migrations = [
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
   'src/migrations/1799490000000-AssetIdentity.ts',
   'src/migrations/1799492160000-WalletContacts.ts',
-  'src/migrations/1799500000000-AssetPrice.ts',
   'src/migrations/1799512000000-DfxSwap.ts',
   'src/migrations/1799512100000-DfxSwapIndexes.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
+  'src/migrations/1799535000000-AssetPrice.ts',
   'src/migrations/1799541600000-EvmAccounts.ts',
   'src/migrations/1799548800000-EvmReceive.ts',
   'src/migrations/1799552160000-OpenCryptoPay.ts',
@@ -53,6 +53,7 @@ const migrations = [
   'src/migrations/1799557300000-EvmLiveHeads.ts',
   'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
   'src/migrations/1799561300000-ContactLiveEvents.ts',
+  'src/migrations/1799561500000-AssetReload.ts',
   'src/migrations/1799561600000-BalanceReload.ts',
   'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   'src/migrations/1799573280000-SparkSendWait.ts',
@@ -162,6 +163,7 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_reload',
       'deuro_frankencoin_account',
       'deuro_savings_account',
+      'asset_reload',
       'balance_reload',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
