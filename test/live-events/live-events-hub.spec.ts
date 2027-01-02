@@ -269,7 +269,9 @@ describe('the live events hub', () => {
     expect(a.changed).toHaveBeenCalledTimes(2);
     await jest.advanceTimersByTimeAsync(1);
     expect(a.changed.mock.calls.slice(2)).toEqual([[['chain', 'portfolio']]]);
-    expect(jest.getTimerCount()).toBe(0);
+    // No window is left open: nothing more follows. (The watch of the asset states keeps a timer of its own.)
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed).toHaveBeenCalledTimes(3);
   });
 
   it('goes on when the last stream of an account closes while it is told of a change', async () => {

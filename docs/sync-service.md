@@ -1333,8 +1333,17 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     waits fails, the balance kept in the service and the stored one may differ: the next write of a balance or of what
     waits stores both in one statement, whether or not they changed, and runs the jobs of the portfolio and the
     history, also at the end of a sync that stores no balance of its own; so no transfer stays stored beside a balance
-    that holds it and none is missing beside an older one. A transfer that waits no
-    longer was claimed or went back to its sender. It stays in `incoming` until a balance that holds it is stored in
+    that holds it and none is missing beside an older one. The same holds from the open on: what is stored as waiting
+    then is what an earlier open left, which may have ended between a claim and the balance after it, or after a
+    statement whose answer was lost. Until a balance is known in this open, nothing that waits is stored alone: the
+    first balance is stored with what waits in one statement, and a quick comparison whose balance is not above the
+    stored one stores what waits beside that one, without the transfers the answered balance may hold. Without an
+    answer about the balance the sync that runs stores both. The balance questions of a wallet are put to the
+    operators one after another, each when the one before it is answered or has failed: of two questions open at once
+    nobody could tell which was read later. So the balance after a payment waits for an open question, at most for
+    its time limit of 2 seconds. A sync whose reads failed (`lastSyncError`) answers the balance the SDK had before:
+    it is not stored over one that is known in the service, and the next sync without that error stores its own. A
+    transfer that waits no longer was claimed or went back to its sender. It stays in `incoming` until a balance that holds it is stored in
     the same statement, or the operators name it as returned or expired: in an event, in the newest transfers, else
     asked for by its id. That it is missing from an answer, or that nobody answers, takes nothing away. When a payment
     left meanwhile, its event tells the balance, and before the first sync of an account that sync does. When only the
