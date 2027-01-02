@@ -620,7 +620,7 @@ describe('DFX history module', () => {
     const swapModule = (
       ctx: SyncContext,
       on: boolean,
-      listen = new FakeListenClient(),
+      listen: FakeListenClient | (() => FakeListenClient) = new FakeListenClient(),
       safetyNet?: SwapSafetyNetOptions,
     ) =>
       dfxModule(
@@ -628,7 +628,11 @@ describe('DFX history module', () => {
         () => false,
         () => false,
         () => on,
-        { listenClient: () => listen, listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 }, safetyNet },
+        {
+          listenClient: () => (typeof listen === 'function' ? listen() : listen),
+          listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
+          safetyNet,
+        },
       )({ ...ctx, metrics: new SyncMetrics() });
 
     it('listens for nothing while the feature dfxSwap is off', async () => {
@@ -678,7 +682,14 @@ describe('DFX history module', () => {
     });
 
     it('logs a write of a swap whose notification the listener never received, and none it received', async () => {
-      const listen = new FakeListenClient();
+      // A lost connection is never used again: the listener makes a new client for the next one.
+      const clients: FakeListenClient[] = [];
+      const connect = () => {
+        clients.push(new FakeListenClient());
+        return clients[clients.length - 1];
+      };
+      const notify = (payload?: string) =>
+        clients[clients.length - 1].emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload });
       let marks: string[] = [];
       let more = 0;
       const db = database(
@@ -687,8 +698,9 @@ describe('DFX history module', () => {
       );
       const { context: ctx, log } = context({});
       // The wait of a few milliseconds is the only thing changed: the clock and the timers are the real ones.
-      const module = await swapModule({ ...ctx, db: db as never }, true, listen, { waitMs: 5 });
+      const module = await swapModule({ ...ctx, db: db as never }, true, connect, { waitMs: 5 });
       const [match] = module.jobs;
+      const triggers = () => (ctx.trigger as jest.Mock).mock.calls.length;
       /** A run whose match of the account takes the writes of these transactions. */
       const take = async (...xids: string[]) => {
         marks = xids;
@@ -712,32 +724,42 @@ describe('DFX history module', () => {
         // whose notification arrived before. The write after them is lost and logged after the same wait, so the
         // others would have been logged by then.
         await take('9');
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:9' });
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:10' });
+        notify('a:9');
+        notify('a:10');
         await take('10');
         await take('11');
         await pollUntil(() => defects().length === 2);
-        // After another connect of the listener the next run is the catch-up again, and the one after it is judged.
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL });
+        // A notification that names nothing, empty or without a payload, is no new connection: the next run is judged.
+        notify('');
+        notify();
+        expect(triggers()).toBe(5);
         await take('12');
-        await take('13');
         await pollUntil(() => defects().length === 3);
-        expect(defects()).toEqual([defect, defect, defect]);
+        // The connection is lost and the listener opens another one: the next run is the catch-up again, and the one
+        // after it is judged.
+        clients[0].emit('end');
+        await pollUntil(() => triggers() === 6);
+        expect(clients.map((client) => client.queries)).toEqual(Array(2).fill([`LISTEN "${HISTORY_MATCH_CHANNEL}"`]));
+        expect(clients[0].ended).toBe(true);
+        await take('12a');
+        await take('13');
+        await pollUntil(() => defects().length === 4);
+        expect(defects()).toEqual(Array(4).fill(defect));
         // One match takes the writes of three transactions of its account: the notification of the second arrived
         // before it, the one of the third arrives after it, and the one of the first is lost. A later write of the
         // account replaced no mark, so the first is logged.
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:15' });
+        notify('a:15');
         await take('14', '15', '16');
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:16' });
-        await pollUntil(() => defects().length === 4);
+        notify('a:16');
+        await pollUntil(() => defects().length === 5);
         // Writes beyond the marks the account kept cannot be judged: their number is logged, in a judged run.
         expect(unjudged()).toEqual([]);
         more = 3;
         await take();
         expect(unjudged()).toEqual([{ level: 'warn', message: SWAP_WAKE_UNJUDGED, fields: { writes: 3 } }]);
         more = 0;
-        expect(defects()).toEqual([defect, defect, defect, defect]);
-        expect((ctx.trigger as jest.Mock).mock.calls).toHaveLength(6);
+        expect(defects()).toEqual(Array(5).fill(defect));
+        expect(triggers()).toBe(8);
         // The marks are read by the match itself, on its snapshot: no run reads them in a statement of its own.
         const naming = db.sql.filter((text) => text.includes('"swap_written_xids"'));
         expect(naming.length).toBeGreaterThan(0);
@@ -745,7 +767,7 @@ describe('DFX history module', () => {
       } finally {
         await module.stop?.();
       }
-      expect(defects()).toHaveLength(4);
+      expect(defects()).toHaveLength(5);
     });
 
     // The rollout: the sync service runs no migrations, so one with `dfxSwap` off can meet the schema before the
