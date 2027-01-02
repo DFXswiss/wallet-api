@@ -396,7 +396,7 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const { height, hash, time } = simulator.chain('Base').block(0);
-    /** A full batch of payments nobody can pay, found once: the job goes on with the rest by itself. */
+    /** A payment nobody can pay, found once: the end of its estimate starts the job again, for what had no place. */
     let waiting: object[] = [];
     let due: object[] = [];
     let looks: object[] = [];
@@ -430,19 +430,21 @@ describe('the start check with the wallet family evm on', () => {
       }
       expect(names()).toEqual([]);
       const { address } = new TestKey(1);
-      waiting = Array.from({ length: 10 }, () => ({
-        id: 'a',
-        from: address,
-        nonce: '0',
-        kind: 'payment',
-        action: 'transfer',
-        params: { assetId: 'Base:ETH', recipient: address, amount: '5' },
-        maxFee: '1',
-        priorityFee: '1',
-        replacedCall: null,
-        replacedResult: null,
-        ageMs: 0,
-      }));
+      waiting = [
+        {
+          id: 'a',
+          from: address,
+          nonce: '0',
+          kind: 'payment',
+          action: 'transfer',
+          params: { assetId: 'Base:ETH', recipient: address, amount: '5' },
+          maxFee: '1',
+          priorityFee: '1',
+          replacedCall: null,
+          replacedResult: null,
+          ageMs: 0,
+        },
+      ];
       listeners[0].emit('notification', { channel: EVM_PREPARE_CHANNEL, payload: 'Base' });
       expect(names()).toEqual(['evm.Base.estimates']);
       await pollUntil(() => names().length === 2 && isIdle(running.runner));

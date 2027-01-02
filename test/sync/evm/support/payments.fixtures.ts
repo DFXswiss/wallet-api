@@ -114,7 +114,32 @@ export function paymentNetwork(
     metrics,
     log,
   };
-  const estimates = new EvmEstimatesJob({ ...deps, wake: { in: (ms: number) => void wakes.estimates.push(ms) } });
+  /** The time the job of the estimates sees, which stands still until a test moves it. */
+  const time = { ms: 0 };
+  let isWoken = false;
+  const estimator = new EvmEstimatesJob({
+    ...deps,
+    now: () => time.ms,
+    wake: {
+      in: (ms: number) => {
+        wakes.estimates.push(ms);
+        isWoken ||= ms <= 0;
+      },
+    },
+  });
+  const estimates = {
+    time,
+    listening: () => estimator.listening(),
+    /** Runs the job until all it started is over and nothing wakes it at once anymore. */
+    async run(): Promise<void> {
+      do {
+        isWoken = false;
+        await estimator.run();
+        await estimator.flights.landed();
+        estimator.flights.rethrow();
+      } while (isWoken);
+    },
+  };
   /** What sends and follows the payments, as one service runs it; each call is another service on the same payments. */
   const service = () => paymentJobs(deps, databaseStores(db).store, (job, ms) => void wakes[job].push(ms));
   const broadcast = service();

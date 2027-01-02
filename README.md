@@ -2440,7 +2440,8 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
   offered for an asset says `receive` alone.
 - `outgoing` are the signed payments of the account on this network, each as `GET payments/:prepareId` answers it (section
   "Sending on an EVM network"): first those that are `queued` or `broadcast`, then those that ended in the last 7 days,
-  each newest first, together at most 50. A speed-up and a cancellation are rows of their own.
+  each newest first, together at most 50. A speed-up and a cancellation are rows of their own. `balances` and `outgoing`
+  are of one moment.
 - `unresolved` is true while a payment of the account is `queued`: nobody knows yet whether the network took it, and
   `prepare` refuses a new one.
 
@@ -2640,6 +2641,8 @@ writes the database only; no route passes a request on to a node. The routes are
   would answer: being checked, in a block but not final, confirmed, failed or cancelled are five answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
   signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
   `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
+  A speed-up of `max` of the native coin pays its higher fee from the amount: `action.amount` is null until the estimate
+  is there, and then lower than before, never higher. Show it before the customer confirms. Every other amount stays.
   A cancellation is no guarantee: the payment can be faster.
 - **Being checked.** `speedUp.reason` and `cancel.reason` `PaymentBeingChecked`: the chain counts the nonce of the payment
   as used, and the service does not know yet by which transaction. It can be this payment. Its status stays `queued` or
