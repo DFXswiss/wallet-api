@@ -17,6 +17,33 @@ const list = (states: readonly EvmOutgoingState[]) => states.map((state) => `'${
 export const LIVE_STATES_SQL = list(LIVE);
 export const ENDED_IN_BLOCK_SQL = list(ENDED_IN_BLOCK);
 
+const WAITS_FOR_ROLL_BACK = (version: string) =>
+  `r."network_id" = ${version}."network_id" AND r."from" = ${version}."from" AND r."nonce" = ${version}."nonce"`;
+
+/**
+ * Whether the payment of the version `o` waits for its roll-back: a reorg took blocks above `fork_height`, and the sync
+ * service has not written yet what that means for the versions (docs/evm-foundation.md, section 9, "A reorg of many
+ * payments").
+ */
+export const IS_WAITING_SQL = `EXISTS (SELECT 1 FROM "evm_payment_roll_back" r WHERE ${WAITS_FOR_ROLL_BACK('o')})`;
+
+/**
+ * The versions as they count now, in the place of `evm_outgoing_transaction`: those of a payment that waits for its
+ * roll-back as `reorganised` of {@link afterEvent} leaves them, the same rule in the database. Every answer and every
+ * check of wallet-api, and the funds of both services, read them here, so nobody goes by a block that is gone.
+ */
+export const VERSIONS_NOW = `(
+    SELECT v."id", v."prepare_id", v."wallet_account_id", v."network_id", v."from", v."nonce", v."version", v."action",
+      v."result", v."call_value", v."fee_ceiling", v."hash", v."raw", v."created_at",
+      CASE WHEN v."height" > r."fork_height" OR v."ended_height" > r."fork_height"
+        THEN CASE WHEN v."broadcast_at" IS NULL THEN 'queued' ELSE 'broadcast' END ELSE v."status" END AS "status",
+      CASE WHEN v."height" > r."fork_height" OR v."ended_height" > r."fork_height" THEN NULL ELSE v."height" END AS "height",
+      CASE WHEN v."height" > r."fork_height" OR v."ended_height" > r."fork_height" THEN NULL ELSE v."ended_at" END
+        AS "ended_at",
+      CASE WHEN v."nonce_height" > r."fork_height" THEN NULL ELSE v."nonce_height" END AS "nonce_height"
+    FROM "evm_outgoing_transaction" v LEFT JOIN "evm_payment_roll_back" r ON ${WAITS_FOR_ROLL_BACK('v')}
+  )`;
+
 /** A payment and everything that replaces it. */
 export const MAX_EVM_VERSIONS = 25;
 

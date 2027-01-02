@@ -13,6 +13,7 @@ import { nativeAssetOf } from '../../evm/evm-payment-answer';
 import {
   EvmPaymentKind,
   EvmSendStart,
+  IS_WAITING_SQL,
   LIVE_STATES_SQL,
   afterEvent,
   nextStep,
@@ -23,7 +24,15 @@ import {
 import type { Queryable, SyncDatabase } from '../database';
 import { lockHead } from './evm-ledger-store';
 import type { EvmProvenPassed, EvmProvenTransaction, EvmSignedVersion } from './evm-payment-proof';
-import { EvmChange, EvmNonce, changeVersions, newsAt, readVersions } from './evm-payment-versions';
+import {
+  EvmChange,
+  EvmNonce,
+  changeHeld,
+  changeVersions,
+  newsAt,
+  readVersions,
+  takeBackPart,
+} from './evm-payment-versions';
 import type { EvmBlock, EvmBroadcastAnswer } from './evm-provider';
 import { REQUEST_START_MS, REQUEST_TIMEOUT_MS } from './evm-rpc-client';
 
@@ -167,6 +176,14 @@ export class EvmPaymentSyncStore {
     funds: EvmFunds,
   ): Promise<'stored' | 'changed' | 'ended'> {
     return this.underLock(network, from, async (tx) => {
+      // First: of one nobody waits for anymore the funds do not matter, and no other run is needed.
+      const awaited = await tx.query(
+        `SELECT 1 FROM "evm_prepared_payment" WHERE "id" = $1 AND "state" = 'estimating' AND ${IS_AWAITED}`,
+        [id],
+      );
+      if (awaited.length === 0) {
+        return 'ended';
+      }
       if (fundsText(await this.funds(network, from, nonce, tx)) !== fundsText(funds)) {
         return 'changed';
       }
@@ -240,8 +257,22 @@ export class EvmPaymentSyncStore {
     );
   }
 
-  /** What the broadcaster may do with a version by now, seen with every other version of its payment. */
+  /**
+   * Takes back the next payments a reorg took something of, in a transaction of its own ({@link takeBackPart}). Answers
+   * how many.
+   */
+  takeBack(network: EvmNetworkId): Promise<number> {
+    return this.db.transaction((tx) => takeBackPart(tx, network));
+  }
+
+  /**
+   * What the broadcaster may do with a version by now, seen with every other version of its payment. Only follow it while
+   * the payment waits for its roll-back: {@link wait} takes it back, and then the next take decides.
+   */
   async nextStep(network: EvmNetworkId, payment: EvmOutgoing): Promise<ReturnType<typeof nextStep>> {
+    if (await isWaiting(this.db, network, payment)) {
+      return 'follow';
+    }
     const [versions = []] = await readVersions(this.db, network, [payment], false);
     return nextStep(versions, payment.id);
   }
@@ -250,12 +281,13 @@ export class EvmPaymentSyncStore {
    * The last look before a version is handed to a node, after every wait: {@link nextStep} under the lock a submit queues
    * a speed-up or a cancellation with, and the note that it starts now, both in one transaction. Either the other
    * version comes first and this one is not sent anymore (null), or it comes after the note and is sent only once this
-   * start has ended or its time is over ({@link SENDING_MS}), so it always arrives after what it replaces.
+   * start has ended or its time is over ({@link SENDING_MS}), so it always arrives after what it replaces. Null as well
+   * for a payment that waits for its roll-back, which is not waited for with the lock of the address.
    */
   startSend(network: EvmNetworkId, payment: EvmOutgoing): Promise<EvmSendStart | null> {
     return this.underLock(network, payment.from, async (tx) => {
       const [versions = []] = await readVersions(tx, network, [payment], true);
-      if (nextStep(versions, payment.id) !== 'send') {
+      if (nextStep(versions, payment.id) !== 'send' || (await isWaiting(tx, network, payment))) {
         return null;
       }
       const { sends, sendingMs } = versions.find(({ id }) => id === payment.id);
@@ -288,7 +320,8 @@ export class EvmPaymentSyncStore {
     start: EvmSendStart,
     { isSent, error }: { isSent: boolean; error: string | null },
   ): Promise<void> {
-    await changeVersions(tx, network, [payment], (versions) => {
+    // The transaction can hold the versions already, and only times are written.
+    await changeHeld(tx, network, [payment], (versions) => {
       const own = versions.find(({ id }) => id === payment.id);
       return {
         versions,
@@ -415,8 +448,9 @@ export class EvmPaymentSyncStore {
    * ({@link followNonces}). All of it says where to look and decides nothing: the block of a payment is stored by
    * {@link saveHeight} alone, with its proof. Each block makes it due once, so a node that has no receipt yet is not
    * asked without a pause. Nothing is asked of the provider. Nothing is written of what the address data has above the
-   * head: the next one covers that. Nothing at all, and true, when a reorg took the head meanwhile or takes it right now,
-   * which is not waited for: a roll-back can take many statements.
+   * head: the next one covers that. Nothing either of a payment that waits for its roll-back: that takes back every note
+   * above the fork, also a new one, and makes the payment due itself. Nothing at all, and true, when a reorg took the head
+   * meanwhile or takes it right now, which is not waited for.
    */
   followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<boolean> {
     return this.db.transaction(async (tx) => {
@@ -428,7 +462,7 @@ export class EvmPaymentSyncStore {
          FROM "evm_outgoing_transaction" o LEFT JOIN "evm_transaction" t
            ON t."network_id" = o."network_id" AND t."hash" = o."hash" AND t."height" <= $2
          WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-           AND (t."height" <> coalesce(o."named_height", -1) OR o."ahead_height" <= $2)`,
+           AND (t."height" <> coalesce(o."named_height", -1) OR o."ahead_height" <= $2) AND NOT ${IS_WAITING_SQL}`,
         [network, head.height],
       );
       const used = await usedNonces(tx, network, head.height, confirmedHeight);
@@ -519,8 +553,8 @@ export class EvmPaymentSyncStore {
    * again after `pauseMs`, whatever becomes of this look. Never one of `busy`.
    *
    * None when a reorg took the head meanwhile: what it made due is for a look at the new chain, which would wait for the
-   * end of `pauseMs` else. None either, and without waiting for it, while a reorg takes the head right now. A reorg that
-   * comes later waits for this, and then makes them due again by itself.
+   * end of `pauseMs` else. None either, and without waiting for it, while a reorg takes the head right now, and none that
+   * waits for its roll-back, which makes it due. A reorg that comes later waits for this, and then marks them.
    */
   takeDue(
     network: EvmNetworkId,
@@ -539,6 +573,7 @@ export class EvmPaymentSyncStore {
            SELECT o."id" FROM "evm_outgoing_transaction" o
            WHERE o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."next_look_at" <= clock_timestamp()
              AND (o."height" IS NULL OR o."height" <= $2) AND NOT (o."id" = ANY($5::bigint[]))
+             AND NOT ${IS_WAITING_SQL}
            ORDER BY o."next_look_at", o."id" LIMIT $4 FOR UPDATE SKIP LOCKED
          )
          UPDATE "evm_outgoing_transaction" o SET "next_look_at" = ${inMs('$3')},
@@ -612,8 +647,8 @@ export class EvmPaymentSyncStore {
   /**
    * This transaction, which is none of the versions, used their nonce in a block of confirmed depth, or the nonce passed in
    * such a block without any of them: they are replaced. Answers how many were; none when one of them got a block
-   * meanwhile. False when its proof does not hold, or not anymore ({@link lockProof}). Under the lock of the address, so
-   * no version is queued between the look at all of them and their end.
+   * meanwhile. False when its proof does not hold, or not anymore ({@link lockProof}), or a reorg takes the head right now.
+   * Under the lock of the address, so no version is queued between the look at all of them and their end.
    */
   replace(
     network: EvmNetworkId,
@@ -652,7 +687,7 @@ export class EvmPaymentSyncStore {
 
   /**
    * What is followed: how many were sent, and when the next one not in `busy` is due. One in a block waits for a head
-   * until that block has the confirmed depth, which `confirmedHeight` has.
+   * until that block has the confirmed depth, which `confirmedHeight` has, and one that waits for its roll-back for that.
    */
   async pendingLooks(
     network: EvmNetworkId,
@@ -662,8 +697,8 @@ export class EvmPaymentSyncStore {
     const [row] = await this.db.query<{ broadcast: number; nextMs: number | null }>(
       `SELECT count(*) FILTER (WHERE "status" = 'broadcast')::integer AS "broadcast",
          (extract(epoch FROM min("next_look_at") FILTER (WHERE ("height" IS NULL OR "height" <= $2::bigint)
-           AND NOT ("id" = ANY($3::bigint[]))) - clock_timestamp()) * 1000)::float AS "nextMs"
-       FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "next_look_at" IS NOT NULL`,
+           AND NOT ("id" = ANY($3::bigint[])) AND NOT ${IS_WAITING_SQL}) - clock_timestamp()) * 1000)::float AS "nextMs"
+       FROM "evm_outgoing_transaction" o WHERE "network_id" = $1 AND "next_look_at" IS NOT NULL`,
       [network, confirmedHeight, busy],
     );
     return row;
@@ -699,7 +734,8 @@ async function lockProof(
   if (proof.block.provenBelow !== head.hash || (whose === 'ours' && winner !== payment.hash)) {
     return false;
   }
-  if (!(await lockHead(tx, network, head))) {
+  // `other` holds the lock of the address, which a request waits for a moment only: so it does not wait for a reorg.
+  if (!(await lockHead(tx, network, head, whose === 'ours'))) {
     return false;
   }
   if (whose === 'ours') {
@@ -721,12 +757,21 @@ async function lockProof(
  * one whose own transaction, or that of another version of it, the history names: it is looked for there.
  */
 const NONCE_NEWS = `o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-  AND e."network_id" = o."network_id" AND e."address" = o."from" AND ${CHAIN_NONCE_HEIGHT} <= $2::bigint
+  AND NOT ${IS_WAITING_SQL} AND e."network_id" = o."network_id" AND e."address" = o."from" AND ${CHAIN_NONCE_HEIGHT} <= $2::bigint
   AND CASE WHEN ${CHAIN_NONCE} > o."nonce" THEN o."nonce_height" <= $3::bigint OR (o."nonce_height" IS NULL AND NOT EXISTS (
       SELECT 1 FROM "evm_outgoing_transaction" s
       JOIN "evm_transaction" t ON t."network_id" = s."network_id" AND t."hash" = s."hash" AND t."height" <= $2::bigint
       WHERE s."network_id" = o."network_id" AND s."from" = o."from" AND s."nonce" = o."nonce"
     )) ELSE o."nonce_height" IS NOT NULL END`;
+
+/** Whether a reorg took something of the payment that is not written yet. */
+const isWaiting = async (db: Queryable, network: EvmNetworkId, { from, nonce }: EvmNonce): Promise<boolean> =>
+  (
+    await db.query(
+      `SELECT 1 FROM "evm_payment_roll_back" WHERE "network_id" = $1 AND "from" = $2 AND "nonce" = $3::bigint`,
+      [network, from, nonce],
+    )
+  ).length > 0;
 
 /** The payments {@link followNonces} has something to note of; nothing is locked yet. */
 const usedNonces = (
@@ -748,7 +793,7 @@ const usedNonces = (
  * again the moment that height has the confirmed depth, which is when another transaction can have replaced it for
  * good, so the head that can decide it also starts the search for that transaction. The note itself decides nothing. One
  * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg
- * takes the note back with the block it names (`rollBackPayments`), so the nonce read after it is news again. What was
+ * takes the note back with the block it names (`takeBackPart`), so the nonce read after it is news again. What was
  * read above the head waits for the next one, as in `followBlocks`, which has locked the versions.
  */
 async function followNonces(

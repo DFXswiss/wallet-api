@@ -125,6 +125,15 @@ const MAX_PAUSE_SECONDS = 300;
 /** New addresses of one statement. */
 export const NEW_ADDRESSES = 1_000;
 
+/**
+ * These addresses of the network `$1`, locked one after the other in the order of their text. Everybody who writes several
+ * of them in a transaction takes them in this order, also the roll-back of a reorg (`rollBackAccounts`), so no two wait for
+ * each other.
+ */
+const IN_ORDER = (where: string, limit = '') => `"network_id" = $1 AND "address" IN (
+  SELECT e."address" FROM "evm_address" e WHERE e."network_id" = $1 AND ${where} ORDER BY e."address" ${limit} FOR UPDATE
+)`;
+
 /** The wallet of the address is open or was so lately. */
 const REQUESTED = (address: string) => `EXISTS (
   SELECT 1 FROM "evm_account_address" a WHERE a."address" = ${address}
@@ -236,7 +245,17 @@ export class EvmAccountStore {
    */
   async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
-      `UPDATE "evm_address" e SET "asked_at" = a."asked_at", "asked_height" = a."height", "index_due" = true,
+      `WITH a AS MATERIALIZED (
+         SELECT e."address", r."height", r."asked_at" FROM "evm_address" e JOIN (
+           SELECT a."address", h."height", max(a."asked_at") AS "asked_at" FROM "evm_chain_head" h
+           JOIN "evm_account_address" a ON a."asked_at" <= h."checked_at"
+             AND a."asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+           WHERE h."network_id" = $1 GROUP BY a."address", h."height"
+         ) r ON r."address" = e."address"
+         WHERE e."network_id" = $1 AND (e."asked_at" IS NULL OR e."asked_at" < r."asked_at")
+         ORDER BY e."address" FOR UPDATE OF e
+       )
+       UPDATE "evm_address" e SET "asked_at" = a."asked_at", "asked_height" = a."height", "index_due" = true,
          "index_answered" = false, "failed_attempts" = least(e."failed_attempts", 1),
          "incomplete_reads" = least(e."incomplete_reads", 1),
          "due_at" = CASE WHEN e."failed_attempts" > 0 OR e."incomplete_reads" > 0 OR e."synced_height" >= a."height"
@@ -244,13 +263,7 @@ export class EvmAccountStore {
              SELECT 1 FROM "evm_balance" b
              WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."unexplained" IS NOT NULL
            ) THEN now() ELSE e."due_at" END
-       FROM (
-         SELECT r."address", h."height", max(r."asked_at") AS "asked_at" FROM "evm_chain_head" h
-         JOIN "evm_account_address" r ON r."asked_at" <= h."checked_at"
-           AND r."asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
-         WHERE h."network_id" = $1 GROUP BY r."address", h."height"
-       ) a
-       WHERE e."network_id" = $1 AND e."address" = a."address" AND ${REQUEST_OPEN}
+       FROM a WHERE e."network_id" = $1 AND e."address" = a."address" AND ${REQUEST_OPEN}
        RETURNING e."address"`,
       [network],
     );
@@ -270,7 +283,7 @@ export class EvmAccountStore {
   /** Has these addresses read again, the pause of their failures over. One that is not taken up yet is due then. */
   async makeDue(network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
     await this.db.query(
-      `UPDATE "evm_address" SET "due_at" = now() WHERE "network_id" = $1 AND "address" = ANY($2::text[])`,
+      `UPDATE "evm_address" SET "due_at" = now() WHERE ${IN_ORDER('e."address" = ANY($2::text[])')}`,
       [network, addresses],
     );
   }
@@ -404,7 +417,8 @@ export class EvmAccountStore {
       if (!(await lockHead(tx, network, head))) {
         return false;
       }
-      for (const snapshot of snapshots) {
+      // The order of `IN_ORDER`: each locks its address, and all of them are held until the end.
+      for (const snapshot of [...snapshots].sort((one, other) => (one.address < other.address ? -1 : 1))) {
         await saveSnapshot(tx, network, head, registry, snapshot);
       }
       return true;
@@ -483,10 +497,13 @@ export class EvmAccountStore {
    */
   async markSent(network: EvmNetworkId, sent: ReadonlyMap<Hex, number>): Promise<boolean> {
     const rows = await this.db.query(
-      `UPDATE "evm_address" e SET "due_at" = now() FROM unnest($2::text[], $3::bigint[]) AS s("address", "height")
-       WHERE e."network_id" = $1 AND e."address" = s."address" AND s."height" >
-         greatest(e."nonce_height", CASE WHEN e."history_done_at" IS NULL THEN e."synced_height" END)
-         AND e."failed_attempts" = 0 AND (e."due_at" IS NULL OR e."due_at" > now()) RETURNING 1`,
+      `UPDATE "evm_address" SET "due_at" = now() WHERE ${IN_ORDER(
+        `e."address" = ANY($2::text[]) AND EXISTS (
+           SELECT 1 FROM unnest($2::text[], $3::bigint[]) AS s("address", "height")
+           WHERE s."address" = e."address" AND s."height" >
+             greatest(e."nonce_height", CASE WHEN e."history_done_at" IS NULL THEN e."synced_height" END)
+         ) AND e."failed_attempts" = 0 AND (e."due_at" IS NULL OR e."due_at" > now())`,
+      )} RETURNING 1`,
       [network, [...sent.keys()], [...sent.values()]],
     );
     return rows.length > 0;
@@ -554,6 +571,10 @@ export class EvmAccountStore {
         return false;
       }
       await tx.query(
+        `SELECT 1 FROM "evm_address" WHERE "network_id" = $1 AND "address" = ANY($2) ORDER BY "address" FOR UPDATE`,
+        [network, [...result.changed, ...result.unchanged]],
+      );
+      await tx.query(
         `UPDATE "evm_address" SET "due_at" = least("due_at", now()) WHERE "network_id" = $1 AND "address" = ANY($2)`,
         [network, result.changed],
       );
@@ -576,12 +597,12 @@ export class EvmAccountStore {
   async reopenHistories(network: EvmNetworkId, limit: number): Promise<void> {
     await this.db.query(
       `UPDATE "evm_address" SET "history_done_at" = NULL, "history_height" = "synced_height"
-       WHERE "network_id" = $1 AND "address" IN (
-         SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "history_done_at" IS NOT NULL
-           AND "history_registry_at" < (
-             SELECT max("created_at") FROM "wallet_asset" WHERE "network_id" = $1 AND "type" = 'token'
-           ) LIMIT $2
-       )`,
+       WHERE ${IN_ORDER(
+         `e."history_done_at" IS NOT NULL AND e."history_registry_at" < (
+           SELECT max("created_at") FROM "wallet_asset" WHERE "network_id" = $1 AND "type" = 'token'
+         )`,
+         'LIMIT $2',
+       )}`,
       [network, limit],
     );
   }

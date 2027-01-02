@@ -29,7 +29,7 @@ describe('the EVM store', () => {
     expect(await store.checkpoints('Base')).toEqual([{ height: 12, hash: hash('aa') }]);
   });
 
-  it('stores a head in one transaction, and removes checkpoints only in a reorg', async () => {
+  it('stores a head in one transaction, and in a reorg marks the payments before it and takes the blocks back in it', async () => {
     const { db, store, transaction } = storeOn();
     const head = { height: 9, hash: hash('99'), time: new Date(0) };
     const anchor = { height: 5, hash: hash('55'), time: new Date(0) };
@@ -43,20 +43,20 @@ describe('the EVM store', () => {
     db.calls.length = 0;
     const change = { forkHeight: 7, anchor: null as null, checkedAt: '2026-01-01', unlinkedTo: 5 };
     await store.saveHead('Base', 900008453n, head, change);
+    expect(transaction).toHaveBeenCalledTimes(3);
     expect(db.calls.at(-1).params.slice(-2)).toEqual([5, '2026-01-01']);
     // The checkpoints go first: what an account job still writes waits for them, or finds its block gone.
     const statement = /(DELETE FROM|UPDATE|INSERT INTO|FROM) "(\w+)"/;
     expect(db.calls.map(({ sql, params }) => [...statement.exec(sql).slice(1), params.slice(0, 2)])).toEqual([
+      // In a transaction of its own: nobody is told later of a payment because of all that follows.
+      ['INSERT INTO', 'evm_payment_roll_back', ['Base', 7]],
       // Waited for first, so what was added meanwhile is seen by the next statement.
       ['FROM', 'evm_block', ['Base', 7]],
       ['DELETE FROM', 'evm_block', ['Base', 7]],
+      // Again, for what the old head stored meanwhile. Their versions are written after the head is stored.
+      ['INSERT INTO', 'evm_payment_roll_back', ['Base', 7]],
       ['DELETE FROM', 'evm_transfer', ['Base', 7]],
       ['UPDATE', 'evm_transaction', ['Base', 7]],
-      ['UPDATE', 'evm_address', ['Base', 7]],
-      // The payments to take back are read before they are written; here are none.
-      ['FROM', 'evm_outgoing_transaction', ['Base', 7]],
-      // Then every note of a lost block goes, and last the nonces the chain counted there.
-      ['FROM', 'evm_outgoing_transaction', ['Base', 7]],
       ['UPDATE', 'evm_address', ['Base', 7]],
       ['INSERT INTO', 'evm_block', ['Base', 9]],
       ['INSERT INTO', 'evm_chain_head', ['Base', '900008453']],

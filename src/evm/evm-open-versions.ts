@@ -1,5 +1,5 @@
 import type { EvmFunds, EvmOpenVersion } from './evm-payment';
-import { ENDED_IN_BLOCK_SQL, LIVE_STATES_SQL } from './evm-payment-states';
+import { ENDED_IN_BLOCK_SQL, LIVE_STATES_SQL, VERSIONS_NOW } from './evm-payment-states';
 
 // What both services read for the check of the funds of an address (docs/evm-foundation.md, section 9, "What can be
 // spent"). `$1` is the network, `$2` the address, `$3` a nonce to leave out (null for none), that of a payment being
@@ -18,7 +18,7 @@ export type EvmBalanceRow = { id: string; amount: string | null; unread: boolean
  */
 const OPEN_VERSIONS = `SELECT o."nonce"::text AS "nonce", o."action", o."result",
     o."call_value"::text AS "value", o."fee_ceiling"::text AS "feeCeiling"
-  FROM "evm_outgoing_transaction" o
+  FROM ${VERSIONS_NOW} o
   LEFT JOIN "evm_balance" n ON n."network_id" = o."network_id" AND n."address" = o."from" AND n."asset_id" = $4
   WHERE o."network_id" = $1 AND o."from" = $2 AND o."nonce" IS DISTINCT FROM $3::bigint
     AND ((o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL)

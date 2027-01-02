@@ -2,7 +2,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable } from '../database';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
-import { rollBackPayments } from './evm-payment-versions';
+import { markRollBack } from './evm-payment-versions';
 
 // The statements several jobs write the account data with, each inside a transaction of its caller
 // (docs/evm-foundation.md, section 8).
@@ -115,8 +115,9 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. What those blocks said of the payments of this wallet, and the nonces the
- * chain counted there, is taken back by {@link rollBackPayments}. What the contracts of `dEUROFrankencoin` held of an
+ * next run of `changes` reads the new blocks. The nonces the chain counted there can be too high, so nothing is known of
+ * them until they are read again. The payments of this wallet those blocks said something of are only marked
+ * ({@link markRollBack}), so the head waits for none of them. What the contracts of `dEUROFrankencoin` held of an
  * address above the block has the height 0 from then on, so it is read again, also when the new chain is shorter; the
  * values stay until then.
  */
@@ -125,6 +126,9 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
     `"network_id" = $1 AND "${key}" IN (
        SELECT "${key}" FROM "${table}" WHERE "network_id" = $1 AND "${column}" > $2 LIMIT ${ROLL_BACK_ROWS}
      )`;
+  const upTo = (column: string) => `"${column}" = CASE WHEN e."${column}" > $2 THEN $2 ELSE e."${column}" END`;
+  // By the nonces of the addresses too, which go below.
+  await markRollBack(tx, network, forkHeight);
   // Each one names its changed rows `changed`.
   const statements = [
     `changed AS (
@@ -141,14 +145,20 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
        UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL
        WHERE ${above('evm_transaction', 'hash', 'height')} RETURNING 1
      )`,
+    // In one statement, so a transaction goes through the addresses once, in the order every writer of several has.
     `changed AS (
-       UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
-         "nonce_height" = least(e."nonce_height", $2),
+       UPDATE "evm_address" e SET ${['synced_height', 'explained_height', 'nonce_height'].map(upTo).join(', ')},
+         "chain_nonce" = CASE WHEN e."chain_nonce_height" > $2 THEN NULL ELSE e."chain_nonce" END,
+         "chain_nonce_height" = CASE WHEN e."chain_nonce_height" > $2 THEN NULL ELSE e."chain_nonce_height" END,
          "due_at" = CASE WHEN EXISTS (
            SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
              AND b."height" > $2
          ) THEN now() ELSE e."due_at" END
-       WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
+       WHERE "network_id" = $1 AND "address" IN (
+         SELECT "address" FROM "evm_address"
+         WHERE "network_id" = $1 AND ("synced_height" > $2 OR "chain_nonce_height" > $2)
+         ORDER BY "address" LIMIT ${ROLL_BACK_ROWS} FOR UPDATE
+       ) RETURNING 1
      )`,
   ];
   for (const statement of statements) {
@@ -160,7 +170,6 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
       ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
-  await rollBackPayments(tx, network, forkHeight);
   if (network === 'Ethereum') {
     await rollBackStates(tx, forkHeight);
   }
