@@ -121,14 +121,17 @@ export class EvmPayments {
       assertPossible(payment, kind);
       const { versions } = payment;
       const before = versions[versions.length - 1];
+      // The payment that was sent first has its completed action. The one that is named can be a replacement without one:
+      // it is not estimated yet, or its estimate was refused.
+      const first = payment.replacesId === null ? payment : await payments.payment(accountId, payment.replacesId);
       await payments.release(accountId);
       return payments.prepare(accountId, {
         kind,
-        replacesId: payment.replacesId ?? payment.id,
+        replacesId: first.id,
         nonce: payment.nonce,
         version: versions.length,
         action: payment.action,
-        params: payment.result,
+        params: first.result,
         type: payment.type,
         price: replacementPrice(EVM_NETWORKS[network], fees, fee, {
           maxFee: BigInt(before.maxFee),

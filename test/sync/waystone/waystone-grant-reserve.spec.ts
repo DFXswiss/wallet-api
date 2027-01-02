@@ -114,6 +114,20 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     expect(reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 100_000 }], RECIPIENT).hex).toBe(signed.hex);
   });
 
+  it('signs a transaction that nothing locks: lock time 0, and no relative lock on any input', () => {
+    const reserve = GrantReserve.fromHex(KEY);
+    const outputs = [1, 2, 3].map((vout) => ({ txid: 'aa'.repeat(32), vout, amountSats: 5_000 }));
+    const { txid, hex } = reserve.sign(outputs, RECIPIENT);
+    const tx = btc.Transaction.fromRaw(fromHex(hex), { allowUnknownOutputs: true });
+    expect([tx.version, tx.lockTime, tx.inputsLength]).toEqual([2, 0, 3]);
+    for (let index = 0; index < tx.inputsLength; index++) {
+      // Below this bit BIP 68 reads the sequence of a version 2 transaction as a lock in blocks or seconds.
+      expect(tx.getInput(index).sequence).toBeGreaterThanOrEqual(0x80000000);
+    }
+    // The same inputs for another recipient are another transaction.
+    expect(reserve.sign(outputs, `5220${'07'.repeat(32)}`).txid).not.toBe(txid);
+  });
+
   it('reads the change of a signed grant back from its bytes, and none of another reserve', () => {
     const reserve = GrantReserve.fromHex(KEY);
     const { txid, hex } = reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 99_999 }], RECIPIENT, 2);

@@ -41,7 +41,8 @@ export function paymentPrice(network: EvmNetwork, fees: EvmStoredFees, choice: E
 
 /**
  * The price of the next version of a payment: both fees at least 12.5 % above those of the version before, because a
- * node takes no replacement below 10 %, and not below the current price of `fast` and of the choice.
+ * node takes no replacement below 10 %, and not below the current price of `fast` and of the choice. Each rises by at
+ * least one wei: a percentage of a tip of zero is zero, and a node refuses a replacement whose tip stays the same.
  */
 export function replacementPrice(
   network: EvmNetwork,
@@ -49,7 +50,7 @@ export function replacementPrice(
   choice: EvmFeeChoice,
   before: EvmPrice,
 ): EvmPrice {
-  const raised = (fee: bigint) => (fee * 1_125n + 999n) / 1_000n;
+  const raised = (fee: bigint) => (fee === 0n ? 1n : (fee * 1_125n + 999n) / 1_000n);
   const highest = (...values: bigint[]) => values.reduce((one, other) => (one > other ? one : other));
   const now = (['fast', choice] as const).map((at) => paymentPrice(network, fees, at));
   return {
