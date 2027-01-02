@@ -121,11 +121,17 @@ export class EvmPaymentController {
   @ApiConflictResponse(
     error(
       '`NonceTaken`: prepare again; `PaymentNotSubmitted`; `PaymentUnresolved` (with `prepareId`); for a speed-up or ' +
-        'cancellation that is not possible anymore the code of `speedUp` or `cancel`',
+        'cancellation that is not possible anymore, or that was refused while its payment got into a block, the code of ' +
+        '`speedUp` or `cancel`',
     ),
   )
   @ApiGoneResponse(error('`PrepareExpired`'))
-  @ApiUnprocessableEntityResponse(error('`TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected`'))
+  @ApiUnprocessableEntityResponse(
+    error(
+      '`TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected` (`reason` `evmBroadcastRejected`, or ' +
+        '`evmReplacementRejected` while the payment a speed-up or a cancellation was to replace is still on its way)',
+    ),
+  )
   @ApiTooManyRequestsResponse(error('`SubmitRateLimited`'))
   @ApiServiceUnavailableResponse(error('`SpendLockBusy`'))
   async submit(

@@ -313,13 +313,15 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
     `call_data`, `gas_limit`, `l1_fee`, `signing_hash`.
 - **`evm_outgoing_transaction`**, key `id`, unique `prepare_id`, unique (`network_id`, `hash`) where not `rejected` (the
   same bytes can be paid again after a refusal), unique (`network_id`, `from`, `nonce`, `version`) where `queued` or
-  `broadcast`, indexes (`network_id`, `from`, `nonce`), (`network_id`, `next_attempt_at`) and (`network_id`, `height`)
-  where they are set, and (`wallet_account_id`, `network_id`, `created_at`). `next_attempt_at` is when the row has to be
-  sent or looked for, null while only a block can bring news:
+  `broadcast`, indexes (`network_id`, `from`, `nonce`), (`network_id`, `next_attempt_at`), (`network_id`, `height`) and
+  (`network_id`, `ended_height`) where they are set, and (`wallet_account_id`, `network_id`, `created_at`).
+  `next_attempt_at` is when the row has to be sent, looked for or, in a block of the confirmed depth, decided; null while
+  only a reorg can bring news. `ended_height` is the block that decided the end of the row, also when that is the block of
+  another version or of another transaction, so a reorg finds every row it has to take back:
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
     `action`, `result`, `call_to`, `call_value`, `fee_ceiling`;
   - the sync service updates: `status`, `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `height`,
-    `ended_at` (when it got its last state, whichever that is), `updated_at`.
+    `ended_height`, `ended_at` (when it got its last state, whichever that is), `updated_at`.
 
 Neither payment table has a column that only a transfer needs, so both hold the contract calls of other features
 (section 9).
@@ -370,8 +372,10 @@ One set per effective network; a network that is switched off has none. Costs ar
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, after each head, when `addresses` stored an address, and at the
   moment the next row is due (`next_attempt_at`); at the latest every 60 s: sends queued transactions and follows those
   that are out. 40 CU per send. The block of a payment costs nothing: `addresses` reads it anyway, because the block names
-  its sender. Its receipt is asked once, at the confirmed depth, 20 CU. Only a payment that is in no block for a minute is
-  looked for, about 120 CU a minute, and sent again when no node has it.
+  its sender. Its receipt is asked at the confirmed depth, 20 CU, and the block the receipt names, 20 more. They are
+  decided 20 in a run, each attempt noted before it is made and the longest untried first, so one without an answer waits
+  5 s and keeps no other back; what a run leaves starts the next one at once. Only a payment that is in no block for a
+  minute is looked for, about 140 CU a minute, and sent again when no node has it.
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
@@ -650,7 +654,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
     difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
 - **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
   last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
-  their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
+  their block, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
+  marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
@@ -693,6 +698,73 @@ States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the 
    be the account's address, checks the confirmation, and queues the row in the same transaction.
 5. **Broadcast.** The sync service sends the row and follows its hash.
 
+### States and transitions
+
+A payment is one nonce with up to 25 signed versions: the payment itself, speed-ups and cancellations. `src/evm/evm-payment-states.ts`
+decides every transition after the submit, for the broadcaster, both stores, the roll-back of a reorg and the
+answers; statements that have to decide in the database take their states from it. `test/evm/evm-payment-states.spec.ts`
+goes through every row below.
+
+**Before the submit** (`evm_prepared_payment`). Nothing was sent, so no other version is touched.
+
+| From                     | Event                                                                                   | To           | Effect                                                                             |
+| ------------------------ | --------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| none                     | prepared                                                                                | `estimating` | the account's earlier unsubmitted one expires; the sync service is told            |
+| `estimating`             | estimate ready                                                                          | `prepared`   | event `chain`; the device can sign                                                 |
+| `estimating`             | estimate refused                                                                        | `refused`    | event `chain`; the reason stands in `refusal`                                      |
+| `estimating`, `prepared` | its 10 minutes are over                                                                 | `expired`    | no event: the client knows `expiresAt`                                             |
+| `estimating`, `prepared` | released, followed by another prepare, or asked for its outcome without a submit before | `expired`    | event `chain`                                                                      |
+| `prepared`               | confirmed by passkey or password                                                        | `prepared`   | the confirmation is checked, and used up with the submit in one transaction        |
+| `prepared`               | submitted                                                                               | `queued`     | event `chain`; the broadcaster is told; refused when the nonce or version is taken |
+
+**After the submit** (`evm_outgoing_transaction`), for one version and its siblings, the other versions of the nonce. A
+`rejected` version is out of the payment and changes no more. Each change of a state or a block sends `chain`.
+
+| From                                   | Event                                                     | To                                              | Siblings                                                                       |
+| -------------------------------------- | --------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------ |
+| `queued`                               | a node accepted or knew it                                | `broadcast`                                     | unchanged                                                                      |
+| `queued`, no attempt before            | refused, but not for a used nonce                         | `rejected`                                      | unchanged: the payment goes on with them                                       |
+| `queued`, no attempt before            | refused for a used nonce                                  | `broadcast`                                     | unchanged                                                                      |
+| `queued`, an attempt without an answer | refused                                                   | `broadcast`                                     | unchanged                                                                      |
+| `queued`                               | no definite answer                                        | `queued`                                        | unchanged                                                                      |
+| `broadcast`                            | seen waiting at a node                                    | `broadcast`                                     | unchanged                                                                      |
+| `broadcast`, the newest version        | dropped: no node has it, the nonce is unused              | `broadcast`, sent again                         | unchanged                                                                      |
+| `broadcast`, an older version          | dropped                                                   | `broadcast`, never sent again                   | unchanged: only the newest one is sent                                         |
+| `queued`, `broadcast`, `replaced`      | mined at a block                                          | `broadcast` in that block                       | unchanged; none is sent while one is in a block                                |
+| `broadcast` in a block                 | its block has the confirmed depth                         | `confirmed`                                     | all `replaced`, by the same block                                              |
+| `broadcast` in a block                 | the same, but it reverted or moved no token               | `reverted`                                      | all `replaced`, by the same block                                              |
+| `queued`, `broadcast`                  | another transaction used the nonce at the confirmed depth | `replaced`, by that block                       | the same                                                                       |
+| `queued`                               | found beside a version that has ended in a block          | `replaced`, by that block                       | unchanged                                                                      |
+| `broadcast` in a block                 | shallow reorg: that block is gone                         | `broadcast` in no block                         | unchanged, and due at once                                                     |
+| `confirmed`, `reverted`                | deep reorg: that block is gone                            | `broadcast` in no block                         | each `replaced` one as before: `broadcast`, or `queued` when it never was sent |
+| `replaced` by another transaction      | deep reorg: that block is gone                            | `broadcast`, or `queued` when it never was sent | the same                                                                       |
+| any                                    | a reorg above the block that decided it                   | unchanged                                       | unchanged                                                                      |
+
+"Mined" and "confirmed" need a receipt that names exactly the hash of the version, and a block that is on the chain: the
+block the provider has at that height now, and no other one among the stored checkpoints. An answer that fails this is no
+answer. It decides nothing, also not that the version has no receipt, and is asked again after 5 s.
+
+**What the customer is answered** follows the whole payment, never one version alone. `speedUp` and `cancel` are those of
+section 10; a repeated submit of a version that is not `rejected` answers its state.
+
+| The payment                                        | `speedUp`                 | `cancel`                | Submit of a version that was `rejected`                                      |
+| -------------------------------------------------- | ------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| not submitted                                      | `PaymentNotBroadcast`     | `PaymentNotBroadcast`   | does not occur                                                               |
+| its only version is `rejected`                     | `SpeedUpNotPossible`      | `PaymentNotCancellable` | 422 `BroadcastRejected`, `evmBroadcastRejected`: nothing left the wallet     |
+| newest version `queued`, none in a block           | `PaymentNotBroadcast`     | `PaymentNotBroadcast`   | 422 `BroadcastRejected`, `evmReplacementRejected`: the payment is on its way |
+| newest version `broadcast`, none in a block        | possible                  | possible                | 422 `BroadcastRejected`, `evmReplacementRejected`                            |
+| the same, and the newest version is a cancellation | `CancelPending`           | possible                | 422 `BroadcastRejected`, `evmReplacementRejected`                            |
+| a version is in a block, `confirmed` or `reverted` | `PaymentAlreadyConfirmed` | `PaymentConfirmed`      | 409 `PaymentAlreadyConfirmed`, for a cancellation `PaymentConfirmed`         |
+| all `replaced` by another transaction              | `SpeedUpNotPossible`      | `PaymentNotCancellable` | 409 `SpeedUpNotPossible`, for a cancellation `PaymentNotCancellable`         |
+| 25 versions, or a gap between them                 | `SpeedUpNotPossible`      | `PaymentNotCancellable` | 422 `BroadcastRejected`, `evmReplacementRejected`                            |
+
+A payment is `PaymentUnresolved` for the next one of the account while it is `queued` and none of its versions is in a
+block.
+
+**Locks.** A request waits at most 100 ms for a lock: for the one of the address 503 `SpendLockBusy`, for the one of the
+challenges in `confirm/begin` 503 `ChallengeLockBusy`. Both existed for Bitcoin. Nothing is written then, and the client
+tries again. The work under the lock takes milliseconds, so a longer wait would only hold a connection.
+
 **Nonce.** The lowest free one: the lowest nonce from the chain's nonce on for which the address has no version that is
 `queued` or `broadcast`, all from the database. So a nonce that became free below a live one, because its payment ended
 as `rejected`, is taken by the next payment, and the later payments that waited for it can be mined. The chain's nonce is
@@ -703,7 +775,8 @@ against other accounts.
 
 **What can be spent** is the balance that was read, without what the payments of the address take that it does not show
 yet: those that are `queued` or `broadcast`, and those in a block after the one the address was read at, also when they
-are `confirmed` or `reverted` by now. A payment is followed by its receipt, so it can end while the read of its address
+are `confirmed` or `reverted` by now. Balances and payments are read in one statement, in both services, so a payment that
+gets into its block meanwhile is in one of them. A payment is followed by its receipt, so it can end while the read of its address
 fails. Of several versions of one nonce the one that takes most
 counts, with its fee ceiling. So a second payment right after the first one cannot be signed for coins that are gone.
 
@@ -730,8 +803,8 @@ payment is declared as ended while its transaction can still be mined:
   attempt the budget did not allow was none.
 - **After an accepted, known or unanswered attempt** a payment ends only by the chain, at a block of the depth of section
   2: `confirmed` or `reverted` by a receipt of one of its versions, `replaced` as below.
-- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
-  the payment stays `broadcast`, and the customer can speed it up or cancel it.
+- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute, of
+  the newest version alone: once a cancellation is queued, the payment before it is only followed. The payment stays `broadcast`, and the customer can speed it up or cancel it.
 - **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
   with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, hash)`
   of that block is above the nonce, and after that read no version has a receipt. Until then the payment stays
@@ -850,15 +923,15 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   once more 30 s after it prepared. Errors: 404 `PrepareNotFound`; 503 `ChainSyncStale` for an estimate that did not
   come in 30 s, until the payment expires.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
-  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
+  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 503 `SpendLockBusy`.
 - **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of
-  Bitcoin. A payment that is not `prepared` has nothing to sign: 404 `PrepareNotFound`.
+  Bitcoin; 503 `ChallengeLockBusy` comes after 100 ms (section 9, "Locks"). A payment that is not `prepared` has nothing to sign: 404 `PrepareNotFound`.
 - **`POST submit`** (`EvmSubmitRequest`) answers 202 with the `EvmPayment` while it is `queued`, else 200. Errors: 403
   `TransactionConfirmationRequired`; 404 `PrepareNotFound`; 409 `NonceTaken`, `PaymentNotSubmitted`, `PaymentUnresolved`
   (a payment of another device was queued meanwhile), and for a speed-up or a cancellation that is not possible anymore
   its code of the list below; 410 `PrepareExpired`; 422
   `TransactionMismatch` (also for what is no signed transaction), `SignatureInvalid`, `BroadcastRejected`; 429
-  `SubmitRateLimited`.
+  `SubmitRateLimited`; 503 `SpendLockBusy`.
 - **`POST payments/:prepareId/speed-up`** (`fee`) and **`POST payments/:prepareId/cancel`** (no body) answer 202 with a
   new `EvmPayment`, `estimating`, which is signed and submitted like any other. `:prepareId` is that of any version of
   the payment; all mean the same payment. Errors: 404 `PaymentNotFound`, 409 with a code of the list below, and 429 and
@@ -878,15 +951,16 @@ clients use it as their translation key. The EVM routes answer such a code with 
 as `DestinationInvalid` with `evmAddressInvalid` (below); code and status are the same. Sending needs these sentences as
 new translation keys in the app:
 
-| Code                  | `reason`                 | `userMessage`                                                                                 |
-| --------------------- | ------------------------ | --------------------------------------------------------------------------------------------- |
-| `AmountInvalid`       | `evmAmountInvalid`       | This amount is not valid. Please enter another amount.                                        |
-| `BroadcastRejected`   | `evmBroadcastRejected`   | The network refused this payment. Nothing left your wallet. Please start a new payment.       |
-| `ChainSyncStale`      | `evmChainSyncStale`      | The network data is not up to date. Please try again in a few seconds.                        |
-| `PaymentNotBroadcast` | `evmPaymentNotBroadcast` | This payment is still being sent. Please try again once the network has accepted it.          |
-| `DestinationInvalid`  | `evmAddressInvalid`      | This address is not valid. Please check what you scanned or entered.                          |
-| `AssetUnsupported`    | none                     | The wallet cannot send this asset.                                                            |
-| `NonceTaken`          | none                     | Another payment of this address was sent first. Nothing was sent. Please start a new payment. |
+| Code                  | `reason`                 | `userMessage`                                                                                            |
+| --------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `AmountInvalid`       | `evmAmountInvalid`       | This amount is not valid. Please enter another amount.                                                   |
+| `BroadcastRejected`   | `evmBroadcastRejected`   | The network refused this payment. Nothing left your wallet. Please start a new payment.                  |
+| `BroadcastRejected`   | `evmReplacementRejected` | The network refused this change. Your original payment is still on its way. Please do not send it again. |
+| `ChainSyncStale`      | `evmChainSyncStale`      | The network data is not up to date. Please try again in a few seconds.                                   |
+| `PaymentNotBroadcast` | `evmPaymentNotBroadcast` | This payment is still being sent. Please try again once the network has accepted it.                     |
+| `DestinationInvalid`  | `evmAddressInvalid`      | This address is not valid. Please check what you scanned or entered.                                     |
+| `AssetUnsupported`    | none                     | The wallet cannot send this asset.                                                                       |
+| `NonceTaken`          | none                     | Another payment of this address was sent first. Nothing was sent. Please start a new payment.            |
 
 `speedUp.reason` and `cancel.reason` carry the code alone: for `PaymentNotBroadcast` of an EVM payment the client shows
 the sentence of `evmPaymentNotBroadcast`.
@@ -1220,8 +1294,9 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
 - **Live events.** Triggers on `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6) send the kind
-  `chain` to the account of the payment: when an estimate ended, when a payment is queued, and for each new state or block
-  of it. Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4) send it to every
+  `chain` to the account of the payment: when an estimate ended, when a payment that was not submitted is ended before its
+  time, when one is queued, and for each new state or block of it. That its 10 minutes are over sends nothing: nobody
+  writes then, and the client has `expiresAt`. Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4) send it to every
   account that has the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
   another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read
   again, a token that cannot be read or can again, a difference that opens or closes, balances read

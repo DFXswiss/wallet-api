@@ -2,6 +2,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable } from '../database';
 import { EvmMovement, EvmStoredTransaction, replaceAdjustments } from './evm-ledger';
+import { rollBackPayments } from './evm-payment-versions';
 
 // The statements several jobs write the account data with, each inside a transaction of its caller
 // (docs/evm-foundation.md, section 8).
@@ -111,9 +112,10 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. The payments of this wallet above it are looked for again, and sent again
- * when no node knows them. What the contracts of `dEUROFrankencoin` held of an address above the block has the height 0
- * from then on, so it is read again, also when the new chain is shorter; the values stay until then.
+ * next run of `changes` reads the new blocks. The payments of this wallet a block above it had decided are open again with
+ * all their versions ({@link rollBackPayments}). What the contracts of `dEUROFrankencoin` held of an address above the
+ * block has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until
+ * then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
@@ -145,12 +147,6 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
          ) THEN now() ELSE e."due_at" END
        WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
      )`,
-    // A payment of a block that is gone is sent, and looked for again at once; also one that had ended by it.
-    `changed AS (
-       UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "height" = NULL, "ended_at" = NULL,
-         "next_attempt_at" = clock_timestamp(), "updated_at" = greatest("updated_at", clock_timestamp())
-       WHERE ${above('evm_outgoing_transaction', 'id', 'height')} RETURNING 1
-     )`,
   ];
   for (const statement of statements) {
     let rows: { count: number }[];
@@ -161,6 +157,7 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
       ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
+  await rollBackPayments(tx, network, forkHeight);
   if (network === 'Ethereum') {
     await rollBackStates(tx, forkHeight);
   }

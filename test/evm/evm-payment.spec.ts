@@ -7,14 +7,12 @@ import { EVM_NETWORKS } from '../../src/evm/evm-networks';
 import {
   EvmEstimateInput,
   EvmOpenVersion,
-  EvmVersion,
-  MAX_EVM_VERSIONS,
   availableOf,
   estimatePayment,
   missingFunds,
-  possibleOf,
   reservedBy,
 } from '../../src/evm/evm-payment';
+import { EvmVersion, MAX_EVM_VERSIONS, possibleOf } from '../../src/evm/evm-payment-states';
 import { signingHash, unsignedBytes } from '../../src/evm/evm-transaction';
 import { EvmWake } from '../../src/sync/evm/evm-wake';
 import { recipientOf } from './support/evm.fixtures';

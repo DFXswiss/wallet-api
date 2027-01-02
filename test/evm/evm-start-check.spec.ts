@@ -333,7 +333,7 @@ describe('the start check with the wallet family evm on', () => {
         return waiting.splice(0);
       }
       if (sql.includes('b."amount"::text')) {
-        return [{ id: 'Base:ETH', contract: null, amount: '0' }];
+        return [{ assets: [{ id: 'Base:ETH', contract: null, amount: '0' }], open: [] }];
       }
       return sql.includes('AS "oldestSeconds"') ? due.splice(0) : [];
     };

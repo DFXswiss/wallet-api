@@ -235,7 +235,7 @@ describe('GET /v1/wallet/evm/:network/account', () => {
     [true, ['broadcast', 'queued', 'confirmed']],
     [false, ['broadcast', 'confirmed']],
   ])('answers the signed payments, and as unresolved whether one is queued: %s', (unresolved, states) => {
-    const outgoing = states.map((state) => ({ state }));
+    const outgoing = states.map((state) => ({ state, cancel: { possible: true } }));
     return withApp({ outgoing }, async ({ get }) => {
       expect((await get('Base/account')).body).toMatchObject({ outgoing, unresolved });
     });

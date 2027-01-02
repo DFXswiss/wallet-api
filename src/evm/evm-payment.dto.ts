@@ -4,7 +4,7 @@ import { TransactionConfirmationDto } from '../bitcoin/bitcoin-submit.dto';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { EVM_FEE_CHOICES, EVM_PAYMENT_STATES, EvmFeeChoice } from './evm-api.types';
 import { EVM_NETWORK_IDS } from './evm-networks';
-import { EVM_PAYMENT_KINDS } from './evm-payment';
+import { EVM_PAYMENT_KINDS } from './evm-payment-states';
 
 const WEI = 'a whole number of wei, decimal';
 const AMOUNT = 'a whole number in the smallest unit of the asset, decimal';

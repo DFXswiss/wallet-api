@@ -1,23 +1,15 @@
 import type { EvmActionContext, EvmActionCall, EvmSpend } from './actions/evm-action';
 import { evmAction } from './actions';
-import type { EvmPaymentRefusal, EvmPossible } from './evm-api.types';
+import type { EvmPaymentRefusal } from './evm-api.types';
 import { EvmPrice, feeCeiling, gasLimitOf } from './evm-fees';
 import type { Hex } from './evm-hex';
 import type { EvmNetwork } from './evm-networks';
+import type { EvmPaymentKind } from './evm-payment-states';
 import { EvmTransactionFields, signingHash, unsignedBytes } from './evm-transaction';
 
 // The rules of a payment of an EVM network (docs/evm-foundation.md, section 9) that wallet-api and the sync service
 // share. Pure functions.
 
-export const EVM_PAYMENT_KINDS = ['payment', 'speedUp', 'cancel'] as const;
-export type EvmPaymentKind = (typeof EVM_PAYMENT_KINDS)[number];
-
-/** The states of a signed payment (`evm_outgoing_transaction.status`). */
-export const EVM_OUTGOING_STATES = ['queued', 'broadcast', 'confirmed', 'rejected', 'reverted', 'replaced'] as const;
-export type EvmOutgoingState = (typeof EVM_OUTGOING_STATES)[number];
-
-/** A payment and everything that replaces it. */
-export const MAX_EVM_VERSIONS = 25;
 /** An estimate that did not come within this time is not waited for anymore. */
 export const ESTIMATE_SECONDS = 30;
 /** `NOTIFY` of wallet-api to the sync service with the network: a payment waits for its estimate. */
@@ -170,44 +162,4 @@ export async function estimatePayment(
   return refusal !== null
     ? { refusal, gasLimit, l1Fee }
     : { refusal, gasLimit, l1Fee, call, result, signingHash: signingHash(fieldsOf(call)) };
-}
-
-/** A version of a payment that was signed and not rejected, oldest first. */
-export type EvmVersion = {
-  version: number;
-  kind: EvmPaymentKind;
-  status: EvmOutgoingState;
-  height: number | null;
-};
-
-const refused = (reason: string): EvmPossible => ({ possible: false, reason });
-
-/**
- * Whether the payment of these versions can be sped up and cancelled (docs/evm-foundation.md, section 10). `isRejected`:
- * the one version it had was refused by the network.
- */
-export function possibleOf(
-  versions: readonly EvmVersion[],
-  isRejected: boolean,
-): { speedUp: EvmPossible; cancel: EvmPossible } {
-  if (versions.some(({ height, status }) => height !== null || status === 'confirmed' || status === 'reverted')) {
-    return { speedUp: refused('PaymentAlreadyConfirmed'), cancel: refused('PaymentConfirmed') };
-  }
-  if (versions.length === 0 && !isRejected) {
-    return { speedUp: refused('PaymentNotBroadcast'), cancel: refused('PaymentNotBroadcast') };
-  }
-  // A gap between the versions: the device could not check what a replacement replaces.
-  const isBroken = versions.some(({ version }, at) => version !== at);
-  const isLive = versions.some(({ status }) => status === 'queued' || status === 'broadcast');
-  if (!isLive || isBroken || versions.length >= MAX_EVM_VERSIONS) {
-    return { speedUp: refused('SpeedUpNotPossible'), cancel: refused('PaymentNotCancellable') };
-  }
-  const newest = versions[versions.length - 1];
-  if (newest.status === 'queued') {
-    return { speedUp: refused('PaymentNotBroadcast'), cancel: refused('PaymentNotBroadcast') };
-  }
-  return {
-    speedUp: newest.kind === 'cancel' ? refused('CancelPending') : { possible: true },
-    cancel: { possible: true },
-  };
 }

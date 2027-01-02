@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, QueryFailedError } from 'typeorm';
-import { PREPARE_RETENTION_MS, PREPARE_TTL_MS, SPEND_LOCK_TIMEOUT_MS } from '../bitcoin/bitcoin-limits';
+import { PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../bitcoin/bitcoin-limits';
 import { walletError } from '../common/wallet-error';
 import {
   ConfirmationRunner,
@@ -11,19 +11,23 @@ import type { EvmPaymentRefusal } from './evm-api.types';
 import type { EvmPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
 import type { EvmNetworkId } from './evm-networks';
-import { EvmOpenRow, OPEN_VERSIONS, openVersionOf } from './evm-open-versions';
+import { EvmOpenRow, OPEN_VERSIONS_JSON, openVersionOf } from './evm-open-versions';
+import { ESTIMATE_SECONDS, EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL, EvmOpenVersion } from './evm-payment';
 import {
-  ESTIMATE_SECONDS,
-  EVM_OUTGOING_CHANNEL,
-  EVM_PREPARE_CHANNEL,
-  EvmOpenVersion,
+  ENDED_IN_BLOCK_SQL,
   EvmOutgoingState,
   EvmPaymentKind,
   EvmVersion,
-} from './evm-payment';
+  LIVE_STATES_SQL,
+} from './evm-payment-states';
 
 /** The advisory lock of the payments of one address of one network; its second key is the hash of both. */
 const EVM_PAYMENT_LOCK = 481201013;
+/**
+ * How long a statement of a payment waits for a lock. A transaction under the lock takes a few milliseconds, so one that
+ * waits longer is not served sooner by waiting on, and no request comes near the 500 ms of its endpoint with it.
+ */
+export const EVM_LOCK_TIMEOUT_MS = 100;
 
 /** A payment as it is stored, with its versions. Amounts are decimal strings. */
 export type EvmPaymentRow = {
@@ -136,22 +140,25 @@ export class EvmPaymentStore {
     return row;
   }
 
-  /** The balances of an address as they were read last, and the open payments of it. */
+  /** The balances of an address as they were read last and the open payments of it, both of one moment. */
   async funds(network: EvmNetworkId, address: Hex): Promise<{ balances: Map<string, bigint>; open: EvmOpenVersion[] }> {
-    const balances: { asset_id: string; amount: string }[] = await this.db.query(
-      `SELECT "asset_id", "amount"::text AS "amount" FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2`,
-      [network, address],
+    const [{ balances, open }]: { balances: Record<string, string>; open: EvmOpenRow[] }[] = await this.db.query(
+      `SELECT coalesce((
+         SELECT jsonb_object_agg(b."asset_id", b."amount"::text) FROM "evm_balance" b
+         WHERE b."network_id" = $1 AND b."address" = $2
+       ), '{}'::jsonb) AS "balances", ${OPEN_VERSIONS_JSON} AS "open"`,
+      [network, address, null],
     );
-    const open: EvmOpenRow[] = await this.db.query(OPEN_VERSIONS, [network, address, null]);
     return {
-      balances: new Map(balances.map(({ asset_id, amount }) => [asset_id, BigInt(amount)])),
+      balances: new Map(Object.entries(balances).map(([assetId, amount]) => [assetId, BigInt(amount)])),
       open: open.map(openVersionOf),
     };
   }
 
   /**
    * One transaction under the lock of the address on the network, which every prepare, submit and release of it holds,
-   * also those of another account with the same address. 503 `SpendLockBusy` when it does not get the lock in time.
+   * also those of another account with the same address. 503 `SpendLockBusy` when another request holds it longer than
+   * {@link EVM_LOCK_TIMEOUT_MS}: nothing is written then, and the client tries again.
    */
   async underLock<T>(
     network: EvmNetworkId,
@@ -160,7 +167,7 @@ export class EvmPaymentStore {
   ): Promise<T> {
     try {
       return await this.db.transaction(async (tx) => {
-        await tx.query(`SELECT set_config('lock_timeout', $1, true)`, [String(SPEND_LOCK_TIMEOUT_MS)]);
+        await tx.query(`SELECT set_config('lock_timeout', $1, true)`, [String(EVM_LOCK_TIMEOUT_MS)]);
         await tx.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, [
           EVM_PAYMENT_LOCK,
           `${network}:${address}`,
@@ -212,11 +219,18 @@ export class EvmPaymentTransaction {
     return paymentOf(this.tx, accountId, this.network, prepareId);
   }
 
-  /** The queued payment of the account on the network, whose outcome nobody knows yet. */
+  /**
+   * The queued payment of the account on the network, whose outcome nobody knows yet: `isUnresolved` of
+   * `evm-payment-states.ts`.
+   */
   async unresolved(accountId: string): Promise<string | null> {
     const rows: { prepare_id: string }[] = await this.tx.query(
-      `SELECT "prepare_id" FROM "evm_outgoing_transaction"
-       WHERE "wallet_account_id" = $1 AND "network_id" = $2 AND "status" = 'queued' LIMIT 1`,
+      `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
+       WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
+         SELECT 1 FROM "evm_outgoing_transaction" m
+         WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
+           AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))
+       ) LIMIT 1`,
       [accountId, this.network],
     );
     return rows[0]?.prepare_id ?? null;
@@ -224,7 +238,8 @@ export class EvmPaymentTransaction {
 
   /**
    * The lowest nonce the address has not used: from the one the chain counts on, or the one after the last payment that
-   * ended on the chain when the address was not read since, the first without a version that is queued or sent.
+   * ended on the chain when the address was not read since, the first without a version that is queued or sent. The
+   * states are those of `evm-payment-states.ts`.
    */
   async freeNonce(): Promise<string> {
     const [row]: { nonce: string }[] = await this.tx.query(
@@ -232,11 +247,11 @@ export class EvmPaymentTransaction {
          SELECT greatest(
            (SELECT "nonce" FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2),
            (SELECT max("nonce") + 1 FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "from" = $2
-              AND "status" IN ('confirmed', 'reverted', 'replaced'))
+              AND "status" IN (${ENDED_IN_BLOCK_SQL}, 'replaced'))
          ) AS "nonce"
        ), live AS (
          SELECT DISTINCT "nonce" FROM "evm_outgoing_transaction"
-         WHERE "network_id" = $1 AND "from" = $2 AND "status" IN ('queued', 'broadcast')
+         WHERE "network_id" = $1 AND "from" = $2 AND "status" IN (${LIVE_STATES_SQL})
        )
        SELECT min(candidate."nonce")::text AS "nonce" FROM (
          SELECT "nonce" FROM first UNION ALL SELECT live."nonce" + 1 FROM live, first WHERE live."nonce" >= first."nonce"

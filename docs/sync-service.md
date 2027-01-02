@@ -1934,7 +1934,9 @@ requests from the whole budget, before everything else:
 - `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, after `addresses` stored an address, and when a
   payment is due, at the latest every 60 s, sends the signed payments and follows them to their end. It is never at rest
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
-  5 min, without an end, because a signed transaction does not expire.
+  5 min, without an end, because a signed transaction does not expire. Payments at their confirmed depth are decided 20 in
+  a run, those that were not tried for the longest time first; the rest starts the next run at once. A receipt counts only
+  when it names the asked transaction and a block of the stored chain.
 
 What to watch of them:
 

@@ -47,6 +47,20 @@ export const codeOf = (work: Promise<unknown>): Promise<string> =>
     },
   );
 
+/** As a client does: a request another one of the address keeps waiting is made again. */
+export async function patiently<T>(work: () => Promise<T>): Promise<T> {
+  for (;;) {
+    try {
+      return await work();
+    } catch (error) {
+      const code = error instanceof HttpException ? (error.getResponse() as { code?: string }).code : null;
+      if (code !== 'SpendLockBusy') {
+        throw error;
+      }
+    }
+  }
+}
+
 /** The payments as the routes call them; `check` is the confirmation, which the switch of its feature leaves out. */
 export function paymentsOf(
   source: DataSource,

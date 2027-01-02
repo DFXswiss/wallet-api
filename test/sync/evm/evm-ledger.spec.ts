@@ -13,6 +13,7 @@ import {
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
 import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import { ROLL_BACK_PAYMENTS, rollBackPayments } from '../../../src/sync/evm/evm-payment-versions';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
 import { RecordingDb } from '../support/fakes';
 import { simulatedRegistry } from './support/accounts.fixtures';
@@ -204,9 +205,9 @@ describe('the statements of the account data', () => {
 
   it('take a reorg back in parts, until a part is not full', async () => {
     const counts = [2_000, 3, 0, 2_000, 2_000, 1];
-    const db = new RecordingDb(() => [{ count: counts.shift() }]);
+    const db = new RecordingDb((sql) => (sql.startsWith('WITH') ? [{ count: counts.shift() }] : []));
     await rollBackAccounts(db, 'Base', 50);
-    expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
+    expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE|FROM) "(\w+)"/.exec(sql)[2])).toEqual([
       'evm_transfer',
       'evm_transfer',
       'evm_transaction',
@@ -216,6 +217,49 @@ describe('the statements of the account data', () => {
       'evm_outgoing_transaction',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+
+  it('take the payments back in parts, each with every version the block had decided', async () => {
+    const from = ME;
+    const row = (nonce: number, version: number, rest: object) => ({
+      id: `${nonce * 10 + version}`,
+      from,
+      nonce: `${nonce}`,
+      version,
+      sent: true,
+      height: null as string | null,
+      endedHeight: '60',
+      ...rest,
+    });
+    const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => ({ from, nonce: '1' })), [{ from, nonce: '2' }]];
+    const db = new RecordingDb((sql, params) => {
+      if (sql.includes('LIMIT')) {
+        return parts.shift();
+      }
+      if (!sql.includes('FOR UPDATE')) {
+        return [];
+      }
+      return String(params[1]).includes('"nonce":"1"')
+        ? [
+            row(1, 0, { status: 'replaced' }),
+            row(1, 1, { status: 'confirmed', height: '60' }),
+            row(1, 2, { status: 'replaced', sent: false }),
+          ]
+        : [row(2, 0, { status: 'broadcast', height: '40', endedHeight: null })];
+    });
+    await rollBackPayments(db, 'Base', 50);
+    const written = db.calls
+      .filter(({ sql }) => sql.startsWith('UPDATE'))
+      .map(({ params }) => JSON.parse(`${params[0]}`));
+    const open = { height: null as null, endedHeight: null as null, keepsNext: false, nextMs: 0 };
+    expect(written).toEqual([
+      [
+        { id: '10', version: 0, status: 'broadcast', sent: true, ...open },
+        { id: '11', version: 1, status: 'broadcast', sent: true, ...open },
+        { id: '12', version: 2, status: 'queued', sent: false, ...open },
+      ],
+      [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40 }],
+    ]);
   });
 
   it('take the states per address back in a reorg of Ethereum, each once and in the order of the addresses', async () => {

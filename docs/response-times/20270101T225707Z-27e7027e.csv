@@ -1,7 +1,0 @@
-27e7027e,0,0,new,GET /v1/wallet/evm/{network}/payments/{prepareId}
-27e7027e,0,0,new,POST /v1/wallet/evm/{network}/payments/{prepareId}/cancel
-27e7027e,0,0,new,POST /v1/wallet/evm/{network}/payments/{prepareId}/speed-up
-27e7027e,2027-01-01T22:57:06.465Z,8.0,,POST /v1/wallet/evm/{network}/prepare
-27e7027e,0,0,new,POST /v1/wallet/evm/{network}/prepare/{prepareId}/cancel
-27e7027e,0,0,new,POST /v1/wallet/evm/{network}/prepare/{prepareId}/confirm/begin
-27e7027e,0,0,new,POST /v1/wallet/evm/{network}/submit

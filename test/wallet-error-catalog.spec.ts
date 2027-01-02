@@ -183,6 +183,18 @@ describe('the codes of the payment routes', () => {
     },
   );
 
+  it('never says of a refused replacement that nothing left the wallet', () => {
+    expect(WalletErrors.evmReplacementRejected().getResponse()).toEqual({
+      statusCode: 422,
+      code: 'BroadcastRejected',
+      message: 'BroadcastRejected',
+      reason: 'evmReplacementRejected',
+      userMessage:
+        'The network refused this change. Your original payment is still on its way. Please do not send it again.',
+      retryable: false,
+    });
+  });
+
   it('puts the sentence, the retry hint, and the details into the error', () => {
     expect(walletError(409, 'PaymentUnresolved', { prepareId: 'p' }).getResponse()).toEqual({
       statusCode: 409,

@@ -3,7 +3,7 @@ import type { EvmAction, EvmGasPrice, EvmPayment, EvmPaymentState } from './evm-
 import { feeCeiling } from './evm-fees';
 import type { Hex } from './evm-hex';
 import { EvmNetwork } from './evm-networks';
-import { possibleOf } from './evm-payment';
+import { possibleOf } from './evm-payment-states';
 import type { EvmPaymentRow } from './evm-payment.store';
 import type { EvmTransactionFields } from './evm-transaction';
 

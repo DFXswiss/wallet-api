@@ -14,14 +14,17 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_outgoing_transaction`: the outbox. wallet-api inserts the signed transaction, the sync service sends it and
  *   follows it. `attempts` counts an attempt before it is made, so after a crash or an answer that did not come nobody
  *   takes the transaction for one no node has seen. `next_attempt_at` is when the sync service has to do something with
- *   the row: send it, or look whether it was lost; null while only a block can bring news. `height` is the block it is
- *   in. `ended_at` is when it got its last state.
+ *   the row: send it, look whether it was lost, or decide its end once its block has the confirmed depth; null while
+ *   only a reorg can bring news. `height` is the block it is in. `ended_height` is the block that decided its end, also
+ *   for a version another transaction replaced, so a reorg finds everything it has to take back. `ended_at` is when it
+ *   got its last state.
  *
  * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
  * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
  *
- * The sync service can write only what it finds out. Each change of a state or of a block tells the account with the
- * live event `chain`, in the transaction of the write; what is only noted (attempts, times) tells nobody.
+ * The sync service can write only what it finds out. Each change of a state or of a block, and a payment that is ended
+ * before its time, tells the account with the live event `chain`, in the transaction of the write; what is only noted
+ * (attempts, times) tells nobody.
  */
 export const EVM_PAYMENT_TABLES = ['evm_prepared_payment', 'evm_outgoing_transaction'] as const;
 export const EVM_PAYMENT_FUNCTION = 'evm_payment_changed';
@@ -33,6 +36,10 @@ export const EVM_PAYMENT_TRIGGERS: readonly { name: string; sql: string }[] = [
   {
     name: 'evm_payment_estimated',
     sql: `AFTER UPDATE OF "state" ON "evm_prepared_payment" FOR EACH ROW WHEN (${distinct('state')}) ${CALL}`,
+  },
+  {
+    name: 'evm_payment_expired',
+    sql: `AFTER UPDATE OF "expires_at" ON "evm_prepared_payment" FOR EACH ROW WHEN (${distinct('expires_at')}) ${CALL}`,
   },
   { name: 'evm_payment_queued', sql: `AFTER INSERT ON "evm_outgoing_transaction" FOR EACH ROW ${CALL}` },
   {
@@ -126,6 +133,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       "last_error" text,
       "broadcast_at" timestamptz,
       "height" bigint CHECK ("height" >= 0),
+      "ended_height" bigint CHECK ("ended_height" >= 0),
       "ended_at" timestamptz,
       "updated_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
       CONSTRAINT "CHK_evm_outgoing_transaction_ended" CHECK (("ended_at" IS NULL) = (${LIVE}))
@@ -148,6 +156,10 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_outgoing_transaction_height" ON "evm_outgoing_transaction" ("network_id", "height")
        WHERE "height" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_ended" ON "evm_outgoing_transaction" ("network_id", "ended_height")
+       WHERE "ended_height" IS NOT NULL`,
     );
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_outgoing_transaction_account"
@@ -176,7 +188,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`GRANT UPDATE ("state", "refusal", "result", "call_to", "call_value", "call_data",
       "gas_limit", "l1_fee", "signing_hash") ON "evm_prepared_payment" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT UPDATE ("status", "attempts", "next_attempt_at", "last_error", "broadcast_at",
-      "height", "ended_at", "updated_at") ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
+      "height", "ended_height", "ended_at", "updated_at") ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {

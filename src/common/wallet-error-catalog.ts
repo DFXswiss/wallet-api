@@ -604,6 +604,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10), and so are
  * `evmAmountInvalid`, `evmBroadcastRejected`, `evmChainSyncStale` and `evmPaymentNotBroadcast`, each for the code it is
  * named after: the sentence of that code names Bitcoin and is the translation key of released clients, so it stays.
+ * `evmReplacementRejected` (`BroadcastRejected`): a speed-up or a cancellation was refused, and the payment it was to
+ * replace is still on its way.
  */
 export const WALLET_ERROR_REASONS = {
   notAPayment: {
@@ -637,6 +639,11 @@ export const WALLET_ERROR_REASONS = {
   evmPaymentNotBroadcast: {
     userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
     retryable: true,
+  },
+  evmReplacementRejected: {
+    userMessage:
+      'The network refused this change. Your original payment is still on its way. Please do not send it again.',
+    retryable: false,
   },
   hostNotAllowed: {
     userMessage:

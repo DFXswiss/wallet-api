@@ -2578,7 +2578,9 @@ writes the database only; no route passes a request on to a node. The routes are
 - **States.** `estimating`, then `prepared` or `refused`, then `queued` (not with a node yet), `broadcast`, and at the
   depth of the network `confirmed`. `reverted`: it is in a block, but moved nothing, and cost its fee. `rejected`: no
   node ever took it. `replaced`: another transaction with its nonce is in the block. `expired`: not submitted within 10
-  minutes, released, or followed by a new `prepare`.
+  minutes, released, or followed by a new `prepare`. The last two send `changed` with `chain`; the 10 minutes end at
+  `expiresAt`, which the app knows, and no event tells of it. After a reorganisation of the chain a payment that had
+  ended can be `broadcast` again, with all its versions.
 - **Once.** One prepared payment is sent at most once. A repeated submit answers its state, also with another valid
   signature: the first one counts. When the answer was lost, `{ "prepareId" }` alone asks for the outcome: the state, or 409
   `PaymentNotSubmitted`, which also ends the payment, so it can never be sent later.
@@ -2613,10 +2615,12 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 422 `TransactionMismatch`                                                                   | submit                                | the signed transaction is not the prepared one                                                                     |
 | 422 `SignatureInvalid`                                                                      | submit                                | not signed by the address of the account                                                                           |
 | 422 `BroadcastRejected`                                                                     | submit                                | the network refused the payment; nothing was sent (`reason` `evmBroadcastRejected`)                                |
+| 422 `BroadcastRejected`                                                                     | submit of a speed-up or cancellation  | it was refused, and the payment before is still on its way (`reason` `evmReplacementRejected`)                     |
 | 429 `PrepareRateLimited`, `SubmitRateLimited`                                               | prepare, speed-up, cancel, submit     | too many in a minute                                                                                               |
 | 503 `ChainSyncStale`                                                                        | prepare, speed-up, cancel, state      | no head of the network for 60 seconds; for the state: no estimate within 30 seconds (`reason` `evmChainSyncStale`) |
 | 503 `FeeEstimatesStale`                                                                     | prepare, speed-up, cancel             | no fees of the last 60 seconds                                                                                     |
-| 503 `SpendLockBusy`                                                                         | all but the state                     | another request of the address takes long; try again                                                               |
+| 503 `SpendLockBusy`                                                                         | all but the state and confirm/begin   | another request of the address held its lock for 100 ms; nothing was written, try again                            |
+| 503 `ChallengeLockBusy`                                                                     | confirm/begin                         | the lock of the challenges was not free for 100 ms; nothing was written, try again                                 |
 
 A `reason` has a sentence of its own in `userMessage`, because the sentence of the code names Bitcoin.
 
@@ -6119,7 +6123,7 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status; while `evm` is on also a payment of an EVM network whose estimate ended, that is queued or that has another state
+  status; while `evm` is on also a payment of an EVM network whose estimate ended, that was released or ended before its time, that is queued or that has another state
   or block, and of the EVM address of the account, on any network: a balance or its open difference, a
   transfer that is new, changed or gone, a transaction that left its block or is in one again or whose fee is known only
   now or not anymore, the end of the first sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and

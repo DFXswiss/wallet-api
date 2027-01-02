@@ -52,6 +52,14 @@ function isEvmTarget(target: ConfirmationTarget): target is EvmConfirmationTarge
   return (target as { kind?: unknown }).kind === 'evm-payment';
 }
 
+/** How long the begin of a confirmation of an EVM payment waits for the lock of the challenges. */
+export const EVM_CHALLENGE_LOCK_TIMEOUT_MS = 100;
+
+/** The wait for the lock of the challenges a begin for this target has of its own; undefined for the one of all begins. */
+export function challengeLockTimeoutOf(target: ConfirmationTarget): number | undefined {
+  return isEvmTarget(target) ? EVM_CHALLENGE_LOCK_TIMEOUT_MS : undefined;
+}
+
 /**
  * SHA-256 of the domain and the target, one field per line. For a Spark send: the domain
  * `dfx-wallet-spark-send-confirmation:v1`, the lower-case send id, the lower-case request id (empty without one), the

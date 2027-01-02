@@ -26,7 +26,12 @@ import {
   readAuthenticatorAttachment,
   type PasskeyResponseLike,
 } from './webauthn.verifier';
-import { ConfirmationTarget, challengeConfirms, confirmationChallenge } from './transaction-confirmation';
+import {
+  ConfirmationTarget,
+  challengeConfirms,
+  challengeLockTimeoutOf,
+  confirmationChallenge,
+} from './transaction-confirmation';
 
 /**
  * Lifetime of a challenge. The WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey
@@ -593,6 +598,7 @@ export class PasskeyService {
       client,
       origin,
       confirmationChallenge(target),
+      challengeLockTimeoutOf(target),
     );
   }
 
@@ -673,13 +679,15 @@ export class PasskeyService {
    * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
    * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the
    * session, for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
-   * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
+   * `ChallengeLockBusy` once the lock was not free for `lockTimeoutMs`). Answers its id. No passkey is involved: the
+   * account has none.
    */
   async storePasswordConfirmation(
     walletAccountId: string,
     sessionKey: string,
     client: ClientKeys | null,
     challenge: string,
+    lockTimeoutMs?: number,
   ): Promise<string> {
     const stored = await this.storeChallenge(
       challenge,
@@ -688,6 +696,7 @@ export class PasskeyService {
       client,
       randomUUID(),
       sessionKey,
+      lockTimeoutMs,
     );
     return stored.id;
   }
@@ -700,6 +709,7 @@ export class PasskeyService {
     client: ClientKeys | null,
     origin?: string,
     challengeBytes?: Uint8Array<ArrayBuffer>,
+    lockTimeoutMs?: number,
   ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });
@@ -725,6 +735,7 @@ export class PasskeyService {
       client,
       randomUUID(),
       sessionKey,
+      lockTimeoutMs,
     );
     return { options, challengeId: stored.id };
   }
@@ -873,7 +884,8 @@ export class PasskeyService {
    *
    * The client and network limits of a register or authenticate challenge are checked once more before the lock, so
    * a client at its limit answers 429 without taking a place in the lock queue. A lock that is not free within
-   * {@link CHALLENGE_LOCK_TIMEOUT_MS} answers 503 `ChallengeLockBusy`, and nothing is written.
+   * `lockTimeoutMs` ({@link CHALLENGE_LOCK_TIMEOUT_MS}, less for an EVM payment) answers 503 `ChallengeLockBusy`, and
+   * nothing is written.
    */
   private async storeChallenge(
     challenge: string,
@@ -882,6 +894,7 @@ export class PasskeyService {
     client: ClientKeys | null,
     id = randomUUID(),
     sessionKey: string | null = null,
+    lockTimeoutMs = CHALLENGE_LOCK_TIMEOUT_MS,
   ): Promise<PasskeyChallenge> {
     // A step-up, confirm or password-confirm challenge is counted like a revoke challenge, under its own purpose.
     const revoke = ACCOUNT_CEREMONIES.has(purpose);
@@ -901,7 +914,16 @@ export class PasskeyService {
       await this.checkCeremonyLimits(this.challenges, new Date(), clientKey, clientNetworkKey);
     }
     try {
-      return await this.lockedStore(challenge, purpose, walletAccountId, clientKey, clientNetworkKey, id, sessionKey);
+      return await this.lockedStore(
+        challenge,
+        purpose,
+        walletAccountId,
+        clientKey,
+        clientNetworkKey,
+        id,
+        sessionKey,
+        lockTimeoutMs,
+      );
     } catch (error) {
       if (lockNotAvailable(error)) {
         throw walletError(503, 'ChallengeLockBusy');
@@ -910,7 +932,7 @@ export class PasskeyService {
     }
   }
 
-  /** The transaction of {@link storeChallenge}: waits at most {@link CHALLENGE_LOCK_TIMEOUT_MS} for a lock. */
+  /** The transaction of {@link storeChallenge}: waits at most `lockTimeoutMs` for a lock. */
   private lockedStore(
     challenge: string,
     purpose: PasskeyChallengePurpose,
@@ -919,10 +941,11 @@ export class PasskeyService {
     clientNetworkKey: string | null,
     id: string,
     sessionKey: string | null,
+    lockTimeoutMs: number,
   ): Promise<PasskeyChallenge> {
     const revoke = ACCOUNT_CEREMONIES.has(purpose);
     return this.dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
+      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
       const challenges = manager.withRepository(this.challenges);

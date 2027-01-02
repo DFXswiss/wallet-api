@@ -10,7 +10,7 @@ import type { EvmPayment } from '../../../src/evm/evm-api.types';
 import { l1FeeCeiling } from '../../../src/evm/evm-fees';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
-import { EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL, ESTIMATE_SECONDS } from '../../../src/evm/evm-payment';
+import { ESTIMATE_SECONDS, EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL, availableOf } from '../../../src/evm/evm-payment';
 import { EvmPaymentStore } from '../../../src/evm/evm-payment.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
@@ -22,11 +22,12 @@ import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmS
 import type { SyncDatabase } from '../../../src/sync/database';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, REPLACED_LOOK_MS } from '../../../src/sync/evm/evm-broadcast.job';
 import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
-import { EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
+import { EvmBudgetUsedUp, EvmProviderUnavailable, EvmReceipt } from '../../../src/sync/evm/evm-provider';
 import { TestKey, recipientOf, startSimulator } from '../../evm/support/evm.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { insertAccount, nativeAsset } from './support/accounts.fixtures';
-import { codeOf, paymentNetwork, paymentsOf, signPayment } from './support/payments.fixtures';
+import { codeOf, patiently, paymentNetwork, paymentsOf, signPayment } from './support/payments.fixtures';
 
 const COIN = 10n ** 18n;
 const TABLES = `"evm_account_address", "evm_address", "evm_balance", "evm_transaction", "evm_transfer", "evm_chain_head",
@@ -108,6 +109,9 @@ describe('the payments of an EVM network', () => {
         (await payments.outgoing(account, id)).map(({ prepareId, state }) => [prepareId, state] as const),
       row: async ({ prepareId }: EvmPayment) =>
         (await source.query(`SELECT * FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`, [prepareId]))[0],
+      /** Sets what became of a version, as if the sync service had found it out. */
+      end: ({ prepareId }: EvmPayment, set: string) =>
+        source.query(`UPDATE "evm_outgoing_transaction" SET ${set} WHERE "prepare_id" = $1`, [prepareId]),
       /**
        * Whether the next look is exactly `ms` after a moment of `run`. Both ends are read from the clock of the
        * database, which also sets the next look, so it does not matter how long anything takes.
@@ -361,6 +365,31 @@ describe('the payments of an EVM network', () => {
       expect(await ask('50000000')).toBe('ok');
     });
 
+    it.each(['wallet-api', 'the sync service'])(
+      'reads the balances and the open payments of one moment in %s',
+      async (service) => {
+        const own = await wallet();
+        await own.sent({ assetId: 'Base:USDC', amount: '200000000' });
+        // The payment gets into its block, and the address is read, right after the first statement.
+        let statements = 0;
+        const meanwhile = async <T>(rows: Promise<T>): Promise<T> => {
+          const result = await rows;
+          statements += 1;
+          if (statements === 1) {
+            own.chain.mine(1);
+            await own.round();
+          }
+          return result;
+        };
+        const query = (sql: string, params: unknown[]) =>
+          meanwhile<unknown>(service === 'wallet-api' ? source.query(sql, params) : db.query(sql, params));
+        const { balances, open } = await (service === 'wallet-api'
+          ? new EvmPaymentStore({ query } as never).funds('Base', own.key.address)
+          : new EvmPaymentSyncStore({ query } as never).funds('Base', own.key.address, '1'));
+        expect(availableOf(balances, open, own.native)('Base:USDC')).toBe(50_000_000n);
+      },
+    );
+
     it('answers 503 for an estimate that did not come in time, which nobody makes anymore', async () => {
       const own = await wallet();
       const { prepareId } = await own.ask();
@@ -417,8 +446,8 @@ describe('the payments of an EVM network', () => {
       const theirs = await own.payments.payment(other, 'Base', prepareId);
       expect([mine, theirs].map(({ signing }) => signing.transaction.nonce)).toEqual([0, 0]);
       const codes = await Promise.all([
-        codeOf(own.submit(mine)),
-        codeOf(own.submit(theirs, signPayment(own.key, theirs), other)),
+        codeOf(patiently(() => own.submit(mine))),
+        codeOf(patiently(() => own.submit(theirs, signPayment(own.key, theirs), other))),
       ]);
       expect(codes.sort()).toEqual(['NonceTaken', 'ok']);
       const [{ count }] = await source.query(`SELECT count(*)::integer AS "count" FROM "evm_outgoing_transaction"`);
@@ -428,7 +457,7 @@ describe('the payments of an EVM network', () => {
     it('is queued once, however often and at once the same payment is submitted', async () => {
       const own = await wallet();
       const payment = await own.prepared();
-      const answers = await Promise.all(Array.from({ length: 5 }, () => own.submit(payment)));
+      const answers = await Promise.all(Array.from({ length: 5 }, () => patiently(() => own.submit(payment))));
       expect(new Set(answers.map(({ httpStatus, body }) => `${httpStatus} ${body.state} ${body.hash}`)).size).toBe(1);
       expect(await own.states()).toEqual([[payment.prepareId, 'queued']]);
     });
@@ -688,6 +717,96 @@ describe('the payments of an EVM network', () => {
       expect(await codeOf(own.submit(faster))).toBe('NonceTaken');
     });
 
+    it('never sends the dropped payment again once its cancellation is queued or sent', async () => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de02') });
+      await own.mine(1);
+      expect(own.chain.pending(first.hash)).toBeUndefined();
+      const cancel = await own.replacement(first, 'cancel');
+      const raw = signPayment(own.key, cancel);
+      await own.submit(cancel, raw);
+      const sent: Hex[] = [];
+      const answers = (answer: () => Promise<'accepted'>) => {
+        own.fake.broadcast = (bytes) => {
+          sent.push(bytes);
+          return answer();
+        };
+      };
+      // Queued: no node answers, and the payment before it is due to be looked for as well.
+      answers(unavailable);
+      for (const attempts of [1, 2]) {
+        await makeDue();
+        await own.broadcast.run();
+        expect(await own.row(cancel)).toMatchObject({ status: 'queued', attempts });
+      }
+      // Sent, and dropped too: only the cancellation is sent again.
+      answers(async () => 'accepted');
+      for (const sentAgain of [0, 1]) {
+        await makeDue();
+        await own.broadcast.run();
+        expect(await own.row(cancel)).toMatchObject({ status: 'broadcast' });
+        expect(own.count('sentAgain')).toBe(sentAgain);
+      }
+      expect(sent).toEqual([raw, raw, raw, raw]);
+      expect(await own.row(first)).toMatchObject({ status: 'broadcast', height: null });
+    });
+
+    it.each([
+      ['cancel', 'PaymentConfirmed', 'PaymentNotCancellable'],
+      ['speedUp', 'PaymentAlreadyConfirmed', 'SpeedUpNotPossible'],
+    ] as const)('that is refused answers what became of the payment: %s', async (kind, inBlock, replaced) => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const replacement = await own.replacement(first, kind);
+      own.fake.broadcast = async () => ({ refused: 'underpriced' });
+      await own.submit(replacement);
+      await own.broadcast.run();
+      expect(await own.row(replacement)).toMatchObject({ status: 'rejected' });
+      const outcome = () =>
+        own.payments.submit(own.account, 'Base', { prepareId: replacement.prepareId }, 'session').then(
+          () => null,
+          (error: HttpException) => error.getResponse(),
+        );
+      // The payment is on its way, so nobody may be told that nothing left the wallet.
+      expect(await outcome()).toMatchObject({
+        code: 'BroadcastRejected',
+        reason: 'evmReplacementRejected',
+        ...WALLET_ERROR_REASONS.evmReplacementRejected,
+      });
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'broadcast', cancel: POSSIBLE });
+      await own.end(first, `"height" = 5`);
+      expect(await outcome()).toMatchObject({ code: inBlock });
+      await own.end(first, `"status" = 'confirmed', "ended_at" = now()`);
+      expect(await outcome()).toMatchObject({ code: inBlock });
+      await own.end(first, `"status" = 'replaced', "height" = NULL`);
+      expect(await outcome()).toMatchObject({ code: replaced });
+    });
+
+    it('that came while the payment ended ends with it, and is not sent', async () => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      await own.submit(cancel);
+      own.fake.broadcast = jest.fn();
+      // In a block: the account can pay again, and the cancellation waits for what becomes of that block.
+      await own.end(first, `"height" = 5`);
+      await own.broadcast.run();
+      expect(await own.row(cancel)).toMatchObject({ status: 'queued', attempts: 0 });
+      expect(await codeOf(own.ask())).toBe('ok');
+      await own.end(first, `"status" = 'confirmed', "ended_at" = now(), "ended_height" = 5, "next_attempt_at" = NULL`);
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(cancel)).toMatchObject({ status: 'replaced', ended_height: '5', next_attempt_at: null });
+      expect(own.fake.broadcast).not.toHaveBeenCalled();
+      // The same for one that a node had taken already.
+      await own.end(
+        cancel,
+        `"status" = 'broadcast', "ended_at" = NULL, "ended_height" = NULL, "next_attempt_at" = now()`,
+      );
+      await own.broadcast.run();
+      expect(await own.row(cancel)).toMatchObject({ status: 'replaced', ended_height: '5', next_attempt_at: null });
+    });
+
     it('works on a network with one gas price', async () => {
       const own = await wallet('BinanceSmartChain');
       const first = await own.sent({ recipient: recipientOf('c0de01') });
@@ -828,6 +947,29 @@ describe('the payments of an EVM network', () => {
       await own.head.run();
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null, ended_at: null });
     });
+
+    it('takes back a block of confirmed depth with a cancellation: every version is open again', async () => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      await own.submit(cancel);
+      await own.broadcast.run();
+      own.chain.mine(1);
+      await own.round();
+      const { confirmations } = EVM_NETWORKS.Base;
+      await own.mine(confirmations);
+      expect(await own.row(cancel)).toMatchObject({ status: 'confirmed' });
+      expect(await own.row(first)).toMatchObject({ status: 'replaced', height: null, next_attempt_at: null });
+      own.chain.reorg(confirmations + 2);
+      own.chain.mine(1);
+      await own.head.run();
+      const open = { status: 'broadcast', height: null as null, ended_height: null as null, ended_at: null as null };
+      for (const version of [first, cancel]) {
+        expect(await own.row(version)).toMatchObject({ ...open, next_attempt_at: expect.any(Date) });
+      }
+      // Whichever of them is mined now is found and decides, and until then the customer can cancel again.
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'broadcast', cancel: POSSIBLE });
+    });
   });
 
   describe('a payment whose nonce another transaction used', () => {
@@ -840,7 +982,18 @@ describe('the payments of an EVM network', () => {
       own.chain.mine(1);
       await own.round();
       await makeDue();
-      return { ...own, payment, foreign: decodeTransaction(foreign).hash };
+      return { ...own, payment };
+    }
+
+    /** A payment in a block of confirmed depth the node has the nonce of, but neither the receipt nor the transaction. */
+    async function hidden() {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.chain.lagReceipts(1_000);
+      own.fake.transaction = async () => null;
+      await own.mine(EVM_NETWORKS.Base.confirmations + 1);
+      await makeDue();
+      return { ...own, payment, height: String(own.chain.mined(payment.hash).height) };
     }
 
     it('is replaced once that is at the confirmed depth, and looked for another day', async () => {
@@ -868,31 +1021,54 @@ describe('the payments of an EVM network', () => {
     });
 
     it('is the one that was mined when its receipt comes late', async () => {
-      const own = await overtaken();
-      own.chain.mine(EVM_NETWORKS.Base.confirmations);
-      await own.head.run();
+      const own = await hidden();
       await own.broadcast.run();
       expect(await own.read(own.payment.prepareId)).toMatchObject({ state: 'replaced' });
-      const receipt = await own.real.receipt(own.foreign);
-      own.fake.receipt = async () => receipt;
+      own.chain.lagReceipts(0);
       await makeDue();
       await own.broadcast.run();
-      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: String(receipt.height) });
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: own.height });
       await own.broadcast.run();
       expect(await own.read(own.payment.prepareId)).toMatchObject({ state: 'confirmed' });
     });
 
     it('is not replaced while a version of it has a receipt', async () => {
-      const own = await overtaken();
-      own.chain.mine(EVM_NETWORKS.Base.confirmations);
-      await own.head.run();
-      const receipt = await own.real.receipt(own.foreign);
+      const own = await hidden();
+      own.chain.lagReceipts(0);
       let asked = 0;
       // The node has the nonce first and the receipt a moment later.
-      own.fake.receipt = async () => ((asked += 1) === 1 ? null : receipt);
+      own.fake.receipt = async (hash) => ((asked += 1) === 1 ? null : own.real.receipt(hash));
       await own.broadcast.run();
       expect(own.count('replaced')).toBe(0);
-      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: String(receipt.height) });
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: own.height });
+    });
+
+    it('is not replaced by a receipt of a block the head has not reached', async () => {
+      const own = await hidden();
+      own.chain.lagReceipts(0);
+      let asked = 0;
+      own.fake.receipt = async (hash) => {
+        asked += 1;
+        return asked === 1 ? null : { ...(await own.real.receipt(hash)), height: own.chain.height() + 1 };
+      };
+      expect(await own.waits(own.payment, MIN_BACKOFF_MS, () => own.broadcast.run())).toBe(true);
+      expect(own.count('replaced')).toBe(0);
+      await makeDue();
+      expect(await own.waits(own.payment, MIN_BACKOFF_MS, () => own.broadcast.run())).toBe(true);
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: null });
+    });
+
+    it('is open again after a reorg took the block that decided it', async () => {
+      const own = await overtaken();
+      const { confirmations } = EVM_NETWORKS.Base;
+      own.chain.mine(confirmations);
+      await own.head.run();
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'replaced', ended_height: expect.any(String) });
+      own.chain.reorg(confirmations + 2);
+      own.chain.mine(1);
+      await own.head.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', ended_height: null, ended_at: null });
     });
   });
 
@@ -963,28 +1139,97 @@ describe('the payments of an EVM network', () => {
       expect(own.count('sentAgain')).toBe(0);
       const { height } = own.chain.mined(payment.hash);
       await source.query(`UPDATE "evm_outgoing_transaction" SET "height" = $1`, [height]);
+      await makeDue();
       await own.mine(EVM_NETWORKS.Base.confirmations);
       expect(own.log.messages('warn')).toContain('evm receipt of a payment not read');
       own.fake.receipt = unavailable;
+      await makeDue();
       await own.broadcast.run();
       expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast' });
       // The receipt names a later block than the one that was stored: that one counts.
       own.chain.lagReceipts(0);
       const receipt = await own.real.receipt(payment.hash);
-      const later = own.chain.height();
-      own.fake.receipt = async () => ({ ...receipt, height: later });
+      const later = await own.real.block(own.chain.height());
+      own.fake.receipt = async () => ({ ...receipt, height: later.height, blockHash: later.hash });
+      await makeDue();
       await own.broadcast.run();
-      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: String(later) });
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: String(later.height) });
       own.fake.receipt = async () => Promise.reject(new Error('a defect'));
       await source.query(`UPDATE "evm_outgoing_transaction" SET "height" = $1`, [height]);
+      await makeDue();
       await expect(own.broadcast.run()).rejects.toThrow('a defect');
       delete own.fake.receipt;
-      // A reorg took the head while it was decided: the next head decides.
+      // A reorg took the head while it was decided: it is decided later.
       jest.spyOn(own.store, 'end').mockResolvedValueOnce(false);
+      await makeDue();
       await own.broadcast.run();
       expect(own.count('confirmed')).toBe(0);
+      await makeDue();
       await own.broadcast.run();
       expect(own.count('confirmed')).toBe(1);
+    });
+
+    it.each<[string, (receipt: EvmReceipt) => EvmReceipt]>([
+      ['of another transaction', (receipt) => ({ ...receipt, hash: `0x${'cd'.repeat(32)}` })],
+      ['in a block that is not on the chain', (receipt) => ({ ...receipt, blockHash: `0x${'cd'.repeat(32)}` })],
+    ])('decides nothing by a receipt %s', async (_name, wrong) => {
+      const own = await wallet();
+      const payment = await own.sent();
+      const run = async (isWrong: boolean) => {
+        own.fake.receipt = async (hash) => {
+          const receipt = await own.real.receipt(hash);
+          return isWrong ? wrong(receipt) : receipt;
+        };
+        await makeDue();
+        await own.broadcast.run();
+      };
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      // While it is looked for: neither its block nor, although the nonce is used, its replacement.
+      await run(true);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+      expect(own.log.messages('warn')).toContain('evm payment not looked for');
+      await run(false);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: expect.any(String) });
+      // At the confirmed depth: no end.
+      await run(true);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', ended_at: null });
+      expect(own.log.messages('warn')).toContain('evm receipt of a payment not read');
+      await run(false);
+      expect(await own.row(payment)).toMatchObject({ status: 'confirmed' });
+      expect(['confirmed', 'reverted', 'replaced'].map(own.count)).toEqual([1, 0, 0]);
+    });
+
+    it('decides the payments behind twenty without a receipt, and starts with them at once', async () => {
+      const own = await wallet();
+      await own.prepared();
+      await source.query(
+        `INSERT INTO "evm_prepared_payment" ("wallet_account_id", "network_id", "from", "kind", "nonce", "version", "action",
+           "params", "type", "max_fee", "priority_fee", "expires_at", "state", "result", "call_to", "call_value", "call_data",
+           "gas_limit", "l1_fee", "signing_hash")
+         SELECT "wallet_account_id", "network_id", "from", "kind", n, "version", "action", "params", "type", "max_fee",
+           "priority_fee", "expires_at", "state", "result", "call_to", "call_value", "call_data", "gas_limit", "l1_fee",
+           "signing_hash" FROM "evm_prepared_payment", generate_series(1, 24) n`,
+      );
+      const block = await own.real.block(own.chain.height());
+      await source.query(
+        `INSERT INTO "evm_outgoing_transaction" ("prepare_id", "wallet_account_id", "network_id", "from", "nonce", "version",
+           "action", "result", "call_to", "call_value", "hash", "raw", "fee_ceiling", "status", "height", "next_attempt_at")
+         SELECT "id", "wallet_account_id", "network_id", "from", "nonce", "version", "action", "result", "call_to",
+           "call_value", '0x' || lpad(to_hex("nonce"), 64, '0'), '0x02', 1, 'broadcast', $1,
+           now() - (100 - "nonce") * interval '1 second'
+         FROM "evm_prepared_payment"`,
+        [block.height],
+      );
+      // The provider has no answer for the twenty that wait for the longest time.
+      own.fake.receipt = async (hash) =>
+        BigInt(hash) < 20n
+          ? unavailable()
+          : ({ hash, height: block.height, blockHash: block.hash, success: true } as EvmReceipt);
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(own.count('confirmed')).toBe(0);
+      expect(own.wakes.broadcast.at(-1)).toBeLessThanOrEqual(0);
+      await own.broadcast.run();
+      expect(own.count('confirmed')).toBe(5);
     });
 
     it('sends again while it cannot say whether the nonce is used', async () => {
@@ -1133,7 +1378,19 @@ describe('the payments of an EVM network', () => {
         expect(await of(() => own.broadcast.run())).toEqual([]);
         expect(
           await of(() => own.ask().then(({ prepareId }) => own.payments.release(own.account, 'Base', prepareId))),
-        ).toEqual([`${EVM_PREPARE_CHANNEL} Base`]);
+        ).toEqual([`${EVM_PREPARE_CHANNEL} Base`, told].sort());
+        // Every way to end a payment before its time tells the other devices of the account, and only once.
+        const replaced = await own.ask();
+        const open = { prepareId: '' };
+        expect(await of(async () => Object.assign(open, await own.ask()))).toEqual(
+          [`${EVM_PREPARE_CHANNEL} Base`, told].sort(),
+        );
+        expect(await own.read(replaced.prepareId)).toMatchObject({ state: 'expired' });
+        const outcome = () =>
+          codeOf(own.payments.submit(own.account, 'Base', { prepareId: open.prepareId }, 'session'));
+        expect(await of(outcome)).toEqual([told]);
+        expect(await of(outcome)).toEqual([]);
+        expect(await of(() => own.payments.release(own.account, 'Base', open.prepareId))).toEqual([]);
       } finally {
         await listen.end();
       }
@@ -1147,10 +1404,17 @@ describe('the payments of an EVM network', () => {
       const head = { height: own.chain.height(), hash: `0x${'ab'.repeat(32)}` as Hex, time: new Date() };
       const { id, nonce, from } = await own.row(payment);
       const row = { id, nonce, from } as Parameters<typeof own.store.end>[2];
+      // Nor for a block the checkpoints do not have at its height, although the head is right.
+      const now = await own.real.block(own.chain.height());
       expect(await own.store.followBlocks('Base', head)).toBe(0);
-      expect(await own.store.end('Base', head, row, 'confirmed')).toBe(false);
-      await own.store.saveHeight('Base', head, id, 5);
-      await own.store.replace('Base', head, row, 1);
+      for (const [top, block] of [
+        [head, { height: 5, hash: head.hash }],
+        [now, { height: now.height, hash: head.hash }],
+      ] as const) {
+        expect(await own.store.end('Base', top, row, 'confirmed', block)).toBe(false);
+        expect(await own.store.saveHeight('Base', top, row, block)).toBe(false);
+        expect(await own.store.replace('Base', top, row, 1, block)).toBe(false);
+      }
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
     });
 
@@ -1173,7 +1437,7 @@ describe('the payments of an EVM network', () => {
       await expect(
         store.underLock('Base', own.key.address, () => Promise.reject(new Error('a defect'))),
       ).rejects.toThrow('a defect');
-    }, 20_000);
+    });
 
     it('answers the open payments first and those that ended for a week', async () => {
       const own = await wallet();
@@ -1218,7 +1482,7 @@ describe('the payments of an EVM network', () => {
         [`UPDATE "evm_prepared_payment" SET "expires_at" = now(), "submitted_at" = NULL`, 'ok', denied],
         [`UPDATE "evm_prepared_payment" SET "state" = 'estimating', "signing_hash" = NULL`, denied, 'ok'],
         [`UPDATE "evm_prepared_payment" SET "params" = '{}'`, denied, denied],
-        [`UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "height" = 1`, denied, 'ok'],
+        [`UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "ended_height" = 1`, denied, 'ok'],
         [`UPDATE "evm_outgoing_transaction" SET "raw" = '0x'`, denied, denied],
         [`SELECT nextval('evm_outgoing_transaction_id_seq')`, 'ok', denied],
         [`SELECT "${EVM_PAYMENT_FUNCTION}"()`, denied, denied],

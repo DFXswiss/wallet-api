@@ -167,6 +167,7 @@ export const WalletErrors = {
   // The payments of the EVM networks (docs/evm-foundation.md, section 10): codes of Bitcoin, whose sentences name it.
   evmAmountInvalid: () => walletError(400, 'AmountInvalid', { reason: 'evmAmountInvalid' }),
   evmBroadcastRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmBroadcastRejected' }),
+  evmReplacementRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmReplacementRejected' }),
   evmChainSyncStale: () => walletError(503, 'ChainSyncStale', { reason: 'evmChainSyncStale' }),
   evmPaymentNotBroadcast: () => walletError(409, 'PaymentNotBroadcast', { reason: 'evmPaymentNotBroadcast' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),

@@ -11,8 +11,9 @@ import type { EvmFeeChoice, EvmPayment } from './evm-api.types';
 import { paymentPrice, replacementPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
-import { availableOf, missingFunds, possibleOf } from './evm-payment';
+import { availableOf, missingFunds } from './evm-payment';
 import { ceilingOf, fieldsOf, nativeAssetOf, paymentAnswer, stateOf } from './evm-payment-answer';
+import { possibleOf, refusedAnswer } from './evm-payment-states';
 import { EvmPaymentRow, EvmPaymentStore, EvmPaymentTransaction } from './evm-payment.store';
 import type { EvmPrepareRequestDto, EvmSubmitRequestDto } from './evm-payment.dto';
 import { EvmReadStore } from './evm-read.store';
@@ -302,7 +303,12 @@ export class EvmPayments {
   private submitted(network: EvmNetworkId, row: EvmPaymentRow): EvmSubmitResult {
     const state = stateOf(row);
     if (state === 'rejected') {
-      throw WalletErrors.evmBroadcastRejected();
+      const answer = refusedAnswer(row.kind, row.versions);
+      throw answer === 'paymentRefused'
+        ? WalletErrors.evmBroadcastRejected()
+        : answer === 'replacementRefused'
+          ? WalletErrors.evmReplacementRejected()
+          : walletError(409, answer);
     }
     return { httpStatus: state === 'queued' ? 202 : 200, body: this.answer(network, row) };
   }

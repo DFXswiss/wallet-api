@@ -1,0 +1,209 @@
+import {
+  EvmFollowedVersion,
+  EvmPaymentEvent,
+  EvmPaymentKind,
+  EvmVersion,
+  ENDED_IN_BLOCK_SQL,
+  LIVE_STATES_SQL,
+  MAX_EVM_VERSIONS,
+  afterEvent,
+  isUnresolved,
+  nextStep,
+  possibleOf,
+  refusedAnswer,
+  sendEvent,
+  settled,
+} from '../../src/evm/evm-payment-states';
+
+// Every row of the tables in docs/evm-foundation.md, section 9, "States and transitions", after the submit.
+
+/**
+ * A version in short: its state, `@` the block it is in, `<` the block that decided its end, `*` for one no node had.
+ * So `replaced<9` was replaced at block 9, and `confirmed@7<7` confirmed in block 7.
+ */
+function versions(...texts: string[]): EvmFollowedVersion[] {
+  return texts.map((text, at) => {
+    const [, status, unsent, height, ended] = /^([a-z]+)(\*?)(?:@(\d+))?(?:<(\d+))?$/.exec(text);
+    return {
+      id: String(at),
+      version: at,
+      status: status as EvmFollowedVersion['status'],
+      sent: status !== 'queued' && unsent === '',
+      height: height === undefined ? null : Number(height),
+      endedHeight: ended === undefined ? null : Number(ended),
+    };
+  });
+}
+
+const text = ({ status, height, endedHeight, sent }: EvmFollowedVersion): string =>
+  [
+    status,
+    status === 'queued' || status === 'rejected' || sent ? '' : '*',
+    height === null ? '' : `@${height}`,
+    endedHeight === null ? '' : `<${endedHeight}`,
+  ].join('');
+
+describe('the transitions of a payment', () => {
+  const sent: EvmPaymentEvent = { type: 'sent', id: '0' };
+  const refused: EvmPaymentEvent = { type: 'refused', id: '0' };
+  const mined: EvmPaymentEvent = { type: 'mined', id: '0', height: 7 };
+  const confirmed: EvmPaymentEvent = { type: 'ended', id: '0', height: 7, status: 'confirmed' };
+  const reverted: EvmPaymentEvent = { ...confirmed, status: 'reverted' };
+  const overtaken: EvmPaymentEvent = { type: 'overtaken', height: 9 };
+  const reorg = (forkHeight: number): EvmPaymentEvent => ({ type: 'reorganised', forkHeight });
+
+  it.each<[string, string[], EvmPaymentEvent, string[]]>([
+    ['a node took it', ['queued'], sent, ['broadcast']],
+    ['a node took the cancellation', ['broadcast', 'queued'], { ...sent, id: '1' }, ['broadcast', 'broadcast']],
+    ['a node took it after its block was found', ['broadcast@7'], sent, ['broadcast@7']],
+    ['a node took it after it was replaced', ['replaced<9'], sent, ['replaced<9']],
+    ['refused', ['queued'], refused, ['rejected']],
+    ['the speed-up refused', ['broadcast', 'queued'], { ...refused, id: '1' }, ['broadcast', 'rejected']],
+    [
+      'the cancellation refused, the payment mined',
+      ['broadcast@7', 'queued'],
+      { ...refused, id: '1' },
+      ['broadcast@7', 'rejected'],
+    ],
+    ['refused after its block was found', ['broadcast@7'], refused, ['broadcast@7']],
+    ['mined', ['broadcast'], mined, ['broadcast@7']],
+    ['mined while nobody knew that a node had it', ['queued'], mined, ['broadcast@7']],
+    ['mined beside a cancellation', ['broadcast', 'broadcast'], mined, ['broadcast@7', 'broadcast']],
+    ['mined beside a queued cancellation', ['broadcast', 'queued'], mined, ['broadcast@7', 'queued']],
+    ['mined although it was given up', ['replaced<9', 'replaced<9'], mined, ['broadcast@7', 'replaced<9']],
+    ['mined in another block than the one known', ['broadcast@5'], mined, ['broadcast@7']],
+    ['the same block again', ['broadcast@7'], mined, ['broadcast@7']],
+    ['a block after the end', ['confirmed@5<5', 'replaced<5'], { ...mined, id: '1' }, ['confirmed@5<5', 'replaced<5']],
+    ['confirmed', ['broadcast@7'], confirmed, ['confirmed@7<7']],
+    ['confirmed beside a cancellation', ['broadcast@7', 'broadcast'], confirmed, ['confirmed@7<7', 'replaced<7']],
+    ['confirmed beside a queued one', ['broadcast@7', 'queued'], confirmed, ['confirmed@7<7', 'replaced*<7']],
+    ['confirmed beside one given up', ['broadcast@7', 'replaced<9'], confirmed, ['confirmed@7<7', 'replaced<7']],
+    ['a second end', ['confirmed@5<5', 'replaced<5'], { ...confirmed, id: '1' }, ['confirmed@5<5', 'replaced<5']],
+    ['reverted', ['broadcast@7', 'broadcast'], reverted, ['reverted@7<7', 'replaced<7']],
+    ['the nonce used by another transaction', ['broadcast', 'broadcast'], overtaken, ['replaced<9', 'replaced<9']],
+    ['the same before it was sent', ['queued'], overtaken, ['replaced*<9']],
+    ['the same, but one is in a block', ['broadcast@7', 'broadcast'], overtaken, ['broadcast@7', 'broadcast']],
+    ['a shallow reorg', ['broadcast@7', 'broadcast'], reorg(6), ['broadcast', 'broadcast']],
+    ['a shallow reorg beside a queued one', ['broadcast@7', 'queued'], reorg(6), ['broadcast', 'queued']],
+    ['a deep reorg', ['replaced<7', 'confirmed@7<7'], reorg(6), ['broadcast', 'broadcast']],
+    ['a deep reorg of a reverted one', ['reverted@7<7', 'replaced<7'], reorg(3), ['broadcast', 'broadcast']],
+    ['a deep reorg beside one never sent', ['confirmed@7<7', 'replaced*<7'], reorg(6), ['broadcast', 'queued']],
+    ['a deep reorg of the other transaction', ['replaced<9', 'replaced*<9'], reorg(8), ['broadcast', 'queued']],
+    ['a reorg above its block', ['broadcast@7', 'broadcast'], reorg(7), ['broadcast@7', 'broadcast']],
+    ['a reorg above its end', ['confirmed@7<7', 'replaced<7'], reorg(7), ['confirmed@7<7', 'replaced<7']],
+  ])('%s', (_name, before, event, after) => {
+    const given = versions(...before);
+    const result = afterEvent(given, event);
+    expect(result.map(text)).toEqual(after);
+    // Only what changed is another object, so only that is written and told.
+    const isEnded = event.type === 'ended' && after.join() !== before.join();
+    expect(result.map((version, at) => version === given[at])).toEqual(
+      after.map((one, at) => !isEnded && one === before[at]),
+    );
+  });
+
+  it.each<[number, 'accepted' | 'known' | { refused: string }, 'sent' | 'refused']>([
+    [0, 'accepted', 'sent'],
+    [0, 'known', 'sent'],
+    [0, { refused: 'invalid' }, 'refused'],
+    [0, { refused: 'nonceTooLow' }, 'sent'],
+    [1, { refused: 'invalid' }, 'sent'],
+  ])('after %d attempts the answer %j means %s', (attempts, answer, type) => {
+    expect(sendEvent('3', attempts, answer)).toEqual({ type, id: '3' });
+  });
+});
+
+describe('what the broadcaster may do with a version', () => {
+  it.each<[string, string[], number, ReturnType<typeof nextStep>]>([
+    ['the only one', ['queued'], 0, 'send'],
+    ['the only one, dropped', ['broadcast'], 0, 'send'],
+    ['the payment once its cancellation is queued', ['broadcast', 'queued'], 0, 'follow'],
+    ['the payment once its cancellation is sent', ['broadcast', 'broadcast'], 0, 'follow'],
+    ['the cancellation', ['broadcast', 'broadcast'], 1, 'send'],
+    ['a cancellation while the payment is in a block', ['broadcast@7', 'queued'], 1, 'follow'],
+    ['one that was given up', ['replaced<9'], 0, 'follow'],
+    ['one queued while another one ended', ['confirmed@7<7', 'queued'], 1, 'settle'],
+    ['one that ended itself', ['confirmed@7<7', 'replaced<7'], 0, 'follow'],
+    ['one that is gone', [], 0, 'follow'],
+  ])('%s', (_name, all, id, step) => {
+    expect(nextStep(versions(...all), String(id))).toBe(step);
+  });
+
+  it('ends the one that came late with the end of the other, and nothing without an end', () => {
+    expect(settled(versions('reverted@7<7', 'queued')).map(text)).toEqual(['reverted@7<7', 'replaced*<7']);
+    const open = versions('broadcast', 'queued');
+    expect(settled(open)).toBe(open);
+  });
+});
+
+describe('what the customer is answered', () => {
+  const answered = (kinds: EvmPaymentKind[], ...texts: string[]): EvmVersion[] =>
+    versions(...texts).map(({ version, status, height }, at) => ({ version, status, height, kind: kinds[at] }));
+  const no = (reason: string) => ({ possible: false, reason });
+  const yes = { possible: true };
+
+  it.each<[string, string[], EvmPaymentKind, object, object, string]>([
+    ['queued', ['queued'], 'speedUp', no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'replacementRefused'],
+    ['on its way', ['broadcast'], 'cancel', yes, yes, 'replacementRefused'],
+    ['being cancelled', ['broadcast', 'broadcast'], 'speedUp', no('CancelPending'), yes, 'replacementRefused'],
+    [
+      'in a block',
+      ['broadcast@7'],
+      'cancel',
+      no('PaymentAlreadyConfirmed'),
+      no('PaymentConfirmed'),
+      'PaymentConfirmed',
+    ],
+    [
+      'confirmed',
+      ['confirmed@7<7'],
+      'speedUp',
+      no('PaymentAlreadyConfirmed'),
+      no('PaymentConfirmed'),
+      'PaymentAlreadyConfirmed',
+    ],
+    ['reverted', ['reverted@7<7'], 'cancel', no('PaymentAlreadyConfirmed'), no('PaymentConfirmed'), 'PaymentConfirmed'],
+    [
+      'replaced',
+      ['replaced<9'],
+      'speedUp',
+      no('SpeedUpNotPossible'),
+      no('PaymentNotCancellable'),
+      'SpeedUpNotPossible',
+    ],
+    [
+      'replaced',
+      ['replaced<9'],
+      'cancel',
+      no('SpeedUpNotPossible'),
+      no('PaymentNotCancellable'),
+      'PaymentNotCancellable',
+    ],
+  ])('while the payment is %s (%j), a refused %s', (_name, all, kind, speedUp, cancel, answer) => {
+    const given = answered(['payment', 'cancel'], ...all);
+    expect(possibleOf(given, true)).toEqual({ speedUp, cancel });
+    expect(refusedAnswer(kind, given)).toBe(answer);
+  });
+
+  it('says that nothing was sent only when no other version counts', () => {
+    expect(refusedAnswer('payment', [])).toBe('paymentRefused');
+    expect(possibleOf([], true)).toEqual({ speedUp: no('SpeedUpNotPossible'), cancel: no('PaymentNotCancellable') });
+    expect(possibleOf([], false)).toEqual({ speedUp: no('PaymentNotBroadcast'), cancel: no('PaymentNotBroadcast') });
+  });
+
+  it('allows no version above the last one', () => {
+    const all = Array.from({ length: MAX_EVM_VERSIONS }, () => 'broadcast');
+    const kinds = all.map((): EvmPaymentKind => 'speedUp');
+    expect(possibleOf(answered(kinds, ...all), false).speedUp).toEqual(no('SpeedUpNotPossible'));
+  });
+
+  it('keeps the account waiting for a queued payment, unless another version of it is in a block', () => {
+    expect(isUnresolved({ state: 'queued', cancel: { possible: false, reason: 'PaymentNotBroadcast' } })).toBe(true);
+    expect(isUnresolved({ state: 'queued', cancel: { possible: false, reason: 'PaymentConfirmed' } })).toBe(false);
+    expect(isUnresolved({ state: 'broadcast', cancel: { possible: true } })).toBe(false);
+  });
+
+  it('gives the statements the same sets of states', () => {
+    expect([LIVE_STATES_SQL, ENDED_IN_BLOCK_SQL]).toEqual([`'queued', 'broadcast'`, `'confirmed', 'reverted'`]);
+  });
+});
