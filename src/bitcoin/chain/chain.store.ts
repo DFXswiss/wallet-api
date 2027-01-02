@@ -171,15 +171,39 @@ export async function capRoomAt(runner: Queryable, blockchain: string, walletAcc
  * SQL: one row per request `r` of the blockchain `$1` that waits for its first sync, made within the last `$3` hours.
  * The address of each request is looked up on its own (`LATERAL` with `LIMIT 1`; the primary key makes it one row): as
  * a plain join Postgres reads the whole of `btc_watched_address` once it is large, for a few requests of one day. The
- * lookups use the hash index on the address (migration `1799480000000-WatchedAddressLookup`).
+ * lookups use the hash index on the address (migration `1799480000000-WatchedAddressLookup`). Read with a condition on
+ * the account, for its own requests alone; {@link WAITING_REQUESTS_OF_ALL} gives the same rows for all accounts.
  */
-const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
+export const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
   CROSS JOIN LATERAL (
     SELECT watched."synced_at" FROM "btc_watched_address" watched
     WHERE watched."blockchain" = r."blockchain" AND watched."address" = r."address" LIMIT 1
   ) w
   WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
     AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`;
+
+/**
+ * SQL: the same rows as {@link WAITING_REQUESTS}, for the count of all accounts, read from the addresses instead of from
+ * the requests of the day. `newest_request_at` of an address is the newest `first_requested_at` of its requests, kept by
+ * triggers in the transaction of every writer of a request (migration `1799580180000-WaitingRequestBound`): a request
+ * waits exactly while its address was not synced after it, so only an address that was not synced after its newest
+ * request has one. These addresses are the rows of the partial index `IDX_btc_watched_address_waiting`, of which the
+ * statement reads those whose newest request is within the window. Of each it reads the requests made after the start of
+ * the window and after the last sync (`GREATEST` leaves out a sync that is null), from
+ * `IDX_btc_address_request_address_first`: each of them waits, and the newest one of the address is among them. So
+ * every row the statement reads is a waiting request or the address of one, whatever the number of requests of a day,
+ * of synced addresses, or of older requests of one address. `OFFSET 0` keeps the lookup per address. The tests compare
+ * its rows with those of {@link WAITING_REQUESTS}, the definition.
+ */
+export const WAITING_REQUESTS_OF_ALL = `SELECT 1 FROM "btc_watched_address" w
+  CROSS JOIN LATERAL (
+    SELECT 1 FROM "btc_address_request" r
+    WHERE r."blockchain" = w."blockchain" AND r."address" = w."address"
+      AND r."first_requested_at" > GREATEST(now() - make_interval(hours => $3::int), w."synced_at")
+    OFFSET 0
+  ) waiting
+  WHERE w."blockchain" = $1 AND w."newest_request_at" > now() - make_interval(hours => $3::int)
+    AND (w."synced_at" IS NULL OR w."synced_at" < w."newest_request_at")`;
 
 /**
  * The addresses of `addresses` that would be new requests of the account in {@link requestWatchedAddresses}: no
@@ -254,10 +278,16 @@ export async function requestWatchedAddresses(
     // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
     // example), which another account's watch could decide. The requests of all accounts are read only when one of the
     // account's own waits, and counted up to the cap: at least one new request comes on top, so more change nothing.
+    // The account's own are looked for among its requests of the window, which its own cap bounds. Those of all accounts
+    // are counted from the addresses that wait (`WAITING_REQUESTS_OF_ALL`): at most about twice the cap of rows. The
+    // order is the one of `IDX_btc_watched_address_waiting`, so the planner reads that index up to the cap whatever its
+    // statistics say of how many addresses wait; without it, it may read the whole table for them.
     const [row] = backlog
       ? await runner.query(
           `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
-             THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
+             THEN (SELECT count(*) FROM (${WAITING_REQUESTS_OF_ALL} ORDER BY w."newest_request_at" DESC LIMIT $4)
+                   AS "bounded")
+             ELSE 0 END AS "waiting"`,
           [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
         )
       : [{ waiting: 0 }];

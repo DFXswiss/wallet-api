@@ -15,7 +15,12 @@ import {
   MAX_DESCRIPTOR_LENGTH,
 } from '../../src/bitcoin/chain/chain.service';
 import { HISTORY_TOO_LONG } from '../../src/bitcoin/chain/address-request';
-import { ChainStore, requestWatchedAddresses } from '../../src/bitcoin/chain/chain.store';
+import {
+  ChainStore,
+  WAITING_REQUESTS,
+  WAITING_REQUESTS_OF_ALL,
+  requestWatchedAddresses,
+} from '../../src/bitcoin/chain/chain.store';
 import {
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
   MAX_WAITING_REQUESTS,
@@ -666,6 +671,224 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       await request([D, E]);
       expect(await requests()).toBe(6);
       expect(await failure(request([F]))).toBe('409 TooManyAddresses');
+    });
+
+    describe('the count of the waiting requests, read from the addresses that wait', () => {
+      const MORE = [3, 4, 5, 6, 7, 8].map((digit) => `00000000-0000-4000-8000-0000000000c${digit}`);
+      const [THIRD] = MORE;
+
+      beforeAll(async () => {
+        await source.query(`INSERT INTO "wallet_account" ("id") SELECT unnest($1::uuid[])`, [MORE]);
+      });
+
+      afterAll(async () => {
+        await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [MORE]);
+      });
+
+      /**
+       * The waiting requests of all accounts by their definition (every request of the window with its address) and as
+       * the count reads them, both without the cap, and the addresses whose column is not the newest request they have.
+       */
+      const waiting = async (): Promise<{ defined: number; counted: number; stale: number }> => {
+        const [row] = await source.query(
+          `SELECT (SELECT count(*)::int FROM (${WAITING_REQUESTS}) d) AS "defined",
+                  (SELECT count(*)::int FROM (${WAITING_REQUESTS_OF_ALL}) c) AS "counted",
+                  (SELECT count(*)::int FROM "btc_watched_address" w
+                   WHERE w."newest_request_at" IS DISTINCT FROM (
+                     SELECT max(r."first_requested_at") FROM "btc_address_request" r
+                     WHERE r."blockchain" = w."blockchain" AND r."address" = w."address")) AS "stale"
+           WHERE $2::int = 0`,
+          ['BitcoinRegtest', 0, WAITING_REQUESTS_WINDOW_HOURS],
+        );
+        return row;
+      };
+      const same = (count: number) => ({ defined: count, counted: count, stale: 0 });
+
+      const watch = (address: string, synced: string, blockchain = 'BitcoinRegtest') =>
+        source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "synced_at") VALUES ($1, $2, ${synced})`,
+          [blockchain, address],
+        );
+      const ask = (address: string, walletAccountId: string, first: string, blockchain = 'BitcoinRegtest') =>
+        source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+           VALUES ($1, $2, $3, ${first})`,
+          [blockchain, walletAccountId, address],
+        );
+      const ago = (hours: number) => `now() - make_interval(hours => ${hours})`;
+      const sync = (address: string) =>
+        source.query(
+          `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+           WHERE "blockchain" = 'BitcoinRegtest' AND "address" = $1`,
+          [address],
+        );
+      /** Requests `from` to `to` of the other account, each of an address of its own that `synced` says. */
+      const others = async (from: number, to: number, synced: string) => {
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "synced_at")
+           SELECT 'BitcoinRegtest', 'other-' || n, $1, ${synced} FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id", "first_requested_at")
+           SELECT 'BitcoinRegtest', 'other-' || n, $1, ${ago(1)} FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+      };
+      const request = (addresses: string[], walletAccountId = ACCOUNT) =>
+        service.account(walletAccountId, 'BitcoinRegtest', { addresses });
+
+      it('gives the rows of the definition, whatever the addresses and their other requests are', async () => {
+        expect(await waiting()).toEqual(same(0));
+        // Never synced, one request: it waits.
+        await watch('never', 'NULL');
+        await ask('never', OTHER_ACCOUNT, 'now()');
+        // Synced after its only request.
+        await watch('synced', 'now()');
+        await ask('synced', OTHER_ACCOUNT, ago(1));
+        // Synced between the requests of three accounts: the two later ones wait.
+        await watch('between', ago(2));
+        await ask('between', ACCOUNT, ago(3));
+        await ask('between', OTHER_ACCOUNT, ago(1));
+        await ask('between', THIRD, 'now()');
+        // Never synced: a request older than the window does not wait, one within it does.
+        await watch('old', 'NULL');
+        await ask('old', OTHER_ACCOUNT, ago(WAITING_REQUESTS_WINDOW_HOURS + 1));
+        await ask('old', THIRD, ago(WAITING_REQUESTS_WINDOW_HOURS - 1));
+        await watch('older', 'NULL');
+        await ask('older', OTHER_ACCOUNT, ago(WAITING_REQUESTS_WINDOW_HOURS + 1));
+        // A request whose watch row is gone, and one of another blockchain.
+        await ask('unwatched', OTHER_ACCOUNT, 'now()');
+        await watch('never', 'NULL', 'Bitcoin');
+        await ask('never', OTHER_ACCOUNT, 'now()', 'Bitcoin');
+        expect(await waiting()).toEqual(same(4));
+        // A sync ends the wait of every request made before it.
+        await sync('never');
+        await sync('between');
+        expect(await waiting()).toEqual(same(1));
+        // The address without a row is watched again: its request waits.
+        await watch('unwatched', 'NULL');
+        expect(await waiting()).toEqual(same(2));
+        // A synced address is asked for again, by another account and by a request that starts again.
+        await ask('synced', THIRD, 'now()');
+        expect(await waiting()).toEqual(same(3));
+        await source.query(
+          `UPDATE "btc_address_request" SET "first_requested_at" = now() WHERE "address" = 'synced'
+             AND "wallet_account_id" = $1`,
+          [OTHER_ACCOUNT],
+        );
+        expect(await waiting()).toEqual(same(4));
+        await sync('synced');
+        expect(await waiting()).toEqual(same(2));
+      });
+
+      it('counts no request of the window that is synced, however many there are', async () => {
+        await tip(100, 100);
+        await others(1, MAX_WAITING_REQUESTS + 500, 'now()');
+        expect(await waiting()).toEqual(same(0));
+        // One request of the account waits and nothing else: it is far from the cap.
+        await request([A]);
+        expect(await waiting()).toEqual(same(1));
+        await request([B, ...[2, 3, 4].map((index) => account.address(0, index))]);
+        expect(await waiting()).toEqual(same(5));
+        expect(await requests()).toBe(5);
+      });
+
+      it('refuses the same when every request waits, far beyond the cap', async () => {
+        await tip(100, 100);
+        const all = 2 * MAX_WAITING_REQUESTS + 500;
+        await others(1, all, 'NULL');
+        expect(await waiting()).toEqual(same(all));
+        // Nothing of the account waits: it passes once, and then it waits itself.
+        await request([A]);
+        expect(await failure(request([B]))).toBe('409 TooManyAddresses');
+        expect(await waiting()).toEqual(same(all + 1));
+        expect(await requests()).toBe(1);
+        // Below the cap again, but for the new request: one passes, two do not.
+        await source.query(
+          `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+           WHERE CASE WHEN "address" LIKE 'other-%' THEN substr("address", 7)::int > $1 ELSE false END`,
+          [MAX_WAITING_REQUESTS - 2],
+        );
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS - 1));
+        expect(await failure(request([B, account.address(0, 2)]))).toBe('409 TooManyAddresses');
+        await request([B]);
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS));
+        expect(await failure(request([account.address(0, 2)]))).toBe('409 TooManyAddresses');
+      });
+
+      it('counts a synced address that an account asks for again', async () => {
+        await tip(100, 100);
+        await others(1, MAX_WAITING_REQUESTS - 1, 'NULL');
+        // A is synced for the other account, which asked for it an hour ago.
+        await watch(A, 'now()');
+        await ask(A, OTHER_ACCOUNT, ago(1));
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS - 1));
+        // The account asks for it: its request waits for the next sync and fills the backlog.
+        expect((await request([A])).addresses[0].syncing).toBe(true);
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS));
+        expect(await failure(request([B]))).toBe('409 TooManyAddresses');
+        // After that sync nothing of the account waits.
+        await sync(A);
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS - 1));
+        await request([B]);
+        // A request of the account that expired starts again and waits again.
+        await sync(B);
+        await source.query(
+          `UPDATE "btc_address_request" SET "last_requested_at" = now() - make_interval(days => $2::int + 1)
+           WHERE "wallet_account_id" = $1`,
+          [ACCOUNT, REQUESTED_ADDRESSES_WINDOW_DAYS],
+        );
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS - 1));
+        expect((await request([A])).addresses[0].syncing).toBe(true);
+        expect(await waiting()).toEqual(same(MAX_WAITING_REQUESTS));
+        expect(await failure(request([account.address(0, 2)]))).toBe('409 TooManyAddresses');
+      });
+
+      it('keeps the newest request of an address when the requests of it overlap', async () => {
+        await tip(100, 100);
+        // The transaction that began first writes last: its request is older than the one committed before it.
+        const runner = source.createQueryRunner();
+        try {
+          await runner.startTransaction();
+          await runner.query('SELECT now()');
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await source.transaction((manager) =>
+            requestWatchedAddresses(manager, 'BitcoinRegtest', OTHER_ACCOUNT, [A, B], MAX_WAITING_REQUESTS),
+          );
+          await requestWatchedAddresses(runner.manager, 'BitcoinRegtest', ACCOUNT, [A], MAX_WAITING_REQUESTS);
+          await runner.commitTransaction();
+        } finally {
+          await runner.release();
+        }
+        expect(
+          await source.query(
+            `SELECT w."newest_request_at" = r."first_requested_at" AS "newest" FROM "btc_watched_address" w
+             JOIN "btc_address_request" r ON r."blockchain" = w."blockchain" AND r."address" = w."address"
+             WHERE w."address" = $1 ORDER BY r."first_requested_at"`,
+            [A],
+          ),
+        ).toEqual([{ newest: false }, { newest: true }]);
+        expect(await waiting()).toEqual(same(3));
+        // Many accounts ask for the same and for other addresses at once, while a sync writes two of the addresses.
+        const shared = [A, B, account.address(0, 2)];
+        for (let round = 0; round < 5; round++) {
+          await Promise.all([
+            ...MORE.map((id, index) => request([...shared, account.address(1, round * MORE.length + index)], id)),
+            sync(A),
+            sync(account.address(1, round)),
+          ]);
+          const { defined, counted, stale } = await waiting();
+          expect([counted, stale]).toEqual([defined, 0]);
+        }
+        // Every request made after the last sync of its address waits, and no other one.
+        await syncPass();
+        expect(await waiting()).toEqual(same(0));
+        await request([account.address(1, 0)], THIRD);
+        expect(await waiting()).toEqual(same(0));
+        await request([account.address(1, 40)], THIRD);
+        expect(await waiting()).toEqual(same(1));
+      });
     });
 
     it('lets the backlog cap not tell whether someone else watches an address in error', async () => {

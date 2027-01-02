@@ -161,10 +161,12 @@ queued before submit verified signatures, with a junk witness and the txid of a 
 elsewhere, is kept as well (the same limit as the copy case, README, `POST prepare`, "What remains"). The owner decides
 over a descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
-gap extension linked the address; wallet-api may update `last_requested_at`, `descriptor_id`, `chain`, and
-`derivation_index` of `btc_watched_address`. The database allows any value in the last three columns: only the code of
-wallet-api limits them to null, which it sets only for the fixed wallet addresses of an imported seed it deletes, so it
-does not unlink such a row and never links one). The last turn of each account on probation (`btc_probe_turn`, below) is
+gap extension linked the address; wallet-api may update `last_requested_at`, `descriptor_id`, `chain`,
+`derivation_index`, `key_id`, and `newest_request_at` of `btc_watched_address`. The database allows any value in
+`descriptor_id`, `chain`, and `derivation_index`: only the code of wallet-api limits them to null, which it sets only
+for the fixed wallet addresses of an imported seed it deletes, so it does not unlink such a row and never links one.
+`key_id` it sets when it derives the address for an `xpub` wallet, and `newest_request_at` only its triggers write, in
+the statement that records a request). The last turn of each account on probation (`btc_probe_turn`, below) is
 the sync service's alone; wallet-api has no access to it.
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
@@ -195,6 +197,16 @@ writes is covered. What the triggers cannot cover is an address an earlier image
 next receive address the wallet list computes when a transaction arrives during the request. That ends with the last
 container of the earlier image, and the row comes with the next top-up. Coins an earlier sync service writes carry no
 key; the job `.keys` marks them.
+
+**Rollout of `WaitingRequestBound1799580180000` and `WaitingRequestIndexes1799580240000`.** They work the same way. The
+first one adds `btc_watched_address.newest_request_at` and its triggers and changes the catalog alone, under the table
+locks of `lockTables`. The second one leaves the transaction of the run: it builds
+`IDX_btc_address_request_address_first` and `IDX_btc_watched_address_waiting` with `CREATE INDEX CONCURRENTLY`, fills
+the column of the addresses that have a request in batches of 5000 addresses, each batch a transaction of its own that
+locks its rows in address order, and drops `IDX_btc_address_request_address`, whose place the first of the two takes.
+A repeated run finishes an interrupted one. From the first migration on the triggers keep the column in the statement
+that writes a request, so an API or sync container of an earlier image may run beside the new one: what it writes is
+counted. Only wallet-api of this version reads the column, and it serves after both migrations.
 
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
@@ -732,10 +744,22 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
   can be registered freely, so the total is not bounded. What an account's new address waits for is the order on
   probation (above). wallet-api counts the waiting requests of all accounts only when one of them is the account's, and
-  only up to the cap: it reads every request of the last 24 hours until it has found 1000 waiting ones, so with fewer
-  waiting it reads them all. It looks up each request's address through a hash index (migration
-  `1799480000000-WatchedAddressLookup`). The waiting count reads requests and sync times only, never an owner
-  (`btc_address_owner`), so this refusal tells nothing about who owns an address.
+  only up to the cap. Whether one of the account's own waits it reads from the account's requests of the last 24 hours,
+  each with its address through a hash index (migration `1799480000000-WatchedAddressLookup`). The requests of all
+  accounts it counts from the addresses that wait: `btc_watched_address.newest_request_at` holds the newest
+  `first_requested_at` of the requests of an address, and an address has a waiting request exactly while it was not synced
+  after that time. A partial index holds these addresses (`IDX_btc_watched_address_waiting`), and the count reads those
+  whose newest request is within 24 hours, in the order of that index, and, of each, the requests made after its last
+  sync (`IDX_btc_address_request_address_first`), until it has 1000. So it reads at most about 2000 rows, whatever the
+  number of requests of a day, of synced addresses, or of older requests of one address, and whatever the planner's
+  statistics say of how many addresses wait. Triggers keep the column in the
+  transaction of whoever records a request (migration `1799580180000-WaitingRequestBound`): wallet-api, and the job
+  `.gaps` of the sync service, which asks for the addresses of the `xpub` wallets it extends. They run with the writer's
+  own rights and take no lock the writer does not hold, because every writer of a request holds the row of its address.
+  A sync writes nothing for it: its `synced_at` takes the row out of the index. Because `synced_at` is in the condition
+  of that index, Postgres writes every sync of an address as a new row version with an entry in each index of the table,
+  never as a heap-only update. The waiting count reads requests and
+  sync times only, never an owner (`btc_address_owner`), so this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
   address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell

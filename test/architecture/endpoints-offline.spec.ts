@@ -6,7 +6,9 @@ import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import { fillXpubGap } from '../../src/bitcoin/chain/xpub-wallet';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
@@ -2673,7 +2675,14 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
       const dataSource = app.get(DataSource);
       const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
-      // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.
+      // What the sync service writes. First the addresses of the wallet, which the binding leaves to the job `.gaps`:
+      // the case also runs when its endpoint is measured alone, after no request that stored them. Then a confirmed
+      // coin at a change address and the rows of every address of the wallet.
+      const [{ account }]: { account: string }[] = await dataSource.query(
+        `SELECT wallet_account_id AS account FROM account_wallet WHERE id = $1`,
+        [KEEPER_DEVICE_WALLET],
+      );
+      await fillXpubGap(dataSource, account, KEEPER_DEVICE_WALLET, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
       const address = deviceAddress(1, 0);
       const { txid } = spendableUtxo(100_000, '7', address);
       const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
