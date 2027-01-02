@@ -2491,7 +2491,8 @@ Three jobs per network carry the payments ([evm-foundation.md](evm-foundation.md
 requests before everything else, each from a share of its own:
 
 - `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
-  payments, which the app waits for.
+  payments, which the app waits for: at most 10 at once, each on its own. One that got no answer is tried again after
+  1 s, behind those that were not tried yet.
 - `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, when `follow` finds a payment no node has anymore,
   and when a payment is due, at the latest every 60 s, hands the signed payments to a node. It is never at rest
   while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most

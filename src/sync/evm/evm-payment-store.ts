@@ -113,8 +113,16 @@ const inMs = (param: string) => `clock_timestamp() + ${param}::float * interval 
 export class EvmPaymentSyncStore {
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
-  /** The payments that wait for an estimate anybody still waits for, oldest first. */
-  estimating(network: EvmNetworkId, limit: number): Promise<EvmEstimating[]> {
+  /**
+   * The payments that wait for an estimate anybody still waits for, oldest first, and never one of `held`. Those of
+   * `tried` come after all others, in their order.
+   */
+  estimating(
+    network: EvmNetworkId,
+    limit: number,
+    held: readonly string[] = [],
+    tried: readonly string[] = [],
+  ): Promise<EvmEstimating[]> {
     return this.db.query<EvmEstimating>(
       `SELECT p."id", p."from", p."nonce"::text AS "nonce", p."kind", p."action", p."params",
          p."max_fee"::text AS "maxFee", p."priority_fee"::text AS "priorityFee", r."result" AS "replacedResult",
@@ -124,8 +132,9 @@ export class EvmPaymentSyncStore {
        FROM "evm_prepared_payment" p LEFT JOIN "evm_prepared_payment" r ON r."id" = p."replaces_id"
        WHERE p."state" = 'estimating' AND p."network_id" = $1 AND p."expires_at" > clock_timestamp()
          AND p."created_at" > clock_timestamp() - make_interval(secs => ${ESTIMATE_SECONDS})
-       ORDER BY p."created_at" LIMIT $2`,
-      [network, limit],
+         AND NOT (p."id" = ANY($3::uuid[]))
+       ORDER BY array_position($4::uuid[], p."id") NULLS FIRST, p."created_at" LIMIT $2`,
+      [network, limit, held, tried],
     );
   }
 
