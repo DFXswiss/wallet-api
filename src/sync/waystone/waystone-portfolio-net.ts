@@ -1,11 +1,11 @@
 import type { Queryable } from '../database';
 import { Timers, realTimers } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { takeWaystoneMarks } from './waystone-portfolio-source';
+import { takeWaystoneMarks, waystoneMark } from './waystone-portfolio-source';
 
 /**
  * The log line of the writes that changed something of Waystone, that a run of the portfolio found and whose notification
- * did not arrive, with the number of their transactions (`changes`).
+ * did not arrive, with the number of these notifications (`changes`): a transaction that sends two counts for each.
  */
 export const WAYSTONE_CHANGE_MISSED = 'change of Waystone found by the portfolio without its notification';
 /** How long the notification of a change a run has found may still arrive before the change is logged as missed. */
@@ -21,8 +21,8 @@ export const WAYSTONE_MARKS_KEPT = 10_000;
 export type WaystonePortfolioNetOptions = { waitMs?: number; kept?: number; timers?: Timers };
 
 export type WaystonePortfolioNet = {
-  /** The listener received the notification of a write: its payload, which is the mark of the write. */
-  notified: (mark: string) => void;
+  /** The listener received the notification of a write on this channel; its payload is the number of the transaction. */
+  notified: (channel: string, transaction: string) => void;
   /** The listener has connected: the run that follows catches up with what was sent while nothing listened. */
   connected: () => void;
   /** Takes the marks of the writes since the last run and judges them. */
@@ -34,15 +34,19 @@ export type WaystonePortfolioNet = {
  * The safety net of the events `waystone_portfolio` and `waystone_portfolio_check` (CONTRIBUTING.md, hard rule on events,
  * point 6). The event path is the notification of a write, which starts the portfolio job at once, or for a check or a scan
  * that ends as the one before lets the deadline of the balances be read again; the interval of the job only finds what was
- * lost. Every transaction that changes what the portfolio reads of Waystone, that deadline included, leaves a mark, the
- * number of the transaction, and its notification names the same mark (migration `1799581500000-WaystonePortfolio`). Every
- * run takes the marks and compares them with the ones it was told, like the net of the swaps (`swapSafetyNet` of
+ * lost. Every transaction that changes what the portfolio reads of Waystone, that deadline included, leaves a mark for each
+ * notification it sends: its number and the channel (migration `1799581500000-WaystonePortfolio`). Every run takes the
+ * marks and compares them with the notifications it was told, like the net of the swaps (`swapSafetyNet` of
  * src/sync/dfx/dfx-module.ts):
  *
+ * - A scan that stores outputs and only moves the deadline sends both notifications in one transaction. Only the one of the
+ *   change starts a run, so the one of the check never settles its mark: when it alone arrives, the lost change is logged.
+ *   The other way round the run of the change reads the deadline itself, so the lost check changes nothing a wallet sees;
+ *   it is logged all the same, because it was sent and did not arrive.
  * - A mark that was notified was brought by the event path. One that was not waits: a run can take it between the commit
  *   and the arrival of the notification. If its own notification does not arrive within `waitMs`, it is logged as a
- *   defect of the event path, once, with the number of such writes alone. The notification of another write stands for
- *   none, whenever it arrives and whatever it changed.
+ *   defect of the event path, once, with the number of such notifications alone. Another notification stands for none,
+ *   whenever it arrives and whatever it says; the same one again settles nothing more.
  * - So a check that made the balances current again, because it was committed only after the one before had ended, is
  *   logged when its notification is lost. A lost check that only moved the deadline is logged as well: the net does not
  *   tell the two apart.
@@ -81,7 +85,8 @@ export function waystonePortfolioNet(
   };
 
   return {
-    notified: (mark) => {
+    notified: (channel, transaction) => {
+      const mark = waystoneMark(channel, transaction);
       for (const marks of waiting.values()) {
         if (marks.delete(mark)) {
           return;

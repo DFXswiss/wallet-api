@@ -797,14 +797,14 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   address stay, because they are its history: at most one row per transaction of a scan that changed its outputs, without
   a fixed bound while it is in use.
 - Event: triggers send `NOTIFY waystone_portfolio` in the transaction of a write that changes an output,
-  the live address, the proof of its scan, or whether the node or the last scan counts. The payload is the mark of the
-  write, the number of its transaction, which also stays in `waystone_portfolio_mark`. The module listens
+  the live address, the proof of its scan, or whether the node or the last scan counts. The payload is the number of
+  the transaction, which also stays in `waystone_portfolio_mark` with the channel: the mark of this notification. The module listens
   (`DatabaseListener`) and requests the job `portfolio`. The event comes from the database, so it also arrives when an
   isolated worker runs the Waystone job (section "Welcome grant", "Isolated worker").
 - End of a current balance (`src/sync/waystone/waystone-portfolio-deadline.ts`): a balance becomes old 60 s after the last
   check of the node or the last scan, whichever is earlier, and nobody writes anything then. That time is known beforehand,
   so the module has one timer for exactly that time, which requests the job `portfolio`; it is no poll. A check or a scan
-  that ends as the one before sends `NOTIFY waystone_portfolio_check`, with its mark like every other write; the module
+  that ends as the one before sends `NOTIFY waystone_portfolio_check`, with a mark of its own, also beside the one of a change in the same transaction; the module
   then reads from the database when the state ends now (`changes_at` of `waystone_portfolio_current`) and sets the timer
   again, and so does every run of the job. So `stale` reaches the open wallet when `GET live/account` begins to answer
   `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
@@ -812,20 +812,53 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   current again and requests the job.
 - Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
   takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
-  arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such writes and no
-  account, address or amount: `change of Waystone found by the portfolio without its notification`. The notification of
-  another write stands for none, whenever it arrives. Not judged: the first run and the run after a connect of the
+  arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such notifications and no
+  account, address or amount: `change of Waystone found by the portfolio without its notification`. Another notification
+  stands for none, whenever it arrives, also not the other one of the same transaction. Not judged: the first run and the run after a connect of the
   listener (the catch-up), and the changes without a notification after more than 10,000 notifications between two runs: the
   net keeps the newest 10,000 (`WAYSTONE_MARKS_KEPT`) and logs the number of these changes as
   `changes of Waystone found by the portfolio, their notifications not judged`. Not logged: a mark no run took within an
   hour, which the next scan of all addresses removes, and one whose 2 s the end of the process cuts off. A write the
   triggers take neither for a change nor for a check has no mark. A lost `waystone_portfolio_check` is logged the same way, by
-  the mark of its write. It matters when the check was committed only after the one before had ended: the balance is current
+  its own mark. It matters when the check was committed only after the one before had ended: the balance is current
   again, and without the notification only the interval finds that. Any other lost check leaves the timer of the check before,
   which starts a run that sets the next one; it is logged too, because the net does not tell the two apart. The end of a
   current balance is no write and has no mark: when a run or a check finds that it has passed and its timer does not fire
   within 2 s, that is logged as `end of the current state of Waystone found by the portfolio without its timer`, whatever
   other runs and checks find within these 2 s.
+
+What each kind of transaction announces; "change" is `waystone_portfolio`, "check" is `waystone_portfolio_check`:
+
+| Transaction                                                                                                               | Change | Check                                                      |
+| ------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------- |
+| registration of an address, another one or another rules generation                                                       | yes    | no                                                         |
+| the same address registered again                                                                                         | no     | no                                                         |
+| scan that finds nothing new, with its check of the node                                                                   | no     | yes                                                        |
+| scan that changes outputs (payment, grant, reorg), reads a new address, leaves one out or removes the proof of a gone one | yes    | yes                                                        |
+| short run for a new address                                                                                               | yes    | yes, by the check of the node                              |
+| scan left out, the first time; or the first that gets through again, or after more than 60 s without one                  | yes    | yes, by the check of the node, unless that changed as well |
+| scan left out again                                                                                                       | no     | yes, by the check of the node                              |
+| check of the node that makes it unusable or usable again                                                                  | yes    | no                                                         |
+| check of the node that ends as the one before, also unusable                                                              | no     | yes                                                        |
+| removal of an account: its stored portfolio goes with it                                                                  | no     | no                                                         |
+| a transaction that rolls back; `up` and `down` of the migration, after which the first run of the service catches up      | no     | no                                                         |
+
+A payment or a grant changes no balance before a scan stores its outputs, so its own rows announce nothing here. What
+happens to a notification:
+
+| Case                                                                         | Result                                                                                                                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the change is lost, alone or while the check of the same transaction arrives | logged; the run that takes its mark repairs the portfolio                                                                                               |
+| the check is lost while the change of the same transaction arrives           | logged; changes nothing a wallet sees, because the run of the change reads the end itself                                                               |
+| the check is lost, no change beside it                                       | logged; it changes an answer only when it was committed after the one before had ended                                                                  |
+| both are lost                                                                | logged, as two                                                                                                                                          |
+| late, within 2 s after a run took the mark                                   | not logged                                                                                                                                              |
+| later than that                                                              | logged once; it still starts the run or the read                                                                                                        |
+| twice, or in another order                                                   | nothing: each settles only its own mark                                                                                                                 |
+| sent while the listener was away                                             | logged when a run took the mark before the reconnect; else the run after the reconnect reads everything and is not judged                               |
+| arrived, but the read of the end fails, or the run it starts                 | logged as that failure; the timer stays, and the next run of the job reads again                                                                        |
+| lost among more than 10,000 notifications between two runs                   | logged as not judged                                                                                                                                    |
+| mark taken by no run within an hour                                          | not logged by itself: the service was away, and its first run reads everything, or every run failed before it took the marks, which is logged each time |
 
 **A run.**
 

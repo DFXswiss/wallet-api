@@ -21,7 +21,13 @@ import { PORTFOLIO_BATCH, portfolioJob, portfolioModule } from '../../src/sync/p
 import { PortfolioStore } from '../../src/sync/portfolio/portfolio-store';
 import type { SyncContext, SyncModule } from '../../src/sync/sync-app';
 import { WAYSTONE_CHANGE_MISSED, waystonePortfolioNet } from '../../src/sync/waystone/waystone-portfolio-net';
-import { readWaystoneCurrent, waystoneHoldings, waystoneTime } from '../../src/sync/waystone/waystone-portfolio-source';
+import {
+  readWaystoneCurrent,
+  takeWaystoneMarks,
+  waystoneHoldings,
+  waystoneMark,
+  waystoneTime,
+} from '../../src/sync/waystone/waystone-portfolio-source';
 import {
   WaystoneUtxo,
   forgetScanOf,
@@ -513,7 +519,11 @@ describe('the Waystone test network in the portfolio', () => {
     });
     const listener = new Client({ connectionString: testDatabaseUrl() });
     const payloads: string[] = [];
-    listener.on('notification', ({ payload }) => payloads.push(payload ?? ''));
+    /** The notifications of the check channel. */
+    const checks: string[] = [];
+    listener.on('notification', ({ channel, payload }) =>
+      (channel === WAYSTONE_PORTFOLIO_CHECK_CHANNEL ? checks : payloads).push(payload ?? ''),
+    );
     const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: [], waystone: true };
     const job = portfolioJob(db, config, () => undefined, log, bitcoinHoldings, undefined, net);
     /** The changes the next run logs. */
@@ -528,8 +538,9 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await missed()).toEqual([]);
     await register(PRF);
     expect(await missed()).toEqual(lost(1));
+    // It changes the balance and moves the time it becomes old at: two notifications of one transaction, both lost.
     await scan([output('11', 21_000)]);
-    expect(await missed()).toEqual(lost(1));
+    expect(await missed()).toEqual(lost(2));
     // A scan without news: it only moved the time the balance becomes old at, and was not told either.
     await scan([output('11', 21_000)]);
     expect(await missed()).toEqual(lost(1));
@@ -566,13 +577,31 @@ describe('the Waystone test network in the portfolio', () => {
       await told(() => node('ok'));
       log.entries.length = 0;
       await job.run();
-      net.notified(await told(() => register(PRF, SCRIPT_2)));
+      net.notified(WAYSTONE_PORTFOLIO_CHANNEL, await told(() => register(PRF, SCRIPT_2)));
       expect(await missed()).toEqual(lost(1));
       await told(() => node('unavailable'));
-      net.notified(await told(() => register(PRF)));
+      net.notified(WAYSTONE_PORTFOLIO_CHANNEL, await told(() => register(PRF)));
       expect(await missed()).toEqual(lost(1));
-      net.notified(await told(() => node('ok')));
+      net.notified(WAYSTONE_PORTFOLIO_CHANNEL, await told(() => node('ok')));
       expect(await missed()).toEqual([]);
+
+      // Scans that each change the balance and only move the time it becomes old at: both notifications of one name the
+      // same number, and neither stands for the other.
+      await told(() => scan([]));
+      await missed();
+      await listener.query(`LISTEN "${WAYSTONE_PORTFOLIO_CHECK_CHANNEL}"`);
+      for (const [sats, arrives, expected] of [
+        [1_000, [WAYSTONE_PORTFOLIO_CHECK_CHANNEL], lost(1)],
+        [2_000, [WAYSTONE_PORTFOLIO_CHANNEL], lost(1)],
+        [3_000, [WAYSTONE_PORTFOLIO_CHECK_CHANNEL, WAYSTONE_PORTFOLIO_CHANNEL], []],
+      ] as const) {
+        checks.length = 0;
+        const number = await told(() => scan([output('44', sats)]));
+        await pollUntil(() => checks.length === 1);
+        expect(checks).toEqual([number]);
+        arrives.forEach((channel) => net.notified(channel, number));
+        expect(await missed()).toEqual(expected);
+      }
     } finally {
       await listener.end();
     }
@@ -666,13 +695,75 @@ describe('the Waystone test network in the portfolio', () => {
       heard = [];
       await write();
       await settle();
-      const own = heardOn(WAYSTONE_PORTFOLIO_CHANNEL);
-      // Each names the mark its transaction left, and no mark is left without a notification.
-      const left = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);
-      const named = new Set([...own, ...heardOn(WAYSTONE_PORTFOLIO_CHECK_CHANNEL)]);
-      expect([...named].sort()).toEqual(left.map(({ mark }) => mark).sort());
-      return own.length;
+      // Each names the mark its transaction left for its channel, and no mark is left without a notification there.
+      const left = await takeWaystoneMarks(db);
+      const named = [WAYSTONE_PORTFOLIO_CHANNEL, WAYSTONE_PORTFOLIO_CHECK_CHANNEL].flatMap((channel) =>
+        heardOn(channel).map((number) => waystoneMark(channel, number)),
+      );
+      expect(named.sort()).toEqual(left.sort());
+      return heardOn(WAYSTONE_PORTFOLIO_CHANNEL).length;
     }
+
+    /** The one transaction of a full run of the job, in the order it writes; `missed`: why its scan was left out. */
+    const fullRun = (
+      utxos: WaystoneUtxo[],
+      { scripts = [SCRIPT], left = [], missed }: { scripts?: string[]; left?: string[]; missed?: string } = {},
+    ) =>
+      db.transaction(async (tx) => {
+        if (missed === undefined) {
+          await forgetScannedScripts(tx);
+          await recordScannedScripts(tx, scripts);
+          await forgetScanOf(tx, left);
+          await recordUtxoScan(tx, null);
+          await storeUtxos(tx, utxos);
+        } else {
+          await recordUtxoScan(tx, missed);
+        }
+        await storeNodeState(tx, 'ok', 300, null);
+      });
+
+    it('tells what each kind of transaction does, on each channel for itself (the table of docs/sync-service.md)', async () => {
+      /** How often `write` told of a change and of a check. */
+      const channels = async (write: () => Promise<unknown>) => [
+        await told(write),
+        heardOn(WAYSTONE_PORTFOLIO_CHECK_CHANNEL).length,
+      ];
+      expect(await channels(() => register(PRF))).toEqual([1, 0]);
+      await fullRun([]);
+      expect(await channels(() => fullRun([]))).toEqual([0, 1]);
+      // A payment or a grant found, a reorg that only moves it to another block, and its spending.
+      expect(await channels(() => fullRun([output('11', 50_000)]))).toEqual([1, 1]);
+      expect(await channels(() => fullRun([{ ...output('11', 50_000), height: 301 }]))).toEqual([1, 1]);
+      expect(await channels(() => fullRun([output('33', 30_000)]))).toEqual([1, 1]);
+      // The first read of a new address, one the scan leaves out, and one it reads again.
+      await register(PASSWORD, SCRIPT_2);
+      const both = { scripts: [SCRIPT, SCRIPT_2] };
+      expect(await channels(() => fullRun([output('33', 30_000)], both))).toEqual([1, 1]);
+      expect(await channels(() => fullRun([output('33', 30_000)], { left: [SCRIPT_2] }))).toEqual([1, 1]);
+      expect(await channels(() => fullRun([output('33', 30_000)], both))).toEqual([1, 1]);
+      // A short run for one new address: no state of a scan, only the check of the node.
+      await register(PASSWORD, scriptOf('a3'));
+      const shortRun = () =>
+        db.transaction(async (tx) => {
+          await recordScannedScripts(tx, [scriptOf('a3')]);
+          await storeUtxos(tx, [output('55', 700, scriptOf('a3'))], [scriptOf('a3')]);
+          await storeNodeState(tx, 'ok', null, null);
+        });
+      expect(await channels(shortRun)).toEqual([1, 1]);
+      // A scan left out: the first changes the state, the next one only checks the node.
+      expect(await channels(() => fullRun([], { missed: 'busy' }))).toEqual([1, 1]);
+      expect(await channels(() => fullRun([], { missed: 'busy' }))).toEqual([0, 1]);
+      expect(await channels(() => node('unavailable'))).toEqual([1, 0]);
+      expect(await channels(() => node('unavailable'))).toEqual([0, 1]);
+      // The account goes with its stored portfolio; the next scan removes what is left of its address.
+      await run();
+      expect(await stored(PASSWORD)).toBeDefined();
+      const removed = () => owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [PASSWORD]);
+      expect(await channels(removed)).toEqual([0, 0]);
+      expect(await stored(PASSWORD)).toBeUndefined();
+      expect(await channels(() => db.transaction((tx) => forgetScannedScripts(tx)))).toEqual([1, 0]);
+      expect(await channels(() => db.transaction((tx) => forgetScannedScripts(tx)))).toEqual([0, 0]);
+    });
 
     it('tells every change of a balance or of its state once, and nothing else', async () => {
       expect(await told(() => register(PRF))).toBe(1);

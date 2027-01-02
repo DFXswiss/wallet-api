@@ -23,14 +23,18 @@ export const waystoneKeyPartsSql = (filter: string, at: string): string => `
     SELECT c."account", false, concat_ws(',', 'yc', extract(epoch FROM c."changed_at"), c."amount_sats")
     FROM "waystone_portfolio_changes"(${filteredAccountSql(filter)}, ${PORTFOLIO_RULES_SQL}) c`;
 
+/** The mark of one notification: its channel and the number of the transaction that sent it, which may use both channels. */
+export const waystoneMark = (channel: string, transaction: string): string => `${channel} ${transaction}`;
+
 /**
- * Removes and answers the marks of the transactions that changed what the portfolio reads of Waystone: each announced
- * itself with its own (`NOTIFY waystone_portfolio` or `waystone_portfolio_check`, migration
- * `1799581500000-WaystonePortfolio`).
+ * Removes and answers the marks ({@link waystoneMark}) of the notifications that were sent for what the portfolio reads of
+ * Waystone (`NOTIFY waystone_portfolio` and `waystone_portfolio_check`, migration `1799581500000-WaystonePortfolio`).
  */
 export async function takeWaystoneMarks(db: Queryable): Promise<string[]> {
-  const rows = await db.query<{ mark: string }>(`SELECT "mark" FROM "waystone_portfolio_marks"()`);
-  return rows.map(({ mark }) => mark);
+  const rows = await db.query<{ channel: string; mark: string }>(
+    `SELECT "channel", "mark" FROM "waystone_portfolio_marks"()`,
+  );
+  return rows.map(({ channel, mark }) => waystoneMark(channel, mark));
 }
 
 /**

@@ -40,21 +40,23 @@ describe('the migration of the Waystone balance in the portfolio', () => {
     expect(forget(await statementsOf('down'))).toEqual([expect.not.stringContaining('"waystone_address_read"')]);
   });
 
-  it('leaves the mark of the transaction with every notification, which names it', async () => {
-    const triggers = (await statementsOf('up')).filter((sql) => sql.includes('RETURNS trigger'));
+  it('leaves a mark of its channel and the transaction with every notification, which names it', async () => {
+    const statements = await statementsOf('up');
+    const triggers = statements.filter((sql) => sql.includes('RETURNS trigger'));
+    const told = (channel: string) =>
+      `INSERT INTO "waystone_portfolio_mark" ("transaction", "channel") VALUES (txid_current(), '${channel}') ` +
+      `ON CONFLICT DO NOTHING; PERFORM pg_notify('${channel}', txid_current()::text);`;
     expect(triggers).toHaveLength(5);
     for (const sql of triggers) {
-      expect(sql).toContain(
-        'INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING; ' +
-          "PERFORM pg_notify('waystone_portfolio', txid_current()::text);",
-      );
+      expect(sql).toContain(told('waystone_portfolio'));
       expect(sql.match(/pg_notify\('waystone_portfolio', /g)).toHaveLength(1);
     }
+    // One transaction can tell both, so neither mark may take the place of the other.
+    expect(statements.find((sql) => sql.startsWith('CREATE TABLE "waystone_portfolio_mark"'))).toContain(
+      'PRIMARY KEY ("transaction", "channel")',
+    );
     // A check and a scan that only moved the time the balances become old at tell it on a channel of its own, with a mark too.
-    const moved =
-      'INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING; ' +
-      "PERFORM pg_notify('waystone_portfolio_check', txid_current()::text);";
-    expect(triggers.filter((sql) => sql.includes(moved))).toHaveLength(2);
+    expect(triggers.filter((sql) => sql.includes(told('waystone_portfolio_check')))).toHaveLength(2);
     expect(triggers.filter((sql) => sql.includes("pg_notify('waystone_portfolio_check'"))).toHaveLength(2);
   });
 

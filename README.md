@@ -5552,8 +5552,8 @@ The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250
 transaction may be mined), and except what the next scan of all live addresses removes once the address is gone: the proof
 that a scan read it, the record that one ever did (`waystone_address_read`), and with its outputs the changes of its
 balance (`waystone_balance_change`): a script, an amount and a time, without the account. `waystone_portfolio_mark` holds the
-number of each transaction that changed one of these, or the time of the last check of the node or the last scan, without the account or the script, until the next run of the portfolio
-takes it, or a scan after an hour. No role reads these last three tables itself.
+number of each transaction that changed one of these, or the time of the last check of the node or the last scan, with the channel it was announced on and without the account or the script (two rows for a
+transaction that did both), until the next run of the portfolio takes it, or a full scan after an hour. With neither a run of the portfolio nor a full scan the table grows by one row per check of the node. No role reads these last three tables itself.
 
 ## DFX history
 

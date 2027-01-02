@@ -281,14 +281,14 @@ export const portfolioModuleOf =
       if (payload === undefined) {
         net.connected();
       } else {
-        net.notified(payload);
+        net.notified(WAYSTONE_PORTFOLIO_CHANNEL, payload);
       }
       run();
     });
-    // After a connect the run above looks itself.
+    // After a connect the run above looks itself. A check starts no run, so its notification settles only its own mark.
     listener.on(WAYSTONE_PORTFOLIO_CHECK_CHANNEL, (payload) => {
       if (payload !== undefined) {
-        net.notified(payload);
+        net.notified(WAYSTONE_PORTFOLIO_CHECK_CHANNEL, payload);
         void deadline.checked();
       }
     });

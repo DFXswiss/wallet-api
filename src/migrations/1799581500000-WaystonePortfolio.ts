@@ -3,13 +3,15 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
 
 /**
  * The channel that tells the portfolio of the sync service that a Waystone balance, or its state, changed. The payload is
- * the mark of the write: the number of its transaction.
+ * the number of the transaction that wrote it, which with the channel is the mark of the notification.
  */
 export const WAYSTONE_PORTFOLIO_CHANNEL = 'waystone_portfolio';
 
 /**
  * The channel that tells the sync service of every check of the node and every scan that changed none of it: the time at
- * which the balances become old has moved (`waystone_portfolio_current`). The payload is the mark of the write here too.
+ * which the balances become old has moved (`waystone_portfolio_current`). The payload is the number of the transaction here
+ * too. A transaction can tell both, and each has a mark of its own: this one starts no run of the portfolio by itself, so it
+ * must never stand for the other.
  */
 export const WAYSTONE_PORTFOLIO_CHECK_CHANNEL = 'waystone_portfolio_check';
 
@@ -81,8 +83,9 @@ const scanCurrent = (row: string) => `(${row}."last_error" IS NULL AND ${fresh(`
 const MARK_KEPT = `interval '1 hour'`;
 
 /** SQL: removes the marks `where` names, without waiting for one another transaction is removing. */
-const dropMarksSql = (where = ''): string => `DELETE FROM "waystone_portfolio_mark" m WHERE m."transaction" IN (
-          SELECT k."transaction" FROM "waystone_portfolio_mark" k ${where} FOR UPDATE SKIP LOCKED)`;
+const dropMarksSql = (where = ''): string => `DELETE FROM "waystone_portfolio_mark" m
+          WHERE (m."transaction", m."channel") IN (SELECT k."transaction", k."channel"
+            FROM "waystone_portfolio_mark" k ${where} FOR UPDATE SKIP LOCKED)`;
 
 /**
  * SQL: removes the changes of the scripts `scripts` names that are no live address any more and hold no stored output.
@@ -146,9 +149,11 @@ const scanForgetFunction = (
  *   the time the next one changes at, to which the sync service sets its timer
  *   (src/sync/waystone/waystone-portfolio-deadline.ts). Committed only after the one before had ended, it also makes the
  *   balances current again, which no trigger can know.
- * - `waystone_portfolio_mark`: each transaction of either kind also leaves its number here, and its notification names the same
- *   number, so a notification that is lost is found whatever else is announced (`waystonePortfolioNet` of
- *   src/sync/waystone/waystone-portfolio-net.ts). The number says nothing of the account, the address or the amount.
+ * - `waystone_portfolio_mark`: one row for each notification a transaction sends, by its number and the channel. The
+ *   notification names the same number on the same channel, so one that is lost is found whatever else is announced
+ *   (`waystonePortfolioNet` of src/sync/waystone/waystone-portfolio-net.ts), also by the same transaction: a scan that
+ *   stores outputs and only moves the end of the balances tells both, and leaves two marks. Neither the number nor the
+ *   channel says anything of the account, the address or the amount.
  *   `waystone_portfolio_marks()` removes the marks and answers them, at each run of the portfolio. While none runs, the
  *   scan of all addresses removes those older than an hour (`waystone_scan_forget`). No role reads or writes the table.
  *
@@ -191,8 +196,9 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
       FROM "waystone_address_scan" s JOIN "waystone_live_address" l ON l."registration" = s."registration"`);
     await queryRunner.query(`CREATE TABLE "waystone_portfolio_mark" (
       "transaction" bigint NOT NULL,
+      "channel" text NOT NULL,
       "created_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
-      CONSTRAINT "PK_waystone_portfolio_mark" PRIMARY KEY ("transaction")
+      CONSTRAINT "PK_waystone_portfolio_mark" PRIMARY KEY ("transaction", "channel")
     )`);
     await queryRunner.query(
       scanForgetFunction(`${dropMarksSql(`WHERE k."created_at" < clock_timestamp() - ${MARK_KEPT}`)};
@@ -277,9 +283,9 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
             LEFT JOIN "sync_job_state" s ON s."job" = '${SCAN_STATE_ROW}'
         ) w
     $$`);
-    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_marks"() RETURNS TABLE ("mark" text)
-      LANGUAGE sql ${definer} AS $$
-        ${dropMarksSql()} RETURNING m."transaction"::text
+    await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_marks"()
+      RETURNS TABLE ("channel" text, "mark" text) LANGUAGE sql ${definer} AS $$
+        ${dropMarksSql()} RETURNING m."channel", m."transaction"::text
     $$`);
     for (const [signature, roles] of WAYSTONE_PORTFOLIO_READS) {
       await queryRunner.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC`);
@@ -291,9 +297,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
 
   private async createEvents(queryRunner: QueryRunner): Promise<void> {
     const trigger = `RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`;
-    // However many rows a transaction changes, it has one mark and sends one notification.
+    // However many rows a transaction changes, it has one mark and sends one notification on each channel.
     const notifyOn = (channel: string) =>
-      `INSERT INTO "waystone_portfolio_mark" ("transaction") VALUES (txid_current()) ON CONFLICT DO NOTHING;
+      `INSERT INTO "waystone_portfolio_mark" ("transaction", "channel") VALUES (txid_current(), '${channel}')
+            ON CONFLICT DO NOTHING;
           PERFORM pg_notify('${channel}', txid_current()::text);`;
     const notify = notifyOn(WAYSTONE_PORTFOLIO_CHANNEL);
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_outputs"() ${trigger} AS $$

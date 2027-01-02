@@ -105,7 +105,13 @@ describe('the safety net of the event', () => {
   const connected = async (options: { caughtUp?: boolean; kept?: number } = {}) => {
     const log = new MemoryLogger();
     const listen = new FakeListenClient();
-    const read = { marks: [] as string[], fail: false, state: undefined as WaystoneCurrent | undefined };
+    const read = {
+      marks: [] as { channel: string; mark: string }[],
+      fail: false,
+      state: undefined as WaystoneCurrent | undefined,
+    };
+    const leave = (channel: string, marks: string[]) =>
+      void read.marks.push(...marks.map((mark) => ({ channel, mark })));
     const recording = new RecordingDb((sql) => {
       if (sql.includes('AS "changesAt"')) {
         return read.state ? [read.state] : [];
@@ -116,7 +122,7 @@ describe('the safety net of the event', () => {
       if (read.fail) {
         throw new Error('read failed');
       }
-      return read.marks.splice(0).map((mark) => ({ mark }));
+      return read.marks.splice(0);
     });
     const db = Object.assign(recording, { transaction: (work: (tx: RecordingDb) => unknown) => work(recording) });
     const planned = new Map<object, () => void>();
@@ -156,8 +162,10 @@ describe('the safety net of the event', () => {
       run,
       db,
       stop: () => module.stop?.(),
-      /** A write whose notification is lost: only its mark is there. */
-      write: (...marks: string[]) => void read.marks.push(...marks),
+      /** A change whose notification is lost: only its mark is there. */
+      write: (...marks: string[]) => leave(WAYSTONE_PORTFOLIO_CHANNEL, marks),
+      /** The same for a check, or a scan without news. */
+      writeCheck: (...marks: string[]) => leave(WAYSTONE_PORTFOLIO_CHECK_CHANNEL, marks),
       notify: (mark: string) => listen.emit('notification', { channel: WAYSTONE_PORTFOLIO_CHANNEL, payload: mark }),
       reconnect: async () => {
         const before = triggered;
@@ -297,6 +305,77 @@ describe('the safety net of the event', () => {
     await stop();
   });
 
+  // One transaction that stores outputs and only moves the time the balances become old at: both notifications name the
+  // same number, and only the one of the change starts a run.
+  describe('a scan that changes a balance and only moves the end of the state', () => {
+    type Net = Awaited<ReturnType<typeof connected>>;
+    const change = (net: Net) => net.notify('701');
+    const check = (net: Net) => net.check('701');
+
+    it.each<[string, ((net: Net) => void)[], number]>([
+      ['only its check arrives: the lost change is', [check], 1],
+      ['only its change arrives: the lost check is', [change], 1],
+      ['neither arrives: both are', [], 2],
+      ['both arrive: nothing is', [change, check], 0],
+      ['both arrive in the other order: nothing is', [check, change], 0],
+      ['its check arrives twice: the lost change is', [check, check], 1],
+    ])('%s logged, before the run that finds it and within two seconds after', async (_case, arrive, changes) => {
+      for (const late of [false, true]) {
+        const net = await connected();
+        net.read.state = { current: true, at: 0, changesAt: 60_000 };
+        await net.run();
+        net.write('701');
+        net.writeCheck('701');
+        net.read.state = { current: true, at: 10_000, changesAt: 70_000 };
+        const before = net.triggered();
+        if (late) {
+          await net.run();
+        }
+        arrive.forEach((notification) => notification(net));
+        if (!late) {
+          await net.run();
+        }
+        // The check alone starts no run: without the log the lost change would be repaired by the interval in silence.
+        expect(net.triggered() - before).toBe(arrive.includes(change) ? 1 : 0);
+        expect(net.missed()).toEqual(changes === 0 ? [] : [lost(changes)]);
+        // What came again or too late settles no later write.
+        net.write('702');
+        await net.run();
+        expect(net.missed()).toHaveLength(changes === 0 ? 1 : 2);
+        await net.stop();
+      }
+    });
+  });
+
+  it('logs a notification that arrives after the two seconds as lost, once, and the run it starts settles nothing else', async () => {
+    const { write, run, stop, notify, missed, triggered } = await connected();
+    write('701');
+    await run();
+    expect(missed()).toEqual([lost(1)]);
+    const before = triggered();
+    notify('701');
+    expect(triggered()).toBe(before + 1);
+    write('702');
+    await run();
+    expect(missed()).toEqual([lost(1), lost(1)]);
+    await stop();
+  });
+
+  it('logs what a run found before the listener was lost, also after its reconnect, and judges again after the catch-up', async () => {
+    const { write, writeCheck, run, stop, reconnect, missed } = await connected();
+    write('701');
+    await run();
+    await reconnect();
+    write('702');
+    writeCheck('703');
+    await run();
+    expect(missed()).toEqual([lost(1)]);
+    writeCheck('704');
+    await run();
+    expect(missed()).toEqual([lost(1), lost(1)]);
+    await stop();
+  });
+
   describe('a check written before the one before had ended, and committed after', () => {
     /** The balances were current, their end came with its timer, and the check makes them current again. */
     const recovered = async () => {
@@ -308,16 +387,16 @@ describe('the safety net of the event', () => {
       net.end();
       expect(net.triggered()).toBe(before + 1);
       await net.run();
-      net.write('701');
+      net.writeCheck('701');
       net.read.state = { current: true, at: 60_100, changesAt: 119_900 };
       return net;
     };
 
     it('is logged as a defect when its notification is lost and the interval finds the balances current again', async () => {
-      const { run, stop, write, check, missed, warnings } = await recovered();
+      const { run, stop, writeCheck, check, missed, warnings } = await recovered();
       await run();
       // The next check is told, which says nothing of the one before.
-      write('702');
+      writeCheck('702');
       check('702');
       await run();
       expect(missed()).toEqual([lost(1)]);
