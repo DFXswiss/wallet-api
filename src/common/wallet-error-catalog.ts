@@ -635,7 +635,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * `evmReplacementRejected` (`BroadcastRejected`): a speed-up or a cancellation was refused, and the payment it was to
  * replace is still on its way. `evmPaymentInProgress` and `evmPaymentOvertaken` come with any code whose own sentence
  * says that nothing was sent, when that is not proven for the whole payment: another version of it can still be mined,
- * or another transaction took its nonce. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
+ * or its nonce was used without it. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
  * Bitcoin, and `evmPrepareNotFound` (`PrepareNotFound`) is for an id nobody knows anymore, which can have been that of a
  * replacement.
  */
@@ -678,7 +678,7 @@ export const WALLET_ERROR_REASONS = {
   },
   evmPaymentOvertaken: {
     userMessage:
-      'Another transaction of your address took the place of this payment. Please check your balance before you send it again.',
+      'The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again.',
     retryable: false,
   },
   evmPrepareNotFound: {

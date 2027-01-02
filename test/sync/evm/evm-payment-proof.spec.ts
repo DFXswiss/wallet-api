@@ -138,10 +138,21 @@ describe('who used the nonce of a payment', () => {
     expect(await user()).toEqual({ by: 'ours', version: OURS[1], transaction: proven(OURS[1].hash, 150) });
   });
 
-  it('is not said when the nonce below that block was not the one of the payment, or is not read', async () => {
-    await expect(chain(150, [null], {}, { before: 3 }).user()).rejects.toThrow(EvmUndecided);
-    // With a transaction to name it does not matter.
-    expect(await chain(150, [WINNER], {}, { before: 3 }).user()).toMatchObject({ by: 'other' });
+  it.each([3, 0])(
+    'is none of ours either when the nonce below that block was %i and passed more than one in it',
+    async (before) => {
+      const absent = OURS.map(({ hash }) => hash);
+      const { block } = proven(WINNER, 150);
+      expect(await chain(150, [null], {}, { before }).user()).toEqual({ by: 'passed', passed: { absent, block } });
+      // What can be named is named, and ours is ours.
+      expect(await chain(150, [WINNER], {}, { before }).user()).toMatchObject({ by: 'other' });
+      const ours = chain(150, [null], {}, { before, listed: [FOREIGN, OURS[1].hash] });
+      expect(await ours.user()).toMatchObject({ by: 'ours', version: OURS[1] });
+    },
+  );
+
+  it('is not said when the nonce below that block is not read, or there is no block below', async () => {
+    await expect(chain(0, [null]).user()).rejects.toThrow(EvmUndecided);
     const unread = chain(150, [null]);
     const { nonce } = unread.provider;
     unread.provider.nonce = async (address, hash) => {

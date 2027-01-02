@@ -63,7 +63,7 @@ export type EvmOutgoing = {
   ageMs: number;
   /** The block its address is read up to; null before the first time. */
   syncedHeight: string | null;
-  /** The nonce the chain counts for the address, as it was read last. */
+  /** The nonce the chain counts for the address, as it was read last, whatever used the ones before. */
   addressNonce: string | null;
   /** The history of an address names its transaction. Where to look, and no proof that it is in a block. */
   isNamed: boolean;
@@ -83,11 +83,18 @@ export type EvmVersionOf = EvmNonce & { id: string };
  */
 export const SENDING_MS = REQUEST_START_MS + REQUEST_TIMEOUT_MS + REQUEST_START_MS;
 
+/**
+ * The nonce the chain counts for an address, and the block it was read at. An address that was not read since the
+ * payments have their tables has only the explained one.
+ */
+const CHAIN_NONCE = `coalesce(e."chain_nonce", e."nonce")`;
+const CHAIN_NONCE_HEIGHT = `coalesce(e."chain_nonce_height", e."nonce_height")`;
+
 const OUTGOING = `SELECT o."id"::text AS "id", o."hash", o."raw", o."from", o."nonce"::text AS "nonce", p."kind",
     o."action", o."result", o."call_to" AS "callTo", o."call_value"::text AS "callValue", p."call_data" AS "callData",
     o."status", o."attempts", o."sends", o."height"::text AS "height",
     (extract(epoch FROM clock_timestamp() - o."created_at") * 1000)::float AS "ageMs",
-    e."synced_height"::text AS "syncedHeight", e."nonce"::text AS "addressNonce",
+    e."synced_height"::text AS "syncedHeight", ${CHAIN_NONCE}::text AS "addressNonce",
     EXISTS (SELECT 1 FROM "evm_transaction" t WHERE t."network_id" = o."network_id" AND t."hash" = o."hash")
       AS "isNamed", o."next_look_at"::text AS "lookAt"
   FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p ON p."id" = o."prepare_id"
@@ -653,12 +660,13 @@ async function lockProof(
 }
 
 /**
- * Of a payment whose nonce the chain counts as used, or whose note of that is to go: {@link followNonces}. Not noted for
+ * Of a payment whose nonce the chain counts as used, also where nothing explains by what, or whose note of that is to go:
+ * {@link followNonces}. Not noted for
  * one whose own transaction, or that of another version of it, the history names: it is looked for there.
  */
 const NONCE_NEWS = `o."network_id" = $1 AND o."status" IN (${LIVE_STATES_SQL}) AND o."height" IS NULL
-  AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" <= $2::bigint
-  AND CASE WHEN e."nonce" > o."nonce" THEN o."nonce_height" <= $3::bigint OR (o."nonce_height" IS NULL AND NOT EXISTS (
+  AND e."network_id" = o."network_id" AND e."address" = o."from" AND ${CHAIN_NONCE_HEIGHT} <= $2::bigint
+  AND CASE WHEN ${CHAIN_NONCE} > o."nonce" THEN o."nonce_height" <= $3::bigint OR (o."nonce_height" IS NULL AND NOT EXISTS (
       SELECT 1 FROM "evm_outgoing_transaction" s
       JOIN "evm_transaction" t ON t."network_id" = s."network_id" AND t."hash" = s."hash" AND t."height" <= $2::bigint
       WHERE s."network_id" = o."network_id" AND s."from" = o."from" AND s."nonce" = o."nonce"
@@ -679,7 +687,7 @@ const usedNonces = (
 
 /**
  * Notes of each queued or sent payment in no block the height at which the chain first counted its nonce as used
- * (`evm_address.nonce_height` with the nonce read there): from then on the customer is told that it is being checked. It
+ * (`evm_address.chain_nonce_height` with the nonce read there): from then on the customer is told that it is being checked. It
  * is due the moment that height has the confirmed depth, which is when another transaction can have replaced it for
  * good, so the head that can decide it also starts the search for that transaction. The note itself decides nothing. One
  * whose search finds nothing is due again once the head of now has that depth, and after each pause before. A reorg that
@@ -693,8 +701,8 @@ async function followNonces(
   confirmedHeight: number,
   versions: readonly EvmVersionOf[],
 ): Promise<void> {
-  const used = `e."nonce" > o."nonce"`;
-  const at = `coalesce(o."nonce_height", e."nonce_height")`;
+  const used = `${CHAIN_NONCE} > o."nonce"`;
+  const at = `coalesce(o."nonce_height", ${CHAIN_NONCE_HEIGHT})`;
   await tx.query(
     `UPDATE "evm_outgoing_transaction" o SET
        "nonce_height" = CASE WHEN ${used} THEN CASE WHEN ${at} <= $3::bigint THEN $2::bigint ELSE ${at} END END,

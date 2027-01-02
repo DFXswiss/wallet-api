@@ -258,7 +258,7 @@ describe.each(WAYS)('%s', (_name, plain, rest, work) => {
   });
 
   it.each(['speedUp', 'cancel'] as const)(
-    'says of a %s that another transaction took the place of its payment (14)',
+    'says of a %s that the nonce of its payment was used without it (14)',
     async (kind) => {
       const body = await answer(kind, [version({ status: 'replaced' })]);
       // A used nonce is what a submit finds before it looks at the funds and at the confirmation once more.

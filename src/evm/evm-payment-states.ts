@@ -256,7 +256,7 @@ export const decisiveOf = (row: Record<'versions' | 'same', readonly EvmVersion[
  * What a submit or a begun confirmation answers for a version of this kind that was not sent: refused by the network,
  * expired, released, or not accepted here. It follows the whole payment. `nothingSent`: the plain answer, whose sentence
  * says that nothing left the wallet, which only `none` proves. `inProgress`: another version can still be mined.
- * `overtaken`: another transaction took the place of the payment, with all its versions. Else the code of what became
+ * `overtaken`: the nonce of the payment was used without any of its versions. Else the code of what became
  * of it.
  */
 export function unsentAnswer(

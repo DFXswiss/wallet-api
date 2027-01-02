@@ -265,7 +265,7 @@ export class EvmPayments {
         throw walletError(409, 'PaymentUnresolved', { prepareId: unresolved });
       }
     } else if (unsentAnswer(row.kind, row.versions) === 'overtaken') {
-      // "Cannot be sped up" would not say that another transaction took the place of the payment.
+      // "Cannot be sped up" would not say that the nonce of the payment was used without it.
       throw unsent(row, walletError(409, 'NonceTaken'));
     } else {
       assertPossible(row, row.kind);

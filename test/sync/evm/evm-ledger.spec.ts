@@ -426,7 +426,12 @@ describe('the statements of the account data', () => {
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
     // No look and nothing pending; the index answered, and nothing is held.
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
+    const { sql: written, params } = db.calls.at(-1);
+    expect(params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
+    // What is missing holds back the explained nonce alone: the one of the chain is stored beside it, for the payments.
+    expect(written).toContain('"nonce" = CASE WHEN $10 THEN coalesce($11::bigint, "nonce") ELSE $3 END');
+    expect(written).toContain('"chain_nonce" = CASE WHEN "chain_nonce_height" > $4 THEN "chain_nonce" ELSE $3 END');
+    expect(params.slice(2, 4)).toEqual([5, 90]);
     // Above the last block up to which every payment is known.
     const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
     expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);

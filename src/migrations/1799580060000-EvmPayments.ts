@@ -24,6 +24,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   payment is being checked until the transaction that used it is proven. `named_height` is the block of the history
  *   the payment was last made due for, and `ahead_height` a block above the head a node named for it: by these two each
  *   news makes it due at once, and only once. `ended_at` is when it got its last state.
+ * - `evm_address.chain_nonce` and `chain_nonce_height`: the next nonce the chain counted for the address at the newest
+ *   block it was read at, whatever used the ones before. The `nonce` beside it stays below it while something of it is not
+ *   explained, which the history of the address needs; the payments need what the chain counts.
  *
  * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
  * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
@@ -185,6 +188,9 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       `CREATE INDEX "IDX_evm_outgoing_transaction_account"
        ON "evm_outgoing_transaction" ("wallet_account_id", "network_id", "created_at")`,
     );
+    await queryRunner.query(`ALTER TABLE "evm_address"
+      ADD COLUMN "chain_nonce" bigint CHECK ("chain_nonce" >= 0),
+      ADD COLUMN "chain_nonce_height" bigint CHECK ("chain_nonce_height" >= 0)`);
 
     await queryRunner.query(`CREATE FUNCTION "${EVM_PAYMENT_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql
       SET search_path = pg_catalog, pg_temp AS $$
@@ -221,5 +227,6 @@ export class EvmPayments1799580060000 implements MigrationInterface {
   async down(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`DROP TABLE "evm_outgoing_transaction", "evm_prepared_payment"`);
     await queryRunner.query(`DROP FUNCTION "${EVM_PAYMENT_FUNCTION}"()`);
+    await queryRunner.query(`ALTER TABLE "evm_address" DROP COLUMN "chain_nonce", DROP COLUMN "chain_nonce_height"`);
   }
 }

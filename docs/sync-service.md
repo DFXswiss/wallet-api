@@ -2217,8 +2217,7 @@ requests before everything else, each from a share of its own:
   itself keeps lead from the stored head down to it. Far below the head, as after a stop, that proof has a share and a cap
   of its own and goes on from minute to minute (evm-foundation.md, "Proof of a block"). A payment ends as replaced only by the transaction that used its nonce, or by the
   block in which the nonce passed without any version of it, proven in the same way; until then it is being checked and stays reserved. That check starts as soon as a head gives the used
-  nonce the confirmed depth, not with the timer; only a nonce that passed without a transaction is found by the look each
-  minute.
+  nonce the confirmed depth, not with the timer, also when the nonce passed without a transaction.
 
 **Sending never holds the following.** The two are jobs of their own, with their own wake-ups, requests and budgets, and a
 run of either waits for no node before it starts the next payment: it starts what is due, each payment on its own, and
@@ -2268,6 +2267,7 @@ The run that is woken takes the payment up, whatever look was planned for it. No
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | a snapshot, a look at the index, a batch of history | its transaction stands at a block it was not made due for yet (`named_height`)                    |
 | a snapshot with a used nonce, or the head after it  | the note of the block that used it, once that has the confirmed depth (`nonce_height`)            |
+| a snapshot with a nonce no transaction explains     | the same: it stores what the chain counts (`chain_nonce`) beside the explained nonce              |
 | a head                                              | its block has the confirmed depth, or the head has the block a node named before (`ahead_height`) |
 | a roll-back                                         | the roll-back itself, and it forgets `named_height` above the last valid block                    |
 | a send without an answer                            | the note of that; one that was accepted is looked for a minute later, and nothing is known before |
@@ -2284,9 +2284,10 @@ What to watch of them:
   refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
   `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that
   the provider is in trouble. `the proof of an old block goes on with the next attempt`: normal for some minutes after a
-  stop. The same payment over and over with `who used the nonce of a payment is not known`: its whole block names no
-  transaction that used it, and the nonce was lower than the payment's before that block (evm-foundation.md, "What can keep
-  a payment uncertain"). The payment stays reserved.
+  stop. `who used the nonce of a payment is not known`: its whole block names nobody, and a reorg came between that and the
+  block below; the next attempt searches anew. What can keep a payment uncertain is listed in evm-foundation.md, section 9.
+  The same payment for much longer than some minutes with `the proof of an old block goes on with the next attempt`: the
+  budget has no room for the proof, which is possible on Arbitrum.
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,

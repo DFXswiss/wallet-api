@@ -197,6 +197,10 @@ describe('the codes of the payment routes', () => {
     for (const sentence of sentences) {
       expect(sentence).not.toMatch(/nothing (left|was sent)|already confirmed|coins are back/i);
     }
+    // A nonce can pass without any transaction that used it, so none is named.
+    expect(WALLET_ERROR_REASONS.evmPaymentOvertaken.userMessage).toBe(
+      'The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again.',
+    );
     expect(WalletErrors.evmPaymentCancelled().getResponse()).toMatchObject({
       code: 'PaymentCancelled',
       reason: 'evmPaymentCancelled',
