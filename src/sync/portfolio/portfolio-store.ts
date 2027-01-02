@@ -1,6 +1,6 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
-import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
+import { FIAT_CURRENCIES, FIAT_STALE_AFTER_MS, fiatPriceAsset } from '../../fiat/fiat-model';
 import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import { sparkKeyPartsSql } from '../spark/spark-portfolio-source';
 import {
@@ -13,6 +13,7 @@ import {
   walletPartsSql,
 } from '../../portfolio/portfolio-model';
 import type { PricePoint } from '../../prices/price-history';
+import { PRICE_ASSET } from '../../prices/price-periods';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { ComputedPortfolio, CurrencyValues, PortfolioPrices } from './portfolio-series';
@@ -95,6 +96,9 @@ const accountKeysSql = (filter: string, fiat: boolean, nowParam: string, spark: 
     md5(string_agg("part", '|' ORDER BY "part")) AS "inputs_key"
   FROM "parts" GROUP BY "account"`;
 
+/** The keys of the price tables that the holdings use as `priceAsset`: Bitcoin, also on Spark, and the fiat balances. */
+export const HOLDING_PRICE_ASSETS: readonly string[] = [PRICE_ASSET, ...FIAT_CURRENCIES.map(fiatPriceAsset)];
+
 const WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
 
 const toKeys = (row: KeysRow): AccountKeys => ({
@@ -143,17 +147,21 @@ export class PortfolioStore {
   ) {}
 
   /**
-   * The current prices and the price series of every asset, currency, and period. When a price was written does not
-   * matter: the job keys on the prices themselves, so a write of the price jobs that changes no price the stored
-   * points depend on makes no account due.
+   * The current prices and the price series of the assets a holding is valued with (`HOLDING_PRICE_ASSETS`), per
+   * currency and period; the prices of other assets change no portfolio, so they make no account due. When a price was
+   * written does not matter: the job keys on the prices themselves, so a write of the price jobs that changes no price
+   * the stored points depend on makes no account due.
    */
   async prices(): Promise<StoredPrices> {
     const quotes = await this.db.query<QuoteRow>(
-      `SELECT "asset", "currency", "price" FROM "price_quote" ORDER BY "asset", "currency"`,
+      `SELECT "asset", "currency", "price" FROM "price_quote" WHERE "asset" = ANY($1::text[])
+       ORDER BY "asset", "currency"`,
+      [HOLDING_PRICE_ASSETS],
     );
     const points = await this.db.query<PricePointRow>(
       `SELECT "asset", "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price"
-       FROM "price_point" ORDER BY "asset", "currency", "resolution", "time"`,
+       FROM "price_point" WHERE "asset" = ANY($1::text[]) ORDER BY "asset", "currency", "resolution", "time"`,
+      [HOLDING_PRICE_ASSETS],
     );
     const series = new Map<string, PricePoint[]>();
     for (const row of points) {

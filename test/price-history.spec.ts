@@ -49,13 +49,25 @@ describe('price history helpers', () => {
   });
 
   it('names the age of a price and whether it is past its limit', () => {
-    const synced = new Date(NOW_MS - 61_000);
+    const synced = new Date(NOW_MS - 121_000);
     expect(priceFreshness(synced, QUOTE_FRESH_MS, NOW_MS)).toEqual({
       syncedAt: synced.toISOString(),
-      ageSeconds: 61,
+      ageSeconds: 121,
       stale: true,
       maxAgeSeconds: 0,
     });
+    // The limit of a current price is 120 s, to the millisecond. Behind the 60 s cache of the pricing proxy the next
+    // answer of the source is stored up to 90 s after this one, and a read in between renews nothing: fresh all the way.
+    expect(QUOTE_FRESH_MS).toBe(120_000);
+    for (const [age, stale] of [
+      [30_000, false],
+      [60_001, false],
+      [90_000, false],
+      [120_000, false],
+      [120_001, true],
+    ] as const) {
+      expect(priceFreshness(new Date(NOW_MS - age), QUOTE_FRESH_MS, NOW_MS).stale).toBe(stale);
+    }
     expect(priceFreshness(new Date(NOW_MS - 100_500), PERIOD_FRESH_MS['1d'], NOW_MS)).toMatchObject({
       ageSeconds: 100,
       stale: false,
@@ -65,7 +77,7 @@ describe('price history helpers', () => {
     expect(priceFreshness(new Date(NOW_MS + 5000), QUOTE_FRESH_MS, NOW_MS)).toMatchObject({
       ageSeconds: 0,
       stale: false,
-      maxAgeSeconds: 60,
+      maxAgeSeconds: 120,
     });
     expect(priceFreshness(new Date(NOW_MS - 5000), QUOTE_FRESH_MS)).toMatchObject({ stale: false });
   });
@@ -163,13 +175,24 @@ describe('PricesService (database only)', () => {
     });
   });
 
-  it('marks prices older than a minute as stale and still answers them', async () => {
-    const store = priceStore(null, [quote('chf', 72_000, 61_000)]);
+  it('marks prices older than 120 seconds as stale and still answers them', async () => {
+    const store = priceStore(null, [quote('chf', 72_000, 121_000)]);
     await expect(new PricesService(store as unknown as PriceStore).prices(NOW_MS)).resolves.toMatchObject({
       bitcoin: { chf: 72_000 },
-      ageSeconds: 61,
+      ageSeconds: 121,
       stale: true,
     });
+  });
+
+  it('answers the prices as fresh from one answer of the source to the next behind the cache of the proxy', async () => {
+    // Read at 0 from the source, at 30 s from the cache (nothing renewed), at 90 s from the source again.
+    for (const age of [30_000, 60_001, 90_000, 119_999]) {
+      const store = priceStore(null, [quote('chf', 72_000, age)]);
+      await expect(new PricesService(store as unknown as PriceStore).prices(NOW_MS)).resolves.toMatchObject({
+        ageSeconds: Math.floor(age / 1000),
+        stale: false,
+      });
+    }
   });
 
   it('answers 503 PricesNotSynced without rows', async () => {
