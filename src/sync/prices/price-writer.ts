@@ -32,6 +32,20 @@ const SERIES_LOCKS = `, (
          FROM (SELECT DISTINCT hashtext(a."asset") AS "key" FROM unnest($2::text[]) AS a("asset") ORDER BY 1) AS k
        ) AS "locks"`;
 
+/**
+ * SQL, the price of a point that is written again for the same second, in the `DO UPDATE` of `price_point`: the order
+ * of the current price decides, and no second one. The current price is ordered by the full time its answer is stored
+ * for (`price_quote.source_time`), a point by whole seconds, so two answers of one second meet in one point. The point
+ * takes the price that is written exactly when that price is the current one now, which the statement before decided
+ * in this transaction: the later stored time has won there, in whatever order the two were written. So the newest
+ * point of a series carries the price of the current quote.
+ */
+const HEAD_PRICE = `"price" = CASE WHEN EXISTS (
+             SELECT 1 FROM "price_quote" AS q
+             WHERE q."asset" = EXCLUDED."asset" AND q."currency" = EXCLUDED."currency"
+               AND q."price" = EXCLUDED."price" AND date_trunc('second', q."source_time") = EXCLUDED."time"
+           ) THEN EXCLUDED."price" ELSE "price_point"."price" END`;
+
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
 
@@ -343,7 +357,7 @@ export class PriceWriter {
       // A point of a step keeps the newest read that wrote it, as the current price does.
       const kept = derived
         ? '"synced_at" = EXCLUDED."synced_at", "price" = EXCLUDED."price"'
-        : '"synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at")';
+        : `"synced_at" = greatest("price_point"."synced_at", EXCLUDED."synced_at"), ${HEAD_PRICE}`;
       await tx.query(
         `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at"${
           isMigrated ? ', "simulated"' : ''

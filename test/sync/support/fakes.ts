@@ -37,6 +37,7 @@ export class FakeListenClient extends EventEmitter implements ListenClient {
 }
 import type { LogFields, SyncLogger } from '../../../src/sync/logger';
 import {
+  ReadStatus,
   RequestClaim,
   SOURCE_CACHE_MS,
   SOURCE_REQUEST_MS,
@@ -71,28 +72,40 @@ export class MemoryRequests implements SourceRequests {
 
   constructor(private readonly now: () => number = Date.now) {}
 
+  /** Whether a request to the URL is under way: its note is there and not given up yet. */
+  private isUnderWay(request: string): boolean {
+    const askedAt = this.rows.get(request)?.askedAt ?? null;
+    return askedAt !== null && this.now() - Number(askedAt.split('#')[0]) < SOURCE_REQUEST_MS;
+  }
+
   async begin(url: URL): Promise<RequestClaim> {
     const request = requestKey(url);
+    this.begun.push(url.toString());
+    // The note of a request that is under way stays: this one has none of its own.
+    if (this.isUnderWay(request)) {
+      return { request, askedAt: null, recorded: true };
+    }
     this.claims += 1;
     const askedAt = `${this.now()}#${this.claims}`;
     this.rows.set(request, { askedAt, answeredAt: this.rows.get(request)?.answeredAt ?? null });
-    this.begun.push(url.toString());
-    return { request, askedAt };
+    return { request, askedAt, recorded: true };
   }
 
   async beginFresh(url: URL): Promise<RequestClaim | null> {
-    const row = this.rows.get(requestKey(url));
-    const isCached = row && row.answeredAt !== null && this.now() - row.answeredAt < SOURCE_CACHE_MS;
-    const isUnderWay =
-      row && row.askedAt !== null && this.now() - Number(row.askedAt.split('#')[0]) < SOURCE_REQUEST_MS;
-    return isCached || isUnderWay ? null : this.begin(url);
+    const request = requestKey(url);
+    const answeredAt = this.rows.get(request)?.answeredAt ?? null;
+    const isCached = answeredAt !== null && this.now() - answeredAt < SOURCE_CACHE_MS;
+    return isCached || this.isUnderWay(request) ? null : this.begin(url);
   }
 
-  async answered({ request, askedAt }: RequestClaim): Promise<Date> {
+  async answered({ request, askedAt }: RequestClaim, cache: ReadStatus): Promise<Date> {
     const row = this.rows.get(request);
     const at = this.now();
-    this.rows.set(request, { askedAt: row?.askedAt === askedAt ? null : (row?.askedAt ?? null), answeredAt: at });
-    return new Date(at);
+    const noted = row?.answeredAt ?? null;
+    const note = row?.askedAt === askedAt ? null : (row?.askedAt ?? null);
+    // A hit notes no answer, and is read when the cache was filled, at the earliest its lifetime ago.
+    this.rows.set(request, { askedAt: note, answeredAt: cache === 'fresh' ? at : noted });
+    return new Date(cache === 'fresh' ? at : Math.max(noted ?? -Infinity, at - SOURCE_CACHE_MS));
   }
 
   async failed({ request, askedAt }: RequestClaim): Promise<void> {

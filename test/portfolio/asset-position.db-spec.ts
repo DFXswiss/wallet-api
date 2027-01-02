@@ -14,6 +14,7 @@ import { walletsKeySql } from '../../src/portfolio/portfolio-model';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../../src/portfolio/portfolio.store';
 import { AssetPriceService } from '../../src/prices/asset-price.service';
+import { QUOTE_FRESH_MS } from '../../src/prices/price-periods';
 import { PriceStore } from '../../src/prices/price.store';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -273,6 +274,28 @@ describe('the position of an account in an asset', () => {
       syncedAt: at(NOW - 600).toISOString(),
     });
     expect((await get('test:BTC')).body).toMatchObject({ state: 'stale', amount: '0', networks: [] });
+  });
+
+  it('takes the price as known up to the limit of a market price, and as stale beyond it', async () => {
+    await portfolio([BITCOIN]);
+    const syncedBefore = (ms: number) =>
+      source.query(`UPDATE "price_quote" SET "synced_at" = $1`, [new Date(NOW * 1000 - ms)]);
+    // The limit is the one constant every reader of a market price has, not a number of the position.
+    expect(QUOTE_FRESH_MS).toBe(120_000);
+    await syncedBefore(QUOTE_FRESH_MS);
+    expect((await get()).body).toMatchObject({
+      amount: '150000',
+      value: 108.77,
+      price: { state: 'known', reason: null, price: 72_514.31 },
+    });
+    // One millisecond older: the price is still answered and still values the holding, as `stale`.
+    await syncedBefore(QUOTE_FRESH_MS + 1);
+    expect((await get()).body).toMatchObject({
+      state: 'synced',
+      amount: '150000',
+      value: 108.77,
+      price: { state: 'stale', reason: null, price: 72_514.31 },
+    });
   });
 
   it('answers a balance of 0 without a share', async () => {

@@ -16,7 +16,13 @@ export class HttpJsonClient {
     private readonly timeoutMs = 15_000,
   ) {}
 
+  /** The document alone, for a caller that asks a source without a cache in front of it. */
   async getJson(url: URL, access: PriceAccess, maxBytes: number): Promise<unknown> {
+    return (await this.getAnswer(url, access, maxBytes)).body;
+  }
+
+  /** The document with what the answer says of a cache in front of the source (`cacheStatusOf`). */
+  async getAnswer(url: URL, access: PriceAccess, maxBytes: number): Promise<SourceAnswer> {
     if (!isAllowedPriceUrl(url, access)) {
       throw new Error(`refused request to ${url.hostname}: neither a listed HTTPS host nor the price proxy`);
     }
@@ -35,12 +41,48 @@ export class HttpJsonClient {
       await discard(response.body);
       throw new Error(`${url.hostname} answered no JSON`);
     }
+    const cache = cacheStatusOf(response.headers.get(CACHE_STATUS_HEADER));
     const text = await readLimited(response, maxBytes, url.hostname);
     try {
-      return JSON.parse(text) as unknown;
+      return { body: JSON.parse(text) as unknown, cache };
     } catch {
       throw new Error(`${url.hostname} answered malformed JSON`);
     }
+  }
+}
+
+/** The header by which the price proxy says where its answer comes from (DFXswiss/pricing-proxy, "Cache TTL"). */
+export const CACHE_STATUS_HEADER = 'x-cache-status';
+
+/**
+ * Where an answer with HTTP 200 comes from:
+ *
+ * - `fresh`: the source answered this request.
+ * - `hit`: a cache answered with what the source said to an earlier request, at most its lifetime ago.
+ * - `stale`: the source failed, and a cache answered with an older copy. That is no answer of the source.
+ */
+export type CacheStatus = 'fresh' | 'hit' | 'stale';
+
+/** A document and where it comes from. */
+export type SourceAnswer = { body: unknown; cache: CacheStatus };
+
+/**
+ * Reads the header of the price proxy, whose values are `MISS`, `HIT` and `STALE`. No header is an answer without a
+ * cache in front of it (the source asked directly, the simulator): fresh. Any other value proves no answer of the
+ * source to this request, so it counts as a hit: it renews nothing, and is no failure either.
+ */
+export function cacheStatusOf(header: string | null): CacheStatus {
+  const value = (header ?? '').trim().toUpperCase();
+  if (value === '' || value === 'MISS') {
+    return 'fresh';
+  }
+  return value === 'STALE' ? 'stale' : 'hit';
+}
+
+/** The price proxy answered with an old copy because the source failed: the source was not read. */
+export class StaleAnswerError extends Error {
+  constructor(host: string) {
+    super(`${host} answered a stale copy: the price source failed`);
   }
 }
 

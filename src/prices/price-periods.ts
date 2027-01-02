@@ -22,8 +22,26 @@ export const PRICE_PERIOD_SECONDS: Readonly<Record<PricePeriod, number | null>> 
   all: null,
 });
 
-/** Age up to which the current price (`price_quote`) counts as fresh (docs/sync-migration-plan.md, E10). */
-export const QUOTE_FRESH_MS = 60 * 1000;
+/**
+ * Lifetime of an answer in the cache of the pricing proxy: the source gives an answer of its own to one URL at most this
+ * often, and every other read gets the answer of an earlier one, which renews no sync time.
+ */
+export const SOURCE_CACHE_MS = 60 * 1000;
+
+/** The current prices are read this often (job `price-quotes`). */
+export const QUOTE_INTERVAL_MS = 30 * 1000;
+
+/** What a run of the quote job may take from its start to the commit of its write. */
+export const QUOTE_RUN_MARGIN_MS = 30 * 1000;
+
+/**
+ * Age of its sync time up to which the current price (`price_quote`) counts as fresh (docs/sync-migration-plan.md, E10):
+ * 120 s. It is what the source can deliver, not a free number: after an answer of its own the next one is possible when
+ * the cache has run out, the run that gets it starts up to one interval later, and it needs its time to store it. A
+ * source without a cache (the simulator, a direct source) has the same limit. Every reader of the freshness of a market
+ * price uses this one constant.
+ */
+export const QUOTE_FRESH_MS = SOURCE_CACHE_MS + QUOTE_INTERVAL_MS + QUOTE_RUN_MARGIN_MS;
 
 /** The same for a price that a contract gives, which changes with the block and not with every trade. */
 export const CONTRACT_QUOTE_FRESH_MS = 15 * 60 * 1000;

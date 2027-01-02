@@ -48,7 +48,7 @@ describe('fiat of prepare', () => {
   });
 
   it('marks stale prices as stale', async () => {
-    const { service } = setup(true, async () => quotes(61_000));
+    const { service } = setup(true, async () => quotes(121_000));
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     expect(prepared.fiat?.stale).toBe(true);
   });

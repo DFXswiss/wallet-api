@@ -2,12 +2,14 @@ import { Logger } from '@nestjs/common';
 import { MISSED_ASSETS_NAMED } from '../../src/live-events/asset-state-watch';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { AssetRows } from '../../src/prices/asset-states';
+import { QUOTE_FRESH_MS } from '../../src/prices/price-periods';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures';
 
 const NOW = 1_800_000_000_000;
-const LIMIT = 60_001;
+/** The first ms at which a market price is stale by its sync time. */
+const LIMIT = QUOTE_FRESH_MS + 1;
 /** When the read at the instant of UNI finds what was stored meanwhile. */
 const FOUND = LIMIT + 30_000;
 const MISSED = 'asset price event missed: stored prices changed without a notification of ';
@@ -59,7 +61,7 @@ describe('a notification of a stored price that never reaches the hub', () => {
 
   /** ETH has turned stale and is known again, which only the read at the instant of UNI finds. */
   async function found() {
-    await to(80_000);
+    await to(LIMIT + 20_000);
     store('ETH');
     await to(FOUND);
   }

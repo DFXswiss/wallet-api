@@ -1,5 +1,12 @@
 import { ASSET_RELOAD_CHANNEL } from '../../migrations/1799561500000-AssetReload';
-import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import {
+  PRICE_ASSET,
+  PRICE_CURRENCIES,
+  PRICE_PERIODS,
+  PriceCurrency,
+  PricePeriod,
+  QUOTE_INTERVAL_MS,
+} from '../../prices/price-periods';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -14,7 +21,7 @@ import {
   reloadBudget,
 } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
-import { MarketSource, askChart, askQuotes } from './market-source';
+import { MarketSource, SourceClient, askChart, askQuotes } from './market-source';
 import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
 import {
@@ -44,8 +51,14 @@ import {
 import { AssetQuotes, PriceSource, PriceWriter } from './price-writer';
 import { SourceRequestStore, SourceRequests, UncachedRequests } from './source-requests';
 
-/** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
-export const QUOTE_INTERVAL_MS = 30 * 1000;
+/**
+ * The current price is read every 30 s. Behind the pricing proxy only the read after the end of its 60 s cache gets an
+ * answer of the source and renews the sync time; the read in between gets the cached answer and renews nothing. The
+ * limit of a current price is derived from exactly that (`QUOTE_FRESH_MS`, 120 s: cache, interval and the time of a
+ * run), so a price stays within it while the source answers, and one failed run after the end of the cache uses the
+ * margin up. The interval is defined beside the limit.
+ */
+export { QUOTE_INTERVAL_MS };
 
 /** The quote job waits this long for the list of the other assets, then it asks for Bitcoin alone. */
 export const SOURCES_TIMEOUT_MS = 1000;
@@ -80,7 +93,7 @@ export const ASSET_HISTORY_JOB = 'price-history-assets';
 /** Only on the price simulator. */
 export const SIMULATED_MARKS_JOB = 'price-simulated-marks';
 
-type Client = Pick<HttpJsonClient, 'getJson'>;
+type Client = SourceClient;
 type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints' | 'prune' | 'dropOtherSource'>;
 
 /** What the price jobs use besides the source and the database. */
@@ -169,7 +182,9 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       });
       const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
       // The read time of every price of the answer, also of those the job of the other assets stores later: the time of
-      // the database when the answer came, read once. No later write and no clock of this process changes it.
+      // the database when the answer came, read once. No later write and no clock of this process changes it. An answer
+      // out of the cache of the price proxy counts as read when the cache was filled, so it renews no sync time, and a
+      // stale copy, which the proxy gives while the source fails, is the failure of this run (`readSource`).
       const { body, readAt } = await askQuotes(market, marketIds);
       tools.answered?.(body);
       try {

@@ -293,7 +293,7 @@ type Context = {
   sparkSessionBody: () => Promise<unknown>;
   /**
    * The body of a Spark send in fiat, after the sync service wrote the price again: a send is converted only with a
-   * price of the last 60 seconds, and the cases before this one may take longer.
+   * price of the last 120 seconds, and the cases before this one may take longer.
    */
   sparkFiatSendBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */

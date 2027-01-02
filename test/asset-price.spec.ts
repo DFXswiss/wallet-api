@@ -61,7 +61,7 @@ describe('the current price of an asset', () => {
   });
 
   it.each([
-    ['the last sync is older than a minute', { synced: MINUTE + 1 }],
+    ['the last sync is older than two minutes', { synced: 2 * MINUTE + 1 }],
     ['its source time is older than an hour', { source: HOUR + 1 }],
   ])('answers a stale price when %s', async (_case, times) => {
     const store = assetStore({}, { quotes: [quote('usd', 3, times)] });
