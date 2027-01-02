@@ -207,7 +207,8 @@ type Way = { blocks: Map<string, KeptBlock>; size: number; lowest: number; next:
  * Which outputs the blocks of the node spend, whoever made the transaction. What a block holds belongs to its hash, so it
  * is kept over the runs. Kept are the highest blocks: as many as it takes to reach `limit` spends and blocks together,
  * and none `KEEP_BLOCKS` below the newest one. A way ends with the block that reaches the limit, so reading never pushes
- * out a block of its own way: it goes on where it stopped before, and only a reorg can make it read a block again.
+ * out a block of its own way: it goes on where it stopped before, and only a reorg can make it read a block again. The
+ * blocks of a chain that was left take no room from that way: they go with the next block that is taken or read.
  *
  * Reading (`read`) and answering (`since`) are apart: an answer never waits for the node. A reading may end at any block,
  * by an error or because it is ended: each block is kept whole or not at all, and an answer follows the parents from its
@@ -225,7 +226,7 @@ export class ChainSpends {
   /** Takes a block the node answered for its hash, usually the next one of the chain. */
   take(block: NodeBlock): void {
     this.keep(block);
-    this.trim(block.height);
+    this.settle(block.height, this.follow({ blocks: new Map(), size: 0, lowest: block.height + 1, next: block }, 0));
   }
 
   forget(): void {
@@ -250,9 +251,9 @@ export class ChainSpends {
 
   /**
    * Reads the blocks `since` needs and does not have from `node`, from `tip` down and at most `WALK_BLOCKS`. What was read
-   * is kept, also when an error ends it, so the next call gets further down.
+   * is kept, also when an error ends it, so the next call gets further down; `came` is told of each block.
    */
-  async read(node: WaystoneNodeClient, tip: NodeTip, first: number): Promise<void> {
+  async read(node: WaystoneNodeClient, tip: NodeTip, first: number, came: () => void = () => undefined): Promise<void> {
     const way = this.follow({ blocks: new Map(), size: 0, lowest: tip.height + 1, next: tip }, first);
     try {
       for (let asked = 0; way.next !== undefined && asked < WALK_BLOCKS; asked++) {
@@ -260,16 +261,21 @@ export class ChainSpends {
         this.facts.block(block);
         this.keep(block);
         this.follow(way, first);
+        came();
       }
     } finally {
-      // The blocks of a chain that was left take no room from those of the way.
-      for (const [hash, { height }] of this.blocks) {
-        if (height >= way.lowest && !way.blocks.has(hash)) {
-          this.drop(hash);
-        }
-      }
-      this.trim(tip.height);
+      this.settle(tip.height, way);
     }
+  }
+
+  /** Drops the blocks of another chain beside `way`, then what is too much or too deep below its `top`. */
+  private settle(top: number, way: Way): void {
+    for (const [hash, { height }] of this.blocks) {
+      if (height >= way.lowest && !way.blocks.has(hash)) {
+        this.drop(hash);
+      }
+    }
+    this.trim(top);
   }
 
   /** Goes on along the way as far as the kept blocks lead; at its end there is no `next`. */
