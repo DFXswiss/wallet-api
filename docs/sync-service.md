@@ -24,7 +24,7 @@ its node (section "Events of the Waystone jobs"), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
 signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
-requested, the reload of an asset's price, a prepared EVM payment (`evm_prepare`), a submitted one (`evm_outgoing`), and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+requested, a prepared EVM payment (`evm_prepare`), a submitted one (`evm_outgoing`), the reload of an asset's price, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -326,9 +326,9 @@ Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
 defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
 hard rule"). A reload of the current prices an account asked for starts no run and sends no request:
-`price-quotes` reads the pending ones before it asks, and the next answer that cannot come from a cache of the proxy
-filled before a reload ends it as `changed` or `unchanged` once its prices are stored; a reload without such an answer
-within 180 s ends as `failed` (asset-prices.md, "Reload of the current prices").
+`price-quotes` reads the pending ones before it asks, and the next answer the source itself gives (`MISS` of the proxy,
+never a `HIT` out of its cache) ends them as `changed` or `unchanged` once its prices are stored; a reload without such
+an answer for more than 180 s ends as `failed` (asset-prices.md, "Reload of the current prices").
 
 | Job                     | Interval             | Writes                                                                                                                            |
 | ----------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -358,7 +358,10 @@ of the sync service plays no part in it.
 
 Every request to the price source is noted in `price_source_request`, per URL, before it is sent and when it ends, by
 every job and every instance. A reload reads there whether an answer of a URL would come from the 60 s cache of the
-pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload").
+pricing proxy, and then sends no request (asset-prices.md, "Request budget", "Reload"). Every answer carries what the
+proxy says of its cache (`X-Cache-Status`): a stale copy is the failure of the request and stores nothing, an answer out
+of the cache renews no sync time and ends no reload as compared, and only an answer of the source itself is read at the
+time it came (asset-prices.md, "Cache status of an answer").
 
 A price is a positive finite number: the writer refuses a write or a fill with anything else before its first statement,
 and the tables refuse zero, negative numbers, `Infinity` and `NaN`. Every transaction that adds points to a series holds
@@ -390,8 +393,11 @@ is a hole), before the check and after a fill; the newest point of a series alwa
 
 The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
 assets by their own job in one of their own. A series counts as fresh by the
-write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
-every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
+write of its newest point (a point filled from the source counts at its own time). Behind the pricing proxy only the
+read after the end of its 60 s cache gets an answer of the source and renews the sync time, so the limit of the current
+price is derived from that: the 60 s of the cache, the 30 s between two reads and 30 s for the run and its write, 120 s
+(`QUOTE_FRESH_MS` in `src/prices/price-periods.ts`). The price and every series (5 min, 15 min, and 1 h) stay within
+their limits while the source answers. A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
 (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
 

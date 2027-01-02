@@ -1,6 +1,7 @@
 import { AssetStateWatch, DEFAULT_ASSET_STATE_WATCH_OPTIONS } from '../../src/live-events/asset-state-watch';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { AssetRows } from '../../src/prices/asset-states';
+import { QUOTE_FRESH_MS } from '../../src/prices/price-periods';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures';
@@ -8,7 +9,8 @@ import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures
 const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const LIMIT = MINUTE + 1;
+/** The first ms at which a market price is stale by its sync time: 120 s and one ms. */
+const LIMIT = QUOTE_FRESH_MS + 1;
 
 describe('the watch of the prices that grow old', () => {
   beforeEach(() => jest.useFakeTimers({ now: NOW }));
@@ -78,17 +80,17 @@ describe('the watch of the prices that grow old', () => {
     const missed = 'asset price event missed: stored prices changed without a notification of ETH';
     watch.start();
     // Turned stale, then renewed: the read at the instant of UNI finds ETH known again.
-    await jest.advanceTimersByTimeAsync(80_000);
-    state.stored = [priced('ETH', NOW + 80_000), state.stored[1]];
-    await jest.advanceTimersByTimeAsync(LIMIT + 30_000 - 80_000);
+    await jest.advanceTimersByTimeAsync(140_000);
+    state.stored = [priced('ETH', NOW + 140_000), state.stored[1]];
+    await jest.advanceTimersByTimeAsync(LIMIT + 30_000 - 140_000);
     expect(told.slice(1)).toEqual([[LIMIT + 30_000, ['ETH', 'UNI'], []]]);
     await jest.advanceTimersByTimeAsync(999);
     expect(log.warn).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
     expect(log.warn.mock.calls).toEqual([[missed]]);
-    // The next one is only on its way when a read of its own finds the change (ETH crosses at 140 s).
-    await jest.advanceTimersByTimeAsync(NOW + 140_000 - Date.now());
-    state.stored = [priced('ETH', NOW + 140_000), priced('UNI', NOW + 140_000)];
+    // The next one is only on its way when a read of its own finds the change (ETH crosses at 260 s).
+    await jest.advanceTimersByTimeAsync(NOW + 260_000 - Date.now());
+    state.stored = [priced('ETH', NOW + 260_000), priced('UNI', NOW + 260_000)];
     await jest.advanceTimersByTimeAsync(500);
     // A read that nothing announced, as the one after each event, is none.
     watch.refresh();
@@ -136,7 +138,7 @@ describe('the watch of the prices that grow old', () => {
     // Asked again while it reads: one more read follows, not one per call.
     watch.refresh();
     watch.refresh();
-    await jest.advanceTimersByTimeAsync(MINUTE + 1);
+    await jest.advanceTimersByTimeAsync(LIMIT);
     expect(told).toEqual([[MINUTE + LIMIT, ['UNI'], []]]);
     expect(read).toHaveBeenCalledTimes(4);
     watch.stop();
@@ -145,18 +147,18 @@ describe('the watch of the prices that grow old', () => {
   it('tells that a price is known again when its write is committed only after it turned stale', async () => {
     const { state, told, watch } = setup([priced('ETH', NOW), priced('UNI', NOW + 30_000)]);
     watch.start();
-    // Written at 50 s, so not stale for the one who writes; committed at 70 s.
-    await jest.advanceTimersByTimeAsync(70_000);
+    // Written at 110 s, so not stale for the one who writes; committed at 130 s.
+    await jest.advanceTimersByTimeAsync(130_000);
     expect(told).toEqual([[LIMIT, ['ETH'], []]]);
-    state.stored = [priced('ETH', NOW + 50_000), state.stored[1]];
+    state.stored = [priced('ETH', NOW + 110_000), state.stored[1]];
     watch.refresh();
     await jest.advanceTimersByTimeAsync(1);
-    expect(told.slice(1)).toEqual([[70_000, ['ETH'], []]]);
+    expect(told.slice(1)).toEqual([[130_000, ['ETH'], []]]);
     // Confirmed again in time, it is told of no more, and it still crosses its new limit.
-    state.stored = [priced('ETH', NOW + 70_001), priced('UNI', NOW + 70_001)];
+    state.stored = [priced('ETH', NOW + 130_001), priced('UNI', NOW + 130_001)];
     watch.refresh();
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
-    expect(told.slice(2)).toEqual([[70_001 + LIMIT, ['ETH', 'UNI'], []]]);
+    expect(told.slice(2)).toEqual([[130_001 + LIMIT, ['ETH', 'UNI'], []]]);
     watch.stop();
   });
 
@@ -186,11 +188,11 @@ describe('the watch of the prices that grow old', () => {
   });
 
   it('tells of a price that an app read as known and that crossed its limit before the first states were read', async () => {
-    const { told, read, watch } = setup([priced('ETH', NOW - 50_000), priced('UNI', NOW)]);
+    const { told, read, watch } = setup([priced('ETH', NOW - 110_000), priced('UNI', NOW)]);
     let answer!: () => void;
     read.mockImplementationOnce(async () => {
       await new Promise<void>((resolve) => (answer = resolve));
-      return [priced('ETH', NOW - 50_000), priced('UNI', NOW)];
+      return [priced('ETH', NOW - 110_000), priced('UNI', NOW)];
     });
     // The stream sends `ready` with the start; the app reads ETH as `known`, 10 s before its limit.
     watch.start();
@@ -207,7 +209,7 @@ describe('the watch of the prices that grow old', () => {
   });
 
   it('tells nothing with its first states when no answer changed since the start', async () => {
-    const { told, watch } = setup([priced('ETH', NOW - 2 * MINUTE), priced('UNI', NOW)]);
+    const { told, watch } = setup([priced('ETH', NOW - 3 * MINUTE), priced('UNI', NOW)]);
     watch.start();
     await jest.advanceTimersByTimeAsync(1000);
     // ETH was stale at the start already: an app read it so.
@@ -266,8 +268,8 @@ describe('the watch of the prices that grow old', () => {
     await jest.advanceTimersByTimeAsync(1000);
     expect(states.read).toHaveBeenCalledTimes(2);
     expect(assets).not.toHaveBeenCalled();
-    await jest.advanceTimersByTimeAsync(39_000);
-    stored[0] = priced('ETH', NOW + 50_000);
+    await jest.advanceTimersByTimeAsync(99_000);
+    stored[0] = priced('ETH', NOW + 110_000);
     hub.notify('asset:synced:ETH');
     await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
     const event = 'event: assets\ndata: {"price":["ETH"],"history":[]}\n\n';

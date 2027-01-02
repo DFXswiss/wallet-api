@@ -28,8 +28,8 @@ export class PriceReloadDto {
     enum: PRICE_RELOAD_REASONS,
     nullable: true,
     description:
-      'Set exactly while `state` is `failed`. `source_failed`: the source gave no answer after the request. `limit`: ' +
-      'it answered, but with nothing that is known to be read from it after the request.',
+      'Set exactly while `state` is `failed`. `source_failed`: the source gave no answer that could be stored. ' +
+      '`limit`: the price proxy answered from its cache, with what the source said to an earlier request.',
   })
   reason: PriceReloadReason | null;
 

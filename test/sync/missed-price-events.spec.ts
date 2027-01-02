@@ -78,7 +78,7 @@ describe('a start that never reaches a job of the prices', () => {
       return [{ ...state, ...rate }];
     } else if (sql.includes('"price_source_request"')) {
       // The record of the requests notes each one and answers the time of the database.
-      return [{ asked_at: new Date(now).toISOString(), answered_at: new Date(now) }];
+      return [{ asked_at: new Date(now).toISOString(), read_at: new Date(now) }];
     } else if (sql.includes('FROM "price_source"')) {
       return [{ asset: 'ZCHF', market_id: 'frankencoin', simulated_usd: 1.25 }];
     }
@@ -87,9 +87,9 @@ describe('a start that never reaches a job of the prices', () => {
 
   beforeEach(async () => {
     jest.useFakeTimers({ now: NOW });
-    jest.spyOn(HttpJsonClient.prototype, 'getJson').mockImplementation(async () => {
+    jest.spyOn(HttpJsonClient.prototype, 'getAnswer').mockImplementation(async () => {
       const price = { chf: 1, eur: 1, usd: 1, last_updated_at: Math.floor(Date.now() / 1000) };
-      return { bitcoin: price, frankencoin: price };
+      return { body: { bitcoin: price, frankencoin: price }, cache: 'fresh' };
     });
     rows = { block: null, zchfSynced: null, derived: 0 };
     lost = () => false;

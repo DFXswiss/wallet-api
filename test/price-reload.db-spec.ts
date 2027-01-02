@@ -10,8 +10,7 @@ import {
 } from '../src/migrations/1799561700000-AssetPriceReload';
 import { PriceReloadStore } from '../src/prices/price-reload.store';
 import { SyncDatabase } from '../src/sync/database';
-import { PriceReloadSyncStore, PriceReloads, RELOAD_BOUND_MS } from '../src/sync/prices/price-reloads';
-import { SOURCE_CACHE_MS, SOURCE_REQUEST_MS, requestKey } from '../src/sync/prices/source-requests';
+import { NO_RELOADS, PriceReloadSyncStore, PriceReloads, RELOAD_BOUND_MS } from '../src/sync/prices/price-reloads';
 import { pollUntil } from './support/poll';
 import { freshSchema, testDatabaseUrl } from './sync/support/database';
 import { MemoryLogger } from './sync/support/fakes';
@@ -213,7 +212,7 @@ describe('the table of the price reloads', () => {
         expect(pending).toEqual([{ key: expect.stringMatching(/^\d{16}$/), requestedAt: expect.any(Number) }]);
         // The time of the request in ms is that of its name in microseconds, and not after the clock that is read next.
         expect(Math.floor(pending[0].requestedAt)).toBe(Number(BigInt(pending[0].key) / 1000n));
-        expect(pending[0].requestedAt).toBeLessThanOrEqual((await store.sight(null)).now);
+        expect(pending[0].requestedAt).toBeLessThanOrEqual((await store.sight()).now);
         expect(await pendingKeys(new PriceReloadSyncStore(elsewhere))).toEqual([pending[0].key]);
         expect(heard).toEqual(eventOf(PRF));
       }
@@ -223,18 +222,9 @@ describe('the table of the price reloads', () => {
   });
 
   describe('a reload and the answers of the source', () => {
-    const URL_KEY = requestKey(new URL('https://prices.example/api/v3/simple/price?ids=bitcoin'));
     let log: MemoryLogger;
     let tracker: PriceReloads;
 
-    /** The record of the URL: its newest answer was read `answeredAgo` ms ago; a request began `askedAgo` ms ago. */
-    const record = (answeredAgo: number | null, askedAgo: number | null = null) =>
-      source.query(
-        `INSERT INTO "price_source_request" ("request", "asked_at", "answered_at")
-         VALUES ($1, clock_timestamp() - $2 * interval '1 millisecond', clock_timestamp() - $3 * interval '1 millisecond')
-         ON CONFLICT ("request") DO UPDATE SET "asked_at" = EXCLUDED."asked_at", "answered_at" = EXCLUDED."answered_at"`,
-        [URL_KEY, askedAgo, answeredAgo],
-      );
     /** Stores a price of Bitcoin, as the writer does for an answer with a newer one. */
     const price = (chf: number) =>
       source.query(
@@ -256,6 +246,11 @@ describe('the table of the price reloads', () => {
         await source.query(`ALTER TABLE ${TABLE} ENABLE TRIGGER "${PRICE_RELOAD_ASKED_FUNCTION}"`);
       }
     };
+    const failures = () => log.entries.map(({ message, fields }) => [message, fields]);
+    const failed = (reason: string) => [
+      'price reloads ended without a comparison',
+      { job: 'price-quotes', reloads: 1, reason },
+    ];
 
     beforeEach(async () => {
       await source.query('DELETE FROM "price_source_request"; DELETE FROM "price_quote"');
@@ -265,86 +260,92 @@ describe('the table of the price reloads', () => {
 
     afterAll(() => source.query('DELETE FROM "price_source_request"; DELETE FROM "price_quote"'));
 
-    it('ends a request with the next answer that is read from the source after it: changed, then unchanged', async () => {
-      // The newest answer of the URL is older than the cache of the proxy lives: the next request reaches the source.
-      await record(SOURCE_CACHE_MS + 1000);
+    it('ends a request with the next answer the source gave after it: changed, then unchanged', async () => {
       await price(70_000);
       await reloads.request(PRF);
-      const run = await tracker.open(URL_KEY);
-      expect(run.reloads).toEqual(await pendingKeys());
+      const open = await tracker.open();
+      expect(open).toMatchObject({ reloads: await pendingKeys(), late: [] });
+      // The source answered the request of the run.
+      const run = await tracker.answered(open, 'fresh');
+      expect(run.reloads).toEqual(open.reloads);
       // Nothing ends before the prices of the answer are stored.
       expect(await reloads.newest(PRF)).toEqual(running);
       await price(70_001);
       expect(await during(() => tracker.complete(run))).toEqual(eventOf(PRF));
       expect(await reloads.newest(PRF)).toMatchObject({ doneAt: expect.any(Date), result: 'changed', reason: null });
       // The next one finds the same prices stored after its answer.
-      await record(SOURCE_CACHE_MS + 1000);
       await reloads.request(PRF);
-      await tracker.complete(await tracker.open(URL_KEY));
+      await tracker.complete(await tracker.answered(await tracker.open(), 'fresh'));
       expect(await reloads.newest(PRF)).toMatchObject({ result: 'unchanged', reason: null });
       expect(log.entries).toEqual([]);
     });
 
-    it('ends a request on a source without a cache with the next answer, and one of a URL never asked before', async () => {
-      await record(0);
+    it('does not end a request with an answer out of the cache, whatever the record of the requests says', async () => {
+      await price(70_000);
       await reloads.request(PRF);
-      // The simulator: no URL is named, and no record counts.
-      expect((await tracker.open(null)).reloads).toHaveLength(1);
-      await source.query('DELETE FROM "price_source_request"');
-      await reloads.request(PASSWORD);
-      expect((await new PriceReloads(store, log, 'price-quotes').open(URL_KEY)).reloads).toHaveLength(2);
-    });
-
-    it('does not end a request with an answer that may come from a cache filled before it', async () => {
-      // An answer was read just short of a cache lifetime before the run that first finds the request.
-      await record(SOURCE_CACHE_MS - 2000);
-      await reloads.request(PRF);
-      expect(await tracker.open(URL_KEY)).toMatchObject({ reloads: [] });
+      // The proxy answered from its cache: what the source said to an earlier request.
+      expect(await during(async () => tracker.answered(await tracker.open(), 'hit'))).toEqual([]);
+      // A price that came with that answer is stored, and the record notes a fresh answer of some other request: neither
+      // is a comparison for the reload.
+      await price(70_001);
+      await source.query(
+        `INSERT INTO "price_source_request" ("request", "answered_at") VALUES (repeat('a', 64), clock_timestamp())`,
+      );
+      expect(await during(async () => tracker.answered(await tracker.open(), 'hit'))).toEqual([]);
       expect(await reloads.newest(PRF)).toEqual(running);
-      // The job reads a further answer, which the proxy may have taken from that cache: it moves nothing for the request.
-      await record(0);
-      expect((await tracker.open(URL_KEY)).reloads).toEqual([]);
-      // Once the cache that was filled before the request is gone, the next request is a comparison for it, whatever
-      // was read meanwhile; a request made only now still waits.
-      await new Promise((resolve) => setTimeout(resolve, 2200));
-      await record(0);
+      // A request that came meanwhile and the first one end with the next answer of the source, each as what that
+      // answer changed of the prices stored before it.
       await reloads.request(PASSWORD);
-      const keys = await pendingKeys();
-      expect((await tracker.open(URL_KEY)).reloads).toEqual([keys[0]]);
+      const run = await tracker.answered(await tracker.open(), 'fresh');
+      expect(run.reloads).toEqual(await pendingKeys());
+      expect((await during(() => tracker.complete(run))).sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)].sort());
+      expect(await reloads.newest(PRF)).toMatchObject({ result: 'unchanged', reason: null });
+      expect(await reloads.newest(PASSWORD)).toMatchObject({ result: 'unchanged', reason: null });
       expect(log.entries).toEqual([]);
     });
 
-    it('does not end a request while a request to the URL that began before it may still be answered', async () => {
-      await record(SOURCE_CACHE_MS + 1000, SOURCE_REQUEST_MS - 5000);
+    it('ends a request as failed once it is late, with the reason of the run that ends it', async () => {
       await reloads.request(PRF);
-      expect((await tracker.open(URL_KEY)).reloads).toEqual([]);
-      // A request that began longer ago than one can take is over.
-      await record(SOURCE_CACHE_MS + 1000, SOURCE_REQUEST_MS + 1000);
-      expect((await new PriceReloads(store, log, 'price-quotes').open(URL_KEY)).reloads).toHaveLength(1);
-    });
-
-    it('ends a request as failed when no such answer came within the bound, with the reason', async () => {
-      // The source answered after the request, but the answer may have come from the cache: the pause of the source.
-      await record(1000);
-      await reloads.request(PRF);
-      expect((await tracker.open(URL_KEY)).reloads).toEqual([]);
+      // Short of the bound it waits, whatever the run is answered with.
       await age(PRF, RELOAD_BOUND_MS - 5000);
-      expect((await tracker.open(URL_KEY)).reloads).toEqual([]);
+      expect(await tracker.open()).toMatchObject({ late: [] });
+      expect(await tracker.answered(await tracker.open(), 'hit')).toBe(NO_RELOADS);
+      await tracker.unanswered(await tracker.open());
       expect(await reloads.newest(PRF)).toEqual(running);
+      // Beyond it, an answer out of the cache ends it: the source answered, but not this request.
       await age(PRF, 6000);
-      await record(0);
-      expect(await during(async () => expect((await tracker.open(URL_KEY)).reloads).toEqual([]))).toEqual(eventOf(PRF));
+      const late = await tracker.open();
+      expect(late.late).toEqual(late.reloads);
+      expect(await during(() => tracker.answered(late, 'hit'))).toEqual(eventOf(PRF));
       expect(await reloads.newest(PRF)).toMatchObject({ doneAt: expect.any(Date), result: 'failed', reason: 'limit' });
-      // The source gave no answer since the request.
+      // The run got no answer of the source.
       await reloads.request(PASSWORD);
       await age(PASSWORD, RELOAD_BOUND_MS + 1000);
-      await record(RELOAD_BOUND_MS + 2000);
-      expect(await during(() => tracker.open(URL_KEY))).toEqual(eventOf(PASSWORD));
+      expect(await during(async () => tracker.unanswered(await tracker.open()))).toEqual(eventOf(PASSWORD));
       expect(await reloads.newest(PASSWORD)).toMatchObject({ result: 'failed', reason: 'source_failed' });
-      expect(log.entries.map(({ message, fields }) => [message, fields])).toEqual([
-        ['price reloads ended without a comparison', { job: 'price-quotes', reloads: 1, reason: 'limit' }],
-        ['price reloads ended without a comparison', { job: 'price-quotes', reloads: 1, reason: 'source_failed' }],
-      ]);
+      expect(failures()).toEqual([failed('limit'), failed('source_failed')]);
+    });
+
+    it('still compares a late request when the source answers the run after all', async () => {
+      await price(70_000);
+      await reloads.request(PRF);
+      await age(PRF, RELOAD_BOUND_MS + 1000);
+      const run = await tracker.answered(await tracker.open(), 'fresh');
+      expect(await reloads.newest(PRF)).toEqual(running);
+      await price(70_002);
+      expect(await during(() => tracker.complete(run))).toEqual(eventOf(PRF));
+      expect(await reloads.newest(PRF)).toMatchObject({ result: 'changed', reason: null });
+      expect(log.entries).toEqual([]);
+    });
+
+    it('ends nothing under the name of a late request the account replaced, and says nothing of it', async () => {
+      await reloads.request(PRF);
+      await age(PRF, RELOAD_BOUND_MS + 1000);
+      const late = await tracker.open();
+      const again = await reloads.request(PRF);
+      expect(await during(() => tracker.answered(late, 'hit'))).toEqual([]);
+      expect(await reloads.newest(PRF)).toEqual(again);
+      expect(log.entries).toEqual([]);
     });
   });
 

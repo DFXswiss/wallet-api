@@ -36,7 +36,7 @@ export type ContractPrice = {
   asset: string;
   /**
    * Exact, in the quote asset. Null while the contract has no price: without equity or without shares `price()`
-   * answers a constant that is none.
+   * answers a constant that is none, and a price that is not a positive finite number is none either.
    */
   price: string | null;
   time: Date;
@@ -103,9 +103,11 @@ export class ContractPriceStore {
 
   /**
    * The stored state of FPS with the current real market prices of ZCHF; null while no state is stored. Its price in
-   * ZCHF is null while the contract has no equity or no shares: that is asked of the stored equity and supply, never of
-   * the value of the price, so a price of exactly one ZCHF is a price. A rate that is a day old is left out: the price
-   * derived from it is outdated as well.
+   * ZCHF is null while the contract has no price, and this statement alone decides that, before anything is stored: no
+   * equity, no shares (`price()` then answers a constant that is none, so a price of exactly one ZCHF with equity and
+   * shares is a price), or a stored price that is not a positive finite number (equity divided by the shares rounds
+   * down to zero). All of them are stored and answered alike. A rate that is a day old is left out: the price derived
+   * from it is outdated as well.
    */
   read(): Promise<ContractPrice | null> {
     return this.readWith(this.db);
@@ -125,7 +127,8 @@ export class ContractPriceStore {
       synced_at: Date;
     }[] = await db.query(
       `SELECT s."price_asset" AS "asset", f."price"::text AS "price", s."contract_decimals" AS "decimals",
-         NOT (f."equity" > 0 AND f."total_supply" > 0) AS "empty",
+         NOT (f."equity" > 0 AND f."total_supply" > 0 AND f."price" > 0 AND f."price" < 'Infinity'::numeric)
+           AS "empty",
          concat_ws(':', f."price"::text, f."equity"::text, f."total_supply"::text) AS "mark",
          f."block_time" AS "time", q."currency", q."price" AS "rate", q."source_time", q."synced_at"
        FROM "frankencoin_state" AS f
@@ -220,7 +223,10 @@ const earlier = (a: Date, b: Date) => (a < b ? a : b);
  * back. A product that is no price (`isPrice`: finite factors can multiply to infinity) leaves the asset without any
  * derived price, and so does a contract without a price: nothing is derived, and every stored one goes.
  */
-function derive({ asset, price, time, rates }: ContractPrice): { quotes: DerivedQuotes[]; dropped: PriceCurrency[] } {
+export function derivedQuotes({ asset, price, time, rates }: ContractPrice): {
+  quotes: DerivedQuotes[];
+  dropped: PriceCurrency[];
+} {
   const derived = rates.map((rate) => ({ rate, value: price === null ? NaN : Number(price) * rate.price }));
   if (price === null || derived.some(({ value }) => !isPrice(value))) {
     return { quotes: [], dropped: [...PRICE_CURRENCIES] };
@@ -236,7 +242,7 @@ function derive({ asset, price, time, rates }: ContractPrice): { quotes: Derived
 /**
  * Stores the answer of the contract, and its price in every currency it has a rate for, in one transaction and only
  * while `contract` is still what is stored (`ContractPriceStore.accept`): otherwise nothing is written, and the answer
- * says why. Where the contract has no price, or its price in a currency is none (`derive`), the same transaction stores
+ * says why. Where the contract has no price, or its price in a currency is none (`derivedQuotes`), the same transaction stores
  * that and takes the derived prices back: none of them stays known beside a contract without a price.
  */
 export async function deriveContractPrice(
@@ -245,7 +251,7 @@ export async function deriveContractPrice(
   contract: ContractPrice,
 ): Promise<ContractWrite> {
   const { asset, time, rates } = contract;
-  const { quotes, dropped } = derive(contract);
+  const { quotes, dropped } = derivedQuotes(contract);
   const result: { written: ContractWrite } = { written: 'replaced' };
   await writer.saveGuarded(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time), async (tx) => {
     result.written = await store.accept(tx, contract);

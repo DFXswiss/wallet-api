@@ -2,8 +2,8 @@ import { ASSET_RELOAD_CHANNEL } from '../../src/migrations/1799561500000-AssetRe
 import type { Queryable } from '../../src/sync/database';
 import type { ContractWrite } from '../../src/sync/prices/contract-prices';
 import { UNLIMITED_RELOADS, reloadBudget } from '../../src/sync/prices/history-budget';
-import { CoinNotFoundError } from '../../src/sync/prices/http-json';
-import { MarketSource, askChart, askQuotes } from '../../src/sync/prices/market-source';
+import { CacheStatus, CoinNotFoundError } from '../../src/sync/prices/http-json';
+import { MarketSource, SourceClient, askChart, askQuotes } from '../../src/sync/prices/market-source';
 import { SOURCE_REQUEST_MS } from '../../src/sync/prices/source-requests';
 import { PriceSyncConfig, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import {
@@ -67,6 +67,8 @@ type Setup = {
   isNew?: boolean;
   budget?: PriceReloadDependencies['source']['budget'];
   config?: PriceSyncConfig;
+  /** The source is behind the price proxy, which says of each answer where it comes from. */
+  cache?: (url: URL) => CacheStatus | Promise<CacheStatus>;
 };
 
 describe('the job of the reloads', () => {
@@ -76,6 +78,7 @@ describe('the job of the reloads', () => {
     isNew = false,
     budget = UNLIMITED_RELOADS,
     config = readPriceSyncConfig(ENV),
+    cache,
   }: Setup = {}) {
     let now = NOW;
     let pending: PendingReload[] = [];
@@ -121,7 +124,10 @@ describe('the job of the reloads', () => {
     const stored = jest.fn();
     // The record of the requests that every job shares: another job notes its requests in `requests` as well.
     const requests = new MemoryRequests(() => now);
-    const source = { config, client: { getJson }, requests, writer, budget, contracts };
+    const client: SourceClient = cache
+      ? { getJson, getAnswer: async (url) => ({ body: await getJson(url), cache: await cache(url) }) }
+      : { getJson };
+    const source = { config, client, requests, writer, budget, contracts };
     const job = new PriceReloadJob({
       reloads,
       source: source as unknown as PriceReloadDependencies['source'],
@@ -324,13 +330,89 @@ describe('the job of the reloads', () => {
   it('asks nothing while a request of another instance to the same URL is under way', async () => {
     const { reload, requests, pass, asked } = setup();
     // Another instance began the request for the current prices and has no answer yet.
-    await requests.begin(new URL(QUOTES_ASKED));
+    await requests.beginFresh(new URL(QUOTES_ASKED));
     pass(1000);
     expect(await reload(eth('1'))).toEqual([['1', 'failed', 'limit']]);
     expect(asked()).toEqual([CHART_ASKED]);
-    // A request that never ended holds the URL no longer than a request can take.
-    pass(SOURCE_REQUEST_MS - 1000);
-    expect(await reload(eth('2', { period: '1w' }))).toEqual([['2', 'changed', null]]);
+    // Its process may have stopped after the proxy filled its cache with the answer: the request that never ended
+    // holds the URL for the time a request can take and the lifetime of the cache after it, not for the former alone.
+    pass(SOURCE_REQUEST_MS - 1001);
+    expect(await reload(eth('2', { period: '1m' }))).toEqual([['2', 'failed', 'limit']]);
+    pass(1);
+    expect(await reload(eth('3', { period: '1w' }))).toEqual([['3', 'changed', null]]);
+    expect(asked().filter((url) => url === QUOTES_ASKED)).toHaveLength(1);
+  });
+
+  it('ends as `source_failed` on a stale copy of the price proxy, stores nothing of it and asks again at once', async () => {
+    const { reload, asked, writer, log, stored } = setup({ cache: () => 'stale' });
+    expect(await reload(eth('1'))).toEqual([['1', 'failed', 'source_failed']]);
+    const stale = 'prices.example answered a stale copy: the price source failed';
+    expect(reasons(log)).toEqual([
+      ['source_failed', stale],
+      ['source_failed', stale],
+    ]);
+    // The source failed: like any failed request it fills no cache, so nothing holds the next reload back.
+    expect(await reload(eth('2'))).toEqual([['2', 'failed', 'source_failed']]);
+    expect(asked()).toEqual([QUOTES_ASKED, CHART_ASKED, QUOTES_ASKED, CHART_ASKED]);
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(stored).not.toHaveBeenCalled();
+  });
+
+  it('ends as `limit` on a hit of the price proxy, whatever the record says, and stores nothing of it', async () => {
+    let cache: CacheStatus = 'hit';
+    const { reload, asked, writer, log, stored } = setup({ cache: () => cache });
+    // The record knows of no request: the cache was filled by another user of the proxy.
+    expect(await reload(eth('1'))).toEqual([['1', 'failed', 'limit']]);
+    expect(reasons(log)).toEqual([
+      ['limit', 'the current prices were answered from the cache of the price proxy'],
+      ['limit', 'the history of ETH/chf/1d was answered from the cache of the price proxy'],
+    ]);
+    expect(asked()).toEqual([QUOTES_ASKED, CHART_ASKED]);
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(stored).not.toHaveBeenCalled();
+    // A hit notes no answer, so the next reload asks, and the answer of the source itself is compared.
+    cache = 'fresh';
+    expect(await reload(eth('2'))).toEqual([['2', 'changed', null]]);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
+    expect(writer.addPoints).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends as `limit` when a regular request overtook its own and got the answer of the source', async () => {
+    const jobs: { market?: MarketSource } = {};
+    let regular: { cache: string; readAt: Date } | null = null;
+    const cache = async (url: URL): Promise<CacheStatus> => {
+      if (String(url) !== QUOTES_ASKED || regular !== null) {
+        return 'fresh';
+      }
+      // While the request of the reload is under way the quote job asks the same URL, and the proxy answers that one
+      // first: the reload then gets the answer out of the cache.
+      regular = { cache: 'none', readAt: new Date(0) };
+      regular = await askQuotes(
+        jobs.market!,
+        SOURCES.map(({ marketId }) => marketId),
+      );
+      return 'hit';
+    };
+    const { reload, source, requests, asked, writer, log, pass } = setup({ cache });
+    jobs.market = source as unknown as MarketSource;
+    const begin = jest.spyOn(requests, 'begin');
+    expect(await reload(eth('1'))).toEqual([['1', 'failed', 'limit']]);
+    expect(reasons(log)).toEqual([['limit', 'the current prices were answered from the cache of the price proxy']]);
+    // The regular request left the note of the reload as it was, and its answer is the one that is noted.
+    await expect(begin.mock.results[1].value).resolves.toMatchObject({ askedAt: null, recorded: true });
+    expect(regular).toMatchObject({ cache: 'fresh', readAt: new Date(NOW) });
+    expect(asked()).toEqual([QUOTES_ASKED, QUOTES_ASKED, CHART_ASKED]);
+    // Nothing of the hit is stored; the history, whose answer was the source's own, is.
+    expect(writer.saveQuotes).not.toHaveBeenCalled();
+    expect(writer.addPoints).toHaveBeenCalledTimes(1);
+    // The cache holds the answer of the regular request for its lifetime: until then no reload asks.
+    pass(SOURCE_CACHE_MS - 1);
+    expect(await reload(eth('2', { period: '1w' }))).toEqual([['2', 'failed', 'limit']]);
+    pass(1);
+    expect(await reload(eth('3', { period: '1m' }))).toEqual([['3', 'changed', null]]);
+    expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
   });
 
   it('holds no URL by a request it never sent, and tells the failure of the source though its note stays', async () => {
@@ -535,6 +617,28 @@ describe('the job of the reloads', () => {
       expect(await reload(fps('1'))).toEqual([['1', 'failed', reason]]);
     });
 
+    it('ends as failed with `no_price` when the derivation stored none, though the product asked for is a price', async () => {
+      const { reload, contracts, contract, log } = setup();
+      // In francs the product is a price; in dollars it is infinite, so the derivation stores no price at all and takes
+      // the stored ones back, that in francs too.
+      const [chf] = contract.rates;
+      const rates = [chf, { ...chf, currency: 'usd' as const, price: 1e306 }];
+      contracts.store.read.mockResolvedValue({ ...contract, rates } as never);
+      expect(await reload(fps('1'))).toEqual([['1', 'failed', 'no_price']]);
+      expect(contracts.writer.saveGuarded.mock.calls[0][0]).toEqual([]);
+      expect(contracts.store.dropQuotes.mock.calls).toEqual([[expect.anything(), 'FPS', ['chf', 'eur', 'usd']]]);
+      expect(reasons(log)).toEqual([
+        ['no_price', 'a price derived for FPS is not a positive finite number: none is stored'],
+      ]);
+    });
+
+    it('ends as failed with `limit` on a hit for the market price, and still derives from the stored state', async () => {
+      const { reload, contracts, writer } = setup({ cache: () => 'hit' });
+      expect(await reload(fps('1'))).toEqual([['1', 'failed', 'limit']]);
+      expect(writer.saveQuotes).not.toHaveBeenCalled();
+      expect(contracts.store.accept).toHaveBeenCalledTimes(1);
+    });
+
     it('ends as failed with `not_stored` when the derived price is refused', async () => {
       const { reload, contracts } = setup();
       contracts.store.accept.mockRejectedValue(new Error('refused'));
@@ -602,7 +706,7 @@ describe('the prices module', () => {
         return [{ now: new Date() }];
       }
       if (sql.includes('"price_source_request"')) {
-        return [{ asked_at: '2027-01-01 00:00:00+00', answered_at: new Date() }];
+        return [{ asked_at: '2027-01-01 00:00:00+00', read_at: new Date() }];
       }
       return sql.includes('FROM "price_source"')
         ? SOURCES.map(({ asset, marketId, simulatedUsd }) => ({

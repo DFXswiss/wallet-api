@@ -1,11 +1,11 @@
 import { assetReloadKey } from '../../prices/asset-reload-key';
 import type { AssetReloadReason, AssetReloadResult } from '../../prices/asset-reload.dto';
-import { CONTRACT_QUOTE_FRESH_MS, PRICE_ASSET, PriceCurrency, PricePeriod, isPrice } from '../../prices/price-periods';
+import { CONTRACT_QUOTE_FRESH_MS, PRICE_ASSET, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import { AnnouncedRequests } from '../announced-requests';
 import type { Queryable } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { ContractPrice, ContractPriceStore, deriveContractPrice } from './contract-prices';
+import { ContractPrice, ContractPriceStore, deriveContractPrice, derivedQuotes } from './contract-prices';
 import type { ReloadBudget } from './history-budget';
 import { CoinNotFoundError } from './http-json';
 import {
@@ -13,9 +13,11 @@ import {
   MarketSource,
   QUOTE_MAX_BYTES,
   QuotesAnswer,
+  ReadAnswer,
   chartUrl,
   quotesUrl,
   readChart,
+  readSource,
 } from './market-source';
 import { servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
@@ -286,9 +288,14 @@ export class PriceReloadJob implements SyncJob {
    * of `url` may be in the cache of the proxy, whoever asked for it, or a request to it is under way, nothing is asked
    * and the failure is `limit`. So is it once the budget `grant` counts is used up. No answer read before stands in. A
    * request that was not sent or that failed leaves no note, so the next reload asks at once.
+   *
+   * The record only says when to ask. Whether the answer is the source's own says the answer (`CacheStatus`): only a
+   * fresh one is compared. A hit is an answer read before, whatever filled the cache meanwhile (a regular job that
+   * asked while this one waited, a request whose process stopped, another user of the proxy): the failure is `limit`.
+   * A stale copy is the failure of the source: `source_failed`.
    */
   private async ask(url: URL, what: string, grant: () => Promise<boolean>, maxBytes: number): Promise<QuotesAnswer> {
-    const { config, client, requests } = this.deps.source;
+    const { requests } = this.deps.source;
     const claim = await requests.beginFresh(url);
     if (claim === null) {
       throw new ReloadFailure('limit', `${what} asked for less than ${PAUSE_SECONDS} s ago`);
@@ -306,16 +313,20 @@ export class PriceReloadJob implements SyncJob {
       await release();
       throw new ReloadFailure('limit', 'the requests for reloads of this day are used up');
     }
-    let body: unknown;
+    let answer: ReadAnswer;
     try {
-      body = await client.getJson(url, config.access, maxBytes);
+      answer = await readSource(this.deps.source, url, maxBytes);
     } catch (error) {
       await release();
       const reason = error instanceof CoinNotFoundError ? 'no_price' : 'source_failed';
       throw new ReloadFailure(reason, messageOf(error));
     }
     // Not a failure of the source: a record that cannot be written leaves the request pending.
-    return { body, readAt: await requests.answered(claim) };
+    const readAt = await requests.answered(claim, answer.cache);
+    if (answer.cache !== 'fresh') {
+      throw new ReloadFailure('limit', `${what} answered from the cache of the price proxy`);
+    }
+    return { ...answer, readAt };
   }
 
   /** Asks the source for the current prices of every coin, for the reloads of one run (`ask`). */
@@ -385,15 +396,17 @@ export class PriceReloadJob implements SyncJob {
     }
     if (contract.price === null) {
       // The stored prices were taken back with the derivation above.
-      throw new ReloadFailure('no_price', `the contract of ${asset} has no price: it has no equity or no shares`);
+      const none = 'no equity, no shares or a price of zero';
+      throw new ReloadFailure('no_price', `the contract of ${asset} has no price: ${none}`);
     }
-    const rate = contract.rates.find((entry) => entry.currency === currency);
-    if (!rate) {
+    if (!contract.rates.some((entry) => entry.currency === currency)) {
       throw new ReloadFailure('no_price', `no market price to convert ${asset} in ${currency}`);
     }
-    if (!isPrice(Number(contract.price) * rate.price)) {
-      // Nothing derived from this state was stored (`deriveContractPrice`).
-      throw new ReloadFailure('no_price', `the price of ${asset} in ${currency} is not a positive finite number`);
+    // Asked of the derivation itself, for every currency: where one product is no price it stored none at all and took
+    // the stored ones back, also that of the currency asked for, whose own product may be a price.
+    if (derivedQuotes(contract).dropped.length > 0) {
+      const none = 'is not a positive finite number: none is stored';
+      throw new ReloadFailure('no_price', `a price derived for ${asset} ${none}`);
     }
   }
 }

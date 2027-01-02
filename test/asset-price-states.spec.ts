@@ -8,6 +8,7 @@ import {
   changedStates,
   nextInstant,
 } from '../src/prices/asset-states';
+import { QUOTE_FRESH_MS } from '../src/prices/price-periods';
 import { PriceSeriesRows, PriceStore } from '../src/prices/price.store';
 import { assetStore } from './price-history.fixtures';
 
@@ -16,6 +17,8 @@ const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+/** The first ms at which a market price is stale by its sync time. */
+const LIMIT = QUOTE_FRESH_MS + 1;
 const at = (ms: number) => new Date(NOW + ms);
 
 const quote = (currency: string, { source = 0, synced = 0, simulated = false } = {}) => ({
@@ -67,11 +70,11 @@ function timeline(assets: AssetRows[], until: number): [number, string[], string
 }
 
 describe('what time alone changes in the prices', () => {
-  it('is a price a minute after its sync, an hour and a day after its source time, for that asset only', () => {
+  it('is a price two minutes after its sync, an hour and a day after its source time, for that asset only', () => {
     const eth = rows('ETH', { quotes: [quote('chf')] });
     const uni = rows('UNI', { quotes: [quote('chf', { source: -30 * MINUTE, synced: 2 * DAY })] });
     expect(timeline([eth, uni], 2 * DAY)).toEqual([
-      [MINUTE + 1, ['ETH'], []],
+      [LIMIT, ['ETH'], []],
       [30 * MINUTE + 1, ['UNI'], []],
       // Stale already: the hour of ETH changes nothing, the day takes the price away.
       [DAY - 30 * MINUTE + 1, ['UNI'], []],
@@ -81,8 +84,29 @@ describe('what time alone changes in the prices', () => {
 
   it('is nothing for a price that was renewed meanwhile', () => {
     const renewed = rows('ETH', { quotes: [quote('chf', { source: 30 * SECOND, synced: 30 * SECOND })] });
-    expect(changedByTime([renewed], NOW, NOW + MINUTE + 1)).toEqual({ price: [], history: [] });
-    expect(nextInstant([renewed], NOW + MINUTE + 1)).toBe(NOW + 90 * SECOND + 1);
+    expect(changedByTime([renewed], NOW, NOW + LIMIT)).toEqual({ price: [], history: [] });
+    expect(nextInstant([renewed], NOW + LIMIT)).toBe(NOW + 30 * SECOND + LIMIT);
+  });
+
+  it('is nothing between two answers of the source behind the 60 s cache of the proxy, and the limit when it stops', () => {
+    // The source answered at 0. The read at 30 s got the cached answer and renewed nothing; the read at 90 s gets the
+    // next answer of the source and has until 120 s to store it.
+    const first = rows('ETH', { quotes: [quote('chf')] });
+    for (const age of [30 * SECOND, MINUTE, MINUTE + 1, 90 * SECOND, 2 * MINUTE]) {
+      expect(changedByTime([first], NOW, NOW + age)).toEqual({ price: [], history: [] });
+    }
+    expect(nextInstant([first], NOW)).toBe(NOW + LIMIT);
+    // The next answer is stored: the state an app was told is still the one that holds, so no event follows.
+    const next = rows('ETH', { quotes: [quote('chf', { source: 90 * SECOND, synced: 90 * SECOND })] });
+    const told = answerStates([first], NOW);
+    for (const age of [90 * SECOND, 2 * MINUTE, LIMIT, 150 * SECOND, 90 * SECOND + 2 * MINUTE]) {
+      expect(changedStates(told, answerStates([next], NOW + age))).toEqual({ price: [], history: [] });
+    }
+    // The source stops: nothing renews the sync time, and the price is stale one ms after its limit.
+    expect(changedStates(told, answerStates([next], NOW + 90 * SECOND + LIMIT))).toEqual({
+      price: ['ETH'],
+      history: [],
+    });
   });
 
   it('is also a currency whose price is a day old, and the price of a contract', () => {
@@ -127,13 +151,13 @@ describe('what time alone changes in the prices', () => {
     const btc = rows('BTC', { quotes, series });
     const test = rows('test:BTC', { listed: { ...btc.listed, testValue: true }, quotes, series });
     expect(timeline([btc, test], 30 * MINUTE)).toEqual([
-      [MINUTE + 1, ['test:BTC'], []],
+      [LIMIT, ['test:BTC'], []],
       [5 * MINUTE + 1, [], ['BTC', 'test:BTC']],
     ]);
   });
 
   it('is also the end of `stale` when the price was written again, but no price or series the other times lack', () => {
-    const at60 = NOW + MINUTE + 1;
+    const at60 = NOW + LIMIT;
     const [old, renewed] = [0, 50 * SECOND].map((synced) =>
       rows('ETH', { quotes: [quote('chf', { synced })], series: [ends({ syncedAt: at(synced) })] }),
     );

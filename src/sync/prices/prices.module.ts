@@ -1,5 +1,12 @@
 import { ASSET_RELOAD_CHANNEL } from '../../migrations/1799561500000-AssetReload';
-import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import {
+  PRICE_ASSET,
+  PRICE_CURRENCIES,
+  PRICE_PERIODS,
+  PriceCurrency,
+  PricePeriod,
+  QUOTE_INTERVAL_MS,
+} from '../../prices/price-periods';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -14,7 +21,7 @@ import {
   reloadBudget,
 } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
-import { MarketSource, askChart, askQuotes, quotesUrl } from './market-source';
+import { MarketSource, QuotesAnswer, SourceClient, askChart, askQuotes } from './market-source';
 import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
 import {
@@ -24,7 +31,14 @@ import {
   PriceReloadJob,
   PriceReloadStore,
 } from './price-reload';
-import { NO_RELOADS, PriceReloadSyncStore, PriceReloads, ReloadRun } from './price-reloads';
+import {
+  NONE_OPEN,
+  NO_RELOADS,
+  OpenReloads,
+  PriceReloadSyncStore,
+  PriceReloads,
+  ReloadRun,
+} from './price-reloads';
 import {
   HOLE_STEPS,
   PERIOD_STEP_SECONDS,
@@ -43,10 +57,16 @@ import {
   simulatedPrice,
 } from './price-simulator';
 import { AssetQuotes, PriceSource, PriceWriter } from './price-writer';
-import { SourceRequestStore, SourceRequests, UncachedRequests, requestKey } from './source-requests';
+import { ReadStatus, SourceRequestStore, SourceRequests, UncachedRequests } from './source-requests';
 
-/** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
-export const QUOTE_INTERVAL_MS = 30 * 1000;
+/**
+ * The current price is read every 30 s. Behind the pricing proxy only the read after the end of its 60 s cache gets an
+ * answer of the source and renews the sync time; the read in between gets the cached answer and renews nothing. The
+ * limit of a current price is derived from exactly that (`QUOTE_FRESH_MS`, 120 s: cache, interval and the time of a
+ * run), so a price stays within it while the source answers, and one failed run after the end of the cache uses the
+ * margin up. The interval is defined beside the limit.
+ */
+export { QUOTE_INTERVAL_MS };
 
 /** The quote job waits this long for the list of the other assets, then it asks for Bitcoin alone. */
 export const SOURCES_TIMEOUT_MS = 1000;
@@ -81,7 +101,7 @@ export const ASSET_HISTORY_JOB = 'price-history-assets';
 /** Only on the price simulator. */
 export const SIMULATED_MARKS_JOB = 'price-simulated-marks';
 
-type Client = Pick<HttpJsonClient, 'getJson'>;
+type Client = SourceClient;
 type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints' | 'prune' | 'dropOtherSource'>;
 
 /** What the price jobs use besides the source and the database. */
@@ -108,11 +128,18 @@ export type PriceJobTools = {
    */
   migrated?(): Promise<boolean>;
   /**
-   * The reloads of the current prices accounts asked for (docs/asset-prices.md, "Reload of the current prices"): those
-   * the answer of a run ends are read before the URL of the current prices is asked (`open`) and ended once the prices
-   * of the answer are stored (`complete`). They cause no request: the job asks as without them.
+   * The reloads of the current prices accounts asked for (docs/asset-prices.md, "Reload of the current prices"): the
+   * pending ones are read before the source is asked (`open`). The answer says whether the source gave it to this
+   * request or the cache of the proxy did (`answered`), and only the first ends them, once the prices of the answer are
+   * stored (`complete`); `unanswered` is a run without an answer that could be stored. They cause no request: the job
+   * asks as without them.
    */
-  reloads?: { open(url: URL): Promise<ReloadRun>; complete(run: ReloadRun): Promise<void> };
+  reloads?: {
+    open(): Promise<OpenReloads>;
+    answered(open: OpenReloads, cache: ReadStatus): Promise<ReloadRun>;
+    unanswered(open: OpenReloads): Promise<void>;
+    complete(run: ReloadRun): Promise<void>;
+  };
   now?: () => number;
 };
 
@@ -168,9 +195,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
   const assetQuotes = assetQuoteJob(context);
   const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS, 'list of the assets');
   const { reloads } = tools;
-  /** The URL the run that reads the reloads asks. */
-  let asked: URL;
-  const openReloads = async () => (await reloads?.open(asked)) ?? NO_RELOADS;
+  const openReloads = async () => (await reloads?.open()) ?? NONE_OPEN;
   const reloadsInTime = withinTime(openReloads, SOURCES_TIMEOUT_MS, 'list of the reloads');
 
   const quotes: SyncJob = {
@@ -185,20 +210,31 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         return [];
       });
       const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
-      asked = quotesUrl(config, marketIds);
-      // The reloads the answer of this run ends are read before the source is asked: one that is asked for from here on
-      // waits for a later answer. A run that compares only Bitcoin because the list could not be read ends none, and
-      // reads none: it asks another URL, whose record says nothing of the cache of the one the reloads wait for.
-      const served = isListed
-        ? await reloadsInTime().catch((error: unknown): ReloadRun => {
+      // The pending reloads are read before the source is asked: one that is asked for from here on waits for a later
+      // answer. A run that compares only Bitcoin because the list could not be read ends none, and reads none: its
+      // answer holds no price of the other assets.
+      const open = isListed
+        ? await reloadsInTime().catch((error: unknown): OpenReloads => {
             tools.log.warn('price reloads left out of a run', { error: messageOf(error) });
-            return NO_RELOADS;
+            return NONE_OPEN;
           })
-        : NO_RELOADS;
+        : NONE_OPEN;
       // The read time of every price of the answer, also of those the job of the other assets stores later: the time of
-      // the database when the answer came, read once. No later write and no clock of this process changes it.
-      const { body, readAt } = await askQuotes(market, marketIds);
+      // the database when the answer came, read once. No later write and no clock of this process changes it. An answer
+      // out of the cache of the price proxy counts as read when the cache was filled, so it renews no sync time, and a
+      // stale copy, which the proxy gives while the source fails, is the failure of this run (`readSource`).
+      let answer: QuotesAnswer;
+      try {
+        answer = await askQuotes(market, marketIds);
+      } catch (error) {
+        await reloads?.unanswered(open);
+        throw error;
+      }
+      const { body, readAt, cache } = answer;
       tools.answered?.(body);
+      // Only an answer the source gave to the request of this run is a comparison for the reloads: one out of the cache
+      // of the proxy is what the source said to an earlier request, which may be older than theirs, and ends none.
+      const served = (await reloads?.answered(open, cache)) ?? NO_RELOADS;
       // Without a stored price of Bitcoin the comparison is not complete, and no reload ends.
       let ended: ReloadRun = NO_RELOADS;
       try {
@@ -215,6 +251,12 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           await reloads?.complete(ended);
         }
         return { lagSeconds: lag(now(), Math.min(sourceTime.getTime(), readAt.getTime()) / 1000) };
+      } catch (error) {
+        if (ended === NO_RELOADS && cache === 'fresh') {
+          // The answer of the source could not be read or stored: for a reload that is late it is none.
+          await reloads?.unanswered(open);
+        }
+        throw error;
       } finally {
         // Not awaited, and also without a price of Bitcoin; the reloads go along only with one.
         assetQuotes.take({ body, assets: others, readAt, reloads: ended });
@@ -575,13 +617,14 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
       new PriceReloadJob({ reloads: new PriceReloadStore(db), source, log, stored, stopping: tools.stopping });
     // The reloads of the current prices accounts asked for are ended by the answers the quote job reads anyway; they
     // start no run and send no request. Until `1799561700000-AssetPriceReload` has run there is no request to read.
-    // `cached` is whether the source answers through the price proxy, whose cache an answer may come from.
+    // Whether an answer is a comparison for them says the answer itself (`ReadStatus`), for every source alike.
     const accountReloads = new PriceReloads(new PriceReloadSyncStore(db), log, QUOTE_JOB);
-    const reloadsOf = (cached: boolean): PriceJobTools['reloads'] => ({
-      open: async (url) =>
-        (await schema.accountReloads()) ? accountReloads.open(cached ? requestKey(url) : null) : NO_RELOADS,
+    const reloads: PriceJobTools['reloads'] = {
+      open: async () => ((await schema.accountReloads()) ? accountReloads.open() : NONE_OPEN),
+      answered: (open, cache) => accountReloads.answered(open, cache),
+      unanswered: (open) => accountReloads.unanswered(open),
       complete: (run) => accountReloads.complete(run),
-    });
+    };
     const moduleOf = (jobs: readonly SyncJob[], reload: PriceReloadJob): SyncModule => {
       const listener = reloadListener(
         new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient),
@@ -615,7 +658,7 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
         stored,
       );
       const budget = historyBudget(writer);
-      const jobs = priceJobs(prices, client, writer, { ...tools, stored, requests, budget, reloads: reloadsOf(true) });
+      const jobs = priceJobs(prices, client, writer, { ...tools, stored, requests, budget, reloads });
       const derived = afterMigration(contractPriceJob(contracts.store, contracts.writer, log), migrated, log);
       return moduleOf([...jobs, derived], reload);
     }
@@ -631,7 +674,7 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
         ...tools,
         requests,
         budget: UNLIMITED,
-        reloads: reloadsOf(false),
+        reloads,
       });
       const reload = reloadJob({ ...source, writer, budget: UNLIMITED_RELOADS, contracts });
       return moduleOf([...jobs, afterMigration(simulatedMarksJob(writer), migrated, log)], reload);

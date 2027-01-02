@@ -13,11 +13,11 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   the request, also of one that joins a reload that still runs. That time names the request (`PRICE_RELOAD_KEY`).
  * - `done_at`: null until the reload has ended. Only the sync service may write it. The database itself clears it with
  *   every accepted request, so wallet-api needs no right on it and cannot report a reload as done that never ran.
- * - `result`: how it ended, set exactly with `done_at`. `changed` or `unchanged`: an answer of the source that was read
- *   after the request, and not from a cache filled before it, is stored, and the stored current market prices differ
- *   from those before it, or do not. `failed`: no such answer came in time.
- * - `reason`: set exactly for `failed`. `source_failed`: the source gave no answer after the request. `limit`: it did,
- *   but none that is known to be newer than the request.
+ * - `result`: how it ended, set exactly with `done_at`. `changed` or `unchanged`: an answer the source itself gave to a
+ *   request sent after this one, and not the cache of the price proxy, is stored, and the stored current market prices
+ *   differ from those before it, or do not. `failed`: no such answer came in time.
+ * - `reason`: set exactly for `failed`, by the run that ended it. `source_failed`: the source gave that run no answer
+ *   it could store. `limit`: the run was answered from the cache, with what the source said to an earlier request.
  * - `accepted_at`: the times of the requests accepted within the last 60 seconds. Only the database writes it. An
  *   account with `PRICE_RELOADS_PER_MINUTE` of them is refused: the trigger skips the row, so nothing changes and the
  *   statement returns no row. The row is locked while the trigger counts, so the budget holds for all instances of

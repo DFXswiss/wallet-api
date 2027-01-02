@@ -1,13 +1,14 @@
 import { PRICE_RELOAD_KEY } from '../../prices/price-reload-key';
 import type { SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
-import { SOURCE_CACHE_MS, SOURCE_REQUEST_MS } from './source-requests';
+import { ReadStatus, SOURCE_CACHE_MS } from './source-requests';
 
 /**
  * How long a reload waits for an answer of the source that is a comparison for it, counted from its request. The quote
- * job asks every 30 s, and the cache of the price proxy lives `SOURCE_CACHE_MS`: an answer that cannot come from a cache
- * filled before the request is read within a cache lifetime and one interval. Three cache lifetimes leave room for a
- * failed run and a request that was under way. A reload that is older ends as failed.
+ * job asks every 30 s, and the cache of the price proxy lives `SOURCE_CACHE_MS`: the source answers a request of the job
+ * itself within a cache lifetime and one interval. Three cache lifetimes leave room for a failed run and for a cache
+ * that another user of the proxy filled. A reload that is older ends as failed with the next answer that is no
+ * comparison for it.
  */
 export const RELOAD_BOUND_MS = 3 * SOURCE_CACHE_MS;
 
@@ -15,24 +16,33 @@ export const RELOAD_BOUND_MS = 3 * SOURCE_CACHE_MS;
 export type PriceReloadResult = 'changed' | 'unchanged';
 
 /**
- * Why a reload ended without a comparison. `source_failed`: the source gave no answer after the request. `limit`: it
- * did, but none that is known to be read from the source after the request, within `RELOAD_BOUND_MS`.
+ * Why a reload ended without a comparison, said by the run that ended it. `source_failed`: the source gave that run no
+ * answer it could store. `limit`: the run was answered from the cache of the price proxy, with what the source had said
+ * to an earlier request. Both only for a reload that waited longer than `RELOAD_BOUND_MS`.
  */
 export type PriceReloadFailure = 'source_failed' | 'limit';
 
 /** A pending reload: its name (`PRICE_RELOAD_KEY`) and the time of its request, in ms of the database clock. */
 export type PendingPriceReload = { key: string; requestedAt: number };
 
-/** What a run that found reloads reads before it asks the source; every time is of the database, in ms. */
+/** What a run that found reloads reads before it asks the source; the time is of the database, in ms. */
 export type ReloadSight = {
   now: number;
-  /** When the newest answer of the URL of the current prices was read, by any job or instance; null without one. */
-  answeredAt: number | null;
-  /** When a request to that URL began that is not known to have ended; null without one. */
-  askedAt: number | null;
   /** The stored current market prices, as one value that differs when one of them does. */
   prices: string;
 };
+
+/**
+ * The reloads a run found pending before it asked the source, all by name: `late` are those among them that have waited
+ * longer than `RELOAD_BOUND_MS`. `prices` are the stored prices then.
+ */
+export type OpenReloads = { reloads: readonly string[]; late: readonly string[]; prices: string };
+
+export const NONE_OPEN: OpenReloads = Object.freeze({
+  reloads: Object.freeze([] as string[]),
+  late: Object.freeze([] as string[]),
+  prices: '',
+});
 
 /** The reloads the answer of one run ends once its prices are stored, and the stored prices before it. */
 export type ReloadRun = { reloads: readonly string[]; prices: string };
@@ -67,30 +77,14 @@ export class PriceReloadSyncStore {
   }
 
   /**
-   * The record of the requests to the URL named `request` (`requestKey`; null where the source has no cache), the
-   * stored prices and the clock, in one statement: all of one moment, after the reloads were read and before the
+   * The stored prices and the clock, in one statement: both of one moment, after the reloads were read and before the
    * source is asked.
    */
-  async sight(request: string | null): Promise<ReloadSight> {
-    const [row] = await this.db.query<{
-      now: number | string;
-      answeredAt: number | string | null;
-      askedAt: number | string | null;
-      prices: string;
-    }>(
-      `SELECT ${MS('clock_timestamp()')} AS "now",
-         (SELECT ${MS('"answered_at"')} FROM "price_source_request" WHERE "request" = $1) AS "answeredAt",
-         (SELECT ${MS('"asked_at"')} FROM "price_source_request" WHERE "request" = $1) AS "askedAt",
-         (${PRICES}) AS "prices"`,
-      [request],
+  async sight(): Promise<ReloadSight> {
+    const [row] = await this.db.query<{ now: number | string; prices: string }>(
+      `SELECT ${MS('clock_timestamp()')} AS "now", (${PRICES}) AS "prices"`,
     );
-    const time = (value: number | string | null) => (value === null ? null : Number(value));
-    return {
-      now: Number(row.now),
-      answeredAt: time(row.answeredAt),
-      askedAt: time(row.askedAt),
-      prices: row.prices,
-    };
+    return { now: Number(row.now), prices: row.prices };
   }
 
   /** The stored current market prices now, as `sight` answers them. */
@@ -123,59 +117,62 @@ export class PriceReloadSyncStore {
  * of the current prices"). They are no reload of one asset, which `price-reload.ts` compares.
  *
  * A reload sends no request of its own. It is ended by the next answer the quote job reads that is a comparison for it:
- * an answer of a request that was sent after the reload was asked for and that cannot come from a cache of the price
- * proxy filled before it. The proxy answers a URL from its cache for `SOURCE_CACHE_MS` and does not say so. So the run
- * that first finds a reload pending reads when the newest answer of the URL was read (`price_source_request`): a cache
- * that was filled before the reload was asked for is gone `SOURCE_CACHE_MS` after that time, and every request sent from
- * then on is answered by the source or from a cache filled after the reload was asked for. That time is kept per reload
- * and never moves. A request to the URL that was under way when the reload was first found counts as answered at the
- * latest it can be (`SOURCE_REQUEST_MS`).
+ * an answer the source itself gave to a request that was sent after the reload was asked for. Every answer says where
+ * it comes from (`ReadStatus`, read from the `X-Cache-Status` of the price proxy):
  *
- * A reload that is older than `RELOAD_BOUND_MS` without such an answer ends as failed.
+ * - `fresh`: the source answered the request of this run, which was sent after the run read the pending reloads. That is
+ *   the comparison, and it ends them once its prices are stored, as changed or unchanged. A source without a cache (a
+ *   direct one, the simulator) answers every request so.
+ * - `hit`: the cache of the proxy answered with what the source said to an earlier request, which may have been sent
+ *   before the reload was asked for. It never ends a reload as changed or unchanged; the reload waits for the next run.
+ * - A stale copy of the proxy is the failure of the request (`readSource`), like no answer at all.
+ *
+ * A reload that is older than `RELOAD_BOUND_MS` does not wait any longer: the next run whose answer is no comparison
+ * ends it as failed, with the reason that run can name. Nothing is remembered between two runs, so a restart and a
+ * second instance change nothing.
  */
 export class PriceReloads {
-  /** Per pending reload: from when on (database clock, ms) a request to the source is a comparison for it. */
-  private readonly freshFrom = new Map<string, number>();
-
   constructor(
     private readonly store: Pick<PriceReloadSyncStore, 'pending' | 'sight' | 'prices' | 'end'>,
     private readonly log: Pick<SyncLogger, 'warn'>,
     private readonly job: string,
   ) {}
 
-  /**
-   * Before the source is asked: the reloads the answer of this run ends, and the stored prices to compare with. Ends
-   * the reloads that waited longer than `RELOAD_BOUND_MS` as failed. `request` names the URL that is asked
-   * (`requestKey`), null where the source answers without a cache: then every answer is a comparison.
-   */
-  async open(request: string | null): Promise<ReloadRun> {
+  /** Before the source is asked: the reloads that are pending, which of them are late, and the stored prices. */
+  async open(): Promise<OpenReloads> {
     const pending = await this.store.pending();
-    const isPending = new Set(pending.map(({ key }) => key));
-    // What is over, or what a later request of the account replaced, is forgotten.
-    [...this.freshFrom.keys()].filter((key) => !isPending.has(key)).forEach((key) => this.freshFrom.delete(key));
     if (pending.length === 0) {
       // The usual run: nobody asked, and nothing more is read.
-      return NO_RELOADS;
+      return NONE_OPEN;
     }
     // Read after the reloads: the clock is not before any of their requests.
-    const { now, answeredAt, askedAt, prices } = await this.store.sight(request);
-    const underWay = askedAt !== null && askedAt > now - SOURCE_REQUEST_MS ? askedAt + SOURCE_REQUEST_MS : -Infinity;
-    const cacheGone = Math.max(answeredAt ?? -Infinity, underWay) + SOURCE_CACHE_MS;
-    const reloads: string[] = [];
-    const late: Record<PriceReloadFailure, string[]> = { source_failed: [], limit: [] };
-    for (const { key, requestedAt } of pending) {
-      const from = this.freshFrom.get(key) ?? cacheGone;
-      this.freshFrom.set(key, from);
-      if (now - requestedAt > RELOAD_BOUND_MS) {
-        // The source answered since, but with nothing that is known to be newer than the request: its pause.
-        late[answeredAt !== null && answeredAt > requestedAt ? 'limit' : 'source_failed'].push(key);
-      } else if (now >= from) {
-        reloads.push(key);
-      }
+    const { now, prices } = await this.store.sight();
+    return {
+      reloads: pending.map(({ key }) => key),
+      late: pending.filter(({ requestedAt }) => now - requestedAt > RELOAD_BOUND_MS).map(({ key }) => key),
+      prices,
+    };
+  }
+
+  /**
+   * The request of the run was answered, from `cache`. Answers the reloads this answer ends once its prices are stored
+   * (`complete`): all that were open for a fresh answer, none for a hit, which ends the late ones as failed with
+   * `limit`. It never fails.
+   */
+  async answered(open: OpenReloads, cache: ReadStatus): Promise<ReloadRun> {
+    if (cache === 'fresh') {
+      return open.reloads.length > 0 ? { reloads: open.reloads, prices: open.prices } : NO_RELOADS;
     }
-    await this.fail(late.source_failed, 'source_failed');
-    await this.fail(late.limit, 'limit');
-    return { reloads, prices };
+    await this.fail(open.late, 'limit');
+    return NO_RELOADS;
+  }
+
+  /**
+   * The run got no answer of the source, or none it could store: ends the late reloads as failed with `source_failed`;
+   * the others wait for the next run. It never fails.
+   */
+  async unanswered(open: OpenReloads): Promise<void> {
+    await this.fail(open.late, 'source_failed');
   }
 
   /**
@@ -193,20 +190,25 @@ export class PriceReloads {
   }
 
   private async fail(keys: readonly string[], reason: PriceReloadFailure): Promise<void> {
-    if (keys.length > 0) {
-      this.log.warn('price reloads ended without a comparison', { job: this.job, reloads: keys.length, reason });
-      await this.ending(() => this.store.end(keys, 'failed', reason));
+    if (keys.length === 0) {
+      return;
+    }
+    const ended = await this.ending(() => this.store.end(keys, 'failed', reason));
+    if (ended > 0) {
+      this.log.warn('price reloads ended without a comparison', { job: this.job, reloads: ended, reason });
     }
   }
 
-  private async ending(end: () => Promise<string[]>): Promise<void> {
+  /** Answers how many reloads were ended; 0 also when the database refused. */
+  private async ending(end: () => Promise<string[]>): Promise<number> {
     try {
-      (await end()).forEach((key) => this.freshFrom.delete(key));
+      return (await end()).length;
     } catch (error) {
       this.log.warn('price reloads not ended', {
         job: this.job,
         error: error instanceof Error ? error.message : error,
       });
+      return 0;
     }
   }
 }
