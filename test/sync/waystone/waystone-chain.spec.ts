@@ -505,6 +505,7 @@ describe('the way from a recorded block to the chain of the node', () => {
         replaceUtxos: async (utxos) => {
           outputs.push(utxos);
         },
+        utxosMissed: async () => undefined,
         queuedFaucetRequests: async (tried) => queued(requests, tried),
         queuedPayments: async (tried) => queued(payments, tried),
         queuedIds: async (kind) =>

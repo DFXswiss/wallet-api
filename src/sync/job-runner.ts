@@ -4,9 +4,11 @@ import { SyncMetrics } from './metrics';
 
 /**
  * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
- * although they were due, for a job that has a budget.
+ * although they were due, for a job that has a budget. `partial` is a run that did only a part of the job's work,
+ * between two whole ones: it is no success of the job, so the last success, the last error and the health stay those of
+ * the last whole run.
  */
-export type JobResult = { lagSeconds?: number; leftOut?: number } | void;
+export type JobResult = { lagSeconds?: number; leftOut?: number; partial?: boolean } | void;
 
 /**
  * What a trigger tells a job: which of its events it was, and which input it was about, by a number that the stored input
@@ -177,6 +179,13 @@ export class JobRunner {
       if (result && typeof result.leftOut === 'number') {
         const help = 'Due series that the last run of a sync job that did not fail left out.';
         this.metrics.set('wallet_sync_job_left_out_series', help, { job: name }, result.leftOut);
+      }
+      if (result && result.partial) {
+        this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', {
+          job: name,
+          result: 'partial',
+        });
+        return;
       }
       const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
       slot.lastSuccessAt = this.now();

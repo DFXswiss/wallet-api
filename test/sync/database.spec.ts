@@ -74,9 +74,11 @@ describe('SyncDatabase', () => {
     const url = 'postgres://nobody@127.0.0.1:1/none';
     await SyncDatabase.connect(url, new MemoryLogger(), create).close();
     await SyncDatabase.connect(url, new MemoryLogger(), create, { applicationName: 'part', max: 1 }).close();
+    await SyncDatabase.connect(url, new MemoryLogger(), create, { max: 1, idleTimeoutMs: 60_000 }).close();
     expect(configs).toEqual([
       { connectionString: url, application_name: 'wallet-sync', max: 5 },
       { connectionString: url, application_name: 'part', max: 1 },
+      { connectionString: url, application_name: 'wallet-sync', max: 1, idleTimeoutMillis: 60_000 },
     ]);
   });
 
