@@ -787,7 +787,7 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   a later scan left the address out, at the later of the first scan since the address was last left out (or registered) and
   the last change of its balance (`known_at` of `waystone_portfolio_state`). The key and the holding of an account are read
   for one time of the database, taken first in the transaction that computes it (`waystoneTime`), so both say the same when
-  the 60 s end between the two.
+  the 60 s end between the two. The keys of all accounts are read the same way, in a transaction of their own.
 - History: `waystone_balance_change`, one row per script and transaction of the sync service that changed its outputs. A
   trigger on `waystone_utxo` writes it, because the outputs hold no time and a spent one is deleted. Its time is the start
   of that transaction, which one change per transaction needs, so it may lie before the outputs were stored by as long as
@@ -810,8 +810,12 @@ live/account`, also when a later scan had to leave the address out: `waystone_ad
   `balanceStale`, also when the worker that runs the Waystone job has stopped. A check written while the one before still
   counted, but committed after that had ended, is no change for the triggers; the same read finds that the balance is
   current again and requests the job. It also requests the job when the end before has passed and its timer has not fired
-  yet, even if the read before found the balance current as well: a run may have read an account as old in between. That
-  timer is not cancelled.
+  yet, even if the read before found the balance current as well. That timer is not cancelled.
+- A run beside such a change: a run first reads the state, then the keys of all accounts and each account it computes, each
+  in a snapshot of its own with the time of the database taken after it. When one of them finds another state than the first
+  read, the run requests the job once more, and the next run reads everything after that. This covers a check committed
+  between the snapshot and its time and read before the end: for its notification nothing changed, but the run read the
+  account past the end. So what a run leaves stored agrees with its first read, or the next run is already requested.
 - Safety net (`src/sync/waystone/waystone-portfolio-net.ts`): the interval of the job only finds lost events. Each run
   takes the marks (`waystone_portfolio_marks()`) before it reads the accounts; a mark whose own notification does not
   arrive within 2 s after it was taken is logged as a defect of the event path, with the number of such notifications and no

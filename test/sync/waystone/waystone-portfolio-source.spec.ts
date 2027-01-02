@@ -22,6 +22,8 @@ import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 // themselves are in test/portfolio/portfolio-waystone.db-spec.ts.
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
+/** A time of the database, which answers nothing by itself in these tests. */
+const AT = '2027-01-02 08:00:00.123456+00';
 const on = { portfolioHistory: true, waystoneRegtest: true };
 
 describe('when Waystone is part of the portfolio', () => {
@@ -119,7 +121,9 @@ describe('the safety net of the event', () => {
         return read.state ? [read.state] : [];
       }
       if (!sql.includes('"waystone_portfolio_marks"()')) {
-        return read.account?.(sql) ?? [];
+        // The time and the state of one snapshot, which a run reads also without any account.
+        const time = sql.includes('::text AS "at"') ? [{ at: AT, current: read.state?.current ?? false }] : [];
+        return read.account?.(sql) ?? time;
       }
       if (read.fail) {
         throw new Error('read failed');
@@ -432,45 +436,143 @@ describe('the safety net of the event', () => {
     });
   });
 
-  // The run looks before the end and reads the account after it; the check was written before the end, is committed after
-  // that read and told before the late timer fires. Both looks find the balances current, only the account was stored old.
-  it('computes an account again that a run read as old, when a check replaces the passed end before its timer fires', async () => {
-    const { read, db, run, stop, writeCheck, check, end, missed, warnings, triggered } = await connected();
-    /** Whether the node and the scan are current in the snapshot of the account. */
-    let current = false;
-    read.account = (sql) => {
-      if (sql.includes('"parts"')) {
-        return [{ wallet_account_id: ACCOUNT, wallets_key: 'wallets', inputs_key: `current: ${current}` }];
-      }
-      if (sql.includes('clock_timestamp()::text')) {
-        return [{ at: '2027-01-02 08:01:00.0001+00' }];
-      }
-      return sql.includes('"waystone_portfolio_state"')
-        ? [{ balance: '21000', complete: current, current_at: '1798876800000' }]
-        : [];
+  // A run looks at the state first and reads the accounts afterwards, each transaction in a snapshot of its own.
+  describe('an account whose reads and the look of the run fall on two sides of a change', () => {
+    /** The module with one account; no interval runs the job here. */
+    const withAccount = async () => {
+      const net = await connected();
+      const { db, read } = net;
+      const snapshot = {
+        /** Whether the node and the scan are current in the snapshots from now on. */
+        current: false,
+        /** What happens between the snapshot and the clock of the transaction `at`: 1 the keys, 2 the account. */
+        late: undefined as { at: number; work: () => Promise<void> } | undefined,
+      };
+      const written = (table: string) => db.calls.filter(({ sql }) => sql.includes(`INSERT INTO "${table}"`));
+      read.account = (sql) => {
+        const { current } = snapshot;
+        if (sql.includes('"parts"')) {
+          return [{ wallet_account_id: ACCOUNT, wallets_key: 'wallets', inputs_key: `current: ${current}` }];
+        }
+        if (sql.includes('::text AS "at"')) {
+          return [{ at: AT, current }];
+        }
+        if (sql.includes('"checked_at" FROM "portfolio_account"')) {
+          return written('portfolio_account')
+            .slice(-1)
+            .map(({ params }) => ({ wallet_account_id: ACCOUNT, inputs_key: params[2], checked_at: new Date() }));
+        }
+        return sql.includes('"waystone_portfolio_state"')
+          ? [{ balance: '21000', complete: current, current_at: '1798876800000' }]
+          : [];
+      };
+      const query: RecordingDb['query'] = db.query.bind(db);
+      db.query = async <R>(sql: string, params?: readonly unknown[]): Promise<R[]> => {
+        const { late } = snapshot;
+        if (late && sql.includes('::text AS "at"') && --late.at === 0) {
+          snapshot.late = undefined;
+          await late.work();
+        }
+        return query<R>(sql, params);
+      };
+      const looks = () => db.calls.filter(({ sql }) => sql.includes('AS "changesAt"')).length;
+      return {
+        ...net,
+        snapshot,
+        /** A check is committed and told, and its notification has read `state`. */
+        checkReads: async (mark: string, state: WaystoneCurrent) => {
+          const before = looks();
+          read.state = state;
+          net.writeCheck(mark);
+          net.check(mark);
+          await pollUntil(() => looks() === before + 1);
+          // What the look does with its answer comes before this.
+          await new Promise((resolve) => setImmediate(resolve));
+        },
+        /** The state of the holding as the last run that computed it stored it. */
+        holding: () => written('portfolio_holding').at(-1)?.params[3],
+      };
     };
-    /** The state of the holding each run stored. */
-    const states = () =>
-      db.calls.filter(({ sql }) => sql.includes('INSERT INTO "portfolio_holding"')).map(({ params }) => params[3]);
 
-    read.state = { current: true, at: 59_999, changesAt: 60_000 };
-    await run();
-    expect(states()).toEqual([['stale']]);
+    // The snapshot is taken before the check is committed, its clock is read after the end, and the notification of the
+    // check is read before the end: it finds the state of the look and replaces the timer.
+    it.each([
+      ['the account', 2],
+      ['the keys, which leave the account as it is stored,', 1],
+    ])(
+      'is computed again when %s is read past the end without the check that moved it, told before the end',
+      async (_case, at) => {
+        const { read, snapshot, run, stop, checkReads, holding, end, missed, warnings, triggered } =
+          await withAccount();
+        read.state = { current: false, at: 0, changesAt: null };
+        await run();
+        expect(holding()).toEqual(['stale']);
 
-    const before = triggered();
-    writeCheck('701');
-    current = true;
-    read.state = { current: true, at: 60_000.5, changesAt: 119_900 };
-    check('701');
-    await pollUntil(() => triggered() === before + 1);
-    await run();
-    expect(states()).toEqual([['stale'], ['synced']]);
-    // The late timer only asks once more, and nothing was lost.
-    end(2);
-    expect(triggered()).toBe(before + 2);
-    expect(missed()).toEqual([]);
-    expect(warnings()).toEqual([]);
-    await stop();
+        const before = triggered();
+        read.state = { current: true, at: 59_999, changesAt: 60_000 };
+        snapshot.current = true;
+        snapshot.late = {
+          at,
+          work: async () => {
+            await checkReads('701', { current: true, at: 59_999.5, changesAt: 119_900 });
+            expect(triggered()).toBe(before);
+            snapshot.current = false;
+          },
+        };
+        await run();
+        expect(snapshot.late).toBeUndefined();
+        expect(holding()).toEqual(['stale']);
+        expect(triggered()).toBe(before + 1);
+
+        // The run it asked for sees the check, and asks for no other. Only the timer of the new end is left.
+        snapshot.current = true;
+        await run();
+        expect(holding()).toEqual(['synced']);
+        expect(triggered()).toBe(before + 1);
+        end();
+        expect(missed()).toEqual([]);
+        expect(warnings()).toEqual([]);
+        await stop();
+      },
+    );
+
+    it('is computed again when it was read as current and the state is old again before the check is read', async () => {
+      const { read, snapshot, run, stop, checkReads, holding, triggered } = await withAccount();
+      const old = { current: false, at: 0, changesAt: null };
+      read.state = old;
+      snapshot.current = true;
+      const before = triggered();
+      await run();
+      expect(holding()).toEqual(['synced']);
+      expect(triggered()).toBe(before + 1);
+      // The notification finds the state of the look, so it starts nothing.
+      await checkReads('701', old);
+      expect(triggered()).toBe(before + 1);
+      snapshot.current = false;
+      await run();
+      expect(holding()).toEqual(['stale']);
+      expect(triggered()).toBe(before + 1);
+      await stop();
+    });
+
+    it('is computed again also by a check that replaces the passed end before its late timer fires', async () => {
+      const { read, snapshot, run, stop, checkReads, holding, end, missed, warnings, triggered } = await withAccount();
+      read.state = { current: true, at: 59_999, changesAt: 60_000 };
+      await run();
+      expect(holding()).toEqual(['stale']);
+      const before = triggered();
+      await checkReads('701', { current: true, at: 60_000.5, changesAt: 119_900 });
+      expect(triggered()).toBe(before + 1);
+      snapshot.current = true;
+      await run();
+      expect(holding()).toEqual(['synced']);
+      // The late timer only asks once more, and nothing was lost.
+      end(2);
+      expect(triggered()).toBe(before + 2);
+      expect(missed()).toEqual([]);
+      expect(warnings()).toEqual([]);
+      await stop();
+    });
   });
 
   it('reads when the state ends after every check it is told of, and starts no run for it', async () => {
@@ -487,7 +589,6 @@ describe('the safety net of the event', () => {
 
 describe('the holding of the live address', () => {
   const holding = { assetId: 'Waystone:BTC', source: 'waystone', decimals: 8, testValue: true, priceAsset: 'btc' };
-  const AT = '2027-01-02 08:00:00.123456+00';
   const dbOf = (state: object[], changes: object[] = []) =>
     new RecordingDb((sql) => (sql.includes('waystone_portfolio_state') ? state : changes));
 

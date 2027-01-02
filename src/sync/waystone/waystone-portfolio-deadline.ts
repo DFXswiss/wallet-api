@@ -17,8 +17,11 @@ type Deadline = { at: number; timer: unknown; fired: boolean };
 export type WaystonePortfolioDeadline = {
   /** The listener was told of a check or a scan: reads when the state ends now and sets the timer to it. */
   checked: () => Promise<void>;
-  /** The same for a run of the portfolio, before it reads the accounts; it starts no other run. */
-  look: () => Promise<void>;
+  /**
+   * The same for a run of the portfolio, before it reads the accounts; it starts no other run. Answers whether the state
+   * is current, with which the run compares what it reads afterwards; undefined after the stop.
+   */
+  look: () => Promise<boolean | undefined>;
   stop: () => void;
 };
 
@@ -38,14 +41,16 @@ export type WaystonePortfolioDeadline = {
  *   of the interval finds the balances current again. Like every check it left a mark, by which `waystonePortfolioNet`
  *   (src/sync/waystone/waystone-portfolio-net.ts) logs it.
  * - So does a check that finds the same state as the last look, but only after the armed time has passed and before its
- *   timer fired: a run that looked before that time may have read an account after it, as old, and the check replaces the
- *   timer that would have started the next run. The passed timer is not cancelled; when it fires as well, the job runs once
- *   more at most.
+ *   timer fired: that time was to start the job, and the check replaces its timer. The passed timer is not cancelled; when
+ *   it fires as well, the job runs once more at most.
+ * - A check that finds the same state before the armed time starts nothing. A run that read another state than its look,
+ *   for example past that time and without seeing the check, asks for the next run itself
+ *   (src/sync/portfolio/portfolio.module.ts).
  * - Looks take their turn, so an older answer never replaces the timer of a newer one.
  *
  * The interval of the job is the safety net here too (point 6 of the rule): when a look finds that the time known
- * beforehand has passed, whatever the state is by then, and the timer for it does not fire within `deadlineWaitMs` either, that is logged as a defect of
- * the event path, whatever other looks find meanwhile.
+ * beforehand has passed, whatever the state is by then, and the timer for it does not fire within `deadlineWaitMs`
+ * either, that is logged as a defect of the event path, whatever other looks find meanwhile.
  */
 export function waystonePortfolioDeadline(
   db: Queryable,
@@ -101,13 +106,13 @@ export function waystonePortfolioDeadline(
     waiting.set(wait, deadline);
   };
 
-  const take = async (byRun: boolean): Promise<void> => {
+  const take = async (byRun: boolean): Promise<boolean | undefined> => {
     const state = await readWaystoneCurrent(db);
     if (stopped || state === undefined) {
-      return;
+      return undefined;
     }
     const changed = known !== undefined && known.current !== state.current;
-    // Its timer is still pending. A run may have read accounts since then, also when this look finds the state as before.
+    // Its timer is still pending, and the run it was to start is due also when this look finds the state as before.
     const passed = armed !== undefined && armed.at <= state.at ? armed : undefined;
     known = state;
     if (!byRun && (changed || passed !== undefined)) {
@@ -117,18 +122,24 @@ export function waystonePortfolioDeadline(
       judge(passed);
     }
     arm(state);
+    return state.current;
   };
 
-  const look = (byRun: boolean): Promise<void> => {
+  const look = (byRun: boolean): Promise<boolean | undefined> => {
     const mine = turn.then(() => take(byRun));
     turn = mine.catch(() => undefined);
     return mine;
   };
 
   return {
-    checked: () =>
-      // The timer of the check before stays: it starts a run, which looks again.
-      look(false).catch((error) => log.warn('state of Waystone not read after a check', { error })),
+    checked: async () => {
+      try {
+        await look(false);
+      } catch (error) {
+        // The timer of the check before stays: it starts a run, which looks again.
+        log.warn('state of Waystone not read after a check', { error });
+      }
+    },
     look: () => look(true),
     stop: () => {
       stopped = true;

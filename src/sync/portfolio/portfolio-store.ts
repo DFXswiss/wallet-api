@@ -265,11 +265,13 @@ export class PortfolioStore {
     );
   }
 
-  /** The keys of every account that has a wallet, at `now` (Unix milliseconds). */
-  async accountKeys(now: number): Promise<Map<string, AccountKeys>> {
-    const params = this.wallets.fiat ? [...WINDOWS, now] : WINDOWS;
-    const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(
-      accountKeysSql('IS NOT NULL', this.wallets, '$3', 'clock_timestamp()'),
+  /** The keys of every account that has a wallet, read by `db`; `now` and `waystoneAt` as in `accountKeysOf`. */
+  async accountKeys(db: Queryable, now: number, waystoneAt?: string): Promise<Map<string, AccountKeys>> {
+    const params: unknown[] = [...WINDOWS];
+    const nowParam = `$${this.wallets.fiat ? params.push(now) : 0}`;
+    const atParam = `$${this.wallets.waystone ? params.push(waystoneAt) : 0}::timestamptz`;
+    const rows = await db.query<KeysRow & { wallet_account_id: string }>(
+      accountKeysSql('IS NOT NULL', this.wallets, nowParam, atParam),
       params,
     );
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));

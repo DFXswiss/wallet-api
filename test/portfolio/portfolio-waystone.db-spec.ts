@@ -412,8 +412,8 @@ describe('the Waystone test network in the portfolio', () => {
           work({
             query: async (sql: string, params?: readonly unknown[]) => {
               const rows = await tx.query(sql, params);
-              // Right after the key of the account was read.
-              if (sql.includes('AS "inputs_key"')) {
+              // Right after the key of the account was read, not after those of all accounts.
+              if (sql.includes('AS "inputs_key"') && params?.[2] === PRF) {
                 await pollUntil(async () => !(await readWaystoneCurrent(db))?.current);
                 crossed = true;
               }
@@ -477,8 +477,8 @@ describe('the Waystone test network in the portfolio', () => {
     await register(PRF);
     await scan([output('11', 21_000)]);
     await run();
-    const keys = async () =>
-      (await new PortfolioStore(db, { fiat: false, spark: false, waystone: true }).accountKeys(Date.now())).get(PRF);
+    const store = new PortfolioStore(db, { fiat: false, spark: false, waystone: true });
+    const keys = async () => (await store.accountKeys(db, Date.now(), (await waystoneTime(db)).at)).get(PRF);
     const before = await keys();
     expect(before?.walletsKey).toBe((await stored(PRF)).wallets_key);
     await scan([output('11', 21_000)]);
@@ -503,8 +503,9 @@ describe('the Waystone test network in the portfolio', () => {
       },
     } as unknown as SyncDatabase;
     const store = new PortfolioStore(explaining, { fiat: true, spark: true, waystone: true });
-    await store.accountKeys(Date.now());
-    await store.accountKeysOf(explaining, PRF, Date.now(), await waystoneTime(db));
+    const { at } = await waystoneTime(db);
+    await store.accountKeys(explaining, Date.now(), at);
+    await store.accountKeysOf(explaining, PRF, Date.now(), at);
     expect(plans.map((plan) => [plan.includes('"Plan"'), plan.includes('"JIT"')])).toEqual([
       [true, false],
       [true, false],
@@ -629,7 +630,9 @@ describe('the Waystone test network in the portfolio', () => {
     // 19'800 sats and a fee of 200: the output goes and its change comes back in one transaction.
     await scan([output('33', 30_000), output('22', 700, SCRIPT_2)], [SCRIPT, SCRIPT_2]);
     const ledger = async (account: string) =>
-      (await waystoneHoldings(db, account, await waystoneTime(db)))[0].data?.ledger.map(({ amount }) => String(amount));
+      (await waystoneHoldings(db, account, (await waystoneTime(db)).at))[0].data?.ledger.map(({ amount }) =>
+        String(amount),
+      );
     expect(await ledger(PRF)).toEqual(['50000', '-20000']);
     expect(await ledger(PASSWORD)).toEqual(['700']);
     // A block that left the chain and came back with the same payment at another height moved nothing.
@@ -1053,7 +1056,7 @@ describe('the Waystone test network in the portfolio', () => {
         await runner.release();
       }
       expect(await objects()).toEqual(there);
-      const [{ data }] = await waystoneHoldings(db, PRF, await waystoneTime(db));
+      const [{ data }] = await waystoneHoldings(db, PRF, (await waystoneTime(db)).at);
       expect(data).toMatchObject({ balance: 21_000n, complete: true });
       expect(data?.ledger.map(({ amount }) => amount)).toEqual([21_000n]);
     });

@@ -14,6 +14,7 @@ import { Env, integerVariable, switchesOf } from '../config';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
 import { fiatRateJob } from '../dfx/dfx-fiat-jobs';
 import { fiatHoldings } from '../dfx/fiat-portfolio-source';
+import type { Queryable } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
@@ -169,8 +170,27 @@ export function portfolioJob(
       ]);
       // Before the keys, so the run reads every write whose mark it takes, and a state that ends from now on has its timer.
       await net?.judge(db);
-      await deadline?.look();
-      const live = await store.accountKeys(started);
+      let looked = await deadline?.look();
+      /**
+       * Runs `work` in a transaction that sees one snapshot, with the time its Waystone balances are read for. When it finds
+       * another state than the look of this run, the job runs once more after this run. The state changed in between, and a
+       * check may have moved the end without this snapshot seeing it: told before the end, it finds the state of the look,
+       * starts no run and replaces the timer. So whatever a run leaves stored either agrees with its look, from which on
+       * the events find every other state, or is read again.
+       */
+      const inSnapshot = <T>(work: (tx: Queryable, waystoneAt?: string) => Promise<T>): Promise<T> =>
+        db.transaction(async (tx) => {
+          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+          const time = waystone ? await waystoneTime(tx) : undefined;
+          if (time !== undefined && looked !== undefined && time.current !== looked) {
+            looked = undefined;
+            trigger();
+          }
+          return work(tx, time?.at);
+        });
+      const live = waystone
+        ? await inSnapshot((tx, waystoneAt) => store.accountKeys(tx, started, waystoneAt))
+        : await store.accountKeys(db, started);
       const stored = await store.storedAccounts();
       await store.remove(
         db,
@@ -186,10 +206,8 @@ export function portfolioJob(
       due.sort((a, b) => (stored.get(a)?.checkedAt.getTime() ?? -1) - (stored.get(b)?.checkedAt.getTime() ?? -1));
 
       for (const account of due.slice(0, config.batch)) {
-        await db.transaction(async (tx) => {
-          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await inSnapshot(async (tx, waystoneAt) => {
           // The fiat balances count as current or stale at the time of the run, as in its keys.
-          const waystoneAt = waystone ? await waystoneTime(tx) : undefined;
           const keys = await store.accountKeysOf(tx, account, started, waystoneAt);
           if (!keys) {
             await store.remove(tx, [account]);

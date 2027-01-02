@@ -37,14 +37,22 @@ export async function takeWaystoneMarks(db: Queryable): Promise<string[]> {
   return rows.map(({ channel, mark }) => waystoneMark(channel, mark));
 }
 
+/** The time `at` of the database as text, which keeps the microseconds, and whether the node and the scan are current then. */
+export type WaystoneTime = { at: string; current: boolean };
+
 /**
- * The time of the database for which one computation of an account reads whether its Waystone balance is current: its key
+ * The time of the database for which one transaction reads whether the Waystone balances are current: the key of an account
  * and its holding must agree, also when the 60 s end between the two. The first statement of a transaction that sees one
- * snapshot: the time is taken after that, so no check or scan it sees is newer. As text, which keeps the microseconds.
+ * snapshot: the time is taken after that, so no check or scan it sees is newer. A check committed in between is not seen,
+ * also when the time is past the end it moved: `current` is what this transaction reads, for the run to compare.
  */
-export async function waystoneTime(db: Queryable): Promise<string> {
-  const [{ at }] = await db.query<{ at: string }>(`SELECT clock_timestamp()::text AS "at"`);
-  return at;
+export async function waystoneTime(db: Queryable): Promise<WaystoneTime> {
+  const [time] = await db.query<WaystoneTime>(
+    `SELECT t."at"::text AS "at", c."current"
+     FROM (SELECT clock_timestamp() AS "at") t
+     CROSS JOIN LATERAL "waystone_portfolio_current"(${PORTFOLIO_RULES_SQL}, t."at") c`,
+  );
+  return time;
 }
 
 /**
