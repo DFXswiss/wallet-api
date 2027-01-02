@@ -46,8 +46,10 @@ import type { WalletFamily } from './wallet-families';
 //   the answer of `POST /v1/wallet/bitcoin/:blockchain/prepare`, the values of its amount and fee, both from the stored
 //   prices (README.md, "BTC value"); while off, the route answers 403 `WalletFeatureDisabled` and prepare reads no
 //   price and answers without `fiat`.
-// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
-//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+// - `hardwareWallets`: the request fields `bip32Derivation` and `importId` of `POST
+//   /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32 derivation and the payment of a bound device account, and, while
+//   `walletManagement` is on as well, `POST /v1/wallet/wallets/:id/device/challenge` and `.../device`, the proof that binds
+//   one (README.md, "Hardware wallets"); while off, these routes and a prepare with either field answer 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
 // - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
 //   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
@@ -62,11 +64,11 @@ import type { WalletFamily } from './wallet-families';
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `evmHead`,
-//   `contacts`, `balanceReload`), fed by the database notifications of the triggers of the migrations
+//   `contacts`, `assetReload`, `balanceReload`), fed by the database notifications of the triggers of the migrations
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799541600000-EvmAccounts`,
 //   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799557300000-EvmLiveHeads`,
-//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`, `1799561600000-BalanceReload` and
-//   `1799580060000-EvmPayments` through one `LISTEN` connection of
+//   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents`, `1799561500000-AssetReload`,
+//   `1799561600000-BalanceReload` and `1799580060000-EvmPayments` through one `LISTEN` connection of
 //   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
 //   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
 //   says; nobody receives them then.

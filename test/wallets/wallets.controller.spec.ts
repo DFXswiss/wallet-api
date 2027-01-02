@@ -21,6 +21,7 @@ import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { MNEMONIC, WIF_MAIN, accountKey } from './fixtures';
 import { WalletNetworks } from '../../src/config/wallet-networks';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
@@ -56,6 +57,8 @@ describe('wallet routes', () => {
     addSlot: async (...args: unknown[]) => (calls.push(['addSlot', ...args]), { id: 's' }),
     removeSlot: async (...args: unknown[]) => void calls.push(['removeSlot', ...args]),
     rename: async (...args: unknown[]) => (calls.push(['rename', ...args]), { id: 'n' }),
+    deviceChallenge: async (...args: unknown[]) => (calls.push(['challenge', ...args]), { challengeId: 'c' }),
+    bindDevice: async (...args: unknown[]) => (calls.push(['bind', ...args]), { id: 'b' }),
     remove: async (...args: unknown[]) => void calls.push(['remove', ...args]),
   } as unknown as WalletsService;
   const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
@@ -94,6 +97,10 @@ describe('wallet routes', () => {
     await controller.addSlot(request, 'i', { id: 's' } as never, response);
     await controller.removeSlot(request, 'i', 's', response);
     expect(await controller.rename(request, 'i', { name: 'Savings' }, response)).toEqual({ id: 'n' });
+    expect(await controller.deviceChallenge(request, 'i', response)).toEqual({ challengeId: 'c' });
+    expect(await controller.bindDevice(request, 'i', { challengeId: 'c', signature: 's' }, response)).toEqual({
+      id: 'b',
+    });
     await controller.remove(request, 'i', response);
     expect(calls).toEqual([
       ['list', ACCOUNT, { kind: undefined, blockchain: undefined }],
@@ -106,6 +113,8 @@ describe('wallet routes', () => {
       ['addSlot', ACCOUNT, 'i', { id: 's' }],
       ['removeSlot', ACCOUNT, 'i', 's'],
       ['rename', ACCOUNT, 'i', { name: 'Savings' }],
+      ['challenge', ACCOUNT, 'i'],
+      ['bind', ACCOUNT, 'i', { challengeId: 'c', signature: 's' }],
       ['remove', ACCOUNT, 'i'],
     ]);
   });
@@ -156,6 +165,8 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     addSlot: jest.fn(async () => ({ id: 's' })),
     removeSlot: jest.fn(async () => undefined),
     rename: jest.fn(async () => ({ id: 'n' })),
+    deviceChallenge: jest.fn(async () => ({ challengeId: 'c' })),
+    bindDevice: jest.fn(async () => ({ id: 'b' })),
     remove: jest.fn(async () => undefined),
   };
   const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
@@ -170,13 +181,15 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     ['POST', `/${ID}/slots`, { id: SLOT }],
     ['POST', `/${ID}/slots/${SLOT}/delete`, {}],
     ['POST', `/${ID}/name`, { name: 'Savings' }],
+    ['POST', `/${ID}/device/challenge`, {}],
+    ['POST', `/${ID}/device`, { challengeId: ID, signature: 'x' }],
     ['POST', `/${ID}/delete`, {}],
   ];
 
   let app: INestApplication | undefined;
   let baseUrl: string;
 
-  async function start(walletManagement: boolean, walletNames = true) {
+  async function start(walletManagement: boolean, walletNames = true, hardwareWallets = true) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [WalletsController],
@@ -186,7 +199,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         SessionGuard,
         PlaintextSecretGuard,
         WalletsLimiter,
-        { provide: WalletFeatures, useValue: featuresWith({ walletManagement, walletNames }) },
+        { provide: WalletFeatures, useValue: featuresWith({ walletManagement, walletNames, hardwareWallets }) },
         { provide: SessionAccountService, useValue: accounts },
         { provide: WalletsService, useValue: service },
       ],
@@ -257,6 +270,25 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
       expect(Object.values(service).filter((route) => route.mock.calls.length > 0)).toHaveLength(1);
     },
   );
+
+  it('answers 403 for the device routes while hardwareWallets is off, before the session', async () => {
+    await start(true, true, false);
+    for (const [path, body] of [
+      [`/${ID}/device/challenge`, {}],
+      [`/${ID}/device`, { challengeId: ID, signature: 'x' }],
+    ] as const) {
+      for (const session of [false, true]) {
+        expect(await call('POST', path, body, session)).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+      }
+    }
+    untouched();
+  });
+
+  it('answers 200 for a proof challenge and a binding', async () => {
+    await start(true);
+    expect((await call('POST', `/${ID}/device/challenge`, {}, true)).status).toBe(200);
+    expect((await call('POST', `/${ID}/device`, { challengeId: ID, signature: 'x' }, true)).status).toBe(200);
+  });
 
   it('answers 201 for a new xpub wallet and 200 with the body for the existing one', async () => {
     await start(true);
@@ -386,6 +418,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         {} as never,
         featuresWith({}),
         allNetworksOn(),
+        lifetimesWith(),
       );
       const limiter = new WalletsLimiter();
       return { store, limiter, controller: new WalletsController(wallets, limiter) };

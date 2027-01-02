@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveSink } from '../../src/live-events/live-events.stream';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import {
   LIVE_FUNCTIONS,
   LIVE_HISTORY_TRIGGERS,
@@ -189,10 +190,45 @@ describe('live account events on Postgres', () => {
         addressTransactions: [{ txid: TXID, received: 1n, sent: 0n, blockHeight: 150, blockTime: null }],
       });
       await owner.query(`INSERT INTO "btc_block" VALUES ($1, 150, $2, now())`, [CHAIN, 'c'.repeat(64)]);
-      expect(await notified(() => store().rollback(149))).toEqual([`${A}:chain`]);
+      // Once with the mark to read the address again, once with the rollback itself.
+      expect(await notified(() => store().rollback(149))).toEqual([`${A}:chain`, `${A}:chain`]);
       expect(await notified(() => store().markAddressError(DESCRIPTOR_ADDRESS, new Error('x')))).toEqual([
         `${A}:chain`,
       ]);
+    });
+
+    it('notifies every account of a rollback with the transaction that rolls back, not only with the marks before it', async () => {
+      for (const [index, address] of [DESCRIPTOR_ADDRESS, REQUESTED_ADDRESS, HELD_ADDRESS, NOBODY_ADDRESS].entries()) {
+        const txid = String(index).repeat(64);
+        const block = { txid, blockHeight: 150, blockTime: null };
+        await store().saveAddressSync({
+          ...mempool('c1', 0n),
+          address,
+          confirmedBalance: 1n,
+          transactions: [{ ...block, rawHex: RAW, blockHash: 'c'.repeat(64), fee: 200n, vsize: 141 }],
+          addressTransactions: [{ ...block, received: 1n, sent: 0n }],
+          utxos: [{ txid, vout: 0, value: 1n, script: '0014', blockHeight: 150, spentByTxid: null }],
+        });
+      }
+      const heights = async () =>
+        (await owner.query(`SELECT DISTINCT "block_height" AS "height" FROM "btc_utxo"`)).map(
+          (row: { height: number | null }) => row.height,
+        );
+      const everyone = [A, B, C].map((account) => `${account}:chain`);
+      const pausing: ConstructorParameters<typeof BitcoinStore>[0] = {
+        query: sync.query.bind(sync) as never,
+        transaction: async (work) => {
+          // An app that reloads on the event of the marks still sees the confirmed coins.
+          await settle();
+          expect([...received].sort()).toEqual(everyone);
+          expect(await heights()).toEqual([150]);
+          received = [];
+          return sync.transaction(work);
+        },
+      };
+      const events = await notified(() => new BitcoinStore(pausing, CHAIN).rollback(149));
+      expect(events.sort()).toEqual(everyone);
+      expect(await heights()).toEqual([null]);
     });
 
     it('sends nothing for the bookkeeping of an address', async () => {
@@ -454,15 +490,21 @@ describe('live account events on Postgres', () => {
   it('reaches the stream of the account through the process listener on the TypeORM pool', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+    const states = new AssetStateStore(source);
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
       await pollUntil(() => hub.listening, 10);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
-      const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };
-      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
+      const sink: LiveSink = {
+        ready: jest.fn(),
+        changed: (kinds) => delivered(kinds),
+        assets: jest.fn(),
+        close: jest.fn(),
+      };
+      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
       hub.add(A, sink);
       hub.add(B, other);
       await store().saveAddressSync(mempool('e2e', 7n));

@@ -425,6 +425,16 @@ describe('portfolio job (sync service)', () => {
     await runAt(NOW + 30);
     expect(await snapshot()).toEqual({ ...before, account: { ...before.account, checked: String(NOW + 30) } });
 
+    // Prices of an asset no holding uses make no account due either, neither a current one nor a new series.
+    await source.query(`INSERT INTO "price_quote" VALUES ('ETH', 'chf', 3000, now(), now())`);
+    await source.query(
+      `INSERT INTO "price_point" VALUES ('ETH', 'chf', '1w', to_timestamp($1), 2900, now()),
+         ('ETH', 'chf', '1w', to_timestamp($2), 3000, now())`,
+      [NOW - 5 * DAY, NOW],
+    );
+    await runAt(NOW + 45);
+    expect(await snapshot()).toEqual({ ...before, account: { ...before.account, checked: String(NOW + 45) } });
+
     // A new current price: the holding, the totals, and the current points move; no other point is written.
     await source.query(`UPDATE "price_quote" SET "price" = 61234.5678, "synced_at" = now() + interval '60 seconds'`);
     await runAt(NOW + 60);

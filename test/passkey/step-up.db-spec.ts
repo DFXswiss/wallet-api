@@ -12,6 +12,7 @@ import {
 } from '../../src/passkey/passkey.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000c0a1';
 const OTHER = '00000000-0000-4000-8000-00000000c0a2';
@@ -112,6 +113,34 @@ describe('the passkey step-up on Postgres', () => {
       session_key: 'session-a',
       client_key: CLIENT.key,
     });
+  });
+
+  it('gives only the challenge of a transaction confirmation the lifetime of the deployment', async () => {
+    const short = new PasskeyService(
+      source.getRepository(PasskeyCredential),
+      source.getRepository(PasskeyChallenge),
+      { assertConfigured: () => ({ rpId: 'localhost', origin: 'https://localhost' }) } as any,
+      {} as any,
+      source,
+      {} as any,
+      allFeaturesOn(),
+      lifetimesWith({ transactionConfirmationSeconds: 60 }),
+    );
+    const target = {
+      blockchain: 'Bitcoin',
+      prepareId: '00000000-0000-4000-8000-00000000c0a3',
+      txid: 'aa'.repeat(32),
+    };
+    const begun = await short.beginConfirmation(ACCOUNT, 'session', CLIENT, target);
+    await short.beginStepUp(ACCOUNT, 'session', CLIENT);
+    const rows = await source.query(
+      `SELECT "purpose", "expires_at", "expires_at" - now() <= interval '60 seconds' AS "short"
+       FROM "passkey_challenge" ORDER BY "purpose"`,
+    );
+    expect(rows).toEqual([
+      { purpose: 'confirm', expires_at: begun.expiresAt, short: true },
+      { purpose: 'step-up', expires_at: expect.any(Date), short: false },
+    ]);
   });
 
   it('accepts one assertion once', async () => {

@@ -585,6 +585,25 @@ describe('the way from a recorded block to the chain of the node', () => {
       expect(reads()).toBe(3);
     });
 
+    it('gives the blocks of a chain that was left no room when it is handed the blocks of a run either', async () => {
+      // Just large enough for two blocks with one spend each.
+      const spends = new ChainSpends(new BlockFacts(client), 4);
+      const take = async (height: number) => spends.take(await client.getBlock(node.blockHash(height), height));
+      spend('first', A);
+      spend('second', B);
+      await take(101);
+      await take(102);
+      node.invalidate(102);
+      spend('third', C);
+      await take(102);
+      const before = reads();
+      // The block below the fork is still known, so the way is at its end without a call.
+      const walked = { spent: new Set([A, C].map(outpoint)), lowest: 101, ended: true };
+      expect(spends.since(at(102), 101, WANTED)).toEqual(walked);
+      expect(await readDown(spends, at(102), 101)).toEqual(walked);
+      expect(reads()).toBe(before);
+    });
+
     it('forgets what it read', async () => {
       const spends = new ChainSpends(new BlockFacts(client));
       spend('first', A);
@@ -1764,7 +1783,9 @@ describe('the way from a recorded block to the chain of the node', () => {
         await expect(job.run()).rejects.toThrow('the UTXOs of the live addresses were not read: ');
         expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
         expect([states, outputs]).toEqual([[['ok', null, null]], []]);
-        expect(log.messages('warn')).toEqual(['waystone regtest scan left out: the node is busy or slow']);
+        expect(log.messages('warn')).toEqual([
+          'waystone regtest scan left out: the node is busy or slow, or its answer is too large',
+        ]);
         node.handlers.scantxoutset = scantxoutset;
         await job.run();
         expect([states.at(-1)?.[0], outputs]).toEqual(['ok', [[]]]);
