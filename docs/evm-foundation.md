@@ -433,7 +433,8 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
-net of these two finds without its notification, and a mined payment its block did not tell of, is logged and counted
+net of these two finds without its notification, a mined payment its block did not tell of, and one whose nonce was used
+without a read at the heads telling of it, is logged and counted
 (`evm prepare event gap`, `evm outgoing event gap`, `evm payment event gap`). What waited before the service listened is
 no gap.
 

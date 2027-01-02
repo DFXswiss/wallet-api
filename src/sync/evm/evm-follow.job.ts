@@ -64,6 +64,8 @@ export class EvmFollowJob implements SyncJob {
   readonly nonces: EvmNonceReads;
   private readonly proof: EvmPaymentProof;
   private readonly report: ReturnType<typeof paymentReport>;
+  /** The first head this service followed the payments at. */
+  private firstHeight = Infinity;
 
   /** `onLost`: a payment has to be sent again. */
   constructor(
@@ -101,6 +103,7 @@ export class EvmFollowJob implements SyncJob {
       // Nothing can be proven without one; the first head starts it again.
       return;
     }
+    this.firstHeight = Math.min(this.firstHeight, head.height);
     const confirmed = this.confirmedHeight(head);
     await store.followBlocks(network.id, head, confirmed);
     await this.nonces.start(head);
@@ -250,6 +253,7 @@ export class EvmFollowJob implements SyncJob {
         return true;
       case 'ours':
         await this.saveMined(head, user.version, user);
+        this.noteNonceGap(payment, user.transaction.block.height);
         // The end of that version ends this one too.
         await store.saveUnseen(payment, LOOK_AGAIN_MS);
         return true;
@@ -262,6 +266,7 @@ export class EvmFollowJob implements SyncJob {
         }
         if (replaced > 0) {
           this.report.count('replaced');
+          this.noteNonceGap(payment, proof.block.height);
         } else {
           await store.saveUnseen(payment, LOOK_AGAIN_MS);
         }
@@ -288,9 +293,23 @@ export class EvmFollowJob implements SyncJob {
   /** The address of the payment was read up to its block, and that did not tell of it. */
   private noteGap(payment: EvmOutgoing, height: number): void {
     if (!payment.isNamed && payment.syncedHeight !== null && Number(payment.syncedHeight) >= height) {
-      const help = 'Mined payments the safety net found without the event of their block.';
-      this.deps.metrics.inc('wallet_sync_evm_payment_event_gaps_total', help, { network: this.deps.network.id });
-      this.report.note('evm payment event gap', payment);
+      this.countGap(payment);
     }
+  }
+
+  /**
+   * The nonce was used in this block of the confirmed depth, and no read of it at the heads since then told of that. What
+   * was there before this service saw its first head is no gap.
+   */
+  private noteNonceGap(payment: EvmOutgoing, height: number): void {
+    if (Number(payment.addressNonce) <= Number(payment.nonce) && height > this.firstHeight) {
+      this.countGap(payment);
+    }
+  }
+
+  private countGap(payment: EvmOutgoing): void {
+    const help = 'Payments the safety net found in a block, or with a used nonce, without the event of that.';
+    this.deps.metrics.inc('wallet_sync_evm_payment_event_gaps_total', help, { network: this.deps.network.id });
+    this.report.note('evm payment event gap', payment);
   }
 }

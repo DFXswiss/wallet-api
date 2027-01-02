@@ -2300,8 +2300,8 @@ the block`: a node left some of a block out, and the payment waits for a whole o
 - `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
 - `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
   (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
-  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a payment without its notification, or a mined one its
-  block did not tell of. All three are defects of the event path.
+  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a payment without its notification, a mined one its
+  block did not tell of, or one whose nonce was used while no read at the heads told of it. All three are defects of the event path.
 
 No log line names the address or the hash of a payment, only its row (`payment`).
 

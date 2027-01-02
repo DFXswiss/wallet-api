@@ -525,6 +525,25 @@ describe('a payment whose nonce is used', () => {
     expect(own.metrics.get('wallet_sync_evm_payments_total', { network: 'Base', result: 'replaced' })).toBe(1);
   });
 
+  it.each([
+    ['is a gap of the events when only the timer finds it', 60, '1', 1],
+    ['is none when a read of the nonce told of it', 60, '2', undefined],
+    ['is none when it was there before the service', null, '1', undefined],
+  ] as const)('%s', async (_name, firstHeight, addressNonce, gaps) => {
+    const own = payment([original]);
+    own.store.takeDue = async () => own.due.splice(0).map((id) => ({ ...own.row(id), addressNonce }));
+    const { follow } = own.job();
+    if (firstHeight !== null) {
+      jest.spyOn(heads, 'head').mockResolvedValueOnce({ ...HEAD, height: firstHeight } as never);
+      await follow();
+    }
+    own.options.usedAt = DEEP;
+    own.due.push('1');
+    await follow();
+    expect(own.versions).toMatchObject([{ status: 'replaced', endedHeight: DEEP }]);
+    expect(own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' })).toBe(gaps);
+  });
+
   it('gets its own block when that lists it, also where nothing says that it used the nonce', async () => {
     const own = payment([original]);
     own.options.usedAt = DEEP;

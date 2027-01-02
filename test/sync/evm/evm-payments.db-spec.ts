@@ -28,6 +28,7 @@ import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmS
 import type { SyncDatabase } from '../../../src/sync/database';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, SENDS_AT_ONCE } from '../../../src/sync/evm/evm-broadcast.job';
 import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
+import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import { rollBackPayments } from '../../../src/sync/evm/evm-payment-versions';
 import {
@@ -1838,6 +1839,8 @@ describe('the payments of an EVM network', () => {
         expect(await own.row(payment)).toMatchObject({ status });
       }
       expect(await own.row(payment)).toMatchObject({ ended_height: height });
+      // The heads told of it, not the safety net.
+      expect(own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' })).toBeUndefined();
     });
 
     it('is taken up with the reorg that took its block', async () => {
@@ -2407,6 +2410,46 @@ describe('the payments of an EVM network', () => {
       await own.head.run();
       expect(await counted()).toEqual([null, null]);
       expect(await unread(head.height)).toEqual([address]);
+    });
+
+    it('opens a payment at a dropped tip again that a node behind still names after a gap of 1,300 blocks', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.chain.mine(1);
+      await own.round();
+      const tip = await own.real.block(own.chain.height());
+      expect(await own.row(payment)).toMatchObject({ height: String(tip.height) });
+      own.chain.reorg(1, { drop: true });
+      own.chain.mine(1_300);
+      const behind: EvmProvider = Object.assign(Object.create(own.real), {
+        block: async (at: 'latest' | number) => (at === tip.height ? tip : own.real.block(at)),
+      });
+      const store = new EvmStore(db);
+      const head = new EvmHeadJob({
+        network: EVM_NETWORKS.Base,
+        chainId: EVM_NETWORKS.Base.simulatedChainId,
+        provider: behind,
+        store,
+        confirmChain: async () => undefined,
+        metrics: own.metrics,
+        log: own.log,
+      });
+      // The word of that node keeps the tip at first, and no receipt tells what became of the payment.
+      await head.run();
+      await own.broadcast.follow();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: String(tip.height) });
+      for (let run = 0; run < 20 && (await store.unlinkedHeight('Base')) !== null; run += 1) {
+        own.chain.mine(1);
+        await head.run();
+      }
+      expect(await store.unlinkedHeight('Base')).toBeNull();
+      expect((await store.checkpoints('Base')).map(({ hash }) => hash)).not.toContain(tip.hash);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+      // Nobody has it anymore: once its nonce was read on the new chain, the next look has it sent again.
+      await own.broadcast.follow();
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.chain.pending(payment.hash)).toBeDefined();
     });
 
     it('writes nothing for a head a reorg took', async () => {
