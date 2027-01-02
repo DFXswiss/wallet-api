@@ -361,6 +361,58 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     );
   });
 
+  const WALLET = '00000000-0000-4000-8000-0000000000e1';
+  const releases: [string, Partial<NewPrepared>, (tx: SpendTransaction) => Promise<unknown>][] = [
+    ['of the addresses', {}, (tx) => tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS])],
+    ['of the wallet', {}, (tx) => tx.releaseWalletPrepares(ACCOUNT, WALLET)],
+    [
+      'that replace a payment',
+      { replacesTxid: txid('b'), replacementKind: 'speedUp' },
+      (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT),
+    ],
+    ['of a parent', { parentTxid: txid('b') }, (tx) => tx.endPreparedChildren(txid('b'), ACCOUNT)],
+  ];
+
+  it.each(releases)('locks the prepares %s by id, as a release of a key does', async (_name, of, release) => {
+    const [low, high] = ['00000000-0000-4000-8000-000000000001', 'ffffffff-ffff-4fff-bfff-ffffffffffff'];
+    // The one with the higher id lies first in the table and in the indexes.
+    for (const [id, ttlMs] of [
+      [high, 60_000],
+      [low, 120_000],
+    ] as const) {
+      const row = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ...of, ttlMs })));
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "id" = $1, "encrypted_secret_id" = $2 WHERE "id" = $3`, [
+        id,
+        WALLET,
+        row.id,
+      ]);
+    }
+    const other = owner.createQueryRunner();
+    await other.startTransaction();
+    let releasing: Promise<unknown> = Promise.resolve();
+    try {
+      const lock = (id: string) =>
+        other.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
+      await lock(low);
+      releasing = store.underSpendLock(REGTEST, ACCOUNT, release);
+      releasing.catch(() => undefined);
+      await pollUntil(async () => {
+        const [{ n }] = await owner.query(
+          `SELECT count(*)::int AS "n" FROM pg_stat_activity
+           WHERE "datname" = current_database() AND cardinality(pg_blocking_pids("pid")) > 0`,
+        );
+        return n > 0;
+      });
+      // It waits for the lower id and holds no higher one, so the other transaction goes on.
+      await lock(high);
+    } finally {
+      await other.rollbackTransaction();
+      await other.release();
+      await releasing;
+    }
+    expect(await store.countLive(ACCOUNT)).toBe(0);
+  });
+
   it('reads the spendable outputs largest value first, at most the limit', async () => {
     await utxo('a', 0);
     await utxo('b', 0);
@@ -399,6 +451,10 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
         status: 503,
         code: 'SpendLockBusy',
+      });
+      // Every route that takes the lock names the wait, in the body and as `Retry-After`.
+      await expect(waiting.underSpendLock(REGTEST, null, work)).rejects.toMatchObject({
+        response: { code: 'SpendLockBusy', retryAfter: 5 },
       });
       expect(work).not.toHaveBeenCalled();
     } finally {
@@ -688,8 +744,12 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       });
       expect(first).toBe(true);
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
-      await pollUntil(() => payloads.length >= 2);
-      expect(payloads).toEqual([undefined, REGTEST]);
+      await pollUntil(() => payloads.length >= 3);
+      // The row names itself, and the notification of an earlier image follows.
+      const [{ id }] = await owner.query(`SELECT "id" FROM "btc_outgoing_transaction" WHERE "prepare_id" = $1`, [
+        record.id,
+      ]);
+      expect(payloads).toEqual([undefined, `${REGTEST}:${id}`, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
       ).resolves.toBe(false);
@@ -1108,10 +1168,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const rows = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
       tx.derivations(ACCOUNT, [...asked, 'bcrt1qreceive', 'bcrt1qunknown']),
     );
+    const registered = { descriptorId: own.id, descriptor: own.descriptor, publicKey: null, keyMissing: false };
     expect(rows).toEqual([
-      { address: 'bcrt1qchange', descriptorId: own.id, descriptor: own.descriptor, chain: 1, index: 3 },
-      { address: 'bcrt1qclaimed', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 1 },
-      { address: 'bcrt1qreceive', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 0 },
+      { address: 'bcrt1qchange', ...registered, chain: 1, index: 3 },
+      { address: 'bcrt1qclaimed', ...registered, chain: 0, index: 1 },
+      { address: 'bcrt1qreceive', ...registered, chain: 0, index: 0 },
     ]);
     const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) => tx.derivations(OTHER, asked));
     expect(theirs.map((row) => row.address)).toEqual(['bcrt1qtheirs']);

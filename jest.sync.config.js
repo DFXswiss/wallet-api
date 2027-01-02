@@ -7,7 +7,8 @@
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
 // CoinTracking export, of the wallets
-// of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
+// of an account (routes, migration `1799010000000-WalletManagement`) with the device accounts of hardware wallets
+// (migrations `1799470000000-DeviceAccounts` and `1799578200000-DeviceAccountIndexes`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
@@ -85,6 +86,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The lifetimes of the challenges, settings of the environments.
+    '<rootDir>/test/wallet-lifetimes.spec.ts',
     // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
     '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
@@ -193,6 +196,7 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    'src/bitcoin/spend-lock.ts',
     // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
     'src/bitcoin/transaction-confirmations.ts',
     'src/bitcoin/transaction-confirmation.controller.ts',
@@ -262,6 +266,11 @@ module.exports = {
     // The wallets of an account (endpoint side).
     'src/wallets/**/*.ts',
     'src/migrations/1799010000000-WalletManagement.ts',
+    // The device account of a hardware wallet: its binding and the proof of its key.
+    'src/migrations/1799470000000-DeviceAccounts.ts',
+    'src/migrations/1799578200000-DeviceAccountIndexes.ts',
+    'src/bitcoin/signed-message.ts',
+    'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',

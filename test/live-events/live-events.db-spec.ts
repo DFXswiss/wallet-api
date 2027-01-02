@@ -190,10 +190,45 @@ describe('live account events on Postgres', () => {
         addressTransactions: [{ txid: TXID, received: 1n, sent: 0n, blockHeight: 150, blockTime: null }],
       });
       await owner.query(`INSERT INTO "btc_block" VALUES ($1, 150, $2, now())`, [CHAIN, 'c'.repeat(64)]);
-      expect(await notified(() => store().rollback(149))).toEqual([`${A}:chain`]);
+      // Once with the mark to read the address again, once with the rollback itself.
+      expect(await notified(() => store().rollback(149))).toEqual([`${A}:chain`, `${A}:chain`]);
       expect(await notified(() => store().markAddressError(DESCRIPTOR_ADDRESS, new Error('x')))).toEqual([
         `${A}:chain`,
       ]);
+    });
+
+    it('notifies every account of a rollback with the transaction that rolls back, not only with the marks before it', async () => {
+      for (const [index, address] of [DESCRIPTOR_ADDRESS, REQUESTED_ADDRESS, HELD_ADDRESS, NOBODY_ADDRESS].entries()) {
+        const txid = String(index).repeat(64);
+        const block = { txid, blockHeight: 150, blockTime: null };
+        await store().saveAddressSync({
+          ...mempool('c1', 0n),
+          address,
+          confirmedBalance: 1n,
+          transactions: [{ ...block, rawHex: RAW, blockHash: 'c'.repeat(64), fee: 200n, vsize: 141 }],
+          addressTransactions: [{ ...block, received: 1n, sent: 0n }],
+          utxos: [{ txid, vout: 0, value: 1n, script: '0014', blockHeight: 150, spentByTxid: null }],
+        });
+      }
+      const heights = async () =>
+        (await owner.query(`SELECT DISTINCT "block_height" AS "height" FROM "btc_utxo"`)).map(
+          (row: { height: number | null }) => row.height,
+        );
+      const everyone = [A, B, C].map((account) => `${account}:chain`);
+      const pausing: ConstructorParameters<typeof BitcoinStore>[0] = {
+        query: sync.query.bind(sync) as never,
+        transaction: async (work) => {
+          // An app that reloads on the event of the marks still sees the confirmed coins.
+          await settle();
+          expect([...received].sort()).toEqual(everyone);
+          expect(await heights()).toEqual([150]);
+          received = [];
+          return sync.transaction(work);
+        },
+      };
+      const events = await notified(() => new BitcoinStore(pausing, CHAIN).rollback(149));
+      expect(events.sort()).toEqual(everyone);
+      expect(await heights()).toEqual([null]);
     });
 
     it('sends nothing for the bookkeeping of an address', async () => {
