@@ -1857,8 +1857,12 @@ export class SparkWallets {
           left.forEach((id) => live.uncounted.delete(id));
           if (exact) {
             received.forEach((_sats, id) => live.counted.set(id, 0));
-          } else if (followed && live.eventAt < checkedAt) {
-            this.logGap(wallet, 'balance', 1);
+          } else {
+            // It may hold a transfer whose arrival is named only later (`eventTaken`).
+            live.unexplained = true;
+            if (followed && live.eventAt < checkedAt) {
+              this.logGap(wallet, 'balance', 1);
+            }
           }
           // Before the first sync of this open there is no balance to compare with; that sync stores its own.
           if (wallet.balanceSats !== undefined) {
@@ -2254,7 +2258,8 @@ export class SparkWallets {
         live.syncedSats ??= (await this.deps.store.lastSync(wallet.accountId))?.balanceSats ?? null;
       }
       // A balance of the SDK that is not what the payments explain: a transfer that still counts as waiting may be in it.
-      const explained = this.leastSats(wallet, [...paid]) === syncedSats;
+      const least = this.leastSats(wallet, [...paid]);
+      const explained = least === syncedSats;
       const claimed = [...paid].filter((id) => live.incoming.has(id));
       this.suspectClaims(wallet, claimed);
       // A payment left after this sync began, or a transfer was claimed whose leaves this sync had not read: its balance
@@ -2276,7 +2281,12 @@ export class SparkWallets {
         }
         // Hidden in the statement that stores this balance (`incomingOf`).
         uncertain = !explained && this.holdWaiting(live) && this.events !== undefined;
-        live.unexplained = !explained && this.events !== undefined;
+        // It stays so until the payment that explains it is listed: the next sync with the same balance explains nothing.
+        if (!explained && least !== null) {
+          live.unexplained = this.events !== undefined;
+        } else if (explained && changed.size > 0) {
+          live.unexplained = false;
+        }
         live.syncedSats = syncedSats;
         live.sent = new Map(live.uncounted);
         live.counted.clear();
@@ -2294,11 +2304,14 @@ export class SparkWallets {
       wallet.unreported = false;
       // A sync whose balance is older than the stored one has compared nothing: the sync that follows stores its own,
       // answers the reloads and ends the refresh (`syncEnded` leaves a refresh that was not ended to the next sync).
-      const carried = outdated && !refusal && !claim.syncError;
-      if (carried) {
-        // Only what was asked for needs that sync: without a refresh or a reload the stored balance is the newer one.
-        live.syncAgain ||= live.refreshing !== null || claim.reloads.length > 0;
-        live.refreshing = null;
+      // Only what was asked for needs that sync: without a refresh or a reload the stored balance is the newer one. A
+      // refresh whose sync was refused or failed ends with that code all the same; its reload stays open.
+      if (outdated) {
+        const carried = live.refreshing !== null && !refusal && !claim.syncError;
+        live.syncAgain ||= carried || claim.reloads.length > 0;
+        if (carried) {
+          live.refreshing = null;
+        }
       } else {
         // Also after a refused claim: the balance is the one the operators say, without the transfer that still waits.
         claim.reloads.forEach((key) => this.deps.balanceReloads?.answered(key));

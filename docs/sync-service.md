@@ -1055,10 +1055,12 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     them out of `incoming`, and the operators are asked at once. A transfer shows as waiting again only when an answer to
     a question put after that balance says that nobody has begun to claim it (`SENDER_KEY_TWEAKED`); until then, or when
     it was claimed, it does not show beside the balance. When the operators do not answer, the next check asks again.
-    The same holds for a transfer whose arrival is named only after such a balance was stored: it is asked for at once
-    and shows when the answer says that it still waits. A sync whose balance is older than the stored one, because a
-    payment left or a claim ended after it began, stores none; it ends no refresh and answers no reload of the
-    balances, which the sync that follows does with its own balance.
+    The same holds for a transfer whose arrival is named only after such a balance was stored, by a sync or by a quick
+    comparison that raised the balance: it is asked for at once and shows when the answer says that it still waits.
+    That caution ends when a sync lists the payment that explains the balance, not with a sync that only reads the same
+    balance again. A sync whose balance is older than the stored one, because a payment left or a claim ended after it
+    began, stores none; it answers no reload of the balances and ends no refresh, unless it failed or its claim was
+    refused, which ends the refresh with that code. The sync that follows does both with its own balance.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
