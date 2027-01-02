@@ -8,6 +8,7 @@ import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
 import { LiveEventAccounts } from '../../../src/live-events/live-event-accounts';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import { ADDRESSES_PER_LOOK, LIVE_EVENTS_LIMITS } from '../../../src/live-events/live-events.hub';
 import {
   ACCOUNT_STATE_FUNCTION,
   DEURO_FRANKENCOIN_ACCOUNT_TABLES,
@@ -594,6 +595,29 @@ describe('the state per address of dEUROFrankencoin', () => {
       } finally {
         await runner.release();
       }
+      // As many streams as a process has, half of them of accounts that share one address with as many others again.
+      const shared = addressOf(count + 1);
+      await source.query(
+        `WITH accounts AS (
+           INSERT INTO "wallet_account" ("id") SELECT gen_random_uuid() FROM generate_series(1, $1::integer) RETURNING "id"
+         )
+         INSERT INTO "evm_account_address" ("wallet_account_id", "address") SELECT "id", $2 FROM accounts`,
+        [count, shared],
+      );
+      const half = LIVE_EVENTS_LIMITS.perProcess / 2;
+      const streams: { id: string }[] = await source.query(
+        `(SELECT "wallet_account_id" AS "id" FROM "evm_account_address" WHERE "address" <= $1)
+         UNION ALL (SELECT "wallet_account_id" FROM "evm_account_address" WHERE "address" = $2 LIMIT $3)`,
+        [addressOf(half), shared, half],
+      );
+      const ids = streams.map(({ id }) => id);
+      expect(ids).toHaveLength(LIVE_EVENTS_LIMITS.perProcess);
+      const live = new LiveEventAccounts(source);
+      const page = Array.from({ length: ADDRESSES_PER_LOOK }, (_, index) => addressOf(index + 1));
+      const lookFor = (addresses: Hex[]) => timed('accounts of changed addresses', () => live.having(addresses, ids));
+      expect((await lookFor(page)).sort()).toEqual(ids.slice(0, half).sort());
+      expect((await lookFor([shared])).sort()).toEqual(ids.slice(half).sort());
+      expect(await lookFor([...page.slice(1), shared])).toHaveLength(2 * half - 1);
       console.log(`state per address, longest time in ms of ${count} addresses ${JSON.stringify(times)}`);
       // The hook of the next test would delete them row by row, longer than a hook may take.
       await source.query('TRUNCATE "wallet_account" CASCADE');
@@ -1014,7 +1038,11 @@ describe('the state per address of dEUROFrankencoin', () => {
     it('is stored and read before it has run, and read again after it, each wallet once', async () => {
       const head = blockAt(100);
       const ids = [await account(A, 'prf'), await account(B, 'password', 1_000_000)];
+      // The same sync service runs on when the migration is taken back, and when it runs again.
       const own = new DeuroFrankencoinAccountsStore(db);
+      await checkpoint(blockAt(99));
+      expect(await own.save(blockAt(99), [stateOf(A, blockAt(99)), stateOf(B, blockAt(99))])).toEqual([A, B]);
+      expect(await accounts()).toMatchObject(Array(2).fill({ fps_balance: '5', balances_hash: hashOf(99) }));
       await before(async () => {
         await checkpoint(head);
         expect(await own.save(head, [stateOf(A, head), stateOf(B, head)])).toEqual([A, B]);
@@ -1083,8 +1111,25 @@ describe('the state per address of dEUROFrankencoin', () => {
     const bounds = new DeuroFrankencoinBounds1799573500000();
     const shares = new DeuroFrankencoinShares1799579400000();
     const runner = source.createQueryRunner();
+    /** The columns of the state, and every trigger and function that tells of it. */
+    const schema = async () => [
+      await runner.query(
+        `SELECT attname, format_type(atttypid, atttypmod) AS "type", attnotnull FROM pg_attribute
+         WHERE attrelid = '"deuro_frankencoin_account"'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attname`,
+      ),
+      await runner.query(
+        `SELECT pg_get_triggerdef("oid") AS "trigger" FROM pg_trigger
+         WHERE NOT tgisinternal AND tgrelid::regclass::text = ANY($1) ORDER BY 1`,
+        [[...DEURO_FRANKENCOIN_ACCOUNT_TABLES, 'evm_account_address']],
+      ),
+      await runner.query(
+        `SELECT proname, regexp_replace(prosrc, '\\s+', ' ', 'g') AS "body", proacl::text FROM pg_proc
+         WHERE proname LIKE 'deuro_frankencoin_%' ORDER BY proname`,
+      ),
+    ];
     try {
       await shares.down(runner);
+      const after = await schema();
       await bounds.down(runner);
       await migration.down(runner);
       for (const table of DEURO_FRANKENCOIN_ACCOUNT_TABLES) {
@@ -1093,6 +1138,8 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await runner.query('SELECT to_regproc($1) AS "fn"', [ACCOUNT_STATE_FUNCTION])).toEqual([{ fn: null }]);
       await migration.up(runner);
       await bounds.up(runner);
+      // Taken back, the migration of the balances leaves nothing behind and nothing changed.
+      expect(after).toEqual(await schema());
       await shares.up(runner);
       await save(A, blockAt(1), { savings: [V2, V3] });
       expect(await savings()).toHaveLength(2);

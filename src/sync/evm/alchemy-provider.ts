@@ -29,6 +29,7 @@ import {
   EvmBlockUnknown,
   EvmCall,
   EvmFeeData,
+  EvmHead,
   EvmHeadListener,
   EvmIndexedTransfer,
   EvmProvider,
@@ -121,7 +122,7 @@ export class AlchemyProvider implements EvmProvider {
     return this.ask('eth_chainId', [], parseQuantity);
   }
 
-  async block(height: 'latest' | number): Promise<EvmBlock | null> {
+  async block(height: 'latest' | number): Promise<EvmHead | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
     return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
   }
@@ -453,10 +454,11 @@ export class AlchemyProvider implements EvmProvider {
 
 const valueOf = (result: MulticallResult): bigint | null => (result.success ? decodeUint(result.data) : null);
 
-function parseBlock(block: Json): EvmBlock {
+function parseBlock(block: Json): EvmHead {
   return {
     height: parseSmallQuantity(block.number),
     hash: parseHash(block.hash),
+    parentHash: parseHash(block.parentHash),
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
   };
 }

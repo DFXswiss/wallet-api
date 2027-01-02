@@ -169,14 +169,6 @@ export class DeuroFrankencoinService {
     }
     const { address, state } = stored;
     const now = Date.now();
-    if (!state.isKnown) {
-      return {
-        address: checksumAddress(address),
-        savings: null,
-        shares: null,
-        state: { ...stateAt(state.block, now), block: null },
-      };
-    }
     const rates = await this.store.savingsRates();
     const savingsOf = (version: SavingsVersion): SavingsPositionDto => {
       const rate = rates.find((candidate) => candidate.version === version);

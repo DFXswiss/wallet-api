@@ -581,14 +581,14 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       expect(body.shares).toMatchObject({ redeemable: true, redeemableFrom: null });
     });
 
-    it('names neither the block nor anything read at it while the row is not known', async () => {
+    it('answers a row that is not known like one that was never read', async () => {
       const row = accountRow({ is_known: false, fps: '100', wfps: '7' });
       const { get, query } = await start({}, { account: [row] });
       expect((await get(ACCOUNT)).body).toEqual({
         address: CHECKSUMMED,
         savings: null,
         shares: null,
-        state: { block: null, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false },
+        state: null,
       });
       // Nor does it need the rates.
       expect(query).toHaveBeenCalledTimes(1);

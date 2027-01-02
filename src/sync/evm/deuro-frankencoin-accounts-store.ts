@@ -54,11 +54,21 @@ const LACKS_BALANCES = `(to_jsonb(s) ? 'balances_hash' AND to_jsonb(s)->>'balanc
 const hasPosition = (position: SavingsAccount): boolean =>
   position.saved > 0n || position.accruedInterest > 0n || position.claimableInterest > 0n || position.nonCompounding;
 
+/**
+ * Whether the migration `1799579400000-DeuroFrankencoinShares` has run. Asked with each write, so a running sync service
+ * goes on when the migration runs and when it is taken back. A state stored without the balances just before it runs is
+ * read again (`LACKS_BALANCES`); a write it is taken back under fails, and the next run reads again.
+ */
+async function hasBalances(tx: Queryable): Promise<boolean> {
+  const rows = await tx.query(
+    `SELECT 1 FROM pg_attribute WHERE attrelid = '"deuro_frankencoin_account"'::regclass
+       AND attname = 'balances_hash' AND NOT attisdropped`,
+  );
+  return rows.length > 0;
+}
+
 /** The tables of the state per address of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinAccountsStore {
-  /** Whether the table was seen with the columns of the balances: then it has them for good. */
-  private keepsBalances = false;
-
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
   /**
@@ -193,7 +203,7 @@ export class DeuroFrankencoinAccountsStore {
       if (!(await lockHead(tx, 'Ethereum', block))) {
         return null;
       }
-      const ownColumns = (await this.hasBalances(tx)) ? ['fps_balance', 'wfps_balance', 'balances_hash'] : [];
+      const ownColumns = (await hasBalances(tx)) ? ['fps_balance', 'wfps_balance', 'balances_hash'] : [];
       const columns = ownColumns.map((name) => `, "${name}"`).join('');
       const values = ownColumns.length > 0 ? ', s."fpsBalance", s."wfpsBalance", $3' : '';
       const updates = ownColumns.map((name) => `, "${name}" = EXCLUDED."${name}"`).join('');
@@ -264,20 +274,5 @@ export class DeuroFrankencoinAccountsStore {
       );
       return [...stored];
     });
-  }
-
-  /**
-   * Whether the migration `1799579400000-DeuroFrankencoinShares` has run. A state stored without the balances just before
-   * it is read again (`LACKS_BALANCES`).
-   */
-  private async hasBalances(tx: Queryable): Promise<boolean> {
-    if (!this.keepsBalances) {
-      const rows = await tx.query(
-        `SELECT 1 FROM pg_attribute WHERE attrelid = '"deuro_frankencoin_account"'::regclass
-           AND attname = 'balances_hash' AND NOT attisdropped`,
-      );
-      this.keepsBalances = rows.length > 0;
-    }
-    return this.keepsBalances;
   }
 }

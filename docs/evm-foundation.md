@@ -161,7 +161,7 @@ failure (`EvmBlockUnknown`): it says nothing about the address that was asked fo
 - Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
 - New blocks as events: `eth_subscribe` with `newHeads` over a WebSocket of the same endpoint, one connection per network
   ([reference](https://www.alchemy.com/docs/reference/newheads)). It exists on all six networks, and each event holds the
-  height, the hash and the time of its block. After a reorg the new blocks are told again.
+  height, the hash, the parent hash and the time of its block. After a reorg the new blocks are told again.
 - Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90), which names its blocks; `eth_gasPrice` on
   BinanceSmartChain, which names none.
 - Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
@@ -340,7 +340,7 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 - **`evm.<network>.head`**, on each new block the subscription tells of and on the `NOTIFY` of a request of a user,
   together at most twice a second; at the latest every 15 s: head, comparison with the last checkpoint, fees. 30 to 80 CU
-  a run; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
+  a run while it is at most two blocks behind, and 20 more for each further block, up to 40; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
   after the told one is stored, 20 CU, and 20 more when it is another one, once for all users of the network.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
@@ -695,15 +695,21 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
     for any range at once, 480 CU and at most 240 more for the look at the end.
   - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
     difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
-- **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
-  last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
+- **Reorg.** `head` compares its last checkpoint with the chain the new head names itself: each block names the hash of
+  its parent, so the next block costs no request, and of the blocks between each one read by its height must be the one
+  the block above it names (`src/sync/evm/evm-head-chain.ts`). A node that is behind still answers a height with the
+  block a reorg replaced; such an answer proves nothing and is asked for again after 0.1, 0.25 and 0.5 s, and the head is
+  not stored when that does not help. Farther than 40 blocks below the head (`MAX_READ_BLOCKS`, 8 minutes on Ethereum)
+  the answer for the height alone counts.
+  With another hash it walks the checkpoints down to the last one that still holds; while the nodes do not agree on the
+  blocks between, one that is not confirmed yet counts as gone. Then, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again. A trigger holds that checkpoint for its writes
+  valid block gets the height 0 in the same transaction, so it is read again, and the state of its contracts goes. A trigger holds that checkpoint for its writes
   as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.

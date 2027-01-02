@@ -90,7 +90,7 @@ export async function readContractState(provider: Pick<EvmProvider, 'read'>): Pr
 
 export type DeuroFrankencoinDependencies = {
   provider: Pick<EvmProvider, 'read'>;
-  store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReloads' | 'completeReloads'>;
+  store: Pick<DeuroFrankencoinStore, 'newestCheckpoint' | 'save' | 'pendingReloads' | 'completeReloads'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
   log: Pick<SyncLogger, 'warn'>;
@@ -250,8 +250,13 @@ export class DeuroFrankencoinJob implements SyncJob {
     // `confirmChain` asks the provider as well while the chain id is not confirmed.
     this.readAt = performance.now();
     await confirmChain();
+    const since = await store.newestCheckpoint();
     const state = await readContractState(provider);
-    const stored = await store.save(state);
+    const stored = await store.save(state, since);
+    if (stored === null) {
+      // A reorg came during the read. The head that ended it starts the next run, which also ends the reloads.
+      return {};
+    }
     this.judgeHead(stored.height, heads, asked);
     const ageMs = Math.max(0, this.now() - stored.time.getTime());
     if (ageMs > STATE_MAX_AGE_MS) {

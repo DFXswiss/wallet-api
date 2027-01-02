@@ -1,9 +1,10 @@
 import { WalletFamilies } from '../../src/config/wallet-families';
 import type { EvmAddressRequests } from '../../src/evm/evm-address-requests';
+import type { Hex } from '../../src/evm/evm-hex';
 import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
 import { LiveEventAccounts } from '../../src/live-events/live-event-accounts';
 import { parseLiveNotification } from '../../src/live-events/live-events.channel';
-import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
+import { ADDRESSES_PER_LOOK, LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -356,7 +357,7 @@ describe('the live events hub', () => {
       expect(a.changed).not.toHaveBeenCalled();
     });
 
-    it('tells every stream to reload when the look fails, and looks again for the next change', async () => {
+    it('looks again when a look fails, and then tells the accounts that have it alone', async () => {
       const having = jest.fn<Promise<string[]>, []>(async () => [A]);
       having.mockRejectedValueOnce(new Error('no connection'));
       const hub = hubWith({ having });
@@ -365,10 +366,49 @@ describe('the live events hub', () => {
       hub.add(B, b);
       hub.notify(`${ADDRESS}:deuroFrankencoin`);
       await passTime();
-      expect([a.ready.mock.calls.length, b.ready.mock.calls.length, a.changed.mock.calls.length]).toEqual([1, 1, 0]);
+      expect(having).toHaveBeenCalledTimes(2);
+      expect([a.changed.mock.calls, b.changed.mock.calls]).toEqual([[[['deuroFrankencoin']]], []]);
+    });
+
+    it('tells every stream of that kind alone when both looks fail, and goes on with the next change', async () => {
+      const having = jest.fn<Promise<string[]>, []>(async () => [A]);
+      having.mockRejectedValueOnce(new Error('no connection')).mockRejectedValueOnce(new Error('no connection'));
+      const hub = hubWith({ having });
+      const [a, b] = [sink(), sink()];
+      hub.add(A, a);
+      hub.add(B, b);
       hub.notify(`${ADDRESS}:deuroFrankencoin`);
       await passTime();
-      expect(a.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
+      hub.notify(`${OTHER_ADDRESS}:deuroFrankencoin`);
+      await passTime();
+      expect(having).toHaveBeenCalledTimes(3);
+      expect(a.changed.mock.calls).toEqual([[['deuroFrankencoin']], [['deuroFrankencoin']]]);
+      expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
+      // `ready` would have each app read everything again.
+      expect([a.ready, b.ready].flatMap(({ mock }) => mock.calls)).toEqual([]);
+    });
+
+    it('looks for a bounded number of addresses at a time, one look after the other', async () => {
+      let running = 0;
+      const having = jest.fn(async (_addresses: readonly Hex[]) => {
+        running += 1;
+        expect(running).toBe(1);
+        await Promise.resolve();
+        running -= 1;
+        return [A];
+      });
+      const hub = hubWith({ having });
+      const a = sink();
+      hub.add(A, a);
+      const addresses = Array.from({ length: 2 * ADDRESSES_PER_LOOK + 2 }, (_, index): Hex => {
+        return `0x${index.toString(16).padStart(40, '0')}`;
+      });
+      addresses.forEach((address) => hub.notify(`${address}:deuroFrankencoin`));
+      await passTime();
+      // The first one came alone; the others were waiting when its look ended.
+      expect(having.mock.calls.map(([page]) => page.length)).toEqual([1, ADDRESSES_PER_LOOK, ADDRESSES_PER_LOOK, 1]);
+      expect(having.mock.calls.flatMap(([page]) => page)).toEqual(addresses);
+      expect(a.changed).toHaveBeenCalledTimes(1);
     });
   });
 

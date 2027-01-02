@@ -1864,7 +1864,8 @@ The quote is the same for every account and says nothing about the holding time 
 403 `WalletFamilyDisabled` (`evm` off), 403 `WalletNetworkDisabled` (`Ethereum` off), 403 `WalletFeatureDisabled`
 (`dEUROFrankencoin` off), 401 without a live session, 400 `ExchangeRouteInvalid`, 400 `ExchangeAmountInvalid` (missing,
 repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `ExchangeSlippageInvalid` (no integer from
-10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet, 503 `ContractStateStale`
+10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet, also for the moment
+after a reorg replaced its block until it is read again, 503 `ContractStateStale`
 while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
 
 **The hard rule on events** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
@@ -1946,7 +1947,8 @@ the balances and the redemption in one call.
   `interest` is what the contract itself answered as the interest not settled yet, at the block of `state`; the service
   adds nothing for the time since. `claimableInterest` is interest that is set aside, and `nonCompounding` says that
   settled interest goes there instead of into the savings; `v2` knows neither, so they are 0 and false. `rate` is the
-  entry of the contract in `GET savings/rates`, with a state of its own and null while the rates were never read. Its
+  entry of the contract in `GET savings/rates`, with a state of its own and null while the rates were never
+  read, and after a reorg replaced their block until they are read again. Its
   `actions` say what the contract is offered for: `v3` takes deposits, `v2` only pays out.
 - `shares`: `fps` and `wfps` are the balances, each null when its contract did not answer, which is no balance of zero.
   `redeemable` is the answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS,
@@ -1958,9 +1960,10 @@ the balances and the redemption in one call.
   balances of the section "EVM networks" are read by another job, so they can be of another block.
 - `state`: the block, its time (`readAt`) and its age. `stale` is true once it is older than 60 seconds, the bound of the
   quote; the values are still answered. That is normal for a wallet that was not open and ends once it is read again.
-  `block`, `savings` and `shares` are null together while nothing is known: after a reorg took the block back, and for
-  what was stored without the balances (before the migration `1799579400000-DeuroFrankencoinShares`, or by a wallet-sync of
-  before during a rollout). The sync service reads each such address again by itself.
+  `state`, `savings` and `shares` are null together while nothing is known: before the address was read, after a reorg took
+  the block back, and for what was stored without the balances (before the migration
+  `1799579400000-DeuroFrankencoinShares`, or by a wallet-sync of before during a rollout). The sync service reads each such
+  address again by itself.
 
 An account without an EVM address gets `address`, `savings`, `shares` and `state` as null; one whose address was not read
 yet gets its `address`, and the others as null. Neither is an error. The refusals before the session and 401 are those of
@@ -6194,7 +6197,8 @@ on `deuro_frankencoin_account` and `deuro_savings_account`, joined there by thos
 They name the EVM address of the row, `<address>:deuroFrankencoin`, and wallet-api looks up which accounts with an open
 stream have it. That look comes after the commit, so an account that registers the address at the same time is found, or
 its own registration comes later and tells it: a trigger on `evm_account_address` names the account. Neither transaction
-waits for the other. A reorg that takes states back sends `*:deuroFrankencoin` once. An address never reaches a stream. Those of the
+waits for the other. One look is for at most 1,000 addresses, and the next one follows it. A look that fails is made once
+more; when that fails too, every open stream gets the kind. A reorg that takes states back sends `*:deuroFrankencoin` once. An address never reaches a stream. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops

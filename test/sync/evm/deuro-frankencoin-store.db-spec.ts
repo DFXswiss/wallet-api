@@ -30,6 +30,8 @@ import {
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
+import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { startSimulator } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
@@ -115,6 +117,42 @@ describe('the tables of dEUROFrankencoin', () => {
     // Another block of the same height, after a reorg.
     await store.save(stateAt(101, 7n));
     expect((await reader.equity()).state).toEqual({ equity: 7n, totalSupply: 7n });
+  });
+
+  it('go with the block a reorg replaced, and take the state of a shorter chain then, but none read before', async () => {
+    const checkpoint = (height: number, hash: string) =>
+      source.query(`INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)`, [
+        height,
+        `0x${hash.repeat(32)}`,
+      ]);
+    try {
+      expect(await store.newestCheckpoint()).toBeNull();
+      await checkpoint(100, 'a0');
+      await checkpoint(103, 'a3');
+      const since = await store.newestCheckpoint();
+      expect(since).toEqual({ height: 103, hash: `0x${'a3'.repeat(32)}` });
+      expect(await store.save(stateAt(103), since)).toEqual(stateAt(103).block);
+      // A reorg of later blocks, and one of another network, change nothing.
+      await rollBackAccounts(db, 'Ethereum', 103);
+      await rollBackAccounts(db, 'Base', 100);
+      expect(await heights()).toEqual([103, 103, 103]);
+
+      await new EvmStore(db).saveHead(
+        'Ethereum',
+        900_000_001n,
+        { height: 101, hash: `0x${'b1'.repeat(32)}`, time: new Date() },
+        { forkHeight: 100, anchor: null },
+      );
+      expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+      // A read that began before the reorg ends after it.
+      expect(await store.save(stateAt(103), since)).toBeNull();
+      expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+      expect(await store.save(stateAt(101, 7n), await store.newestCheckpoint())).toEqual(stateAt(101).block);
+      expect(await heights()).toEqual([101, 101, 101]);
+      expect((await reader.equity()).state.equity).toBe(7n);
+    } finally {
+      await source.query('TRUNCATE "evm_block", "evm_chain_head"');
+    }
   });
 
   it('keep the whole state when a part of the next one is refused', async () => {

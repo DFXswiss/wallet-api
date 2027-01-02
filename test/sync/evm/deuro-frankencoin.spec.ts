@@ -45,7 +45,11 @@ const ANSWERS: readonly Answer[] = [
 const at = (index: number, answer: Answer) => ANSWERS.map((value, i) => (i === index ? answer : value));
 
 /** No account asked for a reload. */
-const NO_RELOAD = { pendingReloads: async (): Promise<string[]> => [], completeReloads: jest.fn() };
+const NO_RELOAD = {
+  newestCheckpoint: async (): Promise<null> => null,
+  pendingReloads: async (): Promise<string[]> => [],
+  completeReloads: jest.fn(),
+};
 
 /** A provider whose calls answer these values. */
 function answering(answers: readonly Answer[]) {
@@ -124,7 +128,7 @@ describe('the contract state of dEUROFrankencoin', () => {
     const [save, completeReloads] = [jest.fn(), jest.fn()];
     const job = new DeuroFrankencoinJob({
       provider: answering(answers),
-      store: { save, pendingReloads: async () => ['1'], completeReloads },
+      store: { ...NO_RELOAD, save, pendingReloads: async () => ['1'], completeReloads },
       confirmChain: async () => undefined,
       log: new MemoryLogger(),
     });
@@ -168,6 +172,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     job = new DeuroFrankencoinJob({
       provider: answering(ANSWERS),
       store: {
+        newestCheckpoint: async () => null,
         save: async () => {
           duringSave();
           return stored;
@@ -197,6 +202,19 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     await expect(job.run()).rejects.toThrow('Ethereum: the stored contract state is stale');
     stored = { height: 101, time: new Date(now) };
     expect(await job.run()).toEqual({ lagSeconds: 0 });
+  });
+
+  it('store nothing and end no reload when a reorg came during the read, until the run of its head', async () => {
+    const { height, time } = stored;
+    ask('1', '1');
+    stored = null;
+    expect(await job.run()).toEqual({});
+    expect(completed).toEqual([]);
+    stored = { height, time };
+    job.headStored(height);
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+    expect(completed).toEqual([['1']]);
+    expect(log.entries).toEqual([]);
   });
 
   it('report a newer block that no stored head announced, as a missed event', async () => {
@@ -695,6 +713,7 @@ describe('the reads of the chain that events start', () => {
         },
       },
       store: {
+        newestCheckpoint: async () => null,
         save: async (state) => state.block,
         pendingReloads: async () => {
           if (queued > 0) {

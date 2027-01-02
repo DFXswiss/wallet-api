@@ -156,6 +156,10 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
   }
   if (network === 'Ethereum') {
     await rollBackStates(tx, forkHeight);
+    // The state of the contracts is of no account: until it is read again there is none, and the insert tells every app.
+    for (const table of ['frankencoin_state', 'deuro_savings_state']) {
+      await tx.query(`DELETE FROM "${table}" WHERE "height" > $1`, [forkHeight]);
+    }
   }
 }
 

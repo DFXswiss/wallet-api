@@ -2,7 +2,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
-import { EvmBlock, EvmProvider, EvmProviderUnavailable } from './evm-provider';
+import { EvmBlock, EvmHead, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 
 /**
  * The shortest time between two runs of the head job that a new block starts. Arbitrum has four blocks a second and each
@@ -57,7 +57,7 @@ export class EvmHeadSubscription {
   private unheardTimer: NodeJS.Timeout | undefined;
   private wokeAt = -Infinity;
   /** The newest told block that no run has taken. */
-  private head: EvmBlock | null = null;
+  private head: EvmHead | null = null;
   /** The hashes of the newest told blocks: a reorg tells another block of the same height. */
   private told: Hex[] = [];
   /** Blocks the job found by itself and no event has named yet, each with the end of its grace. */
@@ -98,7 +98,7 @@ export class EvmHeadSubscription {
    * The newest block that was told and not taken yet; a run that takes it does not have to ask for it. Each run of the
    * head job begins with this.
    */
-  take(): EvmBlock | null {
+  take(): EvmHead | null {
     this.catchesUp = !this.open || this.isFresh;
     this.isFresh = false;
     const head = this.head;

@@ -1,7 +1,9 @@
 import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import type { SyncDatabase } from '../database';
+import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
+import { EvmCheckpoint, EvmStore } from './evm-store';
 
 export type FrankencoinState = { equity: bigint; totalSupply: bigint; price: bigint };
 
@@ -70,13 +72,27 @@ export class DeuroFrankencoinStore {
     return rows.map(({ key }) => key);
   }
 
+  /** The newest block the head job knows; null before the first one. */
+  newestCheckpoint(): Promise<EvmCheckpoint | null> {
+    return new EvmStore(this.db).newestCheckpoint('Ethereum');
+  }
+
   /**
    * Stores one state in one transaction, so its rows always belong together; an older block changes nothing. Answers the
    * block of the state that is stored afterwards. The triggers of the tables tell the open apps what changed.
+   *
+   * `since` is the newest checkpoint of before the read. Once a reorg took it away the state may be of a replaced block:
+   * nothing is stored then, and the answer is null.
    */
-  async save({ block, frankencoin, savings }: ContractState): Promise<ContractState['block']> {
+  async save(
+    { block, frankencoin, savings }: ContractState,
+    since: EvmCheckpoint | null = null,
+  ): Promise<ContractState['block'] | null> {
     const at = [block.height, block.time];
     return this.db.transaction(async (tx) => {
+      if (since !== null && !(await lockHead(tx, 'Ethereum', since))) {
+        return null;
+      }
       const { equity, totalSupply, price } = frankencoin;
       await tx.query(SAVE_FRANKENCOIN, [1, ...[equity, totalSupply, price].map(String), ...at]);
       for (const state of savings) {

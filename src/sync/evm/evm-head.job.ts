@@ -3,8 +3,9 @@ import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
+import { EvmHeadChain } from './evm-head-chain';
 import type { EvmHeadSubscription } from './evm-head-subscription';
-import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmProvider } from './evm-provider';
+import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmHead, EvmProvider } from './evm-provider';
 import type { EvmCheckpoint, EvmStore } from './evm-store';
 
 /**
@@ -45,8 +46,8 @@ export type EvmHeadDependencies = {
 
 /**
  * The head of one network (docs/evm-foundation.md, sections 7 and 8): stores the newest block with a checkpoint, finds
- * a reorg by comparing the last checkpoint with the chain, and stores the fees. It asks nothing before the chain id of
- * the provider was confirmed.
+ * a reorg by comparing the last checkpoint with the chain the head itself names (`EvmHeadChain`), and stores the fees.
+ * It asks nothing before the chain id of the provider was confirmed.
  */
 export class EvmHeadJob implements SyncJob {
   readonly name: string;
@@ -120,7 +121,7 @@ export class EvmHeadJob implements SyncJob {
   }
 
   /** Stores a head and tells of it; false when it was not stored. `checkedAt`: see `EvmStore.saveHead`. */
-  private async takeHead(head: EvmBlock, isTold: boolean, checkedAt: string | null): Promise<boolean> {
+  private async takeHead(head: EvmHead, isTold: boolean, checkedAt: string | null): Promise<boolean> {
     const { network, heads, store, onHead } = this.deps;
     const last = await store.newestCheckpoint(network.id);
     const isStored = await this.saveHead(head, last, isTold, checkedAt);
@@ -138,7 +139,7 @@ export class EvmHeadJob implements SyncJob {
    * The newest block of the provider, null when its answer says nothing beyond the told block. A failure ends the run
    * only when there is no told block to go on with.
    */
-  private async newestBlock(told: EvmBlock | null): Promise<EvmBlock | null> {
+  private async newestBlock(told: EvmHead | null): Promise<EvmHead | null> {
     const { network, metrics, log } = this.deps;
     try {
       return await this.askNewest(told);
@@ -157,7 +158,7 @@ export class EvmHeadJob implements SyncJob {
    * A node that is behind the told block says nothing new. Another block of the same height can be the one the told
    * block replaced, so it is asked for again after a moment; while the two still differ the told block stays.
    */
-  private async askNewest(told: EvmBlock | null): Promise<EvmBlock | null> {
+  private async askNewest(told: EvmHead | null): Promise<EvmHead | null> {
     const { network, provider, log } = this.deps;
     for (const ms of [...NODE_BEHIND_PAUSES_MS, null]) {
       const newest = await provider.block('latest');
@@ -203,7 +204,7 @@ export class EvmHeadJob implements SyncJob {
 
   /** Whether the head was stored; false for a node that is behind. */
   private async saveHead(
-    head: EvmBlock,
+    head: EvmHead,
     last: EvmCheckpoint | null,
     isTold: boolean,
     checkedAt: string | null,
@@ -219,12 +220,13 @@ export class EvmHeadJob implements SyncJob {
         throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
       }
     } else {
-      let known = head.height === last.height ? head : await this.blockAt(head, last.height);
-      // The told block has the stored one below it: a node without that is only a moment behind.
+      const chain = new EvmHeadChain(provider, head);
+      let known = await chain.hashAt(last.height);
+      // A told block has its parents below it: a node without them, or with replaced ones, is only a moment behind.
       for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
         if (known === null) {
           await (this.deps.wait ?? pause)(ms);
-          known = await this.blockAt(head, last.height);
+          known = await chain.hashAt(last.height);
         }
       }
       if (known === null) {
@@ -236,8 +238,8 @@ export class EvmHeadJob implements SyncJob {
         await this.requireRecentHead();
         return false;
       }
-      if (known.hash !== last.hash) {
-        forkHeight = await this.lastValidHeight(head);
+      if (known !== last.hash) {
+        forkHeight = await this.lastValidHeight(head, chain);
         metrics.inc('wallet_sync_evm_reorgs_total', 'Reorgs found on an EVM network.', { network: network.id });
         log.warn('evm reorg', { network: network.id, from: last.height, fork: forkHeight });
       }
@@ -245,10 +247,6 @@ export class EvmHeadJob implements SyncJob {
     await store.saveHead(network.id, chainId, head, { forkHeight, anchor, checkedAt });
     metrics.set('wallet_sync_evm_head_height', 'Newest stored block.', { network: network.id }, head.height);
     return true;
-  }
-
-  private async blockAt(head: EvmBlock, height: number): Promise<EvmBlock | null> {
-    return height > head.height ? null : this.deps.provider.block(height);
   }
 
   private async requireRecentHead(): Promise<void> {
@@ -263,17 +261,27 @@ export class EvmHeadJob implements SyncJob {
    * The height of the newest checkpoint that is still on the chain. Below a checkpoint that holds all hold, so a few
    * steps of doubling length and a binary search find it with few requests. When none holds, the job fails and changes
    * nothing: that is another chain, not a reorg.
+   *
+   * Where the nodes of the provider do not agree on the blocks below the head, a checkpoint that is not confirmed yet
+   * counts as gone: it is read once more than needed, but nothing of a replaced block stays.
    */
-  private async lastValidHeight(head: EvmBlock): Promise<number> {
-    const checkpoints = await this.deps.store.checkpoints(this.deps.network.id);
-    const holds = async ({ height, hash }: EvmCheckpoint) => (await this.blockAt(head, height))?.hash === hash;
+  private async lastValidHeight(head: EvmHead, chain: EvmHeadChain): Promise<number> {
+    const { network, provider, store } = this.deps;
+    const checkpoints = await store.checkpoints(network.id);
+    const holds = async ({ height, hash }: EvmCheckpoint) => {
+      const known = await chain.hashAt(height);
+      if (known !== null || head.height - height < network.confirmations) {
+        return known === hash;
+      }
+      return (await provider.block(height))?.hash === hash;
+    };
     // `broken` is a checkpoint known to be gone (at first the newest one), `valid` one known to hold.
     let broken = 0;
     let valid = 0;
     for (let step = 1; valid === 0; step *= 2) {
       const next = Math.min(broken + step, checkpoints.length - 1);
       if (next === broken) {
-        throw new Error(`${this.deps.network.id}: no stored block is on the chain of the provider`);
+        throw new Error(`${network.id}: no stored block is on the chain of the provider`);
       }
       if (await holds(checkpoints[next])) {
         valid = next;

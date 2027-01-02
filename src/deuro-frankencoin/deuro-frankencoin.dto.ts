@@ -140,16 +140,7 @@ export class SavingsRatesResponseDto {
   rates: SavingsRateDto[];
 }
 
-export class AccountStateDto extends OmitType(ContractStateDto, ['block', 'stale']) {
-  @ApiProperty({
-    type: Number,
-    nullable: true,
-    description:
-      'The Ethereum block all of it was read at; null while that is not known, as after a reorg took the block back, until the address is read again.',
-    example: 26744281,
-  })
-  block: number | null;
-
+export class AccountStateDto extends OmitType(ContractStateDto, ['stale']) {
   @ApiProperty({ description: 'True once the state is older than 60 seconds; its values are still answered.' })
   stale: boolean;
 }
@@ -175,7 +166,8 @@ export class SavingsPositionDto {
   @ApiProperty({
     type: SavingsRateDto,
     nullable: true,
-    description: 'The entry of this contract in `GET savings/rates`; null while the rates were never read.',
+    description:
+      'The entry of this contract in `GET savings/rates`; null while the rates were never read, and after a reorg replaced their block until they are read again.',
   })
   rate: SavingsRateDto | null;
 }
@@ -219,18 +211,18 @@ export class AccountResponseDto {
     type: SavingsPositionDto,
     isArray: true,
     nullable: true,
-    description:
-      'Both savings contracts, the former one first, also without a position. Null while they are not known: `state` or its `block` is null.',
+    description: 'Both savings contracts, the former one first, also without a position. Null while `state` is null.',
   })
   savings: SavingsPositionDto[] | null;
 
-  @ApiProperty({ type: SharesDto, nullable: true, description: 'Null while `state` or its `block` is null.' })
+  @ApiProperty({ type: SharesDto, nullable: true, description: 'Null while `state` is null.' })
   shares: SharesDto | null;
 
   @ApiProperty({
     type: AccountStateDto,
     nullable: true,
-    description: 'What the savings and the shares were read at; null while the address was never read.',
+    description:
+      'The block the savings and the shares were read at. Null while nothing is known: the address was never read, or a reorg took the block back, until it is read again.',
   })
   state: AccountStateDto | null;
 }

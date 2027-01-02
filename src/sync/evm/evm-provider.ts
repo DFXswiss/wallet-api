@@ -12,7 +12,7 @@ import type { Hex } from '../../evm/evm-hex';
 export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
-  block(height: 'latest' | number): Promise<EvmBlock | null>;
+  block(height: 'latest' | number): Promise<EvmHead | null>;
   /**
    * The transactions of the block of a height, with what each one sends; null when the chain has none there. The block
    * does not say which of them reverted, and not what a contract moved inside a call.
@@ -87,6 +87,9 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
 
 export type EvmBlock = { height: number; hash: Hex; time: Date };
 
+/** A block as its header names it: with the hash of the block below it. */
+export type EvmHead = EvmBlock & { parentHash: Hex };
+
 export type EvmBlockTransactions = {
   hash: Hex;
   parentHash: Hex;
@@ -112,7 +115,7 @@ export type EvmBlockTransactions = {
 export type EvmHeadListener = {
   /** The provider confirmed it: every block from now on is told. */
   onOpen(): void;
-  onHead(head: EvmBlock): void;
+  onHead(head: EvmHead): void;
   /** It is over, or never came to be. */
   onEnd(error: EvmProviderUnavailable): void;
 };

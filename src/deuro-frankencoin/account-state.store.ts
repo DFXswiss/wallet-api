@@ -17,11 +17,6 @@ export type StoredPosition = {
 /** What the contracts answered about an address, all of it at one block. */
 export type StoredAccountState = {
   block: StateBlock;
-  /**
-   * False once a reorg took the block back, and for a row whose balances were not asked at its block: nothing of it is
-   * answered until the address is read again.
-   */
-  isKnown: boolean;
   /** Null when the contract did not answer. */
   fps: bigint | null;
   wfps: bigint | null;
@@ -32,6 +27,7 @@ export type StoredAccountState = {
   savings: Partial<Record<SavingsVersion, StoredPosition>>;
 };
 
+/** The state is null while it is not known. */
 export type StoredAccount = { address: Hex; state: StoredAccountState | null };
 
 type PositionRow = {
@@ -42,7 +38,10 @@ type PositionRow = {
   nonCompounding: boolean;
 };
 
-/** `height` and the columns after it are null while the address was never read. */
+/**
+ * `is_known` is false while the address was never read (`height` and the columns after it are null then), once a reorg took
+ * the block back, and for a row whose balances were not asked at its block, until the address is read again.
+ */
 type AccountRow = {
   address: Hex;
   savings: PositionRow[];
@@ -58,7 +57,7 @@ type AccountRow = {
 const amountOf = (text: string | null): bigint | null => (text === null ? null : BigInt(text));
 
 function stateOf(row: AccountRow): StoredAccountState | null {
-  if (row.height === null) {
+  if (!row.is_known) {
     return null;
   }
   const positions = row.savings.map(({ version, saved, accrued, claimable, nonCompounding }) => [
@@ -67,7 +66,6 @@ function stateOf(row: AccountRow): StoredAccountState | null {
   ]);
   return {
     block: { height: Number(row.height), time: new Date(row.block_time) },
-    isKnown: row.is_known,
     fps: amountOf(row.fps),
     wfps: amountOf(row.wfps),
     canRedeem: row.can_redeem,

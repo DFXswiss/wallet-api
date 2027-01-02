@@ -3147,13 +3147,15 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
 
 /**
  * Renews, before each case, what the service refuses once it is too old: the chain tip and the state of the Waystone
- * node (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
+ * node and of the contracts of dEUROFrankencoin (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
  * by `GET /v1/wallet/seed`), which the app signals. So no case fails because the cases before it ran slowly. It stores
  * no new row: a case that needs a missing one still finds none.
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
   await dataSource.query(`UPDATE waystone_node_state SET checked_at = now(), rules_checked_at = now()`);
+  await dataSource.query(`UPDATE frankencoin_state SET block_time = now()`);
+  await dataSource.query(`UPDATE deuro_savings_state SET block_time = now()`);
   await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);
 }
 

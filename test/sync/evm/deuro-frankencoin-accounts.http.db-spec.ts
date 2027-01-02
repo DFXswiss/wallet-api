@@ -8,14 +8,18 @@ import { WalletNetworks } from '../../../src/config/wallet-networks';
 import { checksumAddress } from '../../../src/evm/evm-address';
 import { registerEvmAddress } from '../../../src/evm/evm-address-requests';
 import type { Hex } from '../../../src/evm/evm-hex';
+import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
 import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { AccountState, DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
-import type { EvmBlock } from '../../../src/sync/evm/evm-provider';
+import type { EvmBlock, EvmHead, EvmProvider } from '../../../src/sync/evm/evm-provider';
+import { EvmStore } from '../../../src/sync/evm/evm-store';
+import { SyncMetrics } from '../../../src/sync/metrics';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { events, openSse } from '../../live-events/live-events.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -23,6 +27,7 @@ import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { networksWith } from '../../wallet-networks.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
 
 /**
  * Feature dEUROFrankencoin over HTTP on Postgres, for an account whose seed is protected by the PRF of its passkey and
@@ -230,9 +235,9 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     return stream;
   }
 
-  const saveRates = (currentRatePpm: bigint) =>
+  const saveRates = (currentRatePpm: bigint, height = 1) =>
     store.save({
-      block: { height: 1, time: new Date() },
+      block: { height, time: new Date() },
       frankencoin: { equity: 3_000n * 10n ** 18n, totalSupply: 10n ** 18n, price: 9_000n * 10n ** 18n },
       savings: (['v2', 'v3'] as const).map((version) => ({
         version,
@@ -255,7 +260,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const otherStream = await openStream(other.session);
     const change = { event: 'changed', data: { kinds: ['deuroFrankencoin'] } };
     const known = { shares: { fps: '100', wfps: '5', redeemable: true }, state: { block: 101 } };
-    const unknown = { savings: null as null, shares: null as null, state: { block: null as null } };
+    const unknown = { savings: null as null, shares: null as null, state: null as null };
     const first = await checkpoint(101);
     const ratesAre = (ratePpm: number) => ({ savings: [{ rate: { ratePpm } }, { rate: { ratePpm } }] });
     try {
@@ -306,8 +311,8 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     ];
     const ALL = { fps: '100', wfps: '5', redeemable: true, redeemableFrom: null as null };
     const NO_FPS = { fps: null as null, wfps: '5', redeemable: null as null, redeemableFrom: null as null };
-    const at = (block: number | null, stale = false) => ({ block, stale });
-    const UNKNOWN = [null, null, at(null)] as const;
+    const at = (block: number, stale = false) => ({ block, stale });
+    const UNKNOWN = [null, null, null] as const;
 
     /** What is stored and how it came to be, then the savings, the shares and the state that are answered. */
     const STATES: [string, (steps: Steps) => Promise<unknown>, unknown, unknown, unknown][] = [
@@ -398,9 +403,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
           await ask(101, { ageSeconds: 90 });
           await reorg(100);
         },
-        null,
-        null,
-        at(null, true),
+        ...UNKNOWN,
       ],
       [
         'a reorg of later blocks',
@@ -532,16 +535,113 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         await migration.up(runner);
         await runner.release();
       }
-      const [{ session }] = accounts;
-      expect(await answerOf(session)).toMatchObject({ savings: null, shares: null, state: at(null) });
+      for (const { session } of accounts) {
+        expect(await answerOf(session)).toMatchObject({ savings: null, shares: null, state: null });
+      }
       await stepsOf(address).ask(101);
-      expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(101) });
+      for (const { session } of accounts) {
+        expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(101) });
+      }
+    });
+
+    /**
+     * The state is of a block that a reorg replaced. The head job is told of the block after the other one, while the
+     * node it asks for a height still answers what is stored. The state of the account is not read again in between.
+     */
+    it('read at a block that the parent of the next told block replaces, whatever a node answers for its height', async () => {
+      const address = await newAddress();
+      await checkpoint(1080);
+      await checkpoint(1100);
+      await stepsOf(address).ask(1101);
+      // The contracts are read at a still later block of the replaced chain: the new one is shorter.
+      await saveRates(50_000n, 1103);
+      const withRate = (ratePpm: number, block: number) =>
+        SAVED.map((position) => ({ ...position, rate: { ratePpm, state: { block } } }));
+      for (const { session } of accounts) {
+        const savings = withRate(50_000, 1103);
+        expect(await answerOf(session)).toMatchObject({ savings, shares: ALL, state: at(1101) });
+      }
+      const other: EvmBlock = { height: 1101, hash: `0x${'b1'.repeat(32)}`, time: new Date() };
+      const told: EvmHead = { height: 1102, hash: `0x${'b2'.repeat(32)}`, parentHash: other.hash, time: new Date() };
+      const storedAt = async (height: number): Promise<Hex | undefined> => {
+        const rows = await owner.query(
+          `SELECT "hash" FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" = $1`,
+          [height],
+        );
+        return rows[0]?.hash;
+      };
+      const replaced = await storedAt(1101);
+      const provider: Partial<EvmProvider> = {
+        block: async (height) => {
+          if (height === 'latest') {
+            return told;
+          }
+          const hash = await storedAt(height);
+          return hash === undefined ? null : { height, hash, parentHash: `0x${'00'.repeat(32)}`, time: new Date() };
+        },
+        fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: told.height }),
+        l1DataFee: async () => 0n,
+      };
+      const stream = await openStream(accounts[0].session);
+      try {
+        expect((await provider.block(1101)).hash).toBe(replaced);
+        await new EvmHeadJob({
+          network: EVM_NETWORKS.Ethereum,
+          chainId: EVM_NETWORKS.Ethereum.simulatedChainId,
+          provider: provider as EvmProvider,
+          store: new EvmStore(db),
+          confirmChain: async () => undefined,
+          heads: {
+            take: () => told,
+            takeAsked: () => false,
+            found: () => undefined,
+            foundRequest: () => undefined,
+            askAgain: () => undefined,
+          },
+          metrics: new SyncMetrics(),
+          log: new MemoryLogger(),
+        }).run();
+        await stream.until((text) => changes(text).length > 0);
+        expect([await storedAt(1080), await storedAt(1100), await storedAt(1101), await storedAt(1102)]).toEqual([
+          expect.any(String),
+          undefined,
+          undefined,
+          told.hash,
+        ]);
+        for (const { session } of accounts) {
+          expect(await answerOf(session)).toEqual({
+            address: checksumAddress(address),
+            savings: null,
+            shares: null,
+            state: null,
+          });
+        }
+        await saveState(address, told, { fps: 60n });
+        for (const { session } of accounts) {
+          const savings = SAVED.map((position) => ({ ...position, rate: null as null }));
+          expect(await answerOf(session)).toMatchObject({ savings, shares: { ...ALL, fps: '60' }, state: at(1102) });
+          expect(await call('GET', `${BASE}/savings/rates`, session)).toMatchObject({
+            status: 503,
+            body: { code: 'ContractStateNotSynced' },
+          });
+        }
+        await saveRates(70_000n, 1102);
+        for (const { session } of accounts) {
+          expect(await answerOf(session)).toMatchObject({ savings: withRate(70_000, 1102), state: at(1102) });
+        }
+      } finally {
+        stream.close();
+        await owner.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" >= 1080`);
+        await owner.query('TRUNCATE "frankencoin_state", "deuro_savings_state"');
+        await owner.query(`DELETE FROM "evm_chain_head" WHERE "network_id" = 'Ethereum'`);
+        await owner.query(`DELETE FROM "evm_fee" WHERE "network_id" = 'Ethereum'`);
+      }
     });
   });
 
-  it('an account without an EVM address gets nulls', async () => {
+  it.each(KINDS)('a %s account without an EVM address gets nulls', async (kind) => {
     const nothing: object = { address: null, savings: null, shares: null, state: null };
-    expect(await answerOf(await signUp('password'))).toEqual(nothing);
+    expect(await answerOf(await signUp(kind))).toEqual(nothing);
   });
 
   /**
@@ -550,7 +650,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
    */
   describe('the registration of an address beside a write of its state', () => {
     type Write = (address: Hex, block: EvmBlock, on: Transactions) => Promise<unknown>;
-    const unknown = { shares: null as null, state: { block: null as null } };
+    const unknown = { shares: null as null, state: null as null };
     const WRITES: [string, Write, object][] = [
       ['a state', (address, block, on) => saveState(address, block, { fps: 2n }, on), { shares: { fps: '2' } }],
       ['a state by a wallet-sync of before', (address, block, on) => saveStateBefore(address, block, on), unknown],

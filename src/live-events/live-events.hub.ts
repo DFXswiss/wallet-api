@@ -24,6 +24,9 @@ export type LiveEventsLimits = {
  */
 export const LIVE_EVENTS_LIMITS: LiveEventsLimits = { perAccount: 5, perProcess: 2_000, coalesceMs: 100 };
 
+/** Changed addresses one statement looks up the accounts of (`LiveEventAccounts`). */
+export const ADDRESSES_PER_LOOK = 1_000;
+
 /** Injection token of the limits; the tests set smaller ones. */
 export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
@@ -40,7 +43,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private total = 0;
   private readonly log = new Logger(LiveEventsHub.name);
   /** The addresses that changed and whose accounts are still to be looked up, each with its kinds. */
-  private changedAddresses = new Map<Hex, readonly LiveEventKind[]>();
+  private readonly changedAddresses = new Map<Hex, readonly LiveEventKind[]>();
   private lookingUp = false;
   private listener: LiveEventsListener | undefined;
 
@@ -138,30 +141,38 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Tells the accounts of the changed addresses, one look at the database at a time for all that came meanwhile. Each look
-   * begins after the notification, so after the commit of the change: an account it does not find registers the address
-   * later, and its registration tells it. When the look fails, every stream tells its client to reload.
+   * Tells the accounts of the changed addresses, one look at the database at a time for up to `ADDRESSES_PER_LOOK` of those
+   * that came meanwhile. Each look begins after the notification, so after the commit of the change: an account it does not
+   * find registers the address later, and its registration tells it.
    */
   private async lookUp(): Promise<void> {
     if (this.lookingUp) {
       return;
     }
     this.lookingUp = true;
-    try {
-      while (this.changedAddresses.size > 0) {
-        const changed = this.changedAddresses;
-        this.changedAddresses = new Map();
-        const kinds = [...new Set([...changed.values()].flat())];
-        const accountIds = await this.accounts.having([...changed.keys()], this.accountIds());
-        accountIds.filter((id) => this.streams.has(id)).forEach((id) => this.queue(id, kinds));
-      }
-    } catch (error) {
-      this.log.warn(`accounts of changed addresses not found: ${(error as Error).message}`);
-      this.changedAddresses.clear();
-      this.resync();
-    } finally {
-      this.lookingUp = false;
+    while (this.changedAddresses.size > 0) {
+      const changed = [...this.changedAddresses].slice(0, ADDRESSES_PER_LOOK);
+      changed.forEach(([address]) => this.changedAddresses.delete(address));
+      const accountIds = await this.accountsOf(changed.map(([address]) => address));
+      const kinds = [...new Set(changed.flatMap(([, kinds]) => kinds))];
+      accountIds.filter((id) => this.streams.has(id)).forEach((id) => this.queue(id, kinds));
     }
+    this.lookingUp = false;
+  }
+
+  /**
+   * The accounts with an open stream that have one of these addresses. A look that fails is made once more; when that fails
+   * too, each of them can be meant: they all hear the kinds, as of a change that belongs to no account, and no more.
+   */
+  private async accountsOf(addresses: readonly Hex[]): Promise<string[]> {
+    for (let look = 1; look <= 2; look += 1) {
+      try {
+        return await this.accounts.having(addresses, this.accountIds());
+      } catch (error) {
+        this.log.warn(`accounts of changed addresses not found, look ${look} of 2: ${(error as Error).message}`);
+      }
+    }
+    return this.accountIds();
   }
 
   /**

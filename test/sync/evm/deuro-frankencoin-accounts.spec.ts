@@ -722,6 +722,7 @@ describe('the jobs of the state per address', () => {
           const block = {
             number: `0x${height.toString(16)}`,
             hash,
+            parentHash: encodeWord(height - 1),
             timestamp: `0x${(time.getTime() / 1000).toString(16)}`,
           };
           return new Response(JSON.stringify({ result: block }));

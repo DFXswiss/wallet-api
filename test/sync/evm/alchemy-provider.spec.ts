@@ -10,7 +10,7 @@ import {
   MAX_RECENT_BLOCKS,
 } from '../../../src/sync/evm/alchemy-provider';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
-import { EvmBlock, EvmBlockUnknown, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmBlockUnknown, EvmHead, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -44,6 +44,7 @@ describe('the Alchemy client against the simulator', () => {
     expect(head).toEqual({
       height: height(id),
       hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+      parentHash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
       time: expect.any(Date),
     });
     expect(await rpc.block(head.height)).toEqual(head);
@@ -86,9 +87,9 @@ describe('the Alchemy client against the simulator', () => {
     expect(await Promise.all(nonces)).toEqual([1, 0]);
   });
 
-  it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash', async (id) => {
+  it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash and that of its parent', async (id) => {
     const rpc = provider(id);
-    const told: EvmBlock[] = [];
+    const told: EvmHead[] = [];
     let open = false;
     const close = rpc.subscribeHeads({
       onOpen: () => (open = true),
@@ -102,6 +103,7 @@ describe('the Alchemy client against the simulator', () => {
     simulator.chain(id).mine(2);
     await pollUntil(() => told.length === 2);
     expect(told).toEqual([await rpc.block(height(id) - 1), await rpc.block('latest')]);
+    expect(told[1].parentHash).toBe(told[0].hash);
     close();
     await pollUntil(() => simulator.connections(id) === 0);
   });
