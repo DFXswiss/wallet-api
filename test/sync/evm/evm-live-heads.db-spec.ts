@@ -398,8 +398,8 @@ describe('what the open app is told of an EVM network', () => {
       await take(10);
       await check(10, [ADDRESS]);
       expect(await refreshing()).toBe(true);
-      // The budget ended before the index was asked.
-      expect(await notified(() => save(10, 'later'))).toEqual([]);
+      // The look at the index has opened and not ended yet.
+      expect(await notified(() => save(10, 'pending'))).toEqual([]);
       expect(await refreshing()).toBe(true);
       expect(await notified(() => save(10))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(false);
@@ -506,9 +506,9 @@ describe('what the open app is told of an EVM network', () => {
       await ask();
       await take(10);
       const open = { nonce: 1, lacksSent: 1, balances: new Map([['Base:USDC', null]]) };
-      // The budget ended before the index was asked: nothing was in vain yet.
-      await save(10, 'later', open);
-      expect(await row()).toMatchObject({ incomplete_reads: 1, index_due: true, history_done_at: null });
+      // The look at the index has opened and not ended yet: nothing was in vain yet, and what it decides keeps its value.
+      await save(10, 'pending', open);
+      expect(await row()).toMatchObject({ incomplete_reads: 0, index_due: true, history_done_at: null });
       expect(await refreshing()).toBe(true);
       expect(await notified(() => save(10, 'asked', open))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(false);
