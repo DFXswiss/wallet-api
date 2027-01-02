@@ -1386,12 +1386,12 @@ payment not found …`) does not: a repeated delivery of one request gets it aft
   roll-back of its versions (`HANDOVER_EXCLUDED` in `src/sync/evm/evm-payment-store.ts`). What becomes of the version
   is decided in `src/evm/evm-payment-states.ts` alone:
 
-  | Outcome                                                                       | The version                                                      |
-  | ----------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-  | the provider answers with the hash of this transaction                        | event `sent`: `accepted`; the follower looks for it at once      |
-  | the first hand-over is refused with one of the 400s below                     | event `refused`: `rejected`, nonce and funds free                |
-  | the connection was never made, or the host is not listed                      | `queued`, as before the hand-over; tried again                   |
-  | anything else, as for Bitcoin, and any refusal after an earlier hand-over     | `queued`, unknown; tried again until `handover_until`            |
+  | Outcome                                                                   | The version                                                 |
+  | ------------------------------------------------------------------------- | ----------------------------------------------------------- |
+  | the provider answers with the hash of this transaction                    | event `sent`: `accepted`; the follower looks for it at once |
+  | the first hand-over is refused with one of the 400s below                 | event `refused`: `rejected`, nonce and funds free           |
+  | the connection was never made, or the host is not listed                  | `queued`, as before the hand-over; tried again              |
+  | anything else, as for Bitcoin, and any refusal after an earlier hand-over | `queued`, unknown; tried again until `handover_until`       |
 
   The list of the EVM refusals that prove that nothing was broadcast (`DFX_EVM_REFUSED_BEFORE_BROADCAST`) stands
   beside Bitcoin's and holds only what the provider checks before it claims the quote or before it sends: the method
