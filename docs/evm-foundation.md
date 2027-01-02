@@ -382,8 +382,10 @@ registry and 101 transfers at a time. The history pages by (`block_time`, `id`),
 
 `chain_nonce_height` has no index on purpose. Measured on Postgres 16 with 100,000 addresses and 2,500 live payments: the
 addresses whose nonce is to be read are found in 12 ms, and the nonces above the last valid block in 7 ms, with an index
-in 1 ms. Each statement of a roll-back that changes 2,000 rows takes at most 71 ms, with and without it. An index would
-be written with every read of a nonce.
+in 1 ms. An index would be written with every read of a nonce.
+
+No statement of a roll-back takes longer than 92 ms. Measured with 2,500 payments whose block is gone: of 2 versions each
+they are taken back in 3 parts, and of 25 versions each in 32 parts, 3.4 s together.
 
 A speed-up or a cancellation of a payment with 20 signed versions, beside 100,000 payments of other addresses, is
 prepared in 15 ms, and in 25 ms at most (60 of each), also when it names an unfinished replacement.
