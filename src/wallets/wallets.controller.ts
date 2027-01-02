@@ -17,6 +17,8 @@ import { WalletsNetworkGuard } from './wallets-network.guard';
 import {
   AddressWalletRequestDto,
   DescriptorWalletRequestDto,
+  DeviceChallengeDto,
+  DeviceProofRequestDto,
   PrivateKeyWalletRequestDto,
   WalletDto,
   WalletListDto,
@@ -30,7 +32,8 @@ import { WALLET_KINDS, WalletsService } from './wallets.service';
 
 /**
  * `/v1/wallet/wallets` (README, "Wallets"). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while
- * `walletManagement` is off, and for `POST :id/name` also while `walletNames` is off), SessionGuard,
+ * `walletManagement` is off, for `POST :id/name` also while `walletNames` is off, and for the `device` routes also while
+ * `hardwareWallets` is off), SessionGuard,
  * PlaintextSecretGuard (400 `PlaintextSecretRefused`), WalletsNetworkGuard (403 `WalletNetworkDisabled` for a named
  * Bitcoin network whose switch is off), the ValidationPipe (JSON types only), the per-account budget, then the service,
  * which reads and writes only this service's database.
@@ -193,6 +196,33 @@ export class WalletsController {
     @Res({ passthrough: true }) response: Response,
   ) {
     return this.wallets.rename(this.budget('write', request, response), id, dto);
+  }
+
+  /** Feature `hardwareWallets` as well: 403 `WalletFeatureDisabled` while either feature is off. */
+  @Post(':id/device/challenge')
+  @RequireWalletFeature('hardwareWallets')
+  @HttpCode(200)
+  @ApiOkResponse({ type: DeviceChallengeDto })
+  deviceChallenge(
+    @Req() request: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.wallets.deviceChallenge(this.budget('write', request, response), id);
+  }
+
+  /** Feature `hardwareWallets` as well: 403 `WalletFeatureDisabled` while either feature is off. */
+  @Post(':id/device')
+  @RequireWalletFeature('hardwareWallets')
+  @HttpCode(200)
+  @ApiOkResponse({ type: WalletDto, description: 'The xpub wallet, bound to this wallet account.' })
+  bindDevice(
+    @Req() request: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: DeviceProofRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.wallets.bindDevice(this.budget('write', request, response), id, dto);
   }
 
   @Post(':id/delete')

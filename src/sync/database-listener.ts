@@ -40,6 +40,9 @@ const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 /** Not the time of the transaction or the statement, but of the moment the database answers. */
 const DATABASE_TIME = `SELECT ${microsecondsOf('clock_timestamp()')} AS "time"`;
 
+/** A notification of the listening connection to itself (`caughtUp`), on a channel without a handler. */
+const CATCH_UP = 'LISTEN "wallet_sync_caught_up"; NOTIFY "wallet_sync_caught_up"';
+
 /**
  * Takes the payload of a notification, a text that may be empty; `undefined` comes only from the listener itself, after a
  * connect, so no sender of a `NOTIFY` can pass for one.
@@ -76,6 +79,8 @@ export class DatabaseListener {
   private client: ListenClient | undefined;
   private stopped = true;
   private backoffMs: number;
+  /** The connect under way, or the last one; it never fails. */
+  private connecting: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
   private pingTimer: NodeJS.Timeout | undefined;
   private readonly options: Required<ListenOptions>;
@@ -115,7 +120,7 @@ export class DatabaseListener {
       return;
     }
     this.stopped = false;
-    void this.connect();
+    this.connecting = this.connect();
   }
 
   async stop(): Promise<void> {
@@ -127,6 +132,24 @@ export class DatabaseListener {
     this.client = undefined;
     if (client) {
       await close(client);
+    }
+  }
+
+  /**
+   * Ends once every notification of a transaction whose changes were visible before the call has reached its handlers:
+   * Postgres delivers the notifications in the order of the commits, and a connection its own one before the end of the
+   * query that sent it. Waits for a connect under way, whose handlers then ran; ends at once while no connection listens,
+   * and with the loss of one that does not answer.
+   */
+  async caughtUp(): Promise<void> {
+    await this.connecting;
+    const { client } = this;
+    if (client) {
+      try {
+        await within(this.options.pingTimeoutMs, client.query(CATCH_UP));
+      } catch (error) {
+        this.lost(client, error as Error);
+      }
     }
   }
 
@@ -146,7 +169,7 @@ export class DatabaseListener {
       return;
     }
     if (this.stopped) {
-      await close(client);
+      void close(client);
       return;
     }
     this.client = client;
@@ -205,7 +228,7 @@ export class DatabaseListener {
     this.backoffMs = Math.min(this.backoffMs * 2, this.options.maxBackoffMs);
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.connect();
+      this.connecting = this.connect();
     }, delay).unref();
   }
 

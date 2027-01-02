@@ -566,6 +566,22 @@ describe('the payments of an EVM network', () => {
       expect(await own.read(prepareId)).toMatchObject({ state: 'refused' });
     });
 
+    it('are asked for in the order of their age, those that were tried after all others, and a held one not', async () => {
+      const own = await wallet();
+      const ids: string[] = [];
+      for (let count = 0; count < 4; count += 1) {
+        // One account has one unsubmitted payment, so each is of an account of its own.
+        const account = await insertAccount(source, own.key.address);
+        const dto = { assetId: 'Base:ETH', recipient: TO, amount: '7', fee: 'fast' as const };
+        ids.push((await own.payments.prepareTransfer(account, 'Base', dto)).prepareId);
+      }
+      const order = async (limit: number, held: string[] = [], tried: string[] = []) =>
+        (await own.store.estimating('Base', limit, held, tried)).map(({ id }) => ids.indexOf(id));
+      expect(await order(9)).toEqual([0, 1, 2, 3]);
+      expect(await order(9, [ids[1]], [ids[2], ids[0], ids[1]])).toEqual([3, 2, 0]);
+      expect(await order(2, [], [ids[1], ids[0]])).toEqual([2, 3]);
+    });
+
     it('stores no estimate that was begun in time and comes too late, after 503 was answered', async () => {
       const own = await wallet();
       const { prepareId } = await own.ask();
@@ -870,12 +886,15 @@ describe('the payments of an EVM network', () => {
     const values: bigint[] = [];
     own.fake.estimateGas = async ({ value }) => {
       values.push(value);
-      return value === balance ? { gas: 30_000n } : { gas: 60_000n };
+      // What no payment can send: the receiver would refuse it.
+      return value === balance ? { refused: 'reverted' } : { gas: 60_000n };
     };
     const payment = await own.prepared({ amount: undefined, max: true });
     expect(payment).toMatchObject({ state: 'prepared', signing: { transaction: { gasLimit: '72000' } } });
+    expect(values).not.toContain(balance);
     expect(values.at(-1)).toBe(BigInt(payment.signing.transaction.value));
-    own.fake.estimateGas = async ({ value }) => (value === balance ? { gas: 30_000n } : { refused: 'reverted' });
+    const [first] = values;
+    own.fake.estimateGas = async ({ value }) => (value === first ? { gas: 30_000n } : { refused: 'reverted' });
     expect(await own.prepared({ amount: undefined, max: true })).toMatchObject({
       state: 'refused',
       refusal: { code: 'WouldRevert' },
@@ -943,6 +962,38 @@ describe('the payments of an EVM network', () => {
       );
       expect(await codeOf(own.replacement(first, 'speedUp'))).toBe('PaymentAlreadyConfirmed');
       expect(await codeOf(own.replacement(first, 'cancel'))).toBe('PaymentConfirmed');
+    });
+
+    it('speeds a payment of the whole coin up with less of it, and cancels it, however often', async () => {
+      const own = await wallet();
+      const balance = own.chain.balance(own.key.address, null);
+      const first = await own.sent({ amount: undefined, max: true, recipient: recipientOf('c0de01') });
+      const { prepareId } = await own.payments.replace(own.account, 'Base', first.prepareId, 'speedUp', 'normal');
+      expect(await own.read(prepareId)).toMatchObject({
+        state: 'estimating',
+        action: { ...first.action, amount: null },
+      });
+      const sent = [first];
+      for (let versions = 1; versions < 3; versions += 1) {
+        const before = sent.at(-1);
+        const faster = await own.replacement(before, 'speedUp');
+        expect(faster).toMatchObject({ state: 'prepared', kind: 'speedUp', replaces: first.prepareId });
+        // The higher fee is paid from the amount, to the last unit, and the signed call is that of the action.
+        expect(BigInt(faster.action.amount) + BigInt(faster.fee.ceiling)).toBe(balance);
+        expect(BigInt(faster.action.amount)).toBeLessThan(BigInt(before.action.amount));
+        expect(faster.signing.transaction.value).toBe(faster.action.amount);
+        expect(await codeOf(own.submit(faster))).toBe('ok');
+        await own.broadcast.run();
+        sent.push(faster);
+      }
+      const cancel = await own.replacement(first, 'cancel');
+      expect(cancel).toMatchObject({ state: 'prepared', action: first.action });
+      expect(cancel.signing.transaction.value).toBe('0');
+      await own.round();
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.read(sent[2].prepareId)).toMatchObject({ state: 'confirmed' });
     });
 
     it('replaces one without an estimate and a refused one, each with the action of the payment', async () => {
@@ -2375,10 +2426,14 @@ describe('the payments of an EVM network', () => {
       const own = await wallet();
       own.fake.estimateGas = unavailable;
       expect(await own.prepared()).toMatchObject({ state: 'estimating' });
-      expect(own.wakes.estimates).toEqual([ESTIMATE_AGAIN_MS]);
+      expect(own.wakes.estimates).toEqual([0, ESTIMATE_AGAIN_MS]);
       expect(own.log.messages('warn')).toContain('evm payment not estimated');
       own.fake.estimateGas = async () => Promise.reject(new Error('a defect'));
+      // Not before its time.
+      await own.estimates.run();
+      own.estimates.time.ms += ESTIMATE_AGAIN_MS;
       await expect(own.estimates.run()).rejects.toThrow('a defect');
+      own.estimates.time.ms += ESTIMATE_AGAIN_MS;
       await source.query(
         `UPDATE "evm_prepared_payment" SET "params" = jsonb_set("params", '{assetId}', '"Base:GONE"')`,
       );
@@ -2477,9 +2532,6 @@ describe('the payments of an EVM network', () => {
          SELECT "wallet_account_id", "network_id", "from", "kind", n, "version", "action", "params", "type", "max_fee",
            "priority_fee", "expires_at" FROM "evm_prepared_payment", generate_series(1, 20) n`,
       );
-      await own.estimates.run();
-      expect(own.wakes.estimates).toEqual([0]);
-      await own.estimates.run();
       await own.estimates.run();
       const open = `SELECT count(*)::integer AS "count" FROM "evm_prepared_payment" WHERE "state" = 'estimating'`;
       expect(await source.query(open)).toEqual([{ count: 0 }]);

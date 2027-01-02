@@ -1,4 +1,3 @@
-import * as btc from '@scure/btc-signer';
 import { createHash } from 'node:crypto';
 
 export const TX_VERSION = 2;
@@ -23,7 +22,7 @@ export type PsbtInput = {
   /** The P2WPKH output script being spent. */
   script: Uint8Array;
   /**
-   * The full serialized previous transaction (Esplora `tx/:txid/hex`), whose output `vout` is `value` to `script`. It
+   * The previous transaction serialized without witness data (what its txid commits to), whose output `vout` is `value` to `script`. It
    * becomes the input's `nonWitnessUtxo`, so the signer can check the amount against the txid it commits to.
    */
   previousTransaction: Uint8Array;
@@ -39,59 +38,93 @@ export type PsbtOutput = {
   derivation?: Bip32Derivation;
 };
 
-/** The PSBT field of one derivation, as btc-signer takes it. */
-function bip32DerivationField(derivation: Bip32Derivation | undefined) {
-  return derivation
-    ? {
-        bip32Derivation: [
-          [derivation.publicKey, { fingerprint: derivation.fingerprint, path: derivation.path }] as [
-            Uint8Array,
-            { fingerprint: number; path: number[] },
-          ],
-        ],
-      }
-    : {};
-}
+/** BIP-174 `psbt` and the separator 0xff. */
+const PSBT_MAGIC = Buffer.from('70736274ff', 'hex');
+/** The BIP-174 key types of the fields this service writes. */
+const PSBT_GLOBAL_UNSIGNED_TX = 0x00;
+const PSBT_IN_NON_WITNESS_UTXO = 0x00;
+const PSBT_IN_WITNESS_UTXO = 0x01;
+const PSBT_IN_BIP32_DERIVATION = 0x06;
+const PSBT_OUT_BIP32_DERIVATION = 0x02;
+/** Ends the global map and the map of each input and output. */
+const PSBT_MAP_END = Buffer.from([0]);
 
 export type UnsignedPayment = {
-  /** BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. */
-  psbt: string;
+  /**
+   * BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. Written when
+   * it is read, as it holds every previous transaction: the caller reads it once, after it released the spend lock.
+   */
+  readonly psbt: string;
   /** The same PSBT without `nonWitnessUtxo`, to store: the previous transactions are only needed for signing. */
   storedPsbt: string;
   /** The txid of the transaction; for P2WPKH inputs it does not change when the device signs. */
   txid: string;
 };
 
-function psbtOf(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number, withPrevious: boolean): string {
-  const tx = new btc.Transaction({ version: TX_VERSION, lockTime: TX_LOCKTIME });
-  for (const input of inputs) {
-    tx.addInput({
-      // Display order, as btc-signer expects; it reverses the bytes when it serializes the outpoint.
-      txid: new Uint8Array(Buffer.from(input.txid, 'hex')),
-      index: input.vout,
-      sequence,
-      witnessUtxo: { script: input.script, amount: BigInt(input.value) },
-      ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
-      ...bip32DerivationField(input.derivation),
-    });
+/** One entry of a PSBT map: the key (its type and `keyData`) and the value, each with its length. */
+function psbtField(type: number, value: Uint8Array, keyData: Uint8Array = Buffer.alloc(0)): Buffer {
+  return Buffer.concat([
+    encodeVarInt(1 + keyData.length),
+    Buffer.from([type]),
+    keyData,
+    encodeVarInt(value.length),
+    value,
+  ]);
+}
+
+/** The entry of one derivation: the public key as key data, the fingerprint and the path as value. */
+function derivationField(type: number, derivation: Bip32Derivation): Buffer {
+  const { publicKey, fingerprint, path } = derivation;
+  const master = Buffer.alloc(4);
+  master.writeUInt32BE(fingerprint);
+  return psbtField(type, Buffer.concat([master, ...path.map(u32)]), publicKey);
+}
+
+/** An output as a transaction carries it: the value and the script with its length. */
+function serializeOutput(value: number, script: Uint8Array): Buffer {
+  return Buffer.concat([u64(value), encodeVarInt(script.length), script]);
+}
+
+/**
+ * The PSBT (version 0) in base64, written field by field in the order of BIP-174: every value is one this service has
+ * checked or derived. A library that parses the previous transactions and validates the public keys once more takes
+ * about 0.5 ms per input for it, too much for a payment of 200 inputs (docs/response-time-rule.md).
+ */
+function psbtOf(unsigned: Buffer, inputs: PsbtInput[], outputs: PsbtOutput[], withPrevious: boolean): string {
+  const parts: Uint8Array[] = [PSBT_MAGIC, psbtField(PSBT_GLOBAL_UNSIGNED_TX, unsigned), PSBT_MAP_END];
+  for (const { value, script, previousTransaction, derivation } of inputs) {
+    if (withPrevious) {
+      parts.push(psbtField(PSBT_IN_NON_WITNESS_UTXO, previousTransaction));
+    }
+    parts.push(psbtField(PSBT_IN_WITNESS_UTXO, serializeOutput(value, script)));
+    if (derivation) {
+      parts.push(derivationField(PSBT_IN_BIP32_DERIVATION, derivation));
+    }
+    parts.push(PSBT_MAP_END);
   }
-  for (const output of outputs) {
-    tx.addOutput({ script: output.script, amount: BigInt(output.value), ...bip32DerivationField(output.derivation) });
+  for (const { derivation } of outputs) {
+    if (derivation) {
+      parts.push(derivationField(PSBT_OUT_BIP32_DERIVATION, derivation));
+    }
+    parts.push(PSBT_MAP_END);
   }
-  return Buffer.from(tx.toPSBT()).toString('base64');
+  return Buffer.concat(parts).toString('base64');
 }
 
 /**
  * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
  * needs, and its `nonWitnessUtxo` (the previous transaction), so the signer can verify that amount against the txid
  * instead of trusting it. BIP-32 derivation is included only where the caller gives one (a hardware wallet, README
- * "Hardware wallets"): the passkey wallet knows its paths and finds the key by the input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
- * btc-signer compares them only when it signs.
+ * "Hardware wallets"): the passkey wallet knows its paths and finds the key by the input's address. The caller checks
+ * that each previous transaction, serialized without witness data, matches its input (txid, output value, script).
  */
 export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
+  const unsigned = serializeWithoutWitness(inputs, outputs, sequence);
   return {
-    psbt: psbtOf(inputs, outputs, sequence, true),
-    storedPsbt: psbtOf(inputs, outputs, sequence, false),
+    get psbt() {
+      return psbtOf(unsigned, inputs, outputs, true);
+    },
+    storedPsbt: psbtOf(unsigned, inputs, outputs, false),
     txid: unsignedTxid(inputs, outputs, sequence),
   };
 }
@@ -135,7 +168,7 @@ export function serializeWithoutWitness(inputs: UnsignedInput[], outputs: PsbtOu
   }
   parts.push(encodeVarInt(outputs.length));
   for (const output of outputs) {
-    parts.push(u64(output.value), encodeVarInt(output.script.length), Buffer.from(output.script));
+    parts.push(serializeOutput(output.value, output.script));
   }
   parts.push(u32(TX_LOCKTIME));
   return Buffer.concat(parts);

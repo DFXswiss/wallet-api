@@ -35,6 +35,8 @@ export const EVM_TRANSFER: EvmActionHandler<EvmTransferParams, EvmTransferResult
     };
   },
 
+  leavesFee: ({ assetId, amount }, nativeAssetId) => amount === null && assetId === nativeAssetId,
+
   spends: ({ assetId, amount }) => [{ assetId, amount: BigInt(amount) }],
 
   proof: ({ recipient, amount }, { to, data }, from) =>
