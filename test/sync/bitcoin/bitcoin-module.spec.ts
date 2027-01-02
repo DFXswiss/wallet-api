@@ -1,3 +1,5 @@
+import * as addressKeyJobs from '../../../src/sync/bitcoin/address-keys';
+import * as keySetJobs from '../../../src/sync/bitcoin/key-sets';
 import { GENESIS_HASHES } from '../../../src/sync/bitcoin/bitcoin-config';
 import { bitcoinJobName, bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
@@ -255,6 +257,13 @@ describe('bitcoinModule', () => {
       expect([queued, defects()]).toEqual([[], 1]);
       // The jobs of the public keys, of the gaps and of the bound keys need the database alone.
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
+      // A key set that fails leaves the wallet addresses their part of the run.
+      const keySets = jest.spyOn(keySetJobs, 'syncKeySets').mockRejectedValueOnce(new Error('refused'));
+      const addressKeys = jest.spyOn(addressKeyJobs, 'syncAddressKeys');
+      await expect(module.jobs[4].run()).rejects.toThrow('refused');
+      expect(addressKeys).toHaveBeenCalledTimes(1);
+      keySets.mockRestore();
+      addressKeys.mockRestore();
       await expect(module.jobs[5].run()).resolves.toBeUndefined();
       await expect(module.jobs[6].run()).resolves.toBeUndefined();
       // The event of some work is lost, and a notification of its channel comes while the job works on it: of the job's own

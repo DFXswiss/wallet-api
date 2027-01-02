@@ -34,6 +34,7 @@ export const StgEnvironment: EnvironmentConfig = {
   walletLifetimes: {
     transactionConfirmationSeconds: 300, // the challenge of confirm/begin: passkey and password alike
     keyProofChallengeSeconds: 300, // the challenge a key signs to bind its registration
+    keySetPaymentSeconds: 3600, // a prepared payment of a 2-of-3 key set: two signers, each with a device at hand
   },
   // Features deployed switched off until they are released. While off, the routes of a feature answer 403
   // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.

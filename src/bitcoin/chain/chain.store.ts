@@ -793,6 +793,92 @@ export class ChainStore {
   }
 
   /**
+   * At most `limit` unspent outputs of a key set, the unconfirmed ones first, then the largest, by its id (`key_id`): one
+   * index, whatever the number of its addresses and outputs. Every address with that id is one of the key set. What a
+   * queued or broadcast payment of the key set spends is left out as elsewhere, and read once: compared with the outbox
+   * output by output, the database would read all of them before it knows the first.
+   */
+  async keySetUtxos(blockchain: string, keyId: string, descriptorId: string, limit: number): Promise<UtxoRow[]> {
+    const largest = (unconfirmed: 0 | 1) => `(
+      SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+      WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL
+        AND CASE WHEN u."block_height" IS NULL THEN 1 ELSE 0 END = ${unconfirmed}
+        AND concat(u."txid", ':', u."vout") <> ALL ((SELECT "outpoints" FROM "outgoing")::text[])
+      ORDER BY u."value" DESC, u."txid", u."vout" LIMIT $3)`;
+    const rows = await this.db.query(
+      `WITH "outgoing" AS MATERIALIZED (
+         SELECT COALESCE(array_agg(concat(i->>'txid', ':', i->>'vout')), '{}') AS "outpoints"
+         FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+         WHERE o."multisig_descriptor_id" = $4 AND o."status" IN ('queued', 'broadcast'))
+       ${largest(1)} UNION ALL ${largest(0)} LIMIT $3`,
+      [blockchain, keyId, limit, descriptorId],
+    );
+    return rows.map(utxoRow);
+  }
+
+  /**
+   * Sats of the confirmed outputs of a key set that no payment spends or reserves: the balance stored with its addresses,
+   * without the outputs a transaction in the mempool spends and those the account's live prepared payments and the
+   * queued or broadcast ones of the key set hold. It reads only what is held, never every output.
+   */
+  async keySetSpendable(
+    blockchain: string,
+    keyId: string,
+    walletAccountId: string,
+    descriptorId: string,
+  ): Promise<number> {
+    const [row] = await this.db.query(
+      `WITH "held" AS (
+         SELECT u."txid", u."vout" FROM "btc_utxo" u
+         WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NOT NULL
+         UNION
+         SELECT i->>'txid', (i->>'vout')::int FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
+         WHERE p."wallet_account_id" = $3 AND p."multisig_descriptor_id" = $4 AND p."submitted_at" IS NULL
+           AND p."expires_at" > clock_timestamp()
+         UNION
+         SELECT i->>'txid', (i->>'vout')::int FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+         WHERE o."multisig_descriptor_id" = $4 AND o."status" IN ('queued', 'broadcast')
+       )
+       SELECT (SELECT COALESCE(sum(w."confirmed_balance"), 0) FROM "btc_watched_address" w WHERE w."descriptor_id" = $4)
+         - (SELECT COALESCE(sum(c."value"), 0) FROM "held" h
+            CROSS JOIN LATERAL (
+              SELECT u."value" FROM "btc_utxo" u
+              WHERE u."blockchain" = $1 AND u."txid" = h."txid" AND u."vout" = h."vout" AND u."key_id" = $2
+                AND u."block_height" IS NOT NULL LIMIT 1) c) AS "spendable"`,
+      [blockchain, keyId, walletAccountId, descriptorId],
+    );
+    return number(row.spendable);
+  }
+
+  /**
+   * The rows of the newest `limit` transactions of a key set, by its id as {@link keySetUtxos}, in the order of the height
+   * its addresses hold. The rows of each of the newest come from `IDX_btc_address_transaction_txid`; `OFFSET 0` keeps the
+   * key out of that lookup: as a plain join, a planner that expects few rows of the key reads all of them for each one.
+   */
+  async keySetHistory(blockchain: string, keyId: string, limit: number): Promise<HistoryRow[]> {
+    const rows = await this.db.query(
+      `WITH "newest" AS (
+         SELECT a."txid" FROM "btc_address_transaction" a
+         WHERE a."blockchain" = $1 AND a."key_id" = $2
+         GROUP BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height", a."txid"
+         ORDER BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height" DESC, a."txid"
+         LIMIT $3
+       )
+       SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
+       FROM (SELECT DISTINCT "txid" FROM "newest") n
+       CROSS JOIN LATERAL (
+         SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
+         WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
+       CROSS JOIN LATERAL (
+         SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
+         WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
+       WHERE a."key_id" = $2`,
+      [blockchain, keyId, limit],
+    );
+    return rows.map(historyRow);
+  }
+
+  /**
    * Registers a descriptor for the wallet account; the sync service derives its addresses. A descriptor is identified
    * by its account key (`accountKey`, chain code and public key in hex, `descriptorAccountKey`), so another spelling of
    * a registered one (another origin, another encoding of the key) answers the registered row (`walletAccountId` tells

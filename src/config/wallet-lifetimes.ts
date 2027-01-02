@@ -1,12 +1,17 @@
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
-// The lifetimes of short-lived challenges, settings of the deployment in whole seconds (README.md, "Configuration").
-// They are no switches: every environment has a value.
+// The lifetimes of short-lived challenges and of a prepared payment of a key set, settings of the deployment in whole
+// seconds (README.md, "Configuration"). They are no switches: every environment has a value.
 // - `transactionConfirmationSeconds`: the challenge of a transaction confirmation (`confirm/begin`), of a passkey and of
 //   the password of an e-mail account alike;
-// - `keyProofChallengeSeconds`: the challenge a key signs to bind its registration (README.md, "Hardware wallets").
-export const WALLET_LIFETIMES = ['transactionConfirmationSeconds', 'keyProofChallengeSeconds'] as const;
+// - `keyProofChallengeSeconds`: the challenge a key signs to bind its registration (README.md, "Hardware wallets");
+// - `keySetPaymentSeconds`: a prepared payment of a 2-of-3 key set, whose signers take turns (README.md, "DFX Ultra").
+export const WALLET_LIFETIMES = [
+  'transactionConfirmationSeconds',
+  'keyProofChallengeSeconds',
+  'keySetPaymentSeconds',
+] as const;
 
 export type WalletLifetime = (typeof WALLET_LIFETIMES)[number];
 
@@ -21,6 +26,7 @@ export const MAX_LIFETIME_SECONDS = 3600;
 export const LIFETIME_VARIABLES: Readonly<Record<WalletLifetime, string>> = Object.freeze({
   transactionConfirmationSeconds: 'WALLET_CONFIRMATION_LIFETIME_SECONDS',
   keyProofChallengeSeconds: 'WALLET_KEY_PROOF_LIFETIME_SECONDS',
+  keySetPaymentSeconds: 'WALLET_KEY_SET_PAYMENT_LIFETIME_SECONDS',
 });
 
 function isLifetime(value: unknown): value is number {

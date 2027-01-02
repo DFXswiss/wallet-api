@@ -16,19 +16,69 @@ import { FEE_RATE_CHOICES, MAX_FEE_RATE_SAT_PER_VB } from '../fee-estimates';
 // The decorators check only JSON type and presence (400 `BadRequest`). Format, count, and range are checked by
 // UltraService, which answers the documented codes.
 
-export class UltraDescriptorRequestDto {
+export class UltraDescriptorChallengeRequestDto {
   @ApiProperty({
     description:
-      'The public descriptor of the 2-of-3 account: `wsh(sortedmulti(2,K1,K2,K3))`, each key ' +
+      'The public descriptor of the 2-of-3 key set: `wsh(sortedmulti(2,K1,K2,K3))`, each key ' +
       '`[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*` (coin type 0 on Bitcoin, 1 on the test networks), with an ' +
-      'optional `#checksum`. Public keys only.',
+      "optional `#checksum`; also with `/0/*` or `/1/*` for all three keys, hardened steps as `h`, `H` or `'`, and white " +
+      'space. Public keys only, with three different master fingerprints.',
   })
   @IsString()
   descriptor: string;
 }
 
+export class UltraDescriptorChallengeDto {
+  @ApiProperty({ format: 'uuid' })
+  challengeId: string;
+
+  @ApiProperty({
+    description: 'The text each key signs: `DFX Web Wallet key proof <checksum> <nonce>`.',
+    example: 'DFX Web Wallet key proof d9p6ar8k 00112233445566778899aabbccddeeff',
+  })
+  message: string;
+
+  @ApiProperty({ description: 'ISO 8601.' })
+  expiresAt: string;
+}
+
+export class UltraKeyProofDto {
+  @ApiProperty({ description: 'The master fingerprint of the key in the descriptor, 8 hex characters.' })
+  fingerprint: string;
+
+  @ApiProperty({
+    description:
+      'The Bitcoin signed message over `message` in the compact 65-byte form, base64, by the P2WPKH key at ' +
+      '`<account path>/0/0`.',
+  })
+  signature: string;
+}
+
+export class UltraDescriptorRequestDto extends UltraDescriptorChallengeRequestDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'The challenge the proofs sign (`POST descriptor/challenge`).' })
+  @IsAbsentOr()
+  @IsString()
+  challengeId?: string;
+
+  @ApiPropertyOptional({
+    type: [UltraKeyProofDto],
+    description:
+      'Proofs of different keys. One binds a key set no wallet account has bound, two move one another account has ' +
+      'bound. Without proofs the key set is stored watch-only.',
+  })
+  @IsAbsentOr()
+  @IsArray()
+  proofs?: UltraKeyProofDto[];
+}
+
+export class UltraDescriptorDeleteRequestDto {
+  @ApiProperty({ format: 'uuid', description: 'The key set (`POST descriptor`).' })
+  @IsString()
+  id: string;
+}
+
 export class UltraDescriptorResponseDto {
-  @ApiProperty({ format: 'uuid', description: 'The id of the Ultra account; `account`, `prepare` take it.' })
+  @ApiProperty({ format: 'uuid', description: 'The id of the key set; `account`, `prepare` take it.' })
   id: string;
 
   @ApiProperty({ description: 'The stored descriptor: hardened steps as `h`, fingerprints in lower case, checksum.' })
@@ -36,12 +86,17 @@ export class UltraDescriptorResponseDto {
 
   @ApiProperty({ description: 'The first receive address (`/0/0`), derived from the descriptor.' })
   firstAddress: string;
+
+  @ApiProperty({
+    description: 'Whether proofs of its keys bound the key set to this wallet account; only then it can send.',
+  })
+  bound: boolean;
 }
 
 export class UltraAccountRequestDto {
   @ApiPropertyOptional({
     format: 'uuid',
-    description: 'One Ultra account; without it, every one of the wallet account.',
+    description: 'One key set; without it, every one of the wallet account.',
   })
   @IsAbsentOr()
   @IsString()
@@ -51,6 +106,39 @@ export class UltraAccountRequestDto {
   @IsAbsentOr()
   @IsNumber()
   historyLimit?: number;
+}
+
+export class UltraAddressViewDto extends BitcoinAddressViewDto {
+  @ApiProperty({ enum: [0, 1], description: 'Receive (0) or change (1).' })
+  chain: number;
+
+  @ApiProperty()
+  index: number;
+}
+
+export class UltraReceiveDto {
+  @ApiProperty()
+  index: number;
+
+  @ApiProperty()
+  address: string;
+}
+
+export class UltraPreparedViewDto {
+  @ApiProperty({ format: 'uuid' })
+  preparedId: string;
+
+  @ApiProperty({ description: 'ISO 8601; until then it can be submitted.' })
+  expiresAt: string;
+
+  @ApiProperty()
+  destination: string;
+
+  @ApiProperty({ description: 'Sats reaching the destination.' })
+  amount: number;
+
+  @ApiProperty({ description: 'Sats.' })
+  fee: number;
 }
 
 export class UltraWalletViewDto {
@@ -63,6 +151,39 @@ export class UltraWalletViewDto {
   @ApiProperty({ type: String, nullable: true, description: 'When the sync service first scanned the gap limit.' })
   scannedAt: string | null;
 
+  @ApiProperty({ description: 'Whether proofs of its keys bound the key set to this wallet account.' })
+  bound: boolean;
+
+  @ApiProperty({
+    type: UltraReceiveDto,
+    nullable: true,
+    description: 'The receive address: chain 0 at the first index after the highest one with a transaction.',
+  })
+  receive: UltraReceiveDto | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    enum: ['scanning', 'sync-error'],
+    description:
+      'Why there is no `receive`: `scanning` until the first scan ended, `sync-error` while the sync service cannot read ' +
+      'an address of the key set. Null with one.',
+  })
+  receiveMissing: 'scanning' | 'sync-error' | null;
+
+  @ApiProperty({
+    description:
+      'Sats of the confirmed outputs no payment spends or reserves, what one or more payments can send now (before ' +
+      'fees); 0 while the key set is not bound.',
+  })
+  spendable: number;
+
+  @ApiProperty({
+    type: [UltraPreparedViewDto],
+    description: 'Payments prepared and not submitted that still can be, newest first.',
+  })
+  prepared: UltraPreparedViewDto[];
+
   @ApiProperty()
   blockchain: string;
 
@@ -72,11 +193,17 @@ export class UltraWalletViewDto {
   @ApiProperty({ type: BitcoinBalanceDto })
   balance: BitcoinBalanceDto;
 
-  @ApiProperty({ type: [BitcoinAddressViewDto], description: 'Receive addresses first, then change, by index.' })
-  addresses: BitcoinAddressViewDto[];
+  @ApiProperty({ type: [UltraAddressViewDto], description: 'Receive addresses first, then change, by index.' })
+  addresses: UltraAddressViewDto[];
 
   @ApiProperty({ type: [BitcoinUtxoDto] })
   utxos: BitcoinUtxoDto[];
+
+  @ApiProperty({
+    description:
+      'False when the key set has more unspent outputs than the 1,000 in `utxos`; `balance` counts them all.',
+  })
+  utxosComplete: boolean;
 
   @ApiProperty({ type: [BitcoinHistoryEntryDto] })
   history: BitcoinHistoryEntryDto[];
@@ -98,7 +225,10 @@ export class UltraWalletViewDto {
 }
 
 export class UltraAccountResponseDto {
-  @ApiProperty({ type: [UltraWalletViewDto], description: 'In the order of registration.' })
+  @ApiProperty({ description: 'Always true: this service takes key sets of own keys, with proofs.' })
+  ownKeys: boolean;
+
+  @ApiProperty({ type: [UltraWalletViewDto], description: 'In the order of registration; empty without a key set.' })
   wallets: UltraWalletViewDto[];
 
   @ApiProperty({

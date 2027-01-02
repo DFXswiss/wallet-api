@@ -63,6 +63,8 @@ const migrations = [
   'src/migrations/1799578200000-DeviceAccountIndexes.ts',
   'src/migrations/1799580060000-EvmPayments.ts',
   'src/migrations/1799580120000-EvmSend.ts',
+  'src/migrations/1799581200000-KeySets.ts',
+  'src/migrations/1799581260000-KeySetIndexes.ts',
   'src/migrations/1799581500000-WaystonePortfolio.ts',
 ];
 const files = [
@@ -150,6 +152,7 @@ describe('wallet schema safety', () => {
       'address_request_work',
       'key_release_work',
       'key_proof_challenge',
+      'account_wallet_held_address',
       'dfx_link',
       'fiat_sync_state',
       'fiat_balance',

@@ -6,6 +6,7 @@ import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { multisigKeyId, parseMultisigDescriptor } from '../../src/bitcoin/chain/multisig-descriptor';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
@@ -31,7 +32,9 @@ import { responseTimeLogger } from '../response-time-logger';
 import { CORE, deviceAddress, deviceKey, signMessage } from '../wallets/device.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { proofOf } from '../key-set.fixtures';
 import {
+  REGTEST,
   cosign,
   cosigners,
   previousTransactionTo,
@@ -80,6 +83,8 @@ import { TestAuthenticator } from './test-authenticator';
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
 /** The test account's DFX Ultra account (stored before the cases run). */
 const ULTRA_ID = '00000000-0000-4000-8000-0000000007a1';
+/** The keys of the key set the keeper binds. */
+const KEEPER_KEY_SET = cosigners(false, [41, 42, 43]);
 
 // Spark rows the cases below act on, stored directly in the database before the cases run.
 const SPARK_IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
@@ -145,6 +150,8 @@ const OTHER_ORIGIN_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x
 
 // What the success cases act on: rows of the account `keeper`, a passkey account of its own (storeKeeperRows), so they
 // neither find nor change what the cases of the test account do.
+/** The keeper's wallet account; `$1` is the credential id of its passkey. */
+const KEEPER_ACCOUNT = `SELECT wallet_account_id FROM passkey_credential WHERE credential_id = $1`;
 const KEEPER_ADDRESS = p2wpkh(5, REGTEST_PARAMS);
 const KEEPER_CONFIRMED_PREPARE = '00000000-0000-4000-8000-00000000f0a1';
 const KEEPER_CANCELLED_PREPARE = '00000000-0000-4000-8000-00000000f0a2';
@@ -305,6 +312,14 @@ type Context = {
    * and a queued payment of the account refuses every further prepare (409 `PaymentUnresolved`).
    */
   ultraPrepareBody: () => Promise<unknown>;
+  /** The body of a challenge for the key set {@link KEEPER_KEY_SET}, with no challenge of the keeper open. */
+  ultraChallengeBody: () => Promise<unknown>;
+  /** The key set {@link KEEPER_KEY_SET} with the proofs of these of its keys, over a challenge made for this case. */
+  ultraProofBody: (keys: number[]) => Promise<unknown>;
+  /** The same with two proofs, after another account bound the key set. */
+  ultraMoveBody: () => Promise<unknown>;
+  /** The id of a key set the keeper registered for this case. */
+  ultraDeleteBody: () => Promise<unknown>;
   /**
    * Sends the request of the first case of another route, for a case that needs what that one stores, and gives
    * `body`. So every endpoint passes alone, in any order (scripts/response-times/measure.js runs one at a time).
@@ -888,6 +903,15 @@ function cases(context: Context): Case[] {
     // DFX Ultra 2-of-3 account: the descriptor of the test keys, then a payment from the output stored for it,
     // signed by two of the keys in the test, combined and queued.
     {
+      route: `POST ${ultraRoute}/descriptor/challenge`,
+      label: 'challenge for the proofs of a key set',
+      status: 200,
+      method: 'POST',
+      path: `${ultra}/descriptor/challenge`,
+      session: 'keeper',
+      json: () => context.ultraChallengeBody(),
+    },
+    {
       route: `POST ${ultraRoute}/descriptor`,
       label: 'register an Ultra descriptor',
       status: 201,
@@ -895,6 +919,33 @@ function cases(context: Context): Case[] {
       path: `${ultra}/descriptor`,
       session: true,
       json: { descriptor: ultraDescriptor() },
+    },
+    {
+      route: `POST ${ultraRoute}/descriptor`,
+      label: 'bind a key set with a proof',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/descriptor`,
+      session: 'keeper',
+      json: () => context.ultraProofBody([0]),
+    },
+    {
+      route: `POST ${ultraRoute}/descriptor`,
+      label: 'move a bound key set with two proofs',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/descriptor`,
+      session: 'keeper',
+      json: () => context.ultraMoveBody(),
+    },
+    {
+      route: `POST ${ultraRoute}/descriptor/delete`,
+      label: 'remove a key set',
+      status: 204,
+      method: 'POST',
+      path: `${ultra}/descriptor/delete`,
+      session: 'keeper',
+      json: () => context.ultraDeleteBody(),
     },
     {
       route: `POST ${ultraRoute}/account`,
@@ -936,7 +987,9 @@ function cases(context: Context): Case[] {
       json: () => context.ultraBody('submit'),
     },
     // The same routes with the `ultra` feature switched off: refused before the session and the body.
-    ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
+    ...(
+      ['descriptor/challenge', 'descriptor', 'descriptor/delete', 'account', 'prepare', 'combine', 'submit'] as const
+    ).map((name): Case => ({
       route: `POST ${ultraRoute}/${name}`,
       label: `${name} while the ultra feature is off`,
       status: 403,
@@ -2617,6 +2670,35 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         );
       return { id: ULTRA_ID, destination: DESTINATION, amount: '40000', feeRate: 2 };
     },
+    ultraChallengeBody: async () => {
+      await app
+        .get(DataSource)
+        .query(`DELETE FROM key_proof_challenge WHERE wallet_account_id = (${KEEPER_ACCOUNT})`, [keeper.credentialId]);
+      return { descriptor: ultraDescriptor(KEEPER_KEY_SET) };
+    },
+    ultraProofBody: async (keys) => {
+      const body = (await context().ultraChallengeBody()) as { descriptor: string };
+      const path = '/v1/wallet/ultra/BitcoinRegtest/descriptor/challenge';
+      const { challengeId, message } = await post(path, body, keeperToken);
+      return { ...body, challengeId, proofs: keys.map((key) => proofOf(KEEPER_KEY_SET[key], message)) };
+    },
+    ultraMoveBody: async () => {
+      await post('/v1/wallet/ultra/BitcoinRegtest/descriptor', await context().ultraProofBody([0]), keeperToken, 201);
+      const dataSource = app.get(DataSource);
+      for (const table of ['account_wallet_binding', 'btc_wallet_descriptor']) {
+        await dataSource.query(
+          `UPDATE ${table} SET wallet_account_id = $2 WHERE wallet_account_id = (${KEEPER_ACCOUNT})
+             AND ${table === 'account_wallet_binding' ? 'descriptor_id IS NOT NULL' : `account_key LIKE 'wsh:%'`}`,
+          [keeper.credentialId, ACCOUNT_ID],
+        );
+      }
+      return context().ultraProofBody([0, 1]);
+    },
+    ultraDeleteBody: async () => {
+      const body = { descriptor: ultraDescriptor(cosigners(false, [44, 45, 46])) };
+      const { id } = await post('/v1/wallet/ultra/BitcoinRegtest/descriptor', body, keeperToken, 201);
+      return { id };
+    },
     keeperCredential: keeper.credentialId,
     withSecret: async (session, path, secret, body) => {
       await post(path, secret, sessionToken(session), 201);
@@ -2671,6 +2753,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         );
       const proof = await context().deviceProofBody();
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
+      // The proof leaves the addresses of the wallet to the sync service, which does not run here; the list stores them.
+      // So the case needs none of an earlier one, and measure.js can run it alone.
+      const list = await fetch(`${baseUrl}/v1/wallet/wallets`, { headers: { authorization: `Bearer ${keeperToken}` } });
+      expect(list.status).toBe(200);
       const dataSource = app.get(DataSource);
       const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
       // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.
@@ -3508,21 +3594,30 @@ async function refreshStoredState(dataSource: DataSource): Promise<void> {
 
 /**
  * Stores what the sync service would have synced for the test account's DFX Ultra account on BitcoinRegtest: its
- * descriptor scanned, its first receive and change address synced, one confirmed 100,000-sat output of the receive
- * address and its previous transaction. The Ultra prepare case thereby runs its whole path.
+ * descriptor bound and scanned, its first receive and change address synced with their keys, one confirmed 100,000-sat
+ * output of the receive address and its previous transaction. The Ultra prepare case thereby runs its whole path.
  */
 async function storeUltraAccount(dataSource: DataSource): Promise<void> {
   await dataSource.query(
-    `INSERT INTO btc_wallet_descriptor (id, blockchain, wallet_account_id, descriptor, account_key, scanned_at)
-     VALUES ($1, 'BitcoinRegtest', $2, $3, $4, now())`,
+    `INSERT INTO btc_wallet_descriptor (id, blockchain, wallet_account_id, descriptor, account_key, scanned_at,
+       first_scanned_at)
+     VALUES ($1, 'BitcoinRegtest', $2, $3, $4, now(), now())`,
     [ULTRA_ID, ACCOUNT_ID, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
   );
-  for (const chain of [0, 1] as const) {
+  const keyId = multisigKeyId(parseMultisigDescriptor(ultraDescriptor(), REGTEST));
+  await dataSource.query(
+    `INSERT INTO account_wallet_binding (descriptor_id, wallet_account_id, blockchain, key_id)
+     VALUES ($1, $2, 'BitcoinRegtest', $3)`,
+    [ULTRA_ID, ACCOUNT_ID, keyId],
+  );
+  // One transaction paid the receive address. The change address stays free: enough of them for the payments of a run.
+  for (const [chain, index] of [[0, 0] as const, ...Array.from({ length: 30 }, (_v, each) => [1, each] as const)]) {
+    const { address, publicKeys } = ultraAddress(chain, index);
     await dataSource.query(
-      `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, descriptor_id, chain, derivation_index,
-         status, synced_at, synced_tip_height)
-       VALUES ('BitcoinRegtest', $1, $2, $3, $4, 0, 'synced', now(), 200)`,
-      [ultraAddress(chain, 0).address, ACCOUNT_ID, ULTRA_ID, chain],
+      `INSERT INTO btc_watched_address (blockchain, address, descriptor_id, chain, derivation_index, status, synced_at,
+         synced_tip_height, key_id, multisig_keys, rows_synced_at, rows_key_id, rows_tx_count, confirmed_balance)
+       VALUES ('BitcoinRegtest', $1, $2, $3, $4, 'synced', now(), 200, $5, $6, now(), $5, $7, $8)`,
+      [address, ULTRA_ID, chain, index, keyId, publicKeys, chain === 0 ? 1 : 0, chain === 0 ? 100_000 : 0],
     );
   }
   const receive = ultraAddress(0, 0);
@@ -3533,9 +3628,14 @@ async function storeUltraAccount(dataSource: DataSource): Promise<void> {
     [previous.txid, previous.hex, previous.hex.length / 2],
   );
   await dataSource.query(
-    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
-     VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now())`,
-    [previous.txid, receive.address, receive.script.toString('hex')],
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at, key_id)
+     VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now(), $4)`,
+    [previous.txid, receive.address, receive.script.toString('hex'), keyId],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_address_transaction (blockchain, address, txid, received, sent, block_height, key_id)
+     VALUES ('BitcoinRegtest', $1, $2, 100000, 0, 100, $3)`,
+    [receive.address, previous.txid, keyId],
   );
 }
 

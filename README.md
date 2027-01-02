@@ -109,8 +109,9 @@ Optional variables:
   Unset or empty: no profile. Any other value stops boot (`WALLET_LOC_PROFILE must be dev or stg`), and so does any
   value on `dev`, `stg`, or `prd` (`WALLET_LOC_PROFILE is allowed only when ENVIRONMENT is loc`): a hosted environment
   never runs with a profile.
-- `WALLET_CONFIRMATION_LIFETIME_SECONDS` and `WALLET_KEY_PROOF_LIFETIME_SECONDS` (`loc` only): the lifetimes of a
-  transaction confirmation and of the challenge of a key proof in whole seconds, 10 to 3600, for a local or isolated
+- `WALLET_CONFIRMATION_LIFETIME_SECONDS`, `WALLET_KEY_PROOF_LIFETIME_SECONDS` and
+  `WALLET_KEY_SET_PAYMENT_LIFETIME_SECONDS` (`loc` only): the lifetimes of a transaction confirmation, of the
+  challenge of a key proof and of a prepared payment of a key set in whole seconds, 10 to 3600, for a local or isolated
   stack that wants to see one expire. Unset or empty: the value of `walletLifetimes` below. Any other value stops boot,
   and so does any value on `dev`, `stg`, or `prd`.
 - `PORT`: listening port, default `3000`.
@@ -153,10 +154,12 @@ routes answer from `price_quote` and `price_point`, receipts read `price_tick` f
 CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key. On `dev` and `stg`
 without these variables it fills the tables with simulated prices (docs/sync-service.md, "Price simulator").
 
-The section `walletLifetimes` of `src/config/environments/<env>.ts` holds two settings in whole seconds, no switches:
+The section `walletLifetimes` of `src/config/environments/<env>.ts` holds three settings in whole seconds, no switches:
 `transactionConfirmationSeconds`, the lifetime of the challenge of `confirm/begin` for a passkey and an e-mail account
 alike (section "Transaction confirmation"; a Spark send takes the same), and `keyProofChallengeSeconds`, the lifetime of
-the challenge of a device account (section "Hardware wallets"). Both are 300 in every environment.
+the challenge of a device account (section "Hardware wallets") and of a key set (section "DFX Ultra"). Both are 300 in
+every environment. `keySetPaymentSeconds` is how long a prepared payment of a key set can be signed and submitted, 3600 in
+every environment; on `loc` the variable `WALLET_KEY_SET_PAYMENT_LIFETIME_SECONDS` of the process sets another value.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -250,8 +253,8 @@ The routes per family:
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
   `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/confirm/begin`,
-  `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
-  `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
+  `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor/challenge`,
+  `descriptor`, `descriptor/delete`, `account`, `prepare`, `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
@@ -642,7 +645,7 @@ The switches:
   checks it. An app version that does not know the feature yet sends no confirmation and gets 403
   `TransactionConfirmationRequired` at submit while it is on, so the switch is switched on in an environment only
   where an app that knows the feature (DFXswiss/app) is deployed.
-- `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
+- `ultra`: every `/v1/wallet/ultra/:blockchain/*` route (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
   extended public key, private-key wallets, their key slots, and their removal.
@@ -4144,40 +4147,89 @@ one not sent through this service.
 
 ## DFX Ultra
 
-A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
-([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
-`POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
-(`walletFeatures.ultra` in `src/config/environments/<env>.ts`, which alone says where it is on). While the
+A key set: a 2-of-3 multisig wallet of three keys the customer holds, on three hardware devices or on two and in the DFX
+Web Wallet ([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The
+routes `POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra`
+switched on (`walletFeatures.ultra` in `src/config/environments/<env>.ts`, which alone says where it is on). While the
 family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
-the session check and the body. Each one answers from the database only.
+the session check and the body. Each one answers from the database only, and alike for an account with a PRF and with a
+password-protected seed: no route reads how the seed is protected.
 
-- `descriptor` `{ descriptor }`: registers `wsh(sortedmulti(2,K1,K2,K3))`, with each key
+- `descriptor/challenge` `{ descriptor }`: 200 `{ challengeId, message, expiresAt }`. Each key that proves itself signs
+  `message`, whose one fixed form is `DFX Web Wallet key proof <checksum> <nonce>`: the checksum of the key set in its
+  one form (the keys in the order of the text of their extended keys) and 32 lower-case hexadecimal characters. The
+  challenge belongs to this wallet account, blockchain and key set, binds once and lives as long as
+  `keyProofChallengeSeconds` of `walletLifetimes` says. It counts among the five open ones of the account (section
+  "Hardware wallets"); the sixth answers 429 `ProofRateLimited` with `retryAfter`. 400 as `descriptor`.
+- `descriptor` `{ descriptor, challengeId?, proofs? }`: registers `wsh(sortedmulti(2,K1,K2,K3))`, with each key
   `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*` and an optional `#checksum`; up to 5 per account and blockchain.
-  Answer 201 `{ id, descriptor, firstAddress }`. The same key set again, in any order or spelling, answers the stored
-  registration. 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere`, 409 `TooManyDescriptors`.
-- `account` `{ id?, historyLimit? }`: answers `{ wallets: [...] }`, each Ultra account of the wallet account (or the one
-  of `id`). Each entry has `id`, `descriptor`, `scannedAt`, and the account view of `POST account` of the Bitcoin routes:
-  addresses (receive, then change), balance, UTXOs, history, `syncedAt`, `complete`. It also has `outgoing`, the
-  account's transactions from the outbox. Next to `wallets`, `unresolvedPayment` is that of `POST account` of the
+  Answer 201 `{ id, descriptor, firstAddress, bound }`. The same key set again, in any order or spelling, answers the
+  stored registration.
+
+  Without `proofs` the key set is stored watch-only (`bound` false). `proofs` holds one entry
+  `{ fingerprint, signature }` per key, the Bitcoin signed message over the challenge by the P2WPKH key at
+  `<account path>/0/0`, in the compact 65-byte form as base64. All of them must be valid and of different keys. One
+  binds a key set no account has bound, also one another account stored without a proof. Two move a bound one to this
+  account, in one transaction: the other account no longer has it, and what it had prepared from it is released.
+
+  400 `DescriptorInvalid`, 400 `KeyFingerprintRepeated` (two keys with one master fingerprint), 400 `ProofInvalid` (a
+  proof is wrong, or the challenge is unknown, expired, used, or of another account or key set), 409
+  `DescriptorRegisteredElsewhere` (no proof was given and another account has it), 409 `SecondProofRequired` (another
+  account has bound it and one valid proof was given; the challenge stays usable), 409 `TooManyDescriptors`, 503
+  `SpendLockBusy` with `Retry-After`.
+
+- `descriptor/delete` `{ id }`: 204. Removes the key set with its binding, the ownership of its addresses and the
+  addresses. 404 `DescriptorNotRegistered`, 409 `WalletPaymentPending` while a payment of it is prepared and can still be
+  submitted, or is queued, 503 `SpendLockBusy` with `Retry-After`. The sync service deletes the addresses with their
+  coins after the answer (docs/sync-service.md, "Key sets"); no route shows them meanwhile.
+- `account` `{ id?, historyLimit? }`: answers `{ ownKeys: true, wallets: [...] }`, each key set of the wallet account (or
+  the one of `id`), and an empty list for an account without one. Each entry has `id`, `descriptor`, `scannedAt`, and the
+  account view of `POST account` of the Bitcoin routes: addresses (receive, then change, each with its `chain` and
+  `index`), balance, UTXOs, history, `syncedAt`, `complete`. It also has:
+
+  - `bound`: whether proofs of its keys bound it to the account;
+  - `receive` `{ index, address }`: the first address of chain 0 after the highest one with a transaction, in the mempool
+    or in a block; or null, and then `receiveMissing` says why: `scanning` until its first scan ended (a gap that grows
+    later never brings it back), `sync-error` while an address could not be read;
+  - `spendable`: the confirmed sats no payment spends or reserves; 0 while it is not bound;
+  - `utxosComplete`: false when it has more than 1,000 unspent outputs. `utxos` then lists 1,000
+    of them, unconfirmed ones before confirmed ones and of each the largest, in the order of every account view;
+    `balance` and `spendable` count all of them;
+  - `prepared`: its payments that can still be submitted, newest first, each
+    `{ preparedId, expiresAt, destination, amount, fee }`, bound or not: a key set stored before the proofs existed may
+    have one;
+  - `outgoing`: its transactions from the outbox.
+
+  Next to `wallets`, `unresolvedPayment` is that of `POST account` of the
   Bitcoin routes: the wallet account's oldest `queued` payment of this blockchain (of any of its wallets), or null.
   While the feature `opaqueHistoryIds` is on, every row of `history` and `outgoing` of every wallet and the
   `unresolvedPayment` carry `historyId` as on `POST account` of the Bitcoin routes (section "History ids").
-  404 `DescriptorNotRegistered`.
-- `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
-  `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
-  fields:
+  404 `DescriptorNotRegistered` for an `id` the account does not hold.
 
-  - `preparedId`, `txid`, `expiresAt`;
+- `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
+  `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only,
+  at most 100 of them. Answer 201 with these fields:
+
+  - `preparedId`, `txid`, `expiresAt`: it can be signed and submitted for as long as `keySetPaymentSeconds` of
+    `walletLifetimes` says (section "Configuration", 60 minutes);
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
     keys, and the change output (change chain 1) with its witness script and derivations;
   - `fee`, `feeRate`, `vsize`;
-  - `change`, `changeAddress`;
+  - `change`, `changeAddress`: the first change address without a transaction that no live prepared, queued or broadcast
+    payment of the key set pays;
   - `amount`, `destination`;
   - `inputs`, `outputs`.
 
+  Its payments count among the 20 live prepares of the wallet account, for the whole time they can be submitted. An
+  account with 20 of them gets 429 `PrepareRateLimited` for every further prepare, of any of its wallets, until one ends
+  or is released with `.../prepare/:prepareId/cancel` (below); `prepared` of `account` names them. A client releases what
+  the customer discards and prepares no second payment beside an open one.
+
+  409 `ProofRequired` while the key set is not bound. 422 `TooManyInputs` carries `max`, the highest amount in sats one
+  payment can send at this fee rate, unless no payment goes through.
   409 `AccountSyncPending` (with `Retry-After`) until the sync service scanned the account and synced its addresses.
   409 `PaymentUnresolved` (with `Retry-After` and `prepareId`) while a payment of the wallet account (of any of its
-  wallets, an Ultra account too) is `queued` on this blockchain, as on the Bitcoin routes. The other answers are those
+  wallets, a key set too) is `queued` on this blockchain, as on the Bitcoin routes. The other answers are those
   of `POST prepare` of the Bitcoin routes.
 
 - `combine` `{ preparedId, psbts }`: 1 to 3 partially signed PSBTs of that prepared payment. Answer 200
@@ -4186,7 +4238,8 @@ the session check and the body. Each one answers from the database only.
   PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
   verify), 410 `PrepareExpired` (expired or cancelled before it was submitted). An input offers at most 3 distinct
   signatures; a finalized input is taken only as `[empty, 1 or 2 signatures, the stored witness script]`; anything
-  else answers 400 `TransactionInvalid`. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
+  else answers 400 `TransactionInvalid`. Two signatures spend an input, so what is offered beyond two valid ones is not
+  looked at. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
   A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
   combines the devices one at a time: it sends the first device's PSBT, then the `psbt` of that answer, which carries
   no previous transactions, together with the second device's PSBT.
@@ -4197,16 +4250,16 @@ the session check and the body. Each one answers from the database only.
   `historyId` while `opaqueHistoryIds` is on), also 409 `PaymentUnresolved` while another payment of the wallet
   account is `queued`, and 403 `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid` and 429
   `EmailLoginRateLimited` as there.
-- `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
-  `SignatureRateLimited`), taken before the PSBTs are decoded.
+- `combine`, `submit`, `descriptor` with proofs and `descriptor/delete` share a budget of 20 requests per wallet account
+  and minute in each instance (429 `SignatureRateLimited`), taken before any other work.
 - An Ultra prepared payment is released like a single-key one with
   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (same rules: 204, 409 `PrepareAlreadySubmitted` once
   submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`. `POST /v1/wallet/bitcoin/:blockchain/submit`
   does not find an Ultra prepared payment (404 `PrepareNotFound`, by its id alone or with a signed transaction) and
   changes nothing: only the Ultra `submit` sends it.
-- The Ultra accounts are wallets of the wallet account in the portfolio (section "Portfolio"): their addresses count in
+- The key sets are wallets of the wallet account in the portfolio (section "Portfolio"): their addresses count in
   the BTC holding of their blockchain like those of every other descriptor, also while the feature `ultra` is off.
-- The Ultra accounts are wallets of the wallet account in the DFX history as well (section "DFX history"): the history
+- The key sets are wallets of the wallet account in the DFX history as well (section "DFX history"): the history
   matches the chain transactions of the same address set as the portfolio, so a payment of an Ultra account is an entry
   of the account's history like one of every other descriptor, also while the feature `ultra` is off.
 
@@ -4990,7 +5043,8 @@ addresses, and extended public keys; several wallets per account). The kinds:
   first sync for the account); the wallet list, `POST account`, and `POST balance-history` add the missing
   ones, for a watch-only one as far as the account's 1000 requested addresses allow. It registers no descriptor
   (`POST descriptor`): a watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
-  holds it, and its holder registers and spends it as before.
+  holds it, and its holder registers and spends it as before. An address of the key another wallet of the account holds
+  stays with that wallet; the service stores it for this one, so no later request derives it again.
 - `address`: 1 to 50 addresses of any standard type, watch-only.
 
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Seeds: device-encrypted
@@ -5096,8 +5150,12 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
   49 `sh-wpkh`, 84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from
   `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the
   fingerprint `00000000` and the account number of the key, whose child number must then be hardened. 201 with the
-  `Wallet` and at least its first 20 addresses of each chain, more when the account already sees a used address of the
-  key in another wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and
+  `Wallet` and its first 20 addresses of each chain, more when the account already sees a used address of the
+  key (20 unused after it). One request derives at most 100 addresses; the sync service adds what is missing then right
+  after it, at most 100 per transaction (docs/sync-service.md, "Gaps of wallets"). Until then `syncState` is `syncing`
+  and `receive` is null with `receiveMissing` `scanning`, in every answer of the list as well, and each step sends the
+  live event `chain`. Where the account's cap of requested addresses does not leave room for the first 100 the answer is
+  409 `TooManyAddresses` and no wallet is added; where it stops a later step the wallet stays, with `address-cap`. An address another wallet of the account holds stays with that wallet and
   is added to the `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of
   this account on that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no
   wallet is added (also when the account is at its limit of wallets), so a device can register its account again and
@@ -5181,7 +5239,8 @@ account's request of a fixed address is kept while a wallet holds it: it never e
 pause, and never counts as a new request against the caps, and the sync service never stops watching the address
 (docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of a watch-only `xpub` wallet,
 `POST account` and `POST balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss
-coins.
+coins. While the sync service still adds addresses a request left to it (above, `POST /v1/wallet/wallets/xpub`), both
+answer `complete` false, and `prepare` of a device account 409 `AccountSyncPending`.
 
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the

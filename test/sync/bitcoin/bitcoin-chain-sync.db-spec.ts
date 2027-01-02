@@ -19,6 +19,7 @@ import {
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
 import { buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
+import { multisigKeyId, parseMultisigDescriptor } from '../../../src/bitcoin/chain/multisig-descriptor';
 import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import { AddressReloads, RELOADS_PER_PASS, RELOAD_ADDRESSES_PER_PASS } from '../../../src/sync/bitcoin/address-reloads';
 import {
@@ -235,7 +236,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
+        '"btc_wallet_descriptor", "account_wallet_binding", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
         '"btc_address_owner", "btc_probe_turn"',
     );
     testStart = (await one<{ now: Date }>(`SELECT clock_timestamp() AS "now"`)).now;
@@ -635,9 +636,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       await sync.syncAddresses();
       const rows = await source.query(
-        `SELECT "chain", "derivation_index", "address", "scripthash", "status" FROM "btc_watched_address"
+        `SELECT "chain", "derivation_index", "address", "scripthash", "status", "wallet_account_id", "key_id",
+           "multisig_keys", "multisig_waiting", "rows_tx_count" FROM "btc_watched_address"
          ORDER BY "chain", "derivation_index"`,
       );
+      const keyId = multisigKeyId(parseMultisigDescriptor(ultraDescriptor(), BITCOIN_NETWORKS.BitcoinRegtest));
       expect(rows).toHaveLength(2 * GAP);
       for (const row of rows) {
         const derived = ultraAddress(row.chain, row.derivation_index);
@@ -647,8 +650,22 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           address: derived.address,
           scripthash: scripthash(derived.script),
           status: 'synced',
+          // What a payment of the key set needs of the address, stored with it.
+          wallet_account_id: null,
+          key_id: keyId,
+          multisig_keys: derived.publicKeys,
+          multisig_waiting: false,
+          rows_tx_count: 0,
         });
       }
+      await sync.syncAddresses();
+      const scans = () =>
+        one<{ scanned_at: Date | null; first_scanned_at: Date | null }>(
+          `SELECT "scanned_at", "first_scanned_at" FROM "btc_wallet_descriptor" WHERE "id" = $1`,
+          [id],
+        );
+      const first_scanned_at = (await scans()).first_scanned_at;
+      expect(first_scanned_at).toBeInstanceOf(Date);
       // A payment to the first receive address extends the gap of the receive chain.
       const first = ultraAddress(0, 0);
       const funding = fundingTx([[first.address, 70_000n]]);
@@ -660,7 +677,17 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       );
       await until(() => triggers.includes('addresses'));
       await sync.syncAddresses();
-      expect(await watched(first.address)).toMatchObject({ status: 'synced', unconfirmed_balance: '70000' });
+      expect(await watched(first.address)).toMatchObject({
+        status: 'synced',
+        unconfirmed_balance: '70000',
+        multisig_waiting: false,
+        rows_tx_count: 1,
+      });
+      // The coin and the transaction carry the id of the key set, and the first scan stays ended while the gap grows.
+      for (const table of ['btc_utxo', 'btc_address_transaction']) {
+        expect(await source.query(`SELECT "key_id" FROM "${table}"`)).toEqual([{ key_id: keyId }]);
+      }
+      expect(await scans()).toEqual({ scanned_at: null, first_scanned_at });
       expect(
         await one(`SELECT "next_receive_index", "next_change_index" FROM "btc_wallet_descriptor" WHERE "id" = $1`, [
           id,

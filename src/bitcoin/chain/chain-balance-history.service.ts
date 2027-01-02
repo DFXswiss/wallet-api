@@ -18,7 +18,7 @@ import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { parseWalletSelector } from './wallet-selector';
 import { ChainStore, PASSKEY_WALLET } from './chain.store';
-import { accountWallet, walletReads } from './xpub-wallet';
+import { accountWallet, isPartial, walletReads } from './xpub-wallet';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
@@ -117,7 +117,7 @@ export class ChainBalanceHistoryService {
         period,
         testValue: network.blockchain !== MAINNET_BLOCKCHAIN,
         syncedAt: state.syncedAt,
-        complete: state.complete && timed.length === nets.length,
+        complete: state.complete && timed.length === nets.length && !isPartial(stored),
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
         points: buildBalanceTimeline({

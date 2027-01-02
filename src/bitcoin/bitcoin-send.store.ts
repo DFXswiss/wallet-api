@@ -14,7 +14,7 @@ import {
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import { blockedByRemoval, boundElsewhere } from './chain/device-account';
-import { fillXpubGap } from './chain/xpub-wallet';
+import { RequestAddresses, fillXpubGap } from './chain/xpub-wallet';
 import type { StoredDerivation } from './hardware-wallet';
 import {
   OpenCryptoPayKey,
@@ -70,6 +70,12 @@ export type SpendableOutput = {
 
 /** A {@link SpendableOutput} of a bound device account, with the key of its address. */
 export type WalletOutput = SpendableOutput & DeviceAddress;
+
+/** An address of a key set with its three public keys, in the order of the keys' identities. */
+export type KeySetAddress = { address: string; chain: number; index: number; publicKeys: string[] };
+
+/** A {@link SpendableOutput} of a key set, with the keys of its address. */
+export type KeySetOutput = SpendableOutput & KeySetAddress;
 
 export type PreparedRow = {
   id: string;
@@ -779,13 +785,37 @@ export class SpendTransaction {
    * ({@link insertPrepared} refuses it, and the binding blocks an earlier one, `boundElsewhere`). The reserved outputs
    * are looked up in one value instead of a join, which the planner could answer by reading and sorting every output.
    */
-  async walletOutputs(
+  walletOutputs(
     walletAccountId: string,
     walletId: string,
     keyId: string,
     includeUnconfirmed: boolean,
     limit: number,
   ): Promise<WalletOutput[]> {
+    const address = `SELECT h."chain", h."derivation_index", h."public_key" AS "keys" FROM "account_wallet_address" h
+      WHERE h."wallet_id" = $3 AND h."address" = u."address" AND h."sync_state" = 'synced'
+        AND h."public_key" IS NOT NULL LIMIT 1`;
+    return this.outputsOfKey(address, 'publicKey', includeUnconfirmed, [walletAccountId, walletId, keyId, limit]);
+  }
+
+  /**
+   * {@link walletOutputs} of the key set `descriptorId` with the id `keyId`, confirmed ones only: the same index in the
+   * same order, and the row of each one's address by its primary key.
+   */
+  keySetOutputs(walletAccountId: string, descriptorId: string, keyId: string, limit: number): Promise<KeySetOutput[]> {
+    const address = `SELECT h."chain", h."derivation_index", h."multisig_keys" AS "keys" FROM "btc_watched_address" h
+      WHERE h."blockchain" = $1 AND h."address" = u."address" AND h."descriptor_id" = $3 AND NOT h."multisig_waiting"
+      LIMIT 1`;
+    return this.outputsOfKey(address, 'publicKeys', false, [walletAccountId, descriptorId, keyId, limit]);
+  }
+
+  /** The statement of {@link walletOutputs}: `address` reads chain, index and `keys` of the output `u`'s address. */
+  private async outputsOfKey<T extends SpendableOutput>(
+    address: string,
+    keys: 'publicKey' | 'publicKeys',
+    includeUnconfirmed: boolean,
+    params: readonly unknown[],
+  ): Promise<T[]> {
     const rows = await this.runner.query(
       `WITH "reserved" AS MATERIALIZED (
          SELECT COALESCE(jsonb_object_agg(concat(x."txid", ':', x."vout"), true), '{}') AS "outputs" FROM (
@@ -799,29 +829,29 @@ export class SpendTransaction {
            WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')) x
        ), "outputs" AS (
          SELECT u."txid", u."vout", u."value", u."address", u."block_height", f."chain", f."derivation_index",
-           f."public_key"
+           f."keys"
          FROM "btc_utxo" u
-         CROSS JOIN LATERAL (
-           SELECT h."chain", h."derivation_index", h."public_key" FROM "account_wallet_address" h
-           WHERE h."wallet_id" = $3 AND h."address" = u."address" AND h."sync_state" = 'synced'
-             AND h."public_key" IS NOT NULL LIMIT 1) f
+         CROSS JOIN LATERAL (${address}) f
          WHERE u."blockchain" = $1 AND u."key_id" = $4 AND u."spent_by_txid" IS NULL
-           ${includeUnconfirmed ? '' : `AND ${UNCONFIRMED_LAST} = 0`}
+           AND ${
+             includeUnconfirmed
+               ? `(u."block_height" IS NOT NULL OR NOT ${staleVersionSql('u."blockchain"', 'u."txid"')})`
+               : `${UNCONFIRMED_LAST} = 0`
+           }
            AND NOT jsonb_exists((SELECT r."outputs" FROM "reserved" r), concat(u."txid", ':', u."vout"))
-           AND (u."block_height" IS NOT NULL OR NOT ${staleVersionSql('u."blockchain"', 'u."txid"')})
          ORDER BY ${UNCONFIRMED_LAST}, u."value" DESC, u."txid", u."vout"
          LIMIT $5
        )
        SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight", u."chain",
-         u."derivation_index" AS "index", u."public_key" AS "publicKey", COALESCE(t."bytes", 0) AS "previousBytes"
+         u."derivation_index" AS "index", u."keys" AS "${keys}", COALESCE(t."bytes", 0) AS "previousBytes"
        FROM "outputs" u
        LEFT JOIN LATERAL (
          SELECT octet_length(s."raw_hex") / 2 AS "bytes" FROM "btc_transaction" s
          WHERE s."blockchain" = $1 AND s."txid" = u."txid" LIMIT 1) t ON true
        ORDER BY ${UNCONFIRMED_LAST}, u."value" DESC, u."txid", u."vout"`,
-      [this.blockchain, walletAccountId, walletId, keyId, limit],
+      [this.blockchain, ...params],
     );
-    return rows.map((row: WalletOutput & { value: string }) => ({ ...row, value: Number(row.value) }));
+    return rows.map((row: T & { value: string }) => ({ ...row, value: Number(row.value) }));
   }
 
   /**
@@ -1174,6 +1204,48 @@ export class SpendTransaction {
     return rows.map((row) => row.address);
   }
 
+  /**
+   * The change address of a payment of the key set `descriptorId`: its first address of chain 1 without a transaction
+   * that no payment of the key set pays which is prepared and can still be submitted, or is queued or broadcast. Null
+   * while there is none, or while an address of the key set waits for its sync or its keys (`multisig_waiting`), and
+   * `unbound` when the key set is not bound to the account. Read under the spend lock, which a proof, a move and a
+   * removal hold as well.
+   */
+  async keySetChange(walletAccountId: string, descriptorId: string): Promise<KeySetAddress | null | 'unbound'> {
+    const taken: { address: string }[] = await this.runner.query(
+      `SELECT o->>'address' AS "address"
+       FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") o
+       WHERE p."wallet_account_id" = $1 AND p."multisig_descriptor_id" = $2 AND p."submitted_at" IS NULL
+         AND p."expires_at" > now()
+       UNION
+       SELECT o->>'address'
+       FROM "btc_outgoing_transaction" t,
+         LATERAL (SELECT q."outputs" FROM "bitcoin_prepared_payment" q WHERE q."id" = t."prepare_id" LIMIT 1) p,
+         jsonb_array_elements(p."outputs") o
+       WHERE t."multisig_descriptor_id" = $2 AND t."status" IN ('queued', 'broadcast')`,
+      [walletAccountId, descriptorId],
+    );
+    const [row]: (KeySetAddress & { waiting: boolean })[] = await this.runner.query(
+      `SELECT f."address", 1 AS "chain", f."index", f."publicKeys",
+         EXISTS (SELECT 1 FROM "btc_watched_address" w
+                 WHERE w."descriptor_id" = b."descriptor_id" AND w."multisig_waiting") AS "waiting"
+       FROM "account_wallet_binding" b
+       LEFT JOIN LATERAL (
+         SELECT h."address", h."derivation_index" AS "index", h."multisig_keys" AS "publicKeys"
+         FROM "btc_watched_address" h
+         WHERE h."descriptor_id" = b."descriptor_id" AND h."multisig_waiting" IS NOT NULL AND h."chain" = 1
+           AND h."rows_tx_count" = 0 AND NOT (h."address" = ANY($3::text[]))
+         ORDER BY h."derivation_index" LIMIT 1) f ON true
+       WHERE b."descriptor_id" = $2 AND b."wallet_account_id" = $1`,
+      [walletAccountId, descriptorId, taken.map((output) => output.address)],
+    );
+    if (!row) {
+      return 'unbound';
+    }
+    const { waiting, ...address } = row;
+    return waiting || address.address === null ? null : address;
+  }
+
   /** Unexpired, unsubmitted prepared payments of the account, of every blockchain. */
   countLive(walletAccountId: string): Promise<number> {
     return countLivePrepares(this.runner, walletAccountId);
@@ -1269,8 +1341,9 @@ export class SpendTransaction {
   }
 
   /**
-   * Stores a prepared payment of a DFX Ultra account (`multisig_descriptor_id`): it spends only that account's
-   * addresses, so no other wallet is decided from its inputs.
+   * Stores a prepared payment of a key set (`multisig_descriptor_id`): it spends only that key set's addresses, so no
+   * other wallet is decided from its inputs. The caller read under the same spend lock that the key set is bound to the
+   * account ({@link keySetChange}).
    */
   async insertMultisigPrepared(payment: NewPrepared, multisigDescriptorId: string): Promise<PreparedRecord> {
     const [row] = await this.runner.query(
@@ -1789,7 +1862,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   /**
    * What a payment of the bound device account `walletId` needs before it takes the spend lock, after a top-up when the
    * gap of the wallet is not full (`fillXpubGap`): `own`, whether the wallet holds the address `destination`, and
-   * `ready`, whether it can pay: no address of it still waits for its first sync or its public key, and at least one is
+   * `ready`, whether it can pay: its top-up is complete, no address of it still waits for its first sync or its public key, and at least one is
    * synced. An address refused for its long history does not count; none of its coins is known. Both from indexes,
    * whatever the number of its addresses.
    */
@@ -1798,7 +1871,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     walletId: string,
     destination: string,
   ): Promise<{ own: boolean; ready: boolean }> {
-    await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    const request = new RequestAddresses();
+    await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, request);
     // The condition of "waiting" is the one of the index `IDX_account_wallet_address_waiting`.
     const [row] = await this.dataSource.query(
       `SELECT EXISTS (SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "address" = $2) AS "own",
@@ -1809,7 +1883,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
            SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "sync_state" = 'synced') AS "ready"`,
       [walletId, destination],
     );
-    return row;
+    // Addresses the top-up left to the job `.gaps` may hold coins.
+    return { own: row.own, ready: row.ready && !request.cut.has(walletId) };
   }
 
   /** The addresses of `addresses` the wallet account may not spend from ({@link foreignAddressesOn}). */

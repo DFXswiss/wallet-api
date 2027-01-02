@@ -22,7 +22,8 @@ const VALID_TOKEN = 'valid-session-token';
 function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
   return Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, flag])) as Record<WalletFeature, boolean>;
 }
-const ROUTES = ['descriptor', 'account', 'prepare', 'combine', 'submit'];
+const ROUTES = ['descriptor/challenge', 'descriptor/delete', 'descriptor', 'account', 'prepare', 'combine', 'submit'];
+const STATUS: Record<string, number> = { 'descriptor/delete': 204, descriptor: 201, prepare: 201 };
 
 // The /v1/wallet/ultra routes over HTTP, with the global ValidationPipe and filter of src/main.ts. The order under
 // test: bitcoin family switch, `ultra` feature switch, session, body validation, service.
@@ -43,6 +44,8 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
     }),
   };
   const service = {
+    challenge: jest.fn(async () => ({})),
+    removeDescriptor: jest.fn(async () => undefined),
     registerDescriptor: jest.fn(async () => ({})),
     account: jest.fn(async () => ({ wallets: [] })),
     prepare: jest.fn(async () => ({})),
@@ -91,10 +94,9 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       // A body every route's validation accepts.
       body: JSON.stringify({ descriptor: 'd', id: 'i', destination: 'x', preparedId: 'p', psbts: [], psbt: 'x' }),
     });
-    const body = await response.json();
     if (refusal !== null) {
       expect(response.status).toBe(403);
-      expect(body.code).toBe(refusal);
+      expect((await response.json()).code).toBe(refusal);
       // Refused before the session lookup and the service.
       expect(accounts.requireAccountId).not.toHaveBeenCalled();
       for (const method of Object.values(service)) {
@@ -102,12 +104,14 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       }
       return;
     }
-    expect(response.status).toBe(route === 'descriptor' || route === 'prepare' ? 201 : 200);
+    expect(response.status).toBe(STATUS[route] ?? 200);
     expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
   });
 
   // A body each route's validation refuses.
   const INVALID_BODIES: Record<string, unknown> = {
+    'descriptor/challenge': { descriptor: 42 },
+    'descriptor/delete': { id: 42 },
     descriptor: { descriptor: 42 },
     account: { id: 42 },
     prepare: { id: 42, destination: 'x' },

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { relative } from 'node:path';
 import { constants as perfConstants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
+import { AccountLimiter } from '../../src/bitcoin/account-limiter';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MempoolAncestor } from '../../src/bitcoin/package-fee';
@@ -18,6 +19,7 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletsLimiter } from '../../src/wallets/wallets-limiter';
 import { featuresWith } from '../wallet-features.fixtures';
 
 // The app of test/send/bitcoin-speed-up-volume.db-spec.ts, in a process of its own: the spec starts it with
@@ -26,7 +28,7 @@ import { featuresWith } from '../wallet-features.fixtures';
 // loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
 // SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
 // `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
-// prepare and submit replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
+// account, prepare, submit and wallets replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
 // stored prices, so prepare reads none. It times every request from the HTTP server's `request` event (request line and
 // headers received) to the response's `finish` event (last byte handed to the transport), times the reads of the store
 // the spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
@@ -442,9 +444,13 @@ async function main(): Promise<void> {
         new BitcoinSendService(config, sendStore, features),
       inject: [ConfigService, BitcoinSendStore, WalletFeatures],
     })
+    .overrideProvider(AccountLimiter)
+    .useValue({ take: () => undefined })
     .overrideProvider(PrepareLimiter)
     .useValue({ take: () => undefined })
     .overrideProvider(SubmitLimiter)
+    .useValue({ take: () => undefined })
+    .overrideProvider(WalletsLimiter)
     .useValue({ take: () => undefined })
     .overrideProvider(UltraSignatureLimiter)
     .useValue({ take: () => undefined })

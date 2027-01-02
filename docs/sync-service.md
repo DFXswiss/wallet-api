@@ -836,11 +836,32 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   wallet-api answers a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such
   an address on its own for the account view, and derives nothing in the request. An address its descriptor does not
   derive keeps no key, and the run fails after it filled the others.
+- **Key sets.** An address of a 2-of-3 key set (README, "DFX Ultra") is stored with its three public keys
+  (`btc_watched_address.multisig_keys`) and the id of the key set (`key_id`), which its coins and transactions carry as
+  those of an `xpub` wallet do. Before it is written, `account_key_address` says that the key set derives it, so the
+  account the key set is bound to owns it. The trigger `multisig_address_waiting` keeps in `multisig_waiting` whether the
+  address waits for its sync, its keys or that id, so a payment finds an address that waits in one lookup, however many
+  the key set has. When the first scan of a key set ends, `btc_wallet_descriptor.first_scanned_at` says so for good. The
+  job `.keys` (`src/sync/bitcoin/key-sets.ts`) gives the keys and the id to the addresses without them: those stored
+  before the columns existed or by a sync service of an earlier image. It also deletes the key sets their accounts removed
+  (`removed_at`): 100 addresses per transaction leave the key set, then each address no account asked for and no wallet
+  holds goes with its coins, one per transaction, and at last the row. A run that read the key set before it was removed or
+  registered again writes nothing of its gap (`BitcoinStore.addDerived`), so a new registration is scanned from its first
+  address. An address its key set does not derive gets nothing, and the run fails after the others; the job then still does
+  its part for the wallet addresses. The transaction of each change wakes the job that follows it: a removal and an address
+  that lacks its keys or that id wake `.keys`, each by its own id (the key set, or the key set and the address), and a
+  registration wakes `.addresses`, so its scan begins at once (trigger `key_set_changed`). The account gets its event when
+  the key set comes, moves or goes, when a scan begins or ends, when an address waits no more, and when a payment is
+  prepared (`key_set_prepared`). The interval of 60 seconds is only the safety net.
 - **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
   the transaction that brings an address its first transaction the account sees, or takes its last one away (a shorter
   gap may fit under the cap that stopped the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job,
-  which adds the missing addresses up to 20 unused ones with the top-up wallet-api runs in a request, one transaction
-  per wallet. The new addresses wake the address job, whose next first transaction wakes this one again, so no read of
+  which adds the missing addresses up to 20 unused ones with the top-up wallet-api runs in a request. A request and a
+  transaction of the job derive at most 100 addresses each (`MOST_DERIVED`), because deriving keeps the process and the
+  lock of the account's wallets busy: what a request leaves it marks for the job (`wallet_view_extend`), and the job adds
+  it one transaction after the other until the wallet lacks none. What one of them derived is stored, also where another
+  wallet of the account holds the address (`account_wallet_held_address`), so the next one goes on behind it. Such an
+  address adds no row to the wallet and a stop by the cap adds none either, so there the job sends the event itself. The new addresses wake the address job, whose next first transaction wakes this one again, so no read of
   the wallet drives the scan. It extends the wallets that hold the address and the `xpub` wallets of every account that
   sees it: it asked for the address, also for an address wallet or a private key or for none, or its own descriptor
   derives it. That is what a top-up counts as used. The trigger `wallet_view_gap_moved` marks every such address,
@@ -860,7 +881,7 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   them, and its older requests count no more), a proof (the addresses of a bound wallet do not count), an address a
   bound wallet adds, whether in a request or in this job (`wallet_view_address_added`), an address a registered
   descriptor derives or takes over (`wallet_view_derived`, `wallet_view_taken_over`), an owner of such an address that
-  goes or changes (`wallet_view_disowned`; no role may do it), a deleted request, the expiry of the request or the watch
+  goes or changes (`wallet_view_disowned`; the proof or the removal of a key set does it), a deleted request, the expiry of the request or the watch
   row of a used address no wallet holds, 180 days after it was last asked for (the account sees it no more, so the gap
   may be shorter and fit; trigger `wallet_view_forgotten`), or of an address that still carries `gaps_left` (it lost its
   transactions and expired before the job ran: the mark passes to the account), an expired request of a wallet account

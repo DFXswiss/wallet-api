@@ -10,6 +10,8 @@ import {
   DeviceAccountIndexes1799578200000,
   KEY_ADDRESS_BATCH,
 } from '../../src/migrations/1799578200000-DeviceAccountIndexes';
+import { KeySets1799581200000 } from '../../src/migrations/1799581200000-KeySets';
+import { KeySetIndexes1799581260000 } from '../../src/migrations/1799581260000-KeySetIndexes';
 import { syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
@@ -30,6 +32,16 @@ const up = async (runner: QueryRunner) => {
 const down = async (runner: QueryRunner) => {
   await new DeviceAccountIndexes1799578200000().down(runner);
   await new DeviceAccounts1799470000000().down(runner);
+};
+
+/** The migrations of the key sets, which come after both: what the jobs of this version need. */
+const keySetsUp = async (runner: QueryRunner) => {
+  await new KeySets1799581200000().up(runner);
+  await new KeySetIndexes1799581260000().up(runner);
+};
+const keySetsDown = async (runner: QueryRunner) => {
+  await new KeySetIndexes1799581260000().down(runner);
+  await new KeySets1799581200000().down(runner);
 };
 
 const present = async (source: DataSource) => {
@@ -122,6 +134,9 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
 
   beforeAll(async () => {
     source = await freshSchema();
+    // The state these migrations leave: the later ones extend the binding and the grants.
+    const runner = source.createQueryRunner();
+    await keySetsDown(runner).finally(() => runner.release());
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
     await source.query(
       `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
@@ -437,6 +452,7 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
         }
       }
       await up(runner);
+      await keySetsUp(runner);
       const jobs = async () => {
         await syncAddressKeys(syncDb, network);
         await extendWalletGaps(syncDb, REGTEST);
@@ -460,6 +476,7 @@ describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes179
         [xpub],
       );
       expect(last).toBe(2 * XPUB_GAP_LIMIT - 1);
+      await keySetsDown(runner);
     } finally {
       await runner.release();
       await syncDb.close();

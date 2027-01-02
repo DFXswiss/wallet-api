@@ -1,5 +1,4 @@
 import { Injectable } from '@nestjs/common';
-import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { storeKeyAddresses } from '../bitcoin/chain/account-key-address';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
@@ -11,7 +10,14 @@ import {
 } from '../bitcoin/chain/chain.store';
 import { spendWallet } from '../bitcoin/bitcoin-send.store';
 import { bindDeviceAccount, releaseForeignPrepares } from '../bitcoin/chain/device-account';
-import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../bitcoin/chain/key-proof';
+import {
+  RequestAddresses,
+  fillXpubGap,
+  lockWallets,
+  readHeldAddresses,
+  topUpXpubWallet,
+} from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
@@ -36,12 +42,6 @@ export type WalletRow = {
 
 /** An `xpub` wallet of the account as its proof needs it. */
 export type XpubWalletRow = { id: string; blockchain: string; descriptor: string; accountKey: string };
-
-/** An open challenge of a proof; a client signs the message made of its nonce. */
-export type ProofChallenge = { id: string; nonce: string; expiresAt: Date };
-
-/** Open challenges one wallet account may hold. */
-export const MAX_OPEN_PROOF_CHALLENGES = 5;
 
 /** A registered descriptor of the account (passkey wallet or imported seed) with the sync state of its addresses. */
 export type WalletDescriptorRow = {
@@ -254,37 +254,13 @@ export class WalletsStore {
       if (found.length === 0) {
         return 'not-found';
       }
-      await manager.query(
-        `DELETE FROM "key_proof_challenge" WHERE "wallet_account_id" = $1 AND "expires_at" <= clock_timestamp()`,
-        [walletAccountId],
-      );
-      const [open]: { count: number; seconds: number }[] = await manager.query(
-        `SELECT count(*)::int AS "count",
-           ceil(extract(epoch FROM min("expires_at") - clock_timestamp()))::int AS "seconds"
-         FROM "key_proof_challenge" WHERE "wallet_account_id" = $1`,
-        [walletAccountId],
-      );
-      if (open.count >= MAX_OPEN_PROOF_CHALLENGES) {
-        return { retryAfter: Math.max(1, open.seconds) };
-      }
-      const [row]: ProofChallenge[] = await manager.query(
-        `INSERT INTO "key_proof_challenge" ("wallet_id", "wallet_account_id", "nonce", "expires_at")
-         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4::int))
-         RETURNING "id", "nonce", "expires_at" AS "expiresAt"`,
-        [walletId, walletAccountId, randomBytes(16).toString('hex'), lifetimeSeconds],
-      );
-      return row;
+      return createProofChallenge(manager, { walletAccountId, walletId }, lifetimeSeconds);
     });
   }
 
   /** The nonce of an open challenge of exactly this wallet of the account, or undefined. */
-  async proofNonce(walletAccountId: string, walletId: string, challengeId: string): Promise<string | undefined> {
-    const [row]: { nonce: string }[] = await this.dataSource.query(
-      `SELECT "nonce" FROM "key_proof_challenge"
-       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "wallet_id" = $3 AND "expires_at" > clock_timestamp()`,
-      [challengeId, walletAccountId, walletId],
-    );
-    return row?.nonce;
+  proofNonce(walletAccountId: string, walletId: string, challengeId: string): Promise<string | undefined> {
+    return proofNonce(this.dataSource, { walletAccountId, walletId }, challengeId);
   }
 
   /**
@@ -307,13 +283,7 @@ export class WalletsStore {
       if (found.length === 0) {
         return 'not-found';
       }
-      // TypeORM answers a DELETE on Postgres as [rows, count].
-      const [, used]: [unknown[], number] = await manager.query(
-        `DELETE FROM "key_proof_challenge"
-         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "wallet_id" = $3 AND "expires_at" > clock_timestamp()`,
-        [challengeId, walletAccountId, wallet.id],
-      );
-      if (used === 0) {
+      if (!(await useProofChallenge(manager, { walletAccountId, walletId: wallet.id }, challengeId))) {
         return 'challenge-invalid';
       }
       await bindDeviceAccount(manager, { ...wallet, walletAccountId });
@@ -324,7 +294,8 @@ export class WalletsStore {
   /**
    * Keeps the gap limit of every `xpub` wallet of the account (`fillXpubGap`), each in a transaction of its own,
    * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
-   * its id is answered. What it derives stays in `derived` for the rest of the request.
+   * its id is answered. All of them together derive at most `MOST_DERIVED`; `derived` keeps that for the rest of the
+   * request and names the wallets that lack more (`cut`), which the job `.gaps` completes.
    */
   async topUpXpubWallets(walletAccountId: string, cap: number, derived = new RequestAddresses()): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
@@ -334,12 +305,20 @@ export class WalletsStore {
     );
     const stopped = new Set<string>();
     for (const { id } of rows) {
-      const added = await fillXpubGap(this.dataSource, walletAccountId, id, cap, derived.of(id));
+      // Nothing is left to derive for a wallet an earlier top-up of the request ended at the bound.
+      const added = derived.cut.has(id)
+        ? derived.cut.get(id) && 'too-many-addresses'
+        : await fillXpubGap(this.dataSource, walletAccountId, id, cap, derived);
       if (added === 'too-many-addresses') {
         stopped.add(id);
       }
     }
     return stopped;
+  }
+
+  /** Adds to `derived` the addresses of the wallet a top-up stored because another wallet of the account held them. */
+  async readHeld(walletId: string, derived: RequestAddresses): Promise<void> {
+    await readHeldAddresses(this.dataSource, walletId, derived.of(walletId));
   }
 
   /**
@@ -492,7 +471,8 @@ export class WalletsStore {
    * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
    * key is neither checked nor told, so neither answer can name another account's wallet. `name` (feature
    * `walletNames`, null for none) is stored only with a new wallet: the existing one keeps its name. What it derives
-   * stays in `derived` for the rest of the request.
+   * stays in `derived` for the rest of the request; of a key with more known addresses than one request derives the job
+   * `.gaps` adds the rest, woken by this transaction.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -540,7 +520,7 @@ export class WalletsStore {
          VALUES ($1, 'xpub', $2, $3, $4, $5) RETURNING "id"`,
         [walletAccountId, blockchain, descriptor, accountKey, name],
       );
-      const added = await topUpXpubWallet(manager, walletAccountId, id, cap, derived.of(id));
+      const added = await topUpXpubWallet(manager, walletAccountId, id, cap, derived);
       return added === 'too-many-addresses' ? added : { id, created: true };
     });
   }

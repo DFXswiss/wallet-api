@@ -1,13 +1,35 @@
 import { HDKey } from '@scure/bip32';
+import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import {
+  RepeatedFingerprintError,
+  canonicalMultisigDescriptor,
   deriveMultisigAddress,
   isMultisigDescriptor,
   multisigAccountKey,
+  multisigKeyId,
   normalizedMultisigDescriptor,
   parseMultisigDescriptor,
+  storedMultisigAddress,
 } from '../../src/bitcoin/chain/multisig-descriptor';
 import { deriveRegisteredAddress, parseRegisteredDescriptor } from '../../src/bitcoin/chain/registered-descriptor';
 import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
+import { keyProofMessage } from '../../src/bitcoin/chain/device-account';
+import { verifySignedMessage } from '../../src/bitcoin/signed-message';
+import {
+  CORE_VECTORS,
+  DEVICE_A,
+  DEVICE_B,
+  Fingerprint,
+  KEY_ORDER,
+  PROOF_NONCE,
+  WALLET_KEY,
+  WALLET_PROOFS,
+  WORDS,
+  XPUBS,
+  keyOf,
+  keySetBody,
+  withChecksum,
+} from '../key-set.fixtures';
 import { MAINNET, REGTEST, cosigners, ultraDescriptor, ultraDescriptorBody } from '../ultra.fixtures';
 
 // Vectors computed with an independent implementation (bitcoinjs-lib 6 and bip32 4) from the same test seeds (32
@@ -92,7 +114,9 @@ describe('DFX Ultra descriptor (2-of-3 P2WSH)', () => {
     // The same key set, so the same registration.
     expect(multisigAccountKey(parsed)).toBe(multisigAccountKey(parseMultisigDescriptor(ultraDescriptor(), REGTEST)));
     expect(multisigAccountKey(parsed)).toMatch(/^wsh:[0-9a-f]{390}$/);
-    const normalized = normalizedMultisigDescriptor(` ${quoted} `);
+    // White space, as a line of an exported file has it, is not part of the descriptor.
+    const spaced = ` ${quoted.replace(/,/g, ',\n  ')} `;
+    const normalized = normalizedMultisigDescriptor(parseMultisigDescriptor(spaced, REGTEST));
     expect(normalized).toBe(
       `${wsh('2', key(c), key(a), key(b))}#${descriptorChecksum(wsh('2', key(c), key(a), key(b)))}`,
     );
@@ -112,8 +136,13 @@ describe('DFX Ultra descriptor (2-of-3 P2WSH)', () => {
     ['a key without origin', wsh('2', `${a.account.publicExtendedKey}/<0;1>/*`, key(b), key(c)), 'is not ['],
     [
       'a key without <0;1>',
-      wsh('2', `[${a.fingerprint}/48h/1h/0h/2h]${a.account.publicExtendedKey}/0/*`, key(b), key(c)),
+      wsh('2', `[${a.fingerprint}/48h/1h/0h/2h]${a.account.publicExtendedKey}/*`, key(b), key(c)),
       'is not [',
+    ],
+    [
+      'keys that name different chains',
+      wsh('2', `[${a.fingerprint}/48h/1h/0h/2h]${a.account.publicExtendedKey}/0/*`, key(b), key(c)),
+      'the same chains',
     ],
     ['an unhardened origin step', wsh('2', key(a, `${a.fingerprint}/48h/1h/0/2h`), key(b), key(c)), 'is not ['],
     ['purpose 84', wsh('2', key(a, `${a.fingerprint}/84h/1h/0h/2h`), key(b), key(c)), 'BIP-48'],
@@ -172,13 +201,110 @@ describe('DFX Ultra descriptor (2-of-3 P2WSH)', () => {
   });
 });
 
+describe('the key set of DFXswiss/packages', () => {
+  const ORDERS: Fingerprint[][] = [
+    [WALLET_KEY, DEVICE_A, DEVICE_B],
+    [WALLET_KEY, DEVICE_B, DEVICE_A],
+    [DEVICE_A, WALLET_KEY, DEVICE_B],
+    [DEVICE_A, DEVICE_B, WALLET_KEY],
+    [DEVICE_B, WALLET_KEY, DEVICE_A],
+    [DEVICE_B, DEVICE_A, WALLET_KEY],
+  ];
+
+  it.each([0, 1] as const)("has the frozen keys at m/48'/coin'/0'/2' with coin type %d", (coin) => {
+    for (const fingerprint of Object.keys(WORDS) as Fingerprint[]) {
+      const key = keyOf(fingerprint, coin);
+      expect(key.fingerprint).toBe(fingerprint);
+      expect(key.account.publicExtendedKey).toBe(XPUBS[coin][fingerprint]);
+    }
+  });
+
+  it.each(CORE_VECTORS)('has the checksum and the addresses of Bitcoin Core on $blockchain', (vector) => {
+    const { blockchain, coin, checksum, addresses } = vector;
+    const network = BITCOIN_NETWORKS[blockchain];
+    const one = parseMultisigDescriptor(`${keySetBody(KEY_ORDER[coin], coin)}#${checksum}`, network);
+    for (const [chain, index, address] of addresses) {
+      expect(deriveMultisigAddress(one, chain, index).address).toBe(address);
+    }
+    // Whatever the order it is given in, it is one key set: the same form, identity and addresses.
+    for (const order of ORDERS) {
+      const parsed = parseMultisigDescriptor(keySetBody(order, coin), network);
+      expect(canonicalMultisigDescriptor(parsed)).toBe(`${keySetBody(KEY_ORDER[coin], coin)}#${checksum}`);
+      expect(normalizedMultisigDescriptor(parsed)).toBe(withChecksum(keySetBody(order, coin)));
+      expect(multisigKeyId(parsed)).toBe(multisigKeyId(one));
+      expect(deriveMultisigAddress(parsed, 1, 7).address).toBe(addresses[3][2]);
+    }
+  });
+
+  it('is read in every form a coordinator writes it', () => {
+    const canonical = withChecksum(keySetBody());
+    for (const chains of ['<0;1>', '0', '1']) {
+      for (const hardened of ['h', 'H', "'"]) {
+        const body = keySetBody([DEVICE_B, WALLET_KEY, DEVICE_A], 1, chains, hardened);
+        for (const text of [body, withChecksum(body), ` ${body.replace(/,/g, ' ,\r\n\t')}\n`]) {
+          expect(canonicalMultisigDescriptor(parseMultisigDescriptor(text, REGTEST))).toBe(canonical);
+        }
+      }
+    }
+    // The checksum is over the text as it was written, not over the stored form.
+    const other = keySetBody(KEY_ORDER[1], 1, '0', "'");
+    expect(() => parseMultisigDescriptor(`${other}#${canonical.split('#')[1]}`, REGTEST)).toThrow('checksum');
+  });
+
+  it('tells two keys with one master fingerprint only where the caller asks for it', () => {
+    const twice = keySetBody().replace(`[${DEVICE_B}/`, `[${DEVICE_A}/`);
+    expect(parseMultisigDescriptor(twice, REGTEST).keys).toHaveLength(3);
+    expect(() => parseMultisigDescriptor(twice, REGTEST, { distinctFingerprints: true })).toThrow(
+      RepeatedFingerprintError,
+    );
+  });
+
+  it.each([
+    ['Bitcoin', 0],
+    ['BitcoinRegtest', 1],
+  ] as const)('takes the proof the wallet key of the app makes on %s', (blockchain, coin) => {
+    const network = BITCOIN_NETWORKS[blockchain];
+    const parsed = parseMultisigDescriptor(keySetBody(ORDERS[0], coin), network);
+    const { checksum } = CORE_VECTORS.find((vector) => vector.coin === coin) as (typeof CORE_VECTORS)[number];
+    const message = keyProofMessage(canonicalMultisigDescriptor(parsed), PROOF_NONCE);
+    expect(message).toBe(`DFX Web Wallet key proof ${checksum} ${PROOF_NONCE}`);
+    const signature = Buffer.from(WALLET_PROOFS[coin], 'hex').toString('base64');
+    const signing = (position: number) =>
+      parsed.keys[position].key.deriveChild(0).deriveChild(0).publicKey as Uint8Array;
+    expect(verifySignedMessage(signing(0), message, signature)).toBe(true);
+    expect(verifySignedMessage(signing(1), message, signature)).toBe(false);
+  });
+
+  it('gives the scripts of an address from its stored keys, and none for other keys', () => {
+    const parsed = parseMultisigDescriptor(keySetBody(), REGTEST);
+    const derived = deriveMultisigAddress(parsed, 1, 7);
+    const { address, publicKeys } = derived;
+    expect(storedMultisigAddress(parsed, { address, chain: 1, index: 7, publicKeys })).toEqual(derived);
+    // The same three keys at other places would name the wrong device for each.
+    const others = deriveMultisigAddress(parsed, 1, 6).publicKeys;
+    for (const stored of [
+      { address, chain: 1, index: 7, publicKeys: others },
+      { address, chain: 1, index: 7, publicKeys: publicKeys.slice(1) },
+      { address, chain: 2, index: 7, publicKeys },
+    ]) {
+      expect(storedMultisigAddress(parsed, stored)).toBeUndefined();
+    }
+  });
+});
+
 describe('registered descriptors of the sync service', () => {
   it('parses and derives an Ultra descriptor', () => {
     const registered = parseRegisteredDescriptor(ultraDescriptor(), REGTEST);
     expect(registered.kind).toBe('multisig');
     const derived = deriveRegisteredAddress(registered, 1, 0);
     expect(derived.address).toBe(REGTEST_ADDRESSES[2][2]);
-    expect(Object.keys(derived).sort()).toEqual(['address', 'script']);
+    expect(Object.keys(derived).sort()).toEqual(['address', 'keySet', 'script']);
+    // What the sync stores with the address: the id of the key set and the three public keys.
+    const parsed = parseMultisigDescriptor(ultraDescriptor(), REGTEST);
+    expect(derived.keySet).toEqual({
+      keyId: multisigKeyId(parsed),
+      publicKeys: deriveMultisigAddress(parsed, 1, 0).publicKeys,
+    });
   });
 
   it('parses and derives a single-key descriptor of every script type', () => {

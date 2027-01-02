@@ -214,7 +214,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This wallet is not known. Please reload the wallet.',
     retryable: false,
   },
-  // A payment from an `xpub` wallet no proof of its key bound (README.md "Hardware wallets").
+  // A payment from an `xpub` wallet or a key set no proof bound (README.md "Hardware wallets", "DFX Ultra").
   ProofRequired: {
     userMessage: 'This account is watch-only. Please confirm it with your hardware wallet first.',
     retryable: false,

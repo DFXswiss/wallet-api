@@ -87,7 +87,12 @@ export type NewWatchedAddress = {
   descriptorId: string;
   chain: 0 | 1;
   index: number;
+  /** Of an address of a key set: its id and the three public keys of the address. */
+  keySet?: { keyId: string; publicKeys: readonly string[] };
 };
+
+/** The descriptor `$1` as a run read it: not removed since, with the next indexes `$2` and `$3`. */
+const AS_READ = `d."id" = $1 AND d."removed_at" IS NULL AND d."next_receive_index" = $2 AND d."next_change_index" = $3`;
 
 export type StoredTransaction = { rawHex: string; vsize: number };
 
@@ -266,12 +271,13 @@ export class BitcoinStore {
     });
   }
 
+  /** The registered descriptors, without a key set its account removed (`./key-sets`). */
   async descriptors(): Promise<DescriptorRow[]> {
     return this.db.query<DescriptorRow>(
       `SELECT "id", "wallet_account_id" AS "walletAccountId", "descriptor", "gap_limit" AS "gapLimit",
          "next_receive_index" AS "nextReceiveIndex", "next_change_index" AS "nextChangeIndex",
          "scanned_at" AS "scannedAt"
-       FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 ORDER BY "created_at", "id"`,
+       FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 AND "removed_at" IS NULL ORDER BY "created_at", "id"`,
       [this.blockchain],
     );
   }
@@ -304,35 +310,54 @@ export class BitcoinStore {
    * spends from already. Under the shared lock of the descriptor's watch rows, which the delete of an imported seed
    * takes exclusively, so wallet-api never misses a fixed wallet address linked in the meantime (README, "Wallets").
    *
-   * For a `wpkh` descriptor it is stored first which key derives the addresses, also those left out here: the account a
-   * proof binds the key to owns them from now on, whoever derived them first (`account-key-address.ts`). One statement
-   * then locks the rows of the addresses in address order, the order of the requests, whatever the order of derivation.
+   * An address of a key set gets the id of the key set and its public keys, and belongs to no account of its own (the key
+   * set can move). It is linked whoever owns it: only a payment of the key set makes an owner of such an address, and a
+   * proof of the key set takes the place of all of them.
+   *
+   * `from` are the next indexes the caller read. Nothing is written once they are others or the descriptor was removed: a
+   * key set removed and registered again meanwhile is scanned from its first address, which the next run does.
+   *
+   * For a `wpkh` descriptor and for a key set it is stored first which key derives the addresses, also those left out
+   * here: the account a proof binds the key to owns them from now on, whoever derived them first
+   * (`account-key-address.ts`). One statement then locks the rows of the addresses in address order, the order of the requests, whatever the order of derivation.
    *
    * The addresses leave the account's cap of requested addresses, so an `xpub` wallet the cap had stopped may have room:
    * the triggers `wallet_view_derived` and `wallet_view_taken_over` leave the work for the account.
    */
-  async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
+  async addDerived(
+    descriptorId: string,
+    rows: readonly NewWatchedAddress[],
+    from: readonly [number, number],
+    next: readonly [number, number],
+  ): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
-      const [key] = await tx.query<{ accountKey: string }>(
-        `SELECT "account_key" AS "accountKey" FROM "btc_wallet_descriptor" WHERE "id" = $1 AND "descriptor" LIKE 'wpkh(%'`,
-        [descriptorId],
+      const current = await tx.query<{ accountKey: string | null }>(
+        `SELECT CASE WHEN d."descriptor" LIKE 'wpkh(%' THEN d."account_key" END AS "accountKey"
+         FROM "btc_wallet_descriptor" d WHERE ${AS_READ} FOR NO KEY UPDATE`,
+        [descriptorId, ...from],
       );
-      if (key) {
+      if (current.length === 0) {
+        return;
+      }
+      const [{ accountKey }] = current;
+      const keyId = accountKey === null ? rows[0]?.keySet?.keyId : accountKeyId('wpkh', accountKey);
+      if (keyId) {
         await storeKeyAddresses(
           tx,
           this.blockchain,
-          accountKeyId('wpkh', key.accountKey),
+          keyId,
           rows.map((row) => row.address),
         );
       }
       await tx.query(
         `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-           "derivation_index", "scripthash")
-         SELECT $1::text, a."address", a."account", a."descriptor", a."chain", a."index", a."scripthash"
-         FROM unnest($2::text[], $3::uuid[], $4::uuid[], $5::smallint[], $6::integer[], $7::text[])
-           AS a("address", "account", "descriptor", "chain", "index", "scripthash")
-         WHERE NOT EXISTS (
+           "derivation_index", "scripthash", "key_id", "multisig_keys")
+         SELECT $1::text, a."address", CASE WHEN a."key_set" IS NULL THEN a."account" END, a."descriptor", a."chain",
+           a."index", a."scripthash", a."key_set", string_to_array(a."keys", ',')
+         FROM unnest($2::text[], $3::uuid[], $4::uuid[], $5::smallint[], $6::integer[], $7::text[], $8::uuid[], $9::text[])
+           AS a("address", "account", "descriptor", "chain", "index", "scripthash", "key_set", "keys")
+         WHERE a."key_set" IS NOT NULL OR NOT EXISTS (
            SELECT 1 FROM "btc_address_owner" o
            WHERE o."blockchain" = $1::text AND o."address" = a."address"
              AND o."wallet_account_id" IS DISTINCT FROM a."account")
@@ -340,7 +365,10 @@ export class BitcoinStore {
          ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = EXCLUDED."descriptor_id",
            "chain" = EXCLUDED."chain", "derivation_index" = EXCLUDED."derivation_index",
            "scripthash" = EXCLUDED."scripthash",
-           "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", EXCLUDED."wallet_account_id"),
+           "wallet_account_id" = CASE WHEN EXCLUDED."key_id" IS NULL
+             THEN COALESCE("btc_watched_address"."wallet_account_id", EXCLUDED."wallet_account_id") END,
+           "key_id" = COALESCE(EXCLUDED."key_id", "btc_watched_address"."key_id"),
+           "multisig_keys" = EXCLUDED."multisig_keys",
            "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
              ELSE "btc_watched_address"."status" END,
            "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
@@ -354,6 +382,9 @@ export class BitcoinStore {
           rows.map((row) => row.chain),
           rows.map((row) => row.index),
           rows.map((row) => row.scripthash),
+          rows.map((row) => row.keySet?.keyId ?? null),
+          // An array of arrays is no list of rows to `unnest`.
+          rows.map((row) => row.keySet?.publicKeys.join(',') ?? null),
         ],
       );
       await tx.query(
@@ -365,10 +396,13 @@ export class BitcoinStore {
     });
   }
 
-  async markDescriptorScanned(descriptorId: string): Promise<void> {
+  /** Ends the scan of a descriptor that still has the next indexes `from` and was not removed ({@link addDerived}). */
+  async markDescriptorScanned(descriptorId: string, from: readonly [number, number]): Promise<void> {
     await this.db.query(
-      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "last_error" = NULL WHERE "id" = $1`,
-      [descriptorId],
+      `UPDATE "btc_wallet_descriptor" d SET "scanned_at" = now(), "last_error" = NULL,
+         "first_scanned_at" = COALESCE("first_scanned_at", now())
+       WHERE ${AS_READ}`,
+      [descriptorId, ...from],
     );
   }
 
@@ -791,7 +825,10 @@ export class BitcoinStore {
    * Writes the result of one address sync in one transaction: its transactions, its rows of
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
    * address shows any more is marked dropped), and its status and balances; a quarantine pause ends. Each table is written
-   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
+   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints). A row of
+   * `btc_address_transaction` or `btc_utxo` the sync leaves as it was is not written, so the `synced_at` of an output is
+   * the sync that changed it last. The transactions are always written: their `synced_at` tells the DFX history that an
+   * account sees them anew (`HistoryStore.dueAccounts`).
    *
    * Its last statement locks the row of the address, which requests write as well, so nothing in it depends on the number
    * of coins: the id of the key the address has is written with the rows, and the row itself tells which sync wrote them,
@@ -846,7 +883,12 @@ export class BitcoinStore {
            AS t("txid", "received", "sent", "block_height", "block_time")
          ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
            "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time",
-           "key_id" = EXCLUDED."key_id"`,
+           "key_id" = EXCLUDED."key_id"
+         WHERE ("btc_address_transaction"."received", "btc_address_transaction"."sent",
+             "btc_address_transaction"."block_height", "btc_address_transaction"."block_time",
+             "btc_address_transaction"."key_id")
+           IS DISTINCT FROM (EXCLUDED."received", EXCLUDED."sent", EXCLUDED."block_height", EXCLUDED."block_time",
+             EXCLUDED."key_id")`,
         [
           this.blockchain,
           address,
@@ -882,7 +924,11 @@ export class BitcoinStore {
            AS t("txid", "vout", "value", "script", "block_height", "spent_by_txid")
          ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = EXCLUDED."address",
            "value" = EXCLUDED."value", "script" = EXCLUDED."script", "block_height" = EXCLUDED."block_height",
-           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now(), "key_id" = EXCLUDED."key_id"`,
+           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now(), "key_id" = EXCLUDED."key_id"
+         WHERE ("btc_utxo"."address", "btc_utxo"."value", "btc_utxo"."script", "btc_utxo"."block_height",
+             "btc_utxo"."spent_by_txid", "btc_utxo"."key_id")
+           IS DISTINCT FROM (EXCLUDED."address", EXCLUDED."value", EXCLUDED."script", EXCLUDED."block_height",
+             EXCLUDED."spent_by_txid", EXCLUDED."key_id")`,
         [
           this.blockchain,
           address,

@@ -137,19 +137,35 @@ measures the whole request of every call on a new, small database and names each
 
 ## Inventory
 
-- Known violation: `POST /v1/wallet/ultra/{blockchain}/submit`, maximum 500 ms, of a payment with 200 inputs, the most a
-  payment has, took 627.3 to 1,316.4 ms in 15 of 15 runs; with 1 input it took 8.2 to 19.1 ms
-  (`test/send/bitcoin-speed-up-volume.db-spec.ts`, test runs tr-f33ca8484cfd, tr-8435ae41cb3a and tr-020892f3d6ef,
-  300,000 rows per table, a test VM of 1 core shared by the app, the test and Postgres). The cause is the PSBT library
-  validating public keys: in a CPU profile of one more request (tr-020892f3d6ef) the main thread was busy for 941.5 ms,
-  664.4 ms of it (71 %) in `validatePubkey` of `@scure/btc-signer`, which it calls for the keys of every input each time
-  it decodes, updates or encodes the PSBT; the check of the two signatures per input took 66.8 ms (7 %).
-  `combineMultisigPsbts` took 711.3 ms, `finalizeMultisigPayment` 182.6 ms (`src/bitcoin/ultra/ultra-psbt.ts`). In the
-  slowest run of tr-020892f3d6ef (1,277.2 ms) the main thread ran for 795.7 ms and waited 478.1 ms for the one core,
-  on which the test's process ran for 420.6 ms. The slowest statement of all runs took 14.4 ms. The repair has to
-  validate each key of a payment once, or to combine and finalize without decoding and encoding the PSBT again for each
-  step; faster signature checks alone would not do. Missing: a measurement of `combine`, which goes through the same
-  `combineMultisigPsbts`. No pull request repairs it yet.
+- Known violation: `POST /v1/wallet/ultra/{blockchain}/submit`, maximum 500 ms, of a payment with 100 inputs, the most a
+  payment of a key set has: 1 of 100 requests took 696.3 ms (2027-01-02, tr-72bae8ac6f73), the slowest of the others
+  399.1 ms. In the one over the maximum the main thread computed for 77 ms and waited 596 ms for a core, while the
+  test's own process computed for 615 ms; its slowest statement took 67.9 ms. `combine` waited in the same way: 2 of 100
+  requests took 341.1 and 356.1 ms, 300 and 293.9 ms of it the wait for a core. What the service does in the request is
+  about 50 ms in both; the median of 20 requests is below. With the PSBT decoded and encoded again for each step, as
+  before, a payment of 200 inputs took 627.3 to 1,316.4 ms in 15 of 15 runs (tr-f33ca8484cfd, tr-8435ae41cb3a,
+  tr-020892f3d6ef). No pull request repairs it yet.
+
+  The routes of a key set with 1,000 addresses (`submit`: 2), 300,000 further rows per table, over HTTP on a test VM of 2
+  cores shared with the test and Postgres 16 (`test/send/bitcoin-speed-up-volume.db-spec.ts`, tr-9bb1af436620), 20 requests each,
+  fastest, median and slowest in ms:
+
+  | Request                                            | Duration            | Slowest statement |
+  | -------------------------------------------------- | ------------------- | ----------------- |
+  | `submit`, 1 input                                  | 14.1 / 17.4 / 20.8  | 3.3               |
+  | `submit`, 100 inputs                               | 52.0 / 59.8 / 399.1 | 57.8              |
+  | `combine`, 100 inputs                              | 41.8 / 46.8 / 54.7  | 2.2               |
+  | `prepare`, 100 inputs                              | 22.5 / 24.4 / 39.4  | 7.0               |
+  | `account`, 250 outputs                             | 14.8 / 16.0 / 18.4  | 4.3               |
+  | `descriptor/challenge`                             | 8.3 / 9.3 / 11.1    | 3.9               |
+  | `descriptor`, three proofs                         | 18.3 / 20.4 / 22.1  | 3.3               |
+  | `descriptor`, a move with two proofs               | 18.2 / 21.2 / 24.4  | 2.6               |
+  | `descriptor/delete`                                | 5.4 / 11.6 / 15.8   | 6.4               |
+  | `account`, 60,000 outputs, before an analyze       | 22.1 / 23.9 / 29.6  | 8.0               |
+  | `account`, 60,000 outputs, after it                | 26.2 / 34.5 / 85.6  | 37.2              |
+  | `prepare` of 100 inputs, 60,000 outputs, before it | 17.5 / 22.8 / 35.2  | 6.7               |
+  | `prepare` of 100 inputs, 60,000 outputs, after it  | 21.6 / 23.3 / 26.0  | 3.5               |
+
 - Known violation: `POST /v1/wallet/bitcoin/{blockchain}/prepare` and `.../account`, maximum 500 ms, with given
   `addresses`, one of which has many coins. `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`) and
   the newest transactions of the account view (`src/bitcoin/chain/chain.store.ts`) read every coin and transaction of the
@@ -196,28 +212,23 @@ measures the whole request of every call on a new, small database and names each
   same. Measured on 2026-12-30 in the same way: 324.1 to 652.8 ms on `develop` and 266.6 to 503 ms with the device
   accounts, in a second measurement 355.8 to 435.0 ms and 287.1 to 357.0 ms; about 216 ms of it is the derivation. The same
   20 wallets below the cap took 25.5 to 61.8 ms and 13.8 to 28.9 ms. No pull request repairs it yet.
-- Known violation: `GET /v1/wallet/wallets`, `POST /v1/wallet/wallets/descriptor`,
-  and `POST /v1/wallet/bitcoin/{blockchain}/account` and `.../balance-history` with the `importId` of an `xpub` wallet,
-  maximum 500 ms, when address wallets of the same account (up to 50 addresses each) hold many of its receive addresses. Such an
-  address never comes to the `xpub` wallet, so its gap never counts as full and every request derives each of them again
-  (`topUpXpubWallet`), about 0.3 ms each. Measured on 2026-12-30 with 950 such addresses, near the cap of 1,000, `develop`
-  (`875a3a65`) and the device accounts (`cab7b9cd`) in turns, 40 requests each, fastest, median and slowest in ms, first on
-  a slower machine (test run tr-7297a1448112), then on a faster one (tr-b271f205be51):
+- Known violation: `POST /v1/wallet/wallets/descriptor`, maximum 500 ms, when address wallets of the same account (up to
+  50 addresses each) hold many receive addresses of the new `xpub` wallet, near the cap of 1,000. The request derives each
+  of them once (`topUpXpubWallet`), about 0.3 ms each, and stores them (`account_wallet_held_address`), so no later
+  request derives them again. Measured on 2026-12-30 with 950 such addresses over HTTP, the service without that table and
+  with it in turns against one Postgres 16 (450,000 coins, `fsync` and `synchronous_commit` on) on a machine of one core;
+  fastest, median and slowest in ms:
 
-  | Request, 950 held elsewhere | `develop`, slower     | Device accounts, slower | `develop`, faster     | Device accounts, faster |
-  | --------------------------- | --------------------- | ----------------------- | --------------------- | ----------------------- |
-  | `GET wallets`               | 528.1 / 555.6 / 644.8 | 320.6 / 337.8 / 477.2   | 421.1 / 439.4 / 489.6 | 254.8 / 275.0 / 315.3   |
-  | `account`                   | 522.6 / 554.7 / 637.7 | 320.8 / 336.3 / 391.4   | 419.0 / 444.0 / 482.7 | 258.6 / 277.5 / 342.9   |
-  | `balance-history`           | 507.3 / 545.6 / 664.4 | 312.6 / 325.3 / 411.9   | 409.7 / 439.7 / 514.3 | 248.0 / 262.7 / 327.2   |
+  | Request, 950 held elsewhere | Requests each | Derived by every request | Stored                |
+  | --------------------------- | ------------- | ------------------------ | --------------------- |
+  | `POST wallets/descriptor`   | 20            | 367.3 / 385.5 / 585.1    | 355.7 / 423.3 / 559.5 |
+  | `GET wallets`               | 40            | 292.3 / 313.4 / 471.9    | 17.8 / 23.7 / 35.0    |
+  | `account`                   | 40            | 322.7 / 351.1 / 455.0    | 53.4 / 61.4 / 93.8    |
+  | `balance-history`           | 40            | 276.7 / 298.0 / 476.2    | 11.5 / 13.6 / 19.3    |
+  | `POST wallets/{id}/device`  | 20            | 296.7 / 308.1 / 391.4    | 21.7 / 25.1 / 60.5    |
 
-  With the device accounts, which derive each address once per request, none of these reads was over the maximum. Adding
-  the wallet was, once in 32 requests, measured with the same 950 addresses (test run tr-9ea3a7814849, `cd8e1d05`): it
-  took 381.4 / 416.0 / 614.7 ms, against 1,092.7 / 1,150.1 / 1,286.5 ms on `develop`. The proof
-  (`POST /v1/wallet/wallets/{id}/device`) derives at most 100 addresses in its answer and leaves the rest to the sync
-  service ([Bitcoin](sync-service.md#bitcoin)). With 200 such addresses the slowest read on the faster machine took
-  165.6 ms on `develop` and 90.1 ms with the device accounts. `prepare` with the `importId` of a device account runs the
-  same top-up; it was not measured in this shape. What remains is work that every request repeats; storing the derived
-  address of an index another wallet holds would end it. No pull request does that yet.
+  The slowest request of `POST wallets/descriptor` is the first of a new process on both sides. No pull request repairs it
+  yet. An `xpub` wallet stored before that table derives them once more, in its first request.
 
 - Within the maximum since 2027-01-02: `POST /v1/wallet/wallets/{id}/delete` of a bound device account, maximum 500 ms.
   The removal looked for the payments of others itself, once per 250 addresses of the key, and took 512.6 ms once

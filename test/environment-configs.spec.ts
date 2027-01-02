@@ -162,6 +162,7 @@ describe('environment configuration files', () => {
     const { walletLifetimes, ...switches } = ENVIRONMENT_CONFIGS[environment];
     expect(keyPaths({ ...walletLifetimes })).toEqual([
       'keyProofChallengeSeconds: number',
+      'keySetPaymentSeconds: number',
       'transactionConfirmationSeconds: number',
     ]);
     const paths = keyPaths(switches as unknown as Record<string, unknown>);

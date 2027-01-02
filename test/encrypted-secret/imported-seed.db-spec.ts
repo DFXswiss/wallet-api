@@ -10,6 +10,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecret1798730000000 } from '../../src/migrations/1798730000000-EncryptedSecret';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
+import { KeySets1799581200000 } from '../../src/migrations/1799581200000-KeySets';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlot } from '../../src/encrypted-secret/encrypted-secret.format';
 import { ImportedSeedService, MAX_IMPORTED_SEEDS_PER_ACCOUNT } from '../../src/encrypted-secret/imported-seed.service';
@@ -732,6 +733,7 @@ describe('imported seeds in the database (M-03 part B)', () => {
     const runner = owner.createQueryRunner();
     try {
       // The later migrations that build on these tables go first, and come back last.
+      await new KeySets1799581200000().down(runner);
       await new DeviceAccounts1799470000000().down(runner);
       await new WalletManagement1799010000000().down(runner);
       await new EncryptedSecret1798730000000().down(runner);
@@ -740,6 +742,7 @@ describe('imported seeds in the database (M-03 part B)', () => {
       await new EncryptedSecret1798730000000().up(runner);
       await new WalletManagement1799010000000().up(runner);
       await new DeviceAccounts1799470000000().up(runner);
+      await new KeySets1799581200000().up(runner);
     } finally {
       await runner.release();
     }

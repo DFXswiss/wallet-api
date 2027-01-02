@@ -10,6 +10,7 @@ import { MAX_PASSWORD_CHANGE_SLOTS, WalletSeedService } from '../../src/encrypte
 import { PasswordWallet1798810000000 } from '../../src/migrations/1798810000000-PasswordWallet';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
+import { KeySets1799581200000 } from '../../src/migrations/1799581200000-KeySets';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
 
@@ -506,7 +507,8 @@ describe('the password wallet in the database', () => {
       const walletManagement = (step: 'up' | 'down') => new WalletManagement1799010000000()[step](runner);
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
-        // The device accounts build on the wallets: they go first and come back last.
+        // The device accounts build on the wallets and the key sets on both: they go first and come back last.
+        await new KeySets1799581200000().down(runner);
         await new DeviceAccounts1799470000000().down(runner);
         await walletManagement('down');
         await migration.down(runner);
@@ -545,6 +547,7 @@ describe('the password wallet in the database', () => {
         await migration.up(runner);
         await walletManagement('up');
         await new DeviceAccounts1799470000000().up(runner);
+        await new KeySets1799581200000().up(runner);
       } finally {
         await runner.release();
       }
@@ -563,6 +566,7 @@ describe('the password wallet in the database', () => {
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
         // Rolled back newest first: the check is back to its first name with `imported-seed` alone.
+        await new KeySets1799581200000().down(runner);
         await new DeviceAccounts1799470000000().down(runner);
         await new WalletManagement1799010000000().down(runner);
         await migration.down(runner);
@@ -581,6 +585,7 @@ describe('the password wallet in the database', () => {
         await migration.up(runner);
         await new WalletManagement1799010000000().up(runner);
         await new DeviceAccounts1799470000000().up(runner);
+        await new KeySets1799581200000().up(runner);
       } finally {
         await runner.release();
       }

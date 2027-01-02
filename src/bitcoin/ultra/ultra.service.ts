@@ -1,12 +1,13 @@
-import { Injectable } from '@nestjs/common';
+import { HttpException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError } from '../../common/wallet-error';
 import { DataSource } from 'typeorm';
+import { WalletLifetimes } from '../../config/wallet-lifetimes';
 import { readSnapshot } from '../../database/read-snapshot';
 import type { BitcoinPreparedInput, BitcoinPreparedOutput } from '../../entities/bitcoin-prepared-payment.entity';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
-import { MAX_LIVE_PREPARES, MAX_SPENDABLE_OUTPUTS_READ, PREPARE_TTL_MS } from '../bitcoin-limits';
+import { MAX_LIVE_PREPARES } from '../bitcoin-limits';
 import { BitcoinNetwork, DUST_THRESHOLD, decodeDestination } from '../bitcoin-network';
 import {
   BudgetedUtxo,
@@ -23,44 +24,64 @@ import {
   selectWithinPreviousBytes,
   storedEstimates,
 } from '../bitcoin-send.service';
-import { BitcoinSendStore, SpendTransaction } from '../bitcoin-send.store';
+import { BitcoinSendStore, KeySetAddress, SpendTransaction } from '../bitcoin-send.store';
 import { buildChainAccountView } from '../chain/chain-account';
 import { chainNetwork } from '../chain/chain-networks';
 import { ChainStore } from '../chain/chain.store';
+import { keyProofMessage } from '../chain/device-account';
 import {
+  DerivedMultisigAddress,
   MultisigDescriptor,
+  RepeatedFingerprintError,
+  canonicalMultisigDescriptor,
   deriveMultisigAddress,
   multisigAccountKey,
+  multisigKeyId,
   normalizedMultisigDescriptor,
   parseMultisigDescriptor,
+  storedMultisigAddress,
 } from '../chain/multisig-descriptor';
+import { CoinSelection, CoinSelectionRequest, MAX_MULTISIG_INPUTS, compareUtxos } from '../coin-selection';
 import { FEE_RATE_CHOICES, FeeRateChoice, feeRatesFromEstimates, isValidFeeRate } from '../fee-estimates';
-import { RBF_SEQUENCE } from '../psbt-builder';
+import { PsbtOutput, RBF_SEQUENCE } from '../psbt-builder';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from '../raw-transaction';
+import { verifySignedMessage } from '../signed-message';
+import { keySetReceive } from './key-set-receive';
 import {
   UltraAccountRequestDto,
   UltraAccountResponseDto,
   UltraCombineRequestDto,
   UltraCombineResponseDto,
+  UltraDescriptorChallengeDto,
+  UltraDescriptorRequestDto,
   UltraDescriptorResponseDto,
   UltraPrepareRequestDto,
   UltraPrepareResponseDto,
   UltraSubmitRequestDto,
 } from './ultra.dto';
 import {
-  MultisigPsbtOutput,
   P2WSH_MULTISIG_SPEND,
   buildUnsignedMultisigPayment,
   combineMultisigPsbts,
   finalizeMultisigPayment,
 } from './ultra-psbt';
-import { UltraAddressRow, UltraPreparedRow, UltraStore } from './ultra.store';
+import { KeySet, UltraPreparedRow, UltraStore } from './ultra.store';
 
-/** Ultra accounts one wallet account may register per blockchain. */
+/** Key sets one wallet account may register per blockchain. */
 export const MAX_ULTRA_ACCOUNTS = 5;
 
 /** Longest descriptor text accepted (three BIP-48 keys with origins: about 480 characters). */
 export const MAX_ULTRA_DESCRIPTOR_LENGTH = 1_000;
+
+/** Proofs one registration takes: one per key. */
+const MAX_PROOFS = 3;
+
+/**
+ * Unspent outputs of a key set the account view lists: unconfirmed ones before confirmed ones, of each the largest, in
+ * the order of every account view. Anyone can send to its addresses, so their number has no bound; the balance and
+ * `spendable` count all of them.
+ */
+export const MAX_KEY_SET_OUTPUTS_IN_VIEW = 1_000;
 
 /** PSBTs one combine takes: one per key. */
 export const MAX_COMBINE_PSBTS = 3;
@@ -68,9 +89,15 @@ export const MAX_COMBINE_PSBTS = 3;
 /**
  * Bytes of the previous transactions one Ultra prepare puts into the PSBT (`nonWitnessUtxo`). Lower than the single-key
  * bound: a signed multisig input carries its witness script, three derivations and two signatures, so the signed PSBT
- * of 200 inputs stays within the `psbt` limit of combine and submit (`MAX_PSBT_BASE64_LENGTH`).
+ * stays within the `psbt` limit of combine and submit (`MAX_PSBT_BASE64_LENGTH`).
  */
 export const ULTRA_MAX_PREVIOUS_TRANSACTIONS_BYTES = 450_000;
+
+/**
+ * The largest outputs one payment of a key set is selected from: three times its inputs, so outputs with a large previous
+ * transaction can be left out for others.
+ */
+const MAX_KEY_SET_OUTPUTS_READ = 3 * MAX_MULTISIG_INPUTS;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -79,12 +106,12 @@ function uuidOrNull(raw: unknown): string | null {
 }
 
 /**
- * The DFX Ultra account (README, "DFX Ultra"): a watch-only 2-of-3 multisig `wsh(sortedmulti(2,K1,K2,K3))` of three
- * BIP-48 keys, two on hardware devices of the customer and one of the DFX co-signer. Only public keys reach this
- * service; it never signs. The sync service derives and watches the account's addresses like every registered
- * descriptor; `account` reads them from the database, `prepare` builds the unsigned PSBT from the synced outputs,
- * `combine` merges and verifies the devices' signatures, and `submit` finalizes the transaction and queues it in the
- * outbox for the broadcaster of the sync service. Nothing here reaches anything but the database
+ * The key sets (README, "DFX Ultra"): a 2-of-3 multisig `wsh(sortedmulti(2,K1,K2,K3))` of three BIP-48 keys the customer
+ * holds, on hardware devices or in the wallet's own seed. Only public keys reach this service; it never signs. The sync
+ * service derives and watches the addresses of a key set like those of every registered descriptor; `account` reads them
+ * from the database, and once proofs of its keys bound the key set to the account, `prepare` builds the unsigned PSBT
+ * from the synced outputs, `combine` merges and verifies the signatures, and `submit` finalizes the transaction and
+ * queues it in the outbox for the broadcaster of the sync service. Nothing here reaches anything but the database
  * (docs/architecture-rule.md).
  */
 @Injectable()
@@ -95,6 +122,7 @@ export class UltraService {
     private readonly store: UltraStore,
     private readonly send: BitcoinSendStore,
     private readonly sendService: BitcoinSendService,
+    private readonly lifetimes: WalletLifetimes,
   ) {}
 
   private get environment(): string | undefined {
@@ -102,48 +130,150 @@ export class UltraService {
   }
 
   /**
-   * Registers the account's Ultra descriptor; 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere` (the key
-   * set belongs to another wallet account), 409 `TooManyDescriptors`. The same key set again, in any order and spelling,
-   * answers the stored registration.
+   * A challenge for proofs of the keys of the key set `raw`: single-use, for this account, blockchain and key set. 400
+   * `DescriptorInvalid`, `KeyFingerprintRepeated`, 429 `ProofRateLimited` with `retryAfter` while the account has as many
+   * open ones as it may.
+   */
+  async challenge(walletAccountId: string, blockchain: string, raw: unknown): Promise<UltraDescriptorChallengeDto> {
+    const { keySet } = this.keySetOf(blockchain, raw);
+    const seconds = this.lifetimes.seconds('keyProofChallengeSeconds');
+    const challenge = await this.store.createChallenge(walletAccountId, blockchain, keySet, seconds);
+    if ('retryAfter' in challenge) {
+      throw walletError(429, 'ProofRateLimited', { retryAfter: challenge.retryAfter });
+    }
+    return {
+      challengeId: challenge.id,
+      message: keyProofMessage(keySet.canonical, challenge.nonce),
+      expiresAt: challenge.expiresAt.toISOString(),
+    };
+  }
+
+  /**
+   * Registers a key set. Without `proofs` it is stored watch-only, not bound. With valid ones of the keys of an open
+   * challenge it is bound to the account: one binds a key set no account has bound, also one another account stored
+   * without a proof, two of different keys move a bound one to this account. The same key set again, in any order and
+   * spelling, answers the stored registration.
+   *
+   * 400 `DescriptorInvalid`, `KeyFingerprintRepeated`, `ProofInvalid` (one proof is wrong or its challenge is unknown,
+   * expired or used), 409 `DescriptorRegisteredElsewhere` (without proofs, another account holds it), 409
+   * `SecondProofRequired` (another account has bound it, and one proof was given; the challenge stays usable), 409
+   * `TooManyDescriptors`, 503 `SpendLockBusy`.
    */
   async registerDescriptor(
     walletAccountId: string,
     blockchain: string,
-    raw: unknown,
+    dto: UltraDescriptorRequestDto,
   ): Promise<UltraDescriptorResponseDto> {
+    const { parsed, keySet } = this.keySetOf(blockchain, dto.descriptor);
+    const row =
+      dto.proofs === undefined || dto.proofs === null
+        ? await this.store.registerDescriptor(blockchain, walletAccountId, keySet, MAX_ULTRA_ACCOUNTS)
+        : await this.store.bindDescriptor(
+            blockchain,
+            walletAccountId,
+            keySet,
+            await this.verifiedProofs(walletAccountId, blockchain, parsed, keySet, dto),
+            MAX_ULTRA_ACCOUNTS,
+          );
+    switch (row) {
+      case 'too-many':
+        throw walletError(409, 'TooManyDescriptors');
+      case 'elsewhere':
+        throw walletError(409, 'DescriptorRegisteredElsewhere');
+      case 'second-proof':
+        throw walletError(409, 'SecondProofRequired');
+      case 'challenge-invalid':
+        throw walletError(400, 'ProofInvalid');
+      default:
+        return {
+          id: row.id,
+          descriptor: row.descriptor,
+          firstAddress: deriveMultisigAddress(parsed, 0, 0).address,
+          bound: row.bound,
+        };
+    }
+  }
+
+  /**
+   * Removes a key set of the account with its binding and its addresses. 404 `DescriptorNotRegistered`, 409
+   * `WalletPaymentPending` while a payment of it is prepared and can still be submitted, or is queued, 503
+   * `SpendLockBusy`.
+   */
+  async removeDescriptor(walletAccountId: string, blockchain: string, rawId: unknown): Promise<void> {
+    chainNetwork(this.environment, blockchain);
+    const id = uuidOrNull(rawId);
+    const removed = id === null ? 'not-found' : await this.store.remove(blockchain, walletAccountId, id);
+    if (removed === 'not-found') {
+      throw walletError(404, 'DescriptorNotRegistered');
+    }
+    if (removed === 'payment-pending') {
+      throw walletError(409, 'WalletPaymentPending');
+    }
+  }
+
+  /** The key set of a request; 400 `KeyFingerprintRepeated` or `DescriptorInvalid`. */
+  private keySetOf(blockchain: string, raw: unknown): { parsed: MultisigDescriptor; keySet: KeySet } {
     const network = chainNetwork(this.environment, blockchain);
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_ULTRA_DESCRIPTOR_LENGTH) {
       throw walletError(400, 'DescriptorInvalid');
     }
     let parsed: MultisigDescriptor;
     try {
-      parsed = parseMultisigDescriptor(raw, network);
-    } catch {
-      throw walletError(400, 'DescriptorInvalid');
-    }
-    const row = await this.store.registerDescriptor(
-      blockchain,
-      walletAccountId,
-      normalizedMultisigDescriptor(raw),
-      multisigAccountKey(parsed),
-      MAX_ULTRA_ACCOUNTS,
-    );
-    if (!row) {
-      throw walletError(409, 'TooManyDescriptors');
-    }
-    if (row.walletAccountId !== walletAccountId) {
-      throw walletError(409, 'DescriptorRegisteredElsewhere');
+      parsed = parseMultisigDescriptor(raw, network, { distinctFingerprints: true });
+    } catch (error) {
+      throw walletError(
+        400,
+        error instanceof RepeatedFingerprintError ? 'KeyFingerprintRepeated' : 'DescriptorInvalid',
+      );
     }
     return {
-      id: row.id,
-      descriptor: row.descriptor,
-      firstAddress: deriveMultisigAddress(parseMultisigDescriptor(row.descriptor, network), 0, 0).address,
+      parsed,
+      keySet: {
+        descriptor: normalizedMultisigDescriptor(parsed),
+        canonical: canonicalMultisigDescriptor(parsed),
+        accountKey: multisigAccountKey(parsed),
+        keyId: multisigKeyId(parsed),
+      },
     };
   }
 
   /**
-   * The account's Ultra accounts (or the one of `id`) from the database, each with its addresses, balance, outputs,
-   * history and outbox rows, all read on one snapshot. 404 `DescriptorNotRegistered` without one.
+   * Checks the proofs of a registration: each a Bitcoin signed message over the challenge by the P2WPKH key at
+   * `<account path>/0/0` of the key with that master fingerprint, each of another key. All of them must be valid.
+   */
+  private async verifiedProofs(
+    walletAccountId: string,
+    blockchain: string,
+    parsed: MultisigDescriptor,
+    keySet: KeySet,
+    dto: UltraDescriptorRequestDto,
+  ): Promise<{ challengeId: string; keys: number }> {
+    const challengeId = uuidOrNull(dto.challengeId);
+    const proofs = Array.isArray(dto.proofs) ? dto.proofs : [];
+    const keys = proofs.map((proof) => {
+      const fingerprint = typeof proof?.fingerprint === 'string' ? proof.fingerprint.toLowerCase() : undefined;
+      return parsed.keys.find((key) => key.fingerprint === fingerprint);
+    });
+    const distinct = new Set(keys).size === keys.length && !keys.includes(undefined);
+    if (challengeId === null || proofs.length === 0 || proofs.length > MAX_PROOFS || !distinct) {
+      throw walletError(400, 'ProofInvalid');
+    }
+    const nonce = await this.store.challengeNonce(walletAccountId, blockchain, keySet, challengeId);
+    const valid = (message: string) =>
+      proofs.every((proof, position) => {
+        const publicKey = keys[position].key.deriveChild(0).deriveChild(0).publicKey as Uint8Array;
+        return verifySignedMessage(publicKey, message, proof.signature);
+      });
+    if (nonce === undefined || !valid(keyProofMessage(keySet.canonical, nonce))) {
+      throw walletError(400, 'ProofInvalid');
+    }
+    return { challengeId, keys: keys.length };
+  }
+
+  /**
+   * The account's key sets (or the one of `id`) from the database, each with its addresses, balance, outputs, history,
+   * receive address and payments, all read on one snapshot; none for an account without one. 404
+   * `DescriptorNotRegistered` for an `id` the account does not hold.
    */
   async account(
     walletAccountId: string,
@@ -151,7 +281,7 @@ export class UltraService {
     dto: UltraAccountRequestDto,
     now: number = Date.now(),
   ): Promise<UltraAccountResponseDto> {
-    chainNetwork(this.environment, blockchain);
+    const network = chainNetwork(this.environment, blockchain);
     const historyLimit = dto.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
       throw walletError(400, 'HistoryLimitInvalid');
@@ -163,26 +293,28 @@ export class UltraService {
     }
     return readSnapshot(this.dataSource, async (db) => {
       const descriptors = await this.store.descriptors(db, blockchain, walletAccountId, id);
-      if (descriptors.length === 0) {
+      if (hasId && descriptors.length === 0) {
         throw walletError(404, 'DescriptorNotRegistered');
       }
       const chain = new ChainStore(db);
       const tip = await chain.tip(blockchain);
       const wallets = [];
       for (const descriptor of descriptors) {
-        const addresses = (await this.store.addresses(db, blockchain, walletAccountId, descriptor.id)).map(
-          (row) => row.address,
-        );
+        const parsed = parseMultisigDescriptor(descriptor.descriptor, network);
+        const keyId = multisigKeyId(parsed);
+        const rows = await this.store.addresses(db, descriptor.id);
+        const utxos = await chain.keySetUtxos(blockchain, keyId, descriptor.id, MAX_KEY_SET_OUTPUTS_IN_VIEW + 1);
         const view = buildChainAccountView({
           blockchain,
-          addresses,
+          addresses: rows.map((row) => row.address),
           tip,
-          rows: await chain.addresses(blockchain, addresses),
-          utxos: await chain.utxos(blockchain, addresses),
-          history: await chain.history(blockchain, addresses, historyLimit + 1),
+          rows,
+          utxos: utxos.slice(0, MAX_KEY_SET_OUTPUTS_IN_VIEW),
+          history: await chain.keySetHistory(blockchain, keyId, historyLimit + 1),
           historyLimit,
           now,
         });
+        const prepared = await this.store.prepared(db, walletAccountId, descriptor.id);
         const outgoing = await this.store.outgoing(
           db,
           walletAccountId,
@@ -195,20 +327,43 @@ export class UltraService {
           id: descriptor.id,
           descriptor: descriptor.descriptor,
           scannedAt: descriptor.scannedAt ? descriptor.scannedAt.toISOString() : null,
+          bound: descriptor.bound,
+          ...keySetReceive(parsed, rows, descriptor.firstScannedAt !== null),
           ...view,
+          addresses: view.addresses.map((address, position) => ({
+            ...address,
+            chain: rows[position].chain,
+            index: rows[position].index,
+          })),
+          utxosComplete: utxos.length <= MAX_KEY_SET_OUTPUTS_IN_VIEW,
+          spendable: descriptor.bound
+            ? await chain.keySetSpendable(blockchain, keyId, walletAccountId, descriptor.id)
+            : 0,
+          prepared: prepared.map((row) => ({
+            preparedId: row.preparedId,
+            expiresAt: row.expiresAt.toISOString(),
+            destination: (row.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput).address,
+            amount: Number(row.amount),
+            fee: Number(row.fee),
+          })),
           // DFX Ultra payments are never cancelled here (`cancellable` false): the route reads single-key wallets only.
           outgoing: outgoing.map((row) => outgoingView(row)),
         });
       }
-      return { wallets, unresolvedPayment: await this.sendService.unresolved(walletAccountId, blockchain, db) };
+      return {
+        ownKeys: true,
+        wallets,
+        unresolvedPayment: await this.sendService.unresolved(walletAccountId, blockchain, db),
+      };
     });
   }
 
   /**
-   * The unsigned PSBT of a payment from the Ultra account `id`: the synced outputs of its addresses, largest first, a
-   * change output on its first unused change address (chain 1). 404 `DescriptorNotRegistered`, 409
-   * `AccountSyncPending` while the sync service has not scanned the account or an address is not synced, 503
-   * `ChainSyncStale`, `FeeEstimatesStale`, and the answers of the coin selection (422).
+   * The unsigned PSBT of a payment from the key set `id`: its synced confirmed outputs, largest first, a change output on
+   * its first change address (chain 1) no transaction and no payment uses. 404 `DescriptorNotRegistered`, 409
+   * `ProofRequired` while no proof bound the key set, 409 `AccountSyncPending` while the sync service has not scanned it or
+   * an address is not synced, 503 `ChainSyncStale`, `FeeEstimatesStale`, and the answers of the coin selection (422);
+   * `TooManyInputs` names as `max` the highest amount one payment can send.
    */
   async prepare(
     walletAccountId: string,
@@ -231,66 +386,85 @@ export class UltraService {
     if (!descriptorRow) {
       throw walletError(404, 'DescriptorNotRegistered');
     }
-    const descriptor = parseMultisigDescriptor(descriptorRow.descriptor, network);
-    const addresses = await this.store.addresses(this.dataSource, blockchain, walletAccountId, id);
-    const change = addresses.find((row) => row.chain === 1 && row.txCount === 0);
-    if (descriptorRow.scannedAt === null || !change || addresses.some((row) => row.status !== 'synced')) {
+    if (!descriptorRow.bound) {
+      throw walletError(409, 'ProofRequired');
+    }
+    const { waiting, own } = await this.store.sendState(id, blockchain, destination.address);
+    if (descriptorRow.scannedAt === null || waiting) {
       throw walletError(409, 'AccountSyncPending');
     }
-    if (addresses.some((row) => row.address === destination.address)) {
+    if (own) {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
-    const byAddress = new Map<string, UltraAddressRow>(addresses.map((row) => [row.address, row]));
-    const derive = (row: UltraAddressRow) => deriveMultisigAddress(descriptor, row.chain, row.index);
+    const descriptor = parseMultisigDescriptor(descriptorRow.descriptor, network);
+    const keyId = multisigKeyId(descriptor);
+    // The keys are stored with the address, so nothing is derived per input. Keys that are not those of the address are
+    // of a row the sync service is about to write.
+    const scriptsOf = (row: KeySetAddress): DerivedMultisigAddress => {
+      const scripts = storedMultisigAddress(descriptor, row);
+      if (!scripts) {
+        throw walletError(409, 'AccountSyncPending');
+      }
+      return scripts;
+    };
 
-    return this.send.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const { unsigned, ...answer } = await this.send.underSpendLock(blockchain, walletAccountId, async (tx) => {
       // The account-wide refusal of the Bitcoin routes: no payment while another one of the account is queued.
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
-      const utxos = (await tx.spendableOutputs([...byAddress.keys()], false, MAX_SPENDABLE_OUTPUTS_READ)).map(
-        (output): BudgetedUtxo => ({
-          txid: output.txid,
-          vout: output.vout,
-          value: output.value,
-          address: output.address,
-          confirmed: output.blockHeight !== null,
-          previousBytes: output.previousBytes,
-        }),
-      );
-      const { selection } = selectWithinPreviousBytes(
-        utxos,
-        {
-          amount,
-          feeRate,
-          destinationScriptLength: destination.script.length,
-          destinationDust: DUST_THRESHOLD[destination.type],
-          spend: P2WSH_MULTISIG_SPEND,
-        },
-        ULTRA_MAX_PREVIOUS_TRANSACTIONS_BYTES,
-      );
+      const change = await tx.keySetChange(walletAccountId, id);
+      if (change === 'unbound') {
+        throw walletError(409, 'ProofRequired');
+      }
+      if (change === null) {
+        throw walletError(409, 'AccountSyncPending');
+      }
+      const byAddress = new Map<string, KeySetAddress>();
+      const read = async (limit: number): Promise<BudgetedUtxo[]> =>
+        (await tx.keySetOutputs(walletAccountId, id, keyId, limit)).map((coin) => {
+          byAddress.set(coin.address, coin);
+          const { txid, vout, value, address, previousBytes } = coin;
+          return { txid, vout, value, address, confirmed: true, previousBytes };
+        });
+      const request = {
+        amount,
+        feeRate,
+        destinationScriptLength: destination.script.length,
+        destinationDust: DUST_THRESHOLD[destination.type],
+        spend: P2WSH_MULTISIG_SPEND,
+        maxInputs: MAX_MULTISIG_INPUTS,
+      };
+      // Most payments need no more than the largest outputs. Each one read costs its row, its address and its previous
+      // transaction, so more are read only for a payment those do not decide.
+      const largest = await read(MAX_MULTISIG_INPUTS + 1);
+      let selection = selectFromLargest(largest, request);
+      if (!selection) {
+        const coins = largest.length > MAX_MULTISIG_INPUTS ? await read(MAX_KEY_SET_OUTPUTS_READ) : largest;
+        selection = selectForKeySet(coins, request);
+      }
       const spent = selection.inputs.map((input) => ({
         ...input,
-        derived: derive(byAddress.get(input.address) as UltraAddressRow),
+        scripts: scriptsOf(byAddress.get(input.address) as KeySetAddress),
       }));
       const previous = await readPreviousTransactions(
         tx,
-        spent.map((input) => ({ ...input, script: input.derived.script })),
+        spent.map((input) => ({ ...input, script: input.scripts.script })),
       );
 
-      const changeDerived = derive(change);
-      const outputs: Array<BitcoinPreparedOutput & MultisigPsbtOutput> = [
+      const outputs: Array<BitcoinPreparedOutput & PsbtOutput> = [
         { address: destination.address, value: selection.amount, kind: 'destination', script: destination.script },
       ];
       if (selection.change > 0) {
+        const { script, witnessScript, derivations } = scriptsOf(change);
         const changeOutput = {
           address: change.address,
           value: selection.change,
           kind: 'change' as const,
-          script: changeDerived.script,
-          witnessScript: changeDerived.witnessScript,
-          derivations: changeDerived.derivations,
+          script,
+          witnessScript,
+          derivations,
         };
         // The change position is random so that it does not mark which output is the payment.
         if (randomInt(2) === 0) {
@@ -304,10 +478,10 @@ export class UltraService {
           txid: input.txid,
           vout: input.vout,
           value: input.value,
-          script: input.derived.script,
+          script: input.scripts.script,
           previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
-          witnessScript: input.derived.witnessScript,
-          derivations: input.derived.derivations,
+          witnessScript: input.scripts.witnessScript,
+          derivations: input.scripts.derivations,
         })),
         outputs,
         RBF_SEQUENCE,
@@ -338,13 +512,13 @@ export class UltraService {
           amount: selection.amount,
           fee: selection.fee,
           feeRate,
-          ttlMs: PREPARE_TTL_MS,
+          ttlMs: this.lifetimes.seconds('keySetPaymentSeconds') * 1000,
         },
         id,
       );
       return {
+        unsigned,
         preparedId: record.id,
-        psbt: unsigned.psbt,
         txid: unsigned.txid,
         expiresAt: record.expiresAt.toISOString(),
         destination: destination.address,
@@ -358,6 +532,8 @@ export class UltraService {
         outputs: storedOutputs,
       };
     });
+    // Every previous transaction is written out here, after the spend lock is free.
+    return { ...answer, psbt: unsigned.psbt };
   }
 
   /**
@@ -531,6 +707,75 @@ export class UltraService {
       throw walletError(503, 'ChainSyncStale');
     }
   }
+}
+
+/**
+ * The selection from the largest outputs of a key set when it is the one from all of them: it succeeds, and none was left
+ * out for its previous transaction. Undefined otherwise.
+ */
+export function selectFromLargest(
+  coins: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'>,
+): CoinSelection | undefined {
+  try {
+    const { selection, oversized } = selectWithinPreviousBytes(coins, request, ULTRA_MAX_PREVIOUS_TRANSACTIONS_BYTES);
+    return oversized === 0 ? selection : undefined;
+  } catch (error) {
+    if (error instanceof HttpException) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * The selection of a payment of a key set. An amount no payment can send, for its inputs or for the bytes of their
+ * previous transactions, is 422 `TooManyInputs` and names as `max` the highest amount one payment can send at this fee
+ * rate: everything of the largest outputs that fit, or of those with the smallest previous transactions when a fixed
+ * amount of the first ones does not pass the selection. When no payment passes, the refusal of the selection stands.
+ */
+export function selectForKeySet(
+  coins: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'>,
+): CoinSelection {
+  const select = (utxos: readonly BudgetedUtxo[], amount: number | 'max') =>
+    selectWithinPreviousBytes(utxos, { ...request, amount }, ULTRA_MAX_PREVIOUS_TRANSACTIONS_BYTES).selection;
+  try {
+    return select(coins, request.amount);
+  } catch (error) {
+    const code = error instanceof HttpException && (error.getResponse() as { code?: string }).code;
+    if (code !== 'TooManyInputs' && code !== 'PsbtTooLarge') {
+      throw error;
+    }
+    const largest = [...coins].sort(compareUtxos);
+    const lightest = [...coins].sort((a, b) => a.previousBytes - b.previousBytes || compareUtxos(a, b));
+    const amounts = [largest, lightest].flatMap((ordered) => {
+      try {
+        const { amount } = select(fitting(ordered, request.maxInputs as number), 'max');
+        // Named only when a payment of exactly this amount goes through.
+        return [select(coins, amount).amount];
+      } catch {
+        return [];
+      }
+    });
+    if (amounts.length === 0) {
+      throw error;
+    }
+    throw walletError(422, 'TooManyInputs', { max: Math.max(...amounts) });
+  }
+}
+
+/** The first outputs of `ordered`, at most `count`, whose previous transactions fit the bytes of one payment. */
+function fitting(ordered: readonly BudgetedUtxo[], count: number): BudgetedUtxo[] {
+  let bytes = 0;
+  const taken: BudgetedUtxo[] = [];
+  for (const utxo of ordered) {
+    if (taken.length < count && bytes + utxo.previousBytes <= ULTRA_MAX_PREVIOUS_TRANSACTIONS_BYTES) {
+      bytes += utxo.previousBytes;
+      taken.push(utxo);
+    }
+  }
+  return taken;
 }
 
 /**

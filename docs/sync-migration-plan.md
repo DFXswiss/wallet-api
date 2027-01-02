@@ -183,8 +183,8 @@ event, and point 7 of the rule applies where a source offers none.
   stops reading these variables. The blockchains allowed per environment are set in code, for the sync service in
   `src/sync/bitcoin/bitcoin-config.ts` and for the routes of wallet-api in `src/bitcoin/chain/chain-networks.ts`, not in
   `src/config/environments/<env>.ts`, which holds the boolean feature switches (CONTRIBUTING.md, "Feature
-  configuration") and, as settings and no switches, the lifetimes in seconds of two challenges (`walletLifetimes`:
-  `transactionConfirmationSeconds` and `keyProofChallengeSeconds`).
+  configuration") and, as settings and no switches, the lifetimes in seconds of two challenges and of a prepared payment of
+  a key set (`walletLifetimes`: `transactionConfirmationSeconds`, `keyProofChallengeSeconds` and `keySetPaymentSeconds`).
 - **Health.** `sync_job_state` holds per job the last run, the last success, the last error, and the lag. wallet-api
   answers `syncedAt` from the data rows; the health route may report a stalled job from `sync_job_state` (a database
   read). The sync service's own `/health` is `unhealthy` (503) while a job stalls and `degraded` (200, with the lag)

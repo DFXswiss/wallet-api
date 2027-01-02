@@ -1,6 +1,6 @@
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../bitcoin/bitcoin-limits';
 import { capRoomAt } from '../../bitcoin/chain/chain.store';
-import { isGapFull, topUpXpubWallet } from '../../bitcoin/chain/xpub-wallet';
+import { PLANNED, RequestAddresses, isGapFull, notifyAccount, topUpXpubWallet } from '../../bitcoin/chain/xpub-wallet';
 import type { Queryable, SyncDatabase } from '../database';
 import { Work, unjudged } from '../woken-job';
 
@@ -15,12 +15,6 @@ type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 type XpubWallet = { id: string; walletAccountId: string };
 
 /**
- * SQL: the time of the wallet was planned by this job (`capRoomAt`), so it is later than the wallet. The insert of a wallet
- * marks it with its own time, the one of `created_at`, and announces it.
- */
-const PLANNED = `"extend_at" > "created_at"`;
-
-/**
  * One run of the job `bitcoin.<blockchain>.gaps`: extends the `xpub` wallets whose gap moved, so the scan of a used key
  * goes on window after window until its last addresses are unused, without a request of the wallet. The transaction that
  * brings an address its first transaction, or takes its last one away (the shorter gap may fit under the cap that stopped
@@ -30,7 +24,8 @@ const PLANNED = `"extend_at" > "created_at"`;
  * leaves work for the account (`account_gap_work`, function `wallet_view_extend`), whose wallets this job reads after the
  * commit; the insert of a wallet marks the wallet itself (`account_wallet.extend_at`, `wallet_view_xpub_added`).
  *
- * Every wallet is extended in a transaction of its own, by the top-up wallet-api runs in a request
+ * Every wallet is extended in transactions of its own, each with at most the addresses one request derives (`MOST_DERIVED`),
+ * so a request of the account waits for its lock no longer than one of them takes, by the top-up wallet-api runs in a request
  * (`topUpXpubWallet`): the wallets that hold the address, and the `xpub` wallets of every account that sees it, because it
  * asked for it (also for an address wallet or a private key) or its own descriptor derives it. The mark goes last and only when it is still the same, so a change seen meanwhile is
  * followed by the next run. A wallet that fails keeps the mark; the run goes on with the others and fails at its end.
@@ -243,29 +238,45 @@ function walletsOf(db: Queryable, blockchain: string, address: string): Promise<
 }
 
 /**
- * Extends the wallet; one the cap stops keeps the time at which to try again. A change that makes room meanwhile leaves
- * work for the account, which the next run follows.
+ * Extends the wallet, one transaction after the other until it lacks no address; one the cap stops keeps what it got
+ * before and the time at which to try again. A change that makes room meanwhile leaves work for the account, which the next
+ * run follows.
  */
 async function extend(db: Database, blockchain: string, wallet: XpubWallet): Promise<void> {
   if (await isGapFull(db, wallet.id)) {
     return;
   }
-  await db.transaction(async (tx) => {
-    const added = await topUpXpubWallet(
-      tx,
-      wallet.walletAccountId,
-      wallet.id,
-      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
-      undefined,
-      // Not the backlog of all accounts: a scan that began ends, and the cap of the account bounds it.
-      false,
-    );
-    const stopped = added === 'too-many-addresses';
-    // An extended wallet has no time left. Only this job writes over the time of a wallet, so nothing newer is lost.
-    await tx.query(
-      `UPDATE "account_wallet" SET "extend_at" = $2::timestamptz
-       WHERE "id" = $1 AND "extend_at" IS DISTINCT FROM $2::timestamptz`,
-      [wallet.id, stopped ? await capRoomAt(tx, blockchain, wallet.walletAccountId) : null],
-    );
-  });
+  for (;;) {
+    const request = new RequestAddresses();
+    const more = await db.transaction(async (tx) => {
+      const added = await topUpXpubWallet(
+        tx,
+        wallet.walletAccountId,
+        wallet.id,
+        MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+        request,
+        // Not the backlog of all accounts: a scan that began ends, and the cap of the account bounds it.
+        false,
+      );
+      const stopped = added === 'too-many-addresses';
+      if (!stopped && request.cut.has(wallet.id)) {
+        // Every address of this transaction is stored with the wallet, so the next one derives others.
+        return true;
+      }
+      // An extended wallet has no time left. Only this job writes over the time of a wallet, so nothing newer is lost.
+      await tx.query(
+        `UPDATE "account_wallet" SET "extend_at" = $2::timestamptz
+         WHERE "id" = $1 AND "extend_at" IS DISTINCT FROM $2::timestamptz`,
+        [wallet.id, stopped ? await capRoomAt(tx, blockchain, wallet.walletAccountId) : null],
+      );
+      if (stopped) {
+        // The list may have shown it as being read; no address tells the account that it stopped.
+        await notifyAccount(tx, wallet.walletAccountId);
+      }
+      return false;
+    });
+    if (!more) {
+      return;
+    }
+  }
 }

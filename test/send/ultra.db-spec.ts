@@ -8,9 +8,11 @@ import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-se
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { readWalletFeatures, WalletFeatures } from '../../src/config/wallet-features';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
+import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
-import { psbtTxid } from '../../src/bitcoin/ultra/ultra-psbt';
+import { fillKeySetAddresses } from '../../src/sync/bitcoin/key-sets';
+import { SyncDatabase } from '../../src/sync/database';
 import { API_ROLE } from '../../src/database/database-roles';
 import { walletError } from '../../src/common/wallet-error';
 import { MAINNET_PARAMS, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
@@ -23,9 +25,11 @@ import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import { SimpleWebAuthnVerifier } from '../../src/passkey/webauthn.verifier';
 import { TestAuthenticator } from '../architecture/test-authenticator';
-import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { proofOf } from '../key-set.fixtures';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import {
   MAINNET,
+  REGTEST as REGTEST_NETWORK,
   cosign,
   cosigners,
   previousTransactionTo,
@@ -33,6 +37,7 @@ import {
   ultraDescriptor,
   ultraDescriptorBody,
 } from '../ultra.fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 
 jest.mock('node:crypto', () => ({ ...jest.requireActual('node:crypto'), randomInt: jest.fn() }));
 
@@ -69,8 +74,10 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
   let api: DataSource;
   let send: BitcoinSendStore;
   let ultra: UltraService;
+  let sync: SyncDatabase;
   let id: string;
 
+  const lifetimes = lifetimesWith({ keySetPaymentSeconds: 3600 });
   const service = (environment = 'loc') =>
     new UltraService(
       config(environment),
@@ -78,18 +85,21 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       new UltraStore(api),
       send,
       new BitcoinSendService(config(environment), send),
+      lifetimes,
     );
 
   beforeAll(async () => {
     owner = await freshSchema();
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
+    sync = syncDatabase();
     send = new BitcoinSendStore(api);
     ultra = service();
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
   });
 
   afterAll(async () => {
+    await sync?.close();
     await api?.destroy();
     await owner?.destroy();
   });
@@ -115,16 +125,18 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       [1, 1],
     ] as const) {
       await owner.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-           "derivation_index", "scripthash", "status", "synced_at", "synced_tip_height")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'synced', now(), 200) ON CONFLICT DO NOTHING`,
-        [REGTEST, ultraAddress(chain, index).address, ACCOUNT, descriptorId, chain, index, 'ab'.repeat(32)],
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "scripthash", "status", "synced_at", "synced_tip_height")
+         VALUES ($1, $2, $3, $4, $5, $6, 'synced', now(), 200) ON CONFLICT DO NOTHING`,
+        [REGTEST, ultraAddress(chain, index).address, descriptorId, chain, index, 'ab'.repeat(32)],
       );
     }
-    await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = $2 WHERE "id" = $1`, [
-      descriptorId,
-      scanned ? new Date() : null,
-    ]);
+    await fillKeySetAddresses(sync, REGTEST_NETWORK);
+    await owner.query(
+      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = $2, "first_scanned_at" = COALESCE("first_scanned_at", $2)
+       WHERE "id" = $1`,
+      [descriptorId, scanned ? new Date() : null],
+    );
   }
 
   /** A confirmed output of `value` sats to receive address `index`, with its previous transaction and history row. */
@@ -147,11 +159,19 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       [REGTEST, derived.address, previous.txid, value],
     );
     await owner.query(
-      `UPDATE "btc_watched_address" SET "confirmed_balance" = "confirmed_balance" + $3
+      `UPDATE "btc_watched_address" SET "confirmed_balance" = "confirmed_balance" + $3, "synced_at" = now()
        WHERE "blockchain" = $1 AND "address" = $2`,
       [REGTEST, derived.address, value],
     );
+    await fillKeySetAddresses(sync, REGTEST_NETWORK);
     return previous.txid;
+  }
+
+  /** Binds the key set to the account with the proofs of `keys`. */
+  async function bind(keys = [a], account = ACCOUNT) {
+    const { challengeId, message } = await ultra.challenge(account, REGTEST, ultraDescriptor());
+    const proofs = keys.map((key) => proofOf(key, message));
+    return ultra.registerDescriptor(account, REGTEST, { descriptor: ultraDescriptor(), challengeId, proofs });
   }
 
   const prepareDto = (change: Record<string, unknown> = {}) =>
@@ -159,39 +179,39 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
 
   describe('descriptor', () => {
     it('registers the account once, whatever the spelling and the order of its keys', async () => {
-      const registered = await ultra.registerDescriptor(ACCOUNT, REGTEST, ultraDescriptor());
+      const registered = await ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: ultraDescriptor() });
       id = registered.id;
       expect(registered).toEqual({
         id: expect.stringMatching(/^[0-9a-f-]{36}$/),
         descriptor: ultraDescriptor(),
         firstAddress: 'bcrt1qkpad42v3wkkt9hfww7vs7udr72pm32vyz5kgphkjm5m3z57pgz0swjhzs8',
+        bound: false,
       });
       const reordered = ultraDescriptorBody([c, a, b]).replace(/h\//g, "'/");
-      await expect(ultra.registerDescriptor(ACCOUNT, REGTEST, reordered)).resolves.toEqual(registered);
-      expect(await code(ultra.registerDescriptor(OTHER, REGTEST, reordered))).toBe('DescriptorRegisteredElsewhere');
+      await expect(ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: reordered })).resolves.toEqual(registered);
+      expect(await code(ultra.registerDescriptor(OTHER, REGTEST, { descriptor: reordered }))).toBe(
+        'DescriptorRegisteredElsewhere',
+      );
     });
 
     it('refuses an invalid descriptor and a sixth account', async () => {
-      for (const raw of [
-        42,
-        '',
-        'x'.repeat(1001),
-        `${ultraDescriptorBody([a, b, c])}#qqqqqqqq`,
-        ultraDescriptor([a, a, b]),
-      ]) {
-        expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, raw))).toBe('DescriptorInvalid');
+      for (const raw of [42 as never, '', 'x'.repeat(1001), `${ultraDescriptorBody([a, b, c])}#qqqqqqqq`]) {
+        expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: raw }))).toBe('DescriptorInvalid');
       }
-      expect(await code(ultra.registerDescriptor(ACCOUNT, 'Litecoin', ultraDescriptor()))).toBe('EsploraNotConfigured');
+      const repeated = ultraDescriptor([a, a, b]);
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: repeated }))).toBe(
+        'KeyFingerprintRepeated',
+      );
+      expect(await code(ultra.registerDescriptor(ACCOUNT, 'Litecoin', { descriptor: ultraDescriptor() }))).toBe(
+        'EsploraNotConfigured',
+      );
       for (let seed = 10; seed < 14; seed++) {
-        await ultra.registerDescriptor(
-          ACCOUNT,
-          REGTEST,
-          ultraDescriptor(cosigners(false, [seed, seed + 20, seed + 40])),
-        );
+        await ultra.registerDescriptor(ACCOUNT, REGTEST, {
+          descriptor: ultraDescriptor(cosigners(false, [seed, seed + 20, seed + 40])),
+        });
       }
-      expect(
-        await code(ultra.registerDescriptor(ACCOUNT, REGTEST, ultraDescriptor(cosigners(false, [90, 91, 92])))),
-      ).toBe('TooManyDescriptors');
+      const sixth = ultraDescriptor(cosigners(false, [90, 91, 92]));
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: sixth }))).toBe('TooManyDescriptors');
       // The other wallets of the account do not count them and do not answer from them.
       const chain = new ChainStore(api);
       await expect(chain.countDescriptors(REGTEST, ACCOUNT, PASSKEY_WALLET)).resolves.toBe(0);
@@ -211,8 +231,13 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
   });
 
   describe('account', () => {
-    it('answers 404 without an Ultra account and for an unknown id, 400 for a history limit out of range', async () => {
-      expect(await code(ultra.account(OTHER, REGTEST, {}))).toBe('DescriptorNotRegistered');
+    it('answers no wallet without a key set, 404 for an id the account does not hold, 400 for a history limit', async () => {
+      await expect(ultra.account(OTHER, REGTEST, {})).resolves.toEqual({
+        ownKeys: true,
+        wallets: [],
+        unresolvedPayment: null,
+      });
+      expect(await code(ultra.account(OTHER, REGTEST, { id }))).toBe('DescriptorNotRegistered');
       expect(await code(ultra.account(ACCOUNT, REGTEST, { id: 'nope' }))).toBe('DescriptorNotRegistered');
       expect(await code(ultra.account(ACCOUNT, REGTEST, { id: UNKNOWN }))).toBe('DescriptorNotRegistered');
       expect(await code(ultra.account(ACCOUNT, REGTEST, { historyLimit: 0 }))).toBe('HistoryLimitInvalid');
@@ -225,7 +250,18 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       ]);
       await syncAccount(id);
       const txid = await fund(0, 100_000, 1);
+      // The same transaction pays an address of somebody else, which the history of the key set does not count.
+      await owner.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ($1, $2)`, [
+        REGTEST,
+        DESTINATION,
+      ]);
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 7, 0, 150)`,
+        [REGTEST, DESTINATION, txid],
+      );
       const view = await ultra.account(ACCOUNT, REGTEST, {});
+      await owner.query(`DELETE FROM "btc_watched_address" WHERE "address" = $1`, [DESTINATION]);
       expect(view.unresolvedPayment).toBeNull();
       const [wallet] = view.wallets;
       expect(wallet.scannedAt).not.toBeNull();
@@ -246,6 +282,11 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
   });
 
   describe('prepare, combine and submit', () => {
+    it('prepares nothing before a proof bound the key set', async () => {
+      expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto()))).toBe('ProofRequired');
+      await expect(bind()).resolves.toMatchObject({ id, bound: true });
+    });
+
     it('refuses what it cannot prepare', async () => {
       expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ id: 'nope' })))).toBe('DescriptorNotRegistered');
       expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ id: UNKNOWN })))).toBe('DescriptorNotRegistered');
@@ -317,7 +358,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ('Bitcoin', '{}', now())`,
       );
       const mainnet = ultraDescriptor(cosigners(true), true);
-      const registered = await service('prd').registerDescriptor(ACCOUNT, 'Bitcoin', mainnet);
+      const registered = await service('prd').registerDescriptor(ACCOUNT, 'Bitcoin', { descriptor: mainnet });
       expect(registered.firstAddress).toBe(ultraAddress(0, 0, mainnet, MAINNET).address);
       expect(
         await code(
@@ -345,7 +386,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(prepared.outputs.map((output) => output.kind)).toEqual(['change', 'destination']);
       expect(prepared.change).toBe(100_000 - 40_000 - prepared.fee);
       const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(prepared.psbt, 'base64')));
-      expect(psbtTxid(psbt)).toBe(prepared.txid);
+      expect(parseRawTransaction(Buffer.from(psbt.unsignedTx)).txid).toBe(prepared.txid);
       expect(psbt.getInput(0).bip32Derivation).toHaveLength(3);
       expect(psbt.getInput(0).nonWitnessUtxo).toBeDefined();
       expect(psbt.getOutput(0).bip32Derivation).toHaveLength(3);
@@ -405,10 +446,8 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       const [wallet] = view.wallets;
       expect(wallet.outgoing).toEqual([expect.objectContaining({ txid: prepared.txid, status: 'queued' })]);
       await expect(send.outgoingOfAccount(ACCOUNT, REGTEST, 60_000, 10, null)).resolves.toEqual([]);
-      // Two keys signed: the input address is the account's.
-      await expect(owner.query(`SELECT "wallet_account_id" FROM "btc_address_owner"`)).resolves.toEqual([
-        { wallet_account_id: ACCOUNT },
-      ]);
+      // The proof made the account the owner of every address: a submit claims none.
+      await expect(owner.query(`SELECT "wallet_account_id" FROM "btc_address_owner"`)).resolves.toEqual([]);
       // A passkey prepared payment is no Ultra payment.
       const [passkey] = await owner.query(
         `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
@@ -572,6 +611,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
           new UltraStore(api),
           send,
           new BitcoinSendService(config('loc'), send, features, undefined, confirmations),
+          lifetimes,
         );
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       const dto = { preparedId: prepared.preparedId, psbt: cosign(cosign(prepared.psbt, a), b) };
@@ -682,7 +722,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         );
         const confirmations = new TransactionConfirmations(features, passkeys);
         const sendService = new BitcoinSendService(config('loc'), send, features, undefined, confirmations);
-        const service = new UltraService(config('loc'), api, new UltraStore(api), send, sendService);
+        const service = new UltraService(config('loc'), api, new UltraStore(api), send, sendService, lifetimes);
         const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
 
         // The begin of the route: the Ultra prepared payment is confirmable, with its prepareId and txid.
@@ -690,6 +730,11 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         expect(target).toEqual({ blockchain: REGTEST, prepareId: prepared.preparedId, txid: prepared.txid });
         const begun = await confirmations.begin(ACCOUNT, session, null, target, origin);
         expect(begun.kind).toBe('passkey');
+        // The end of the confirmation, as the challenge row has it.
+        const [{ expires_at: ends }] = await owner.query(
+          `SELECT "expires_at" FROM "passkey_challenge" WHERE "purpose" = 'confirm'`,
+        );
+        expect((begun as { expiresAt: Date }).expiresAt).toEqual(ends);
         const challengeId = (begun as { challengeId: string }).challengeId;
         await expect(
           owner.query(

@@ -297,7 +297,12 @@ export function descriptorAccountKey(descriptor: WalletDescriptor): string {
  * `1799470000000-DeviceAccounts`), the same for every account that registers it and in every spelling of the descriptor.
  */
 export function accountKeyId(scriptType: DescriptorScriptType, accountKey: string): string {
-  return hash('sha256', `${scriptType}:${accountKey}`).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
+  return keyIdOf(`${scriptType}:${accountKey}`);
+}
+
+/** The first 16 bytes of the SHA-256 of a script type and its key material as a UUID. */
+export function keyIdOf(keys: string): string {
+  return hash('sha256', keys).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
 }
 
 export type DerivedAddress = {

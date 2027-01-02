@@ -15,6 +15,7 @@ import {
 } from '../../migrations/1799470000000-DeviceAccounts';
 import { Work, WokenJob } from '../woken-job';
 import { WALLET_WORK_INTERVAL_MS, presentKeyWork, syncAddressKeys } from './address-keys';
+import { presentKeySetWork, syncKeySets } from './key-sets';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -55,8 +56,8 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
- * from the database alone keys (missing public keys and states of wallet addresses), gaps (the scan of `xpub` wallets
- * goes on behind a used address) and releases (the payments of others from a key a proof bound, or whose bound wallet was
+ * from the database alone keys (missing public keys and states of wallet addresses, and the key sets), gaps (the scan
+ * of `xpub` wallets goes on behind a used address) and releases (the payments of others from a key a proof bound, or whose bound wallet was
  * removed, end), and the index and subscription checks of `/health`. One database listener wakes the jobs of a blockchain
  * with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the address job when an
  * account asked for an address, keys and gaps by their marks, releases by a proof or a removal. The job gaps is also woken
@@ -198,6 +199,16 @@ export function bitcoinModule(
         await runBroadcast();
         return broadcastResult;
       };
+      const syncKeys = async (work: Work): Promise<void> => {
+        try {
+          await syncKeySets(db, chain.network, work);
+        } catch (error) {
+          // What one part refuses fails the run, never the other part. The run has not read all its work then.
+          await syncAddressKeys(db, chain.network, { ...work, readAll: () => undefined });
+          throw error;
+        }
+        await syncAddressKeys(db, chain.network, work);
+      };
       const requested = async () => (await store.requestWork()).map(({ id }) => id);
       const syncAddresses = async (work: Work, job: WokenJob): Promise<void> => {
         const requests = await work.read(
@@ -232,8 +243,8 @@ export function bitcoinModule(
           run: woken(
             'keys',
             WALLET_KEYS_CHANNEL,
-            () => presentKeyWork(db, blockchain),
-            (work) => syncAddressKeys(db, chain.network, work),
+            async () => [...(await presentKeySetWork(db, blockchain)), ...(await presentKeyWork(db, blockchain))],
+            syncKeys,
           ),
         },
         {

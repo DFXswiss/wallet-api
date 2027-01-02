@@ -19,7 +19,7 @@ const TX_B = 'bb'.repeat(32);
 const TX_C = 'cc'.repeat(32);
 const idOf = (txid: string) => `h-${txid.slice(-22)}`;
 
-type Method = 'registerDescriptor' | 'account' | 'prepare' | 'combine' | 'submit';
+type Method = 'challenge' | 'registerDescriptor' | 'removeDescriptor' | 'account' | 'prepare' | 'combine' | 'submit';
 
 /** HistoryIds with the switch `opaqueHistoryIds`, whose ids come from a map instead of the database. */
 function historyIdsFake(enabled: boolean): HistoryIds {
@@ -69,15 +69,65 @@ describe('UltraController', () => {
     const registerDescriptor = jest.fn(async () => ({ id: 'u' }));
     const account = jest.fn(async () => ({ wallets: [] }));
     const combine = jest.fn(async () => ({ complete: false }));
-    const { controller, accounts, request } = setup({ registerDescriptor, account, combine });
-    await expect(controller.descriptor(request, 'BitcoinRegtest', { descriptor: 'd' })).resolves.toEqual({ id: 'u' });
-    expect(registerDescriptor).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'd');
+    const { controller, accounts, request, response } = setup({ registerDescriptor, account, combine });
+    await expect(controller.descriptor(request, 'BitcoinRegtest', { descriptor: 'd' }, response)).resolves.toEqual({
+      id: 'u',
+    });
+    expect(registerDescriptor).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { descriptor: 'd' });
     await expect(controller.account(request, 'BitcoinRegtest', {})).resolves.toEqual({ wallets: [] });
     expect(accounts.take).toHaveBeenCalledWith('acc');
     await expect(controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] })).resolves.toEqual({
       complete: false,
     });
     expect(combine).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { preparedId: 'p', psbts: [] });
+  });
+
+  it('passes the challenge and the removal of a key set to the service', async () => {
+    const challenge = jest.fn(async () => ({ challengeId: 'c' }));
+    const removeDescriptor = jest.fn(async () => undefined);
+    const { controller, request, response, headers } = setup({ challenge, removeDescriptor });
+    await expect(controller.challenge(request, 'BitcoinRegtest', { descriptor: 'd' })).resolves.toEqual({
+      challengeId: 'c',
+    });
+    expect(challenge).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'd');
+    await expect(controller.remove(request, 'BitcoinRegtest', { id: 'i' }, response)).resolves.toBeUndefined();
+    expect(removeDescriptor).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'i');
+    expect(headers).toEqual({});
+  });
+
+  it('counts a registration with proofs and a removal in the budget of the signatures, one without proofs not', async () => {
+    const registerDescriptor = jest.fn(async () => ({ id: 'u' }));
+    const removeDescriptor = jest.fn(async () => undefined);
+    const { controller, request, response } = setup({ registerDescriptor, removeDescriptor });
+    const proven = { descriptor: 'd', challengeId: 'c', proofs: [{ fingerprint: 'f', signature: 's' }] };
+    for (let call = 0; call < ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2; call++) {
+      await controller.descriptor(request, 'BitcoinRegtest', proven, response);
+      await controller.remove(request, 'BitcoinRegtest', { id: 'i' }, response);
+    }
+    for (const run of [
+      () => controller.descriptor(request, 'BitcoinRegtest', proven, response),
+      () => controller.remove(request, 'BitcoinRegtest', { id: 'i' }, response),
+    ]) {
+      await expect(run()).rejects.toMatchObject({ response: { statusCode: 429, code: 'SignatureRateLimited' } });
+    }
+    await expect(controller.descriptor(request, 'BitcoinRegtest', { descriptor: 'd' }, response)).resolves.toEqual({
+      id: 'u',
+    });
+  });
+
+  it('adds Retry-After to a registration and a removal that wait for the spend lock', async () => {
+    const busy = walletError(503, 'SpendLockBusy');
+    const refused = jest.fn(async () => Promise.reject(busy));
+    for (const route of ['descriptor', 'remove'] as const) {
+      const { controller, request, response, headers } = setup({
+        registerDescriptor: refused,
+        removeDescriptor: refused,
+      });
+      await expect(controller[route](request, 'BitcoinRegtest', { descriptor: 'd', id: 'i' }, response)).rejects.toBe(
+        busy,
+      );
+      expect(headers).toEqual({ 'Retry-After': '5' });
+    }
   });
 
   it('shares one budget of combine and submit per account, taken before the service runs', async () => {

@@ -187,6 +187,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
           index: 0,
         },
       ],
+      [0, 0],
       [1, 1],
     );
     expect(
@@ -236,6 +237,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
           index: 0,
         },
       ],
+      [0, 0],
       [1, 0],
     );
     expect(
@@ -338,6 +340,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
           index: 0,
         },
       ],
+      [0, 0],
       [1, 0],
     );
     await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER, PASSKEY_WALLET)).resolves.toEqual([
@@ -393,6 +396,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
           index: 1,
         },
       ],
+      [0, 0],
       [2, 0],
     );
     await syncPass();

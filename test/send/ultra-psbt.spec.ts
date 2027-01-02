@@ -10,13 +10,14 @@ import {
   decodePsbt,
   finalizeMultisigPayment,
   p2wshSighashPreimage,
-  psbtTxid,
   verifiesMultisigSignature,
   witnessScriptKeys,
 } from '../../src/bitcoin/ultra/ultra-psbt';
+import { readPsbt, writePsbt } from '../../src/bitcoin/ultra/psbt-maps';
 import { cosign, cosigners, previousTransactionTo, ultraAddress } from '../ultra.fixtures';
 
 const [a, b, c] = cosigners();
+const psbtTxid = (tx: btc.Transaction) => parseRawTransaction(Buffer.from(tx.unsignedTx)).txid;
 const stranger = cosigners(false, [9])[0];
 
 /** An unsigned payment of two inputs (receive 0 and 1) to a destination, with change on change address 0. */
@@ -259,6 +260,39 @@ describe('DFX Ultra PSBT', () => {
         combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [Buffer.from(crowded.toPSBT()).toString('base64')]),
       ),
     ).toBe('TransactionInvalid');
+  });
+
+  // Two signatures spend an input: a request verifies no more, however many PSBTs it brings.
+  it('looks at no signature of an input that has its two', () => {
+    const unsigned = payment();
+    const complete = cosign(cosign(unsigned.psbt, a), b);
+    const third = readPsbt(Buffer.from(cosign(unsigned.psbt, c), 'base64'));
+    const expected = combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [complete]);
+    const partial = third.inputs[0].find((entry) => entry.type === 0x02);
+    for (const signature of [partial?.value, Buffer.from([0x30, 0x01, 0x01])]) {
+      Object.assign(partial as object, { value: signature });
+      const more = writePsbt(third).toString('base64');
+      expect(combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [complete, more])).toEqual(expected);
+    }
+    expect(expected).toMatchObject({ signatures: [2, 2], complete: true });
+  });
+
+  it('takes no signature without a sighash byte', () => {
+    const unsigned = payment();
+    const tx = parseRawTransaction(
+      Buffer.from(btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(unsigned.storedPsbt, 'base64'))).unsignedTx),
+    );
+    const script = ultraAddress(0, 0).witnessScript;
+    const [key] = witnessScriptKeys(script);
+    expect(verifiesMultisigSignature(tx, 0, script, 50_000n, key, Uint8Array.from([1]))).toBe(false);
+  });
+
+  it('refuses a final witness that is no witness', () => {
+    const unsigned = payment();
+    const maps = readPsbt(Buffer.from(unsigned.storedPsbt, 'base64'));
+    maps.inputs[0].push({ type: 0x08, keyData: Buffer.alloc(0), value: Buffer.from([2, 0]) });
+    const broken = writePsbt(maps).toString('base64');
+    expect(code(() => combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [broken]))).toBe('TransactionInvalid');
   });
 
   it.each([

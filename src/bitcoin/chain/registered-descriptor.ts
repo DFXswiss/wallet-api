@@ -3,6 +3,7 @@ import {
   MultisigDescriptor,
   deriveMultisigAddress,
   isMultisigDescriptor,
+  multisigKeyId,
   parseMultisigDescriptor,
 } from './multisig-descriptor';
 import {
@@ -18,7 +19,12 @@ export type RegisteredDescriptor =
   { kind: 'single'; descriptor: WalletDescriptor } | { kind: 'multisig'; descriptor: MultisigDescriptor };
 
 /** What the sync service watches of a derived address. */
-export type WatchedScript = { address: string; script: Buffer };
+export type WatchedScript = {
+  address: string;
+  script: Buffer;
+  /** Of a key set: its id and the three public keys of the address, stored with the address. */
+  keySet?: { keyId: string; publicKeys: readonly string[] };
+};
 
 /**
  * Parses a stored descriptor of any kind wallet-api registers: `wpkh` for the passkey wallet, the four script types of
@@ -36,9 +42,10 @@ export function deriveRegisteredAddress(
   chain: AddressChain,
   index: number,
 ): WatchedScript {
-  const { address, script } =
-    registered.kind === 'multisig'
-      ? deriveMultisigAddress(registered.descriptor, chain, index)
-      : deriveAddress(registered.descriptor, chain, index);
+  if (registered.kind === 'multisig') {
+    const { address, script, publicKeys } = deriveMultisigAddress(registered.descriptor, chain, index);
+    return { address, script, keySet: { keyId: multisigKeyId(registered.descriptor), publicKeys } };
+  }
+  const { address, script } = deriveAddress(registered.descriptor, chain, index);
   return { address, script };
 }

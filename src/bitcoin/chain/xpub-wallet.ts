@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { walletError } from '../../common/wallet-error';
 import { Queryable } from '../../database/read-snapshot';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
 import { storeKeyAddresses } from './account-key-address';
@@ -65,12 +66,18 @@ async function visiblyUsed(
   return new Set(rows.map((row) => row.address));
 }
 
+/** What a request needs of an address of an `xpub` wallet. */
+type KnownAddress = Omit<DerivedAddress, 'script'>;
+
 /**
- * The addresses of one `xpub` wallet a request derived so far, by chain and index. An address another wallet of the
- * account holds never fills the gap, so every request derives it, and every step of a request that needs it takes it from
- * here. It lives as long as the request.
+ * The addresses of one `xpub` wallet a request derived or read so far, by chain and index. An address another wallet of
+ * the account holds never fills the gap, so every request needs it: the top-up that derived it stores it
+ * (`account_wallet_held_address`), later requests read it, and every step of a request takes it from here. It lives as
+ * long as the request.
  */
-export type DerivedAddresses = Map<string, DerivedAddress>;
+export type DerivedAddresses = Map<string, KnownAddress>;
+
+const derivedKey = (chain: number, index: number) => `${chain}/${index}`;
 
 /** `deriveAddress`, once per address of `derived`. */
 export function deriveOnce(
@@ -78,23 +85,100 @@ export function deriveOnce(
   descriptor: WalletDescriptor,
   chain: AddressChain,
   index: number,
-): DerivedAddress {
-  const key = `${chain}/${index}`;
+): KnownAddress {
+  const key = derivedKey(chain, index);
   const entry = derived.get(key) ?? deriveAddress(descriptor, chain, index);
   derived.set(key, entry);
   return entry;
 }
 
-/** The {@link DerivedAddresses} of every `xpub` wallet of one request, by wallet. */
+/**
+ * Addresses one request, or one transaction of the job `.gaps`, derives at most for its top-ups, about 30 ms of work. A new
+ * key needs 40; more only where the account sees used addresses of it already.
+ */
+export const MOST_DERIVED = 100;
+
+/** The {@link DerivedAddresses} of every `xpub` wallet of one request, by wallet, and what is left of {@link MOST_DERIVED}. */
 export class RequestAddresses {
+  /**
+   * The wallets whose top-up ended at the bound, so they lack addresses nobody has looked at yet; true for one the cap of
+   * the account stops.
+   */
+  readonly cut = new Map<string, boolean>();
   private readonly wallets = new Map<string, DerivedAddresses>();
+  private left = MOST_DERIVED;
+
+  /** Counts one more derived address; false once the bound is reached. */
+  take(): boolean {
+    if (this.left === 0) {
+      return false;
+    }
+    this.left -= 1;
+    return true;
+  }
 
   of(walletId: string): DerivedAddresses {
-    const derived = this.wallets.get(walletId) ?? new Map<string, DerivedAddress>();
+    const derived = this.wallets.get(walletId) ?? new Map<string, KnownAddress>();
     this.wallets.set(walletId, derived);
     return derived;
   }
 }
+
+/** Adds the addresses of the wallet a top-up stored because another wallet of the account held them; answers their keys. */
+export async function readHeldAddresses(
+  runner: Queryable,
+  walletId: string,
+  derived: DerivedAddresses,
+): Promise<Set<string>> {
+  const rows: { chain: AddressChain; index: number; address: string; publicKey: string }[] = await runner.query(
+    `SELECT "chain", "derivation_index" AS "index", "address", "public_key" AS "publicKey"
+     FROM "account_wallet_held_address" WHERE "wallet_id" = $1`,
+    [walletId],
+  );
+  for (const { chain, index, address, publicKey } of rows) {
+    derived.set(derivedKey(chain, index), { chain, index, address, publicKey: Buffer.from(publicKey, 'hex') });
+  }
+  return new Set(rows.map((row) => derivedKey(row.chain, row.index)));
+}
+
+/** Stores the addresses of the wallet another wallet of the account holds. */
+async function storeHeldAddresses(
+  runner: Queryable,
+  walletId: string,
+  addresses: readonly KnownAddress[],
+): Promise<void> {
+  if (addresses.length === 0) {
+    return;
+  }
+  await runner.query(
+    `INSERT INTO "account_wallet_held_address" ("wallet_id", "chain", "derivation_index", "address", "public_key")
+     SELECT $1, a."chain", a."index", a."address", a."key"
+     FROM unnest($2::smallint[], $3::int[], $4::text[], $5::text[]) AS a("chain", "index", "address", "key")
+     ON CONFLICT ("wallet_id", "chain", "derivation_index") DO NOTHING`,
+    [
+      walletId,
+      addresses.map((entry) => entry.chain),
+      addresses.map((entry) => entry.index),
+      addresses.map((entry) => entry.address),
+      addresses.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
+    ],
+  );
+}
+
+/** Tells the clients of the account that one of its `xpub` wallets changed. */
+export async function notifyAccount(runner: Queryable, walletAccountId: string): Promise<void> {
+  await runner.query(`SELECT pg_notify('${LIVE_EVENTS_CHANNEL}', $1::text || ':chain')`, [walletAccountId]);
+}
+
+/**
+ * SQL: the time of a wallet (`account_wallet.extend_at`) was planned by the job `.gaps` because the account's cap of
+ * requested addresses stopped it, so it is later than the wallet. The insert of a wallet marks it with its own time, the
+ * one of `created_at`.
+ */
+export const PLANNED = `"extend_at" > "created_at"`;
+
+/** Has the job `.gaps` look at the `xpub` wallets of the account after the commit. */
+const EXTEND_LATER = `SELECT "wallet_view_extend"($1::uuid, $2::text)`;
 
 /** The number of addresses a top-up added, or that a cap stopped it. */
 export type TopUp = number | 'too-many-addresses';
@@ -106,28 +190,34 @@ export type TopUp = number | 'too-many-addresses';
  * New addresses are requested for the account (`requestWatchedAddresses`); answers `too-many-addresses` and adds
  * nothing when that would pass `cap` or the waiting-request cap (also as soon as more indexes are missing than `cap`),
  * else the number added. An address another wallet of the account holds is left to that wallet
- * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
+ * and added by the next top-up after that wallet is deleted; until then it is stored for the later requests
+ * (`account_wallet_held_address`), so each missing index up to the target is derived once.
+ * It derives at most what `request` has left ({@link MOST_DERIVED}). Where more is missing, it adds and stores what it
+ * derived and notes the wallet in `request.cut`, and the next top-up goes on behind it: one of a request wakes the job
+ * `.gaps` for that in its transaction, and answers `too-many-addresses` at once for a wallet the cap stopped before
+ * ({@link PLANNED}), which that job would only find stopped again.
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
  * capped. For every derived address, also one another wallet of the account holds, it is stored which key derives it
  * (`./account-key-address`): the account a proof binds the key to owns it (`./device-account`). Its watch row gets the id
  * of the key as well (`btc_watched_address.key_id`), with which a sync marks the coins. What it derives stays in
- * `requestAddresses` for the rest of the request.
+ * `request` for its rest.
  *
- * A request runs it, so its answer is complete, and the job `.gaps` of the sync service runs it with `backlog` false as
- * soon as an address of the wallet has its first transaction (`src/sync/bitcoin/wallet-gaps.ts`), so the scan of a used
- * key needs no request to go on.
+ * A request runs it, so its answer is complete within that bound, and the job `.gaps` of the sync service with `backlog`
+ * false as soon as an address of the wallet has its first transaction (`src/sync/bitcoin/wallet-gaps.ts`), so the scan of a used
+ * key needs no request to go on. What the job finds in another wallet of the account adds no row, so it sends the live
+ * event itself.
  */
 export async function topUpXpubWallet(
   runner: Queryable,
   walletAccountId: string,
   walletId: string,
   cap: number,
-  requestAddresses: DerivedAddresses = new Map(),
+  request = new RequestAddresses(),
   backlog = true,
 ): Promise<TopUp> {
   await lockWallets(runner, walletAccountId);
-  const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
-    `SELECT "blockchain", "descriptor" FROM "account_wallet"
+  const [wallet]: { blockchain: string; descriptor: string; planned: boolean | null }[] = await runner.query(
+    `SELECT "blockchain", "descriptor", ${PLANNED} AS "planned" FROM "account_wallet"
      WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" = 'xpub'`,
     [walletId, walletAccountId],
   );
@@ -143,14 +233,29 @@ export async function topUpXpubWallet(
   // carry any origin path.
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
-  const derived: DerivedAddress[] = [];
-  const seenUsed = new Set<string>();
+  const addresses = request.of(walletId);
+  const stored = await readHeldAddresses(runner, walletId, addresses);
+  const derived: KnownAddress[] = [];
+  // What is known is looked up at once; every round below looks only at what it derives.
+  const known = [...addresses.values()].sort((a, b) => a.index - b.index);
+  const looked = new Set(known.map((entry) => entry.address));
+  const seenUsed =
+    known.length > 0 ? await visiblyUsed(runner, wallet.blockchain, walletAccountId, known) : new Set<string>();
+  let cut = false;
   for (const { chain, used: highestUsed, last } of gaps.filter((gap) => !gap.full)) {
+    if (cut) {
+      break;
+    }
     let used = highestUsed;
-    const missing: DerivedAddress[] = [];
+    const missing: KnownAddress[] = [];
     // Each index is derived and checked once: every round widens the window from where the last one ended.
     let next = 0;
     for (;;) {
+      for (const { address, index, chain: of } of known) {
+        if (of === chain && index > used && index <= Math.max(used + XPUB_GAP_LIMIT, last) && seenUsed.has(address)) {
+          used = index;
+        }
+      }
       // The end of the gap, or the wallet's last address where a replaced payment took the gap back behind it.
       const end = Math.max(used + XPUB_GAP_LIMIT, last);
       // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
@@ -167,8 +272,18 @@ export async function topUpXpubWallet(
       if (!bound && missing.length + lacking.length > cap) {
         return 'too-many-addresses';
       }
-      const fresh = lacking.map(({ index }) => deriveOnce(requestAddresses, descriptor, chain, index));
-      missing.push(...fresh);
+      const fresh: KnownAddress[] = [];
+      for (const { index } of lacking) {
+        if (!addresses.has(derivedKey(chain, index)) && !request.take()) {
+          cut = true;
+          break;
+        }
+        const entry = deriveOnce(addresses, descriptor, chain, index);
+        missing.push(entry);
+        if (!looked.has(entry.address)) {
+          fresh.push(entry);
+        }
+      }
       if (fresh.length === 0) {
         break;
       }
@@ -177,15 +292,25 @@ export async function topUpXpubWallet(
       const usedElsewhere = await visiblyUsed(runner, wallet.blockchain, walletAccountId, fresh);
       usedElsewhere.forEach((address) => seenUsed.add(address));
       const highest = Math.max(used, ...fresh.filter((entry) => usedElsewhere.has(entry.address)).map((e) => e.index));
-      if (highest === used) {
+      if (cut || highest === used) {
         break;
       }
       used = highest;
     }
     derived.push(...missing);
   }
+  if (cut) {
+    const stopped = backlog && !bound && wallet.planned === true;
+    request.cut.set(walletId, stopped);
+    if (stopped) {
+      return 'too-many-addresses';
+    }
+    if (backlog) {
+      await runner.query(EXTEND_LATER, [walletAccountId, wallet.blockchain]);
+    }
+  }
   const keyId = accountKeyId(descriptor.scriptType, descriptorAccountKey(descriptor));
-  const known: { address: string; held: boolean; keyed: boolean }[] = await runner.query(
+  const states: { address: string; held: boolean; keyed: boolean }[] = await runner.query(
     `SELECT a."address",
        EXISTS (SELECT 1 FROM "account_wallet_address" f
                WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address") AS "held",
@@ -196,12 +321,19 @@ export async function topUpXpubWallet(
      FROM unnest($3::text[]) AS a("address")`,
     [walletAccountId, wallet.blockchain, derived.map((entry) => entry.address)],
   );
-  const held = new Set(known.filter((row) => row.held).map((row) => row.address));
+  const held = new Set(states.filter((row) => row.held).map((row) => row.address));
   const adding = derived.filter((entry) => !held.has(entry.address));
+  const heldNow = derived.filter(
+    (entry) => held.has(entry.address) && !stored.has(derivedKey(entry.chain, entry.index)),
+  );
+  await storeHeldAddresses(runner, walletId, heldNow);
+  if (!backlog && heldNow.length > 0) {
+    await notifyAccount(runner, walletAccountId);
+  }
   // An address another wallet of the account holds is only requested again to give it its key, once.
   const asking = [
     ...adding.map((entry) => entry.address),
-    ...known.filter((row) => row.held && !row.keyed).map((row) => row.address),
+    ...states.filter((row) => row.held && !row.keyed).map((row) => row.address),
   ];
   if (asking.length === 0) {
     return 0;
@@ -218,6 +350,9 @@ export async function topUpXpubWallet(
     backlog,
   );
   if (!requested) {
+    if (cut) {
+      request.cut.set(walletId, true);
+    }
     return 'too-many-addresses';
   }
   // The request locked these rows, so a sync of one of the addresses either committed before the statements below read
@@ -276,7 +411,7 @@ export async function topUpXpubWallet(
   // nothing, is marked with its insert (`wallet_view_xpub_added`).
   const usedNow = await visiblyUsed(runner, wallet.blockchain, walletAccountId, derived);
   if ([...usedNow].some((address) => !seenUsed.has(address))) {
-    await runner.query(`SELECT "wallet_view_extend"($1::uuid, $2::text)`, [walletAccountId, wallet.blockchain]);
+    await runner.query(EXTEND_LATER, [walletAccountId, wallet.blockchain]);
   }
   return adding.length;
 }
@@ -324,18 +459,23 @@ export async function fillXpubGap(
   walletAccountId: string,
   walletId: string,
   cap: number,
-  requestAddresses?: DerivedAddresses,
+  request?: RequestAddresses,
 ): Promise<TopUp> {
   if (await isGapFull(dataSource, walletId)) {
     return 0;
   }
-  return dataSource.transaction((manager) =>
-    topUpXpubWallet(manager, walletAccountId, walletId, cap, requestAddresses),
-  );
+  return dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap, request));
 }
 
-/** A wallet of `account_wallet`: an `xpub` wallet, or the fixed addresses of one of another kind. */
-export type AccountWallet = { xpub: XpubWallet } | { fixed: string[] };
+/**
+ * A wallet of `account_wallet`: an `xpub` wallet, `partial` while the job `.gaps` still adds addresses of it a top-up left
+ * out ({@link RequestAddresses.cut}), or the fixed addresses of one of another kind.
+ */
+export type AccountWallet = { xpub: XpubWallet; partial?: boolean } | { fixed: string[] };
+
+/** Whether an answer from the wallet's addresses may miss coins, because the job `.gaps` still adds some. */
+export const isPartial = (wallet: AccountWallet | null): boolean =>
+  wallet !== null && 'xpub' in wallet && wallet.partial === true;
 
 /**
  * What the account view and the balance history answer for a wallet of `account_wallet` of the account: the `xpub`
@@ -355,7 +495,14 @@ export async function accountWallet(
   if (id === null) {
     return null;
   }
-  const added = await fillXpubGap(store.dataSource(), walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+  const request = new RequestAddresses();
+  const added = await fillXpubGap(
+    store.dataSource(),
+    walletAccountId,
+    id,
+    MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    request,
+  );
   if (added === 'too-many-addresses') {
     // Coins on the addresses it cannot derive would be missing: no answer that looks complete.
     throw walletError(409, 'TooManyAddresses');
@@ -365,7 +512,7 @@ export async function accountWallet(
     if (xpub.blockchain !== blockchain || (wallet.scriptType ?? xpub.scriptType) !== xpub.scriptType) {
       throw walletError(404, 'DescriptorNotRegistered');
     }
-    return { xpub };
+    return { xpub, partial: request.cut.has(id) };
   }
   const fixed = await store.fixedAddresses(blockchain, walletAccountId, { ...wallet, importId: id });
   if (fixed === undefined) {
