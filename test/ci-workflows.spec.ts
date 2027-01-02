@@ -9,6 +9,7 @@ import {
   checkEntry,
   checkTable,
   DEFAULT_BRANCH,
+  DEPLOY_JOBS,
   digestOf,
   DISABLED,
   Doc,
@@ -66,6 +67,20 @@ describe('docs/ci-workflows.md', () => {
       'wallet-api-ci.yml develop: 3.7 min, at most 3',
     ]);
     expect(DYNAMIC).toEqual({});
+  });
+
+  it('counts every job of a deploying workflow that only checks', () => {
+    const files = repoFiles();
+    const checks = Object.entries(DEPLOY_JOBS).map(([file, deploying]) => [
+      file,
+      Object.keys(files[file]?.jobs ?? {}).filter((job) => !deploying.includes(job)),
+    ]);
+    expect(Object.fromEntries(checks)).toEqual({
+      'breez-lnurl-image.yml': ['check', 'key'],
+      'wallet-api-dev.yml': [],
+      'wallet-api-stg.yml': [],
+      'wallet-api-prd.yml': [],
+    });
   });
 
   it('shows no automatic start for the real manual-only, disabled and skip-only workflows', () => {
@@ -236,9 +251,13 @@ describe('checkTable', () => {
       check(md(), FILES, { ...OPTS, deployJobs, readings: { ...TIMES, [file]: { develop } } });
     has(withTime('gate.yml', { deployment: 1, runs: 1 }), 'gate.yml develop: brackets without a deployment job');
     has(withTime('gate.yml', { deployment: 1, runs: 1 }), 'gate.yml develop: the time of its checks is missing');
-    has(withTime('ship.yml', { checks: 1, runs: 1 }), 'ship.yml develop: the time of its deployment is missing');
     has(withTime('ship.yml', { deployment: 1, runs: 1 }), 'ship.yml develop: the time of its checks is missing');
+    // runs that end before the deployment: the cell says that its time is not measured
+    const checksOnly = { ...OPTS, readings: { ...TIMES, 'ship.yml': { develop: { checks: 0.4, runs: 1 } } } };
+    expect(check(replaced('ship', '(6.0 min)', '(not measured)'), FILES, checksOnly)).toEqual([]);
+    has(check(replaced('ship', ' (6.0 min)', ''), FILES, checksOnly), 'must be: 0.4 min (not measured)');
     const all = { 'ship.yml': ['check', 'publish'] };
+    has(withTime('ship.yml', { runs: 1 }, all), 'ship.yml develop: the time of its deployment is missing');
     has(withTime('ship.yml', { checks: 1, deployment: 1, runs: 1 }, all), 'every job carries out the deployment');
     has(withTime('ship.yml', { deployment: 1, runs: 1 }, { 'ship.yml': ['gone'] }), 'ship.yml: no job gone');
   });
@@ -313,6 +332,12 @@ describe('checkTable', () => {
     for (const checks of [0, -1, NaN, Infinity]) {
       has(withTimes({ 'gate.yml': { develop: { checks, runs: 1 } } }), `gate.yml develop: invalid time ${checks}`);
     }
+    // 2.55 would be shown as 2.5 and count as 2.6 in the total
+    has(withTimes({ 'build.yml': { PR: { checks: 2.55, runs: 9 } } }), 'build.yml PR: 2.55 has more than one decimal');
+    has(
+      withTimes({ 'ship.yml': { develop: { checks: 0.4, deployment: 6.04, runs: 3 } } }),
+      'ship.yml develop: 6.04 has more than one decimal',
+    );
     for (const runs of [0, 1.5]) {
       has(withTimes({ 'gate.yml': { develop: { checks: 1, runs } } }), `invalid number of runs ${runs}`);
     }
@@ -325,6 +350,16 @@ describe('checkTable', () => {
     has(check(md().replace('| main |', '| main | n |')), 'table header');
     has(check(''), 'table header');
     has(check(replaced('build', '2.5 min |', '2.5 min | 2 |')), '6 cells, expected 5');
+  });
+
+  it('fails a table that GitHub does not render as one: no or a wrong separator, a second one, a blank line', () => {
+    const separator = '| --- | --- | --- | --- | --- |';
+    const missing = 'line 2: a separator of 5 cells must follow the header';
+    has(check(md().replace(`${separator}\n`, '')), missing);
+    has(check(md().replace(separator, '| --- | --- | --- | --- |')), missing);
+    has(check(md([...Object.values(ROW), separator])), '"---" links no workflow file');
+    has(check(md().replace(TOTAL_ROW, `\n${TOTAL_ROW}`)), 'a gap splits the table');
+    has(check(md().replace(separator, `\n${separator}`)), 'a gap splits the table');
   });
 });
 

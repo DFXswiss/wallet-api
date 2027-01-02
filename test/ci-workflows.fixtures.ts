@@ -32,12 +32,13 @@
 // - a workflow that starts nothing by itself has a row, or one that starts by itself is in the line below the table;
 // - a cell differs from the recorded time of a file of its row, or from the dash where nothing starts by itself;
 // - the last row is not the total of each column;
-// - a time is recorded where nothing runs by itself, or in brackets for a workflow without a deployment job;
+// - a time is recorded where nothing runs by itself, in brackets for a workflow without a deployment job, or with more
+//   than one decimal;
 // - the digest of a file's `on` and the `if` of each of its jobs (digestOf) differs from WORKFLOWS: any change of an
 //   event, activity type, branch, path, cron, input or job condition fails until its starts are reviewed and its digest
 //   updated;
 // - WORKFLOWS contradicts the YAML (checkEntry);
-// - anything but the table and that line is in the file.
+// - anything but the table and that line is in the file, or the table is not one unbroken Markdown table.
 //
 // The live settings below are no part of the repository and were read from the GitHub REST API on 2026-12-17:
 // GET /repos/DFXswiss/wallet-api (default_branch develop) and GET /repos/DFXswiss/wallet-api/actions/workflows (every
@@ -338,6 +339,8 @@ export function parseTable(md: string): {
   const idle: string[] = [];
   const last = md.trimEnd().split('\n').length - 1;
   let header: string[] | null = null;
+  let previous = -1;
+  let separated = false;
   md.split('\n').forEach((line, i) => {
     if (line.trim() === '') return;
     if (i === last && rows.length > 0 && IDLE_LINE.test(line)) {
@@ -352,9 +355,23 @@ export function parseTable(md: string): {
       .slice(1, line.endsWith('|') ? -1 : undefined)
       .split('|')
       .map((c) => c.trim());
-    if (!header) header = parts;
-    else if (parts.every((c) => /^:?-+:?$/.test(c))) return;
-    else rows.push({ line: i + 1, cells: parts });
+    // GitHub renders one table only from a header, a separator of as many cells right below it, and unbroken rows.
+    if (header && i !== previous + 1) errors.push(`line ${i + 1}: a gap splits the table`);
+    const first = header !== null && !separated;
+    previous = i;
+    if (!header) {
+      header = parts;
+      return;
+    }
+    const separator = parts.every((c) => /^:?-+:?$/.test(c));
+    if (first) {
+      separated = true;
+      if (!separator || parts.length !== HEADER.length) {
+        errors.push(`line ${i + 1}: a separator of ${HEADER.length} cells must follow the header`);
+      }
+      if (separator) return;
+    }
+    rows.push({ line: i + 1, cells: parts });
   });
   if (!header || (header as string[]).join('|') !== HEADER.join('|')) {
     errors.push(`the table header must be: ${HEADER.join(' | ')}`);
@@ -479,18 +496,22 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
   return errors;
 }
 
-/** A reading names the time of its deployment jobs exactly when it has some, and that of its checks likewise. */
+/**
+ * A reading names the time of its checks exactly when it has some. That of its deployment it names only when it has
+ * deployment jobs, and always when it has no other: the runs of a workflow with both may end before the deployment,
+ * which then is not measured. A time has at most one decimal, so the cell and the total count the same number.
+ */
 function checkReading(at: string, reading: Reading, { deploys, checks }: Parts): string[] {
   const errors: string[] = [];
   const { deployment, runs } = reading;
-  if ((deployment !== undefined) !== deploys) {
-    errors.push(`${at}: ${deploys ? 'the time of its deployment is missing' : 'brackets without a deployment job'}`);
-  }
+  if (deployment !== undefined && !deploys) errors.push(`${at}: brackets without a deployment job`);
+  if (deployment === undefined && !checks) errors.push(`${at}: the time of its deployment is missing`);
   if (checks && reading.checks === undefined) errors.push(`${at}: the time of its checks is missing`);
   if (!checks && reading.checks !== undefined) errors.push(`${at}: every job carries out the deployment`);
   for (const minutes of [reading.checks, deployment]) {
-    if (minutes !== undefined && !(minutes > 0 && Number.isFinite(minutes)))
-      errors.push(`${at}: invalid time ${minutes}`);
+    if (minutes === undefined) continue;
+    if (!(minutes > 0 && Number.isFinite(minutes))) errors.push(`${at}: invalid time ${minutes}`);
+    else if (Number(minutes.toFixed(1)) !== minutes) errors.push(`${at}: ${minutes} has more than one decimal`);
   }
   if (runs !== null && !(Number.isSafeInteger(runs) && runs > 0)) errors.push(`${at}: invalid number of runs ${runs}`);
   return errors;
