@@ -335,9 +335,13 @@ type Context = {
   devicePrepareBody: () => Promise<unknown>;
   /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
-   * the contract state or in that of the balances. It gives no body: the reload takes none.
+   * the contract state, in that of the balances or in that of the current prices. It gives no body: the reload takes
+   * none.
    */
-  reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'balance_reload') => Promise<undefined>;
+  reloadsWithin: (
+    recent: number,
+    table?: 'deuro_frankencoin_reload' | 'balance_reload' | 'asset_price_reload',
+  ) => Promise<undefined>;
   /** The same for the keeper's reload of an asset, which has ended, with 99 accepted reloads in the last 24 hours. */
   assetReloadsWithin: (recent: number) => Promise<undefined>;
   /**
@@ -1000,6 +1004,24 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/assets/BTC/price/reload${method === 'POST' ? '?currency=chf&period=all' : ''}`,
       session,
       json: () => context.assetReloadsWithin(recent),
+      ...answer,
+    })),
+    // The reload of the current prices (docs/asset-prices.md, "Reload of the current prices"): a request row of the
+    // account, no switch. The keeper has a row already, among those of 2,000 other accounts (storeReloads): the progress
+    // of its reload, one more request while its window has room for one, and one that finds the window full.
+    ...(
+      [
+        ['GET', 'the progress of a reload of the prices', 4, { status: 200 }],
+        ['POST', 'the last reload of the prices of a minute', 3, { status: 202 }],
+        ['POST', 'a reload of the prices over the budget', 4, { status: 429, code: 'PriceReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/prices/reload`,
+      label,
+      method,
+      path: '/v1/wallet/prices/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent, 'asset_price_reload'),
       ...answer,
     })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
@@ -3737,17 +3759,19 @@ async function storeAssetReloads(dataSource: DataSource, account: string): Promi
  * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
  */
 async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
-  // The reloads of the balances are rows of the same form in a table of their own.
-  for (const table of ['deuro_frankencoin_reload', 'balance_reload']) {
+  // The reloads of the balances and of the prices are rows of the same form, each in a table of its own.
+  for (const table of ['deuro_frankencoin_reload', 'balance_reload', 'asset_price_reload']) {
     await dataSource.query(
       `INSERT INTO ${table} (wallet_account_id, requested_at)
        SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
       [account],
     );
+    const ended = `wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'`;
+    // An ended reload of the prices has a result in the same row (`CHK_asset_price_reload_end`).
+    const result = table === 'asset_price_reload' ? `, result = CASE WHEN ${ended} THEN 'unchanged' END` : '';
     await dataSource.query(
       `UPDATE ${table} SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
-         done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
-           THEN clock_timestamp() END`,
+         done_at = CASE WHEN ${ended} THEN clock_timestamp() END${result}`,
       [account],
     );
     await dataSource.query(`ANALYZE ${table}`);

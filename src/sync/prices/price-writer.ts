@@ -237,9 +237,12 @@ export class PriceWriter {
    * Before the migration of the asset prices has run (`schema`) only prices of Bitcoin are written, with the statements
    * of the sync service before it; any other price is refused.
    *
-   * Answers the sync time of the rows it wrote, unless `derivedSync` is set: then the time of the write.
+   * Answers the sync time of the rows it wrote, unless `derivedSync` is set: then the time of the write. Answers null
+   * when it stored nothing: every answer of the write was one without a read time whose source time is still ahead of
+   * the clock of the database. Such a write changed no row, so it is no sync, and whoever reports a sync (the state and
+   * the lag of a job, the event of a write, the end of a reload) must not report one for it.
    */
-  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date | null> {
     return this.db.transaction((tx) => this.write(tx, prices, derivedSync));
   }
 
@@ -263,8 +266,8 @@ export class PriceWriter {
     });
   }
 
-  /** What `saveQuotes` does, in the transaction `tx`. */
-  private async write(tx: Queryable, prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
+  /** What `saveQuotes` does, in the transaction `tx`; null when nothing was stored. */
+  private async write(tx: Queryable, prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date | null> {
     const derived = derivedSync !== undefined;
     // No half of an answer is stored: one value that is no price refuses all that is written with it.
     for (const { asset, quotes } of prices) {
@@ -309,7 +312,8 @@ export class PriceWriter {
       return quotes.map(({ currency, price: value }) => ({ asset, currency, price: value, stored, read: synced }));
     });
     if (rows.length === 0) {
-      return new Date(now);
+      // Nothing is stored, so nothing was synced: no time of this write stands in for a sync that did not happen.
+      return null;
     }
     const assets = rows.map((row) => row.asset);
     const currencies = rows.map((row) => row.currency);

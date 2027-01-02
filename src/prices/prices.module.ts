@@ -10,6 +10,8 @@ import { AssetReloadStore } from './asset-reload.store';
 import { AssetStateStore } from './asset-states';
 import { PriceHistoryController } from './price-history.controller';
 import { PriceHistoryService } from './price-history.service';
+import { PriceReloadController } from './price-reload.controller';
+import { PriceReloadStore } from './price-reload.store';
 import { PriceStore } from './price.store';
 import { PriceValueController } from './price-value.controller';
 import { PriceValueService } from './price-value.service';
@@ -24,6 +26,7 @@ import { PricesService } from './prices.service';
     PriceValueController,
     AssetPriceController,
     AssetReloadController,
+    PriceReloadController,
   ],
   providers: [
     PriceStore,
@@ -33,6 +36,7 @@ import { PricesService } from './prices.service';
     AssetPriceService,
     AssetReloadService,
     AssetReloadStore,
+    PriceReloadStore,
     AssetStateStore,
     WalletFeatureGuard,
   ],

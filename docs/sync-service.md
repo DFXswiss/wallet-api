@@ -125,7 +125,10 @@ balances is a request row of the same form, without that ID, in a table of its o
 `1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
 The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
 `test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
-`reason`, and the trigger the rest, also the `request_id` that names a request to the job.
+`reason`, and the trigger the rest, also the `request_id` that names a request to the job. A reload of the current
+prices is a request row of the form of the reload of the balances, without that ID, in a table of its own
+(`asset_price_reload`, migration `1799561700000-AssetPriceReload`, `test/price-reload.db-spec.ts`): wallet-api writes
+what it asks for, the sync service `done_at`, `result` and `reason`, and the trigger the rest.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -353,7 +356,13 @@ series of every asset; where another asset differs from Bitcoin, asset-prices.md
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
 defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
-hard rule").
+hard rule"). A reload of the current prices an account asked for starts no run and sends no request:
+`price-quotes` reads the pending ones before it asks, and the next answer the source itself gives (`MISS` of the proxy,
+never a `HIT` out of its cache) ends them as `changed` or `unchanged` once its prices are stored; a reload without such
+an answer for more than 180 s ends as `failed` (asset-prices.md, "Reload of the current prices"). A run of
+`price-quotes` or `price-quotes-assets` whose write stored nothing, because its answer has no read time and names a
+source time ahead of the clock of the database, is a `partial` run: last success, lag and health stay those of the last
+run that stored a price, no event is told, and no reload ends as compared (asset-prices.md, "Request budget").
 
 | Job                     | Interval             | Writes                                                                                                                            |
 | ----------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |

@@ -233,7 +233,8 @@
         "test/portfolio",
         "test/sync/prices.db-spec.ts",
         "test/sync/asset-reload.db-spec.ts",
-        "test/balance-reload.db-spec.ts"
+        "test/balance-reload.db-spec.ts",
+        "test/price-reload.db-spec.ts"
       ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",

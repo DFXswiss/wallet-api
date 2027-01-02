@@ -273,7 +273,8 @@ export class PriceReloadJob implements SyncJob {
       const { writer } = this.deps.source;
       // The answer was read for the requests of this run: its read time is the sync time the routes judge by.
       const syncedAt = await failingAs('not_stored', () => writer.saveQuotes([{ asset, quotes, sourceTime, readAt }]));
-      if (asset !== PRICE_ASSET) {
+      // An answer with a read time is always stored; only a write that stored something is told.
+      if (asset !== PRICE_ASSET && syncedAt !== null) {
         this.deps.stored?.(syncedAt);
       }
     }

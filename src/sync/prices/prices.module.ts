@@ -21,7 +21,7 @@ import {
   reloadBudget,
 } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
-import { MarketSource, SourceClient, askChart, askQuotes } from './market-source';
+import { MarketSource, QuotesAnswer, SourceClient, askChart, askQuotes } from './market-source';
 import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
 import {
@@ -31,6 +31,7 @@ import {
   PriceReloadJob,
   PriceReloadStore,
 } from './price-reload';
+import { NONE_OPEN, NO_RELOADS, OpenReloads, PriceReloadSyncStore, PriceReloads, ReloadRun } from './price-reloads';
 import {
   HOLE_STEPS,
   PERIOD_STEP_SECONDS,
@@ -49,7 +50,7 @@ import {
   simulatedPrice,
 } from './price-simulator';
 import { AssetQuotes, PriceSource, PriceWriter } from './price-writer';
-import { SourceRequestStore, SourceRequests, UncachedRequests } from './source-requests';
+import { ReadStatus, SourceRequestStore, SourceRequests, UncachedRequests } from './source-requests';
 
 /**
  * The current price is read every 30 s. Behind the pricing proxy only the read after the end of its 60 s cache gets an
@@ -119,6 +120,19 @@ export type PriceJobTools = {
    * then the jobs of Bitcoin work as before them, and those of the other assets wait (`afterMigration`).
    */
   migrated?(): Promise<boolean>;
+  /**
+   * The reloads of the current prices accounts asked for (docs/asset-prices.md, "Reload of the current prices"): the
+   * pending ones are read before the source is asked (`open`). The answer says whether the source gave it to this
+   * request or the cache of the proxy did (`answered`), and only the first ends them, once the prices of the answer are
+   * stored (`complete`); `unanswered` is a run without an answer that could be stored. They cause no request: the job
+   * asks as without them.
+   */
+  reloads?: {
+    open(): Promise<OpenReloads>;
+    answered(open: OpenReloads, cache: ReadStatus): Promise<ReloadRun>;
+    unanswered(open: OpenReloads): Promise<void>;
+    complete(run: ReloadRun): Promise<void>;
+  };
   now?: () => number;
 };
 
@@ -134,9 +148,23 @@ type AssetJobContext = {
 
 /**
  * An answer of the quote job, for the prices of the assets but Bitcoin in it, and when it was read: null for a hit of
- * the price proxy whose read this service did not note (`SourceRequests.answered`).
+ * the price proxy whose read this service did not note (`SourceRequests.answered`). With it the reloads of the current
+ * prices that end once these prices are stored.
  */
-type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; readAt: Date | null; filledAfter?: Date };
+type QuoteAnswer = {
+  body: unknown;
+  assets: readonly PriceSource[];
+  readAt: Date | null;
+  filledAfter?: Date;
+  reloads: ReloadRun;
+};
+
+/**
+ * Where an answer comes from for the reloads of the current prices. One without a read time is a copy out of a cache
+ * nobody here saw filled: it is a hit whatever else is said of it, and never a comparison.
+ */
+export const reloadStatus = ({ cache, readAt }: Pick<QuotesAnswer, 'cache' | 'readAt'>): ReadStatus =>
+  readAt === null ? 'hit' : cache;
 
 /** The event of an answer, told by its number. */
 export const QUOTE_ANSWER_EVENT = 'answer';
@@ -172,18 +200,32 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
   const market: MarketSource = { config, client, requests: tools.requests };
   const context: AssetJobContext = { market, writer, tools, now, assets };
   const assetQuotes = assetQuoteJob(context);
-  const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS);
+  const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS, 'list of the assets');
+  const { reloads } = tools;
+  const openReloads = async () => (await reloads?.open()) ?? NONE_OPEN;
+  const reloadsInTime = withinTime(openReloads, SOURCES_TIMEOUT_MS, 'list of the reloads');
 
   const quotes: SyncJob = {
     name: QUOTE_JOB,
     intervalMs: QUOTE_INTERVAL_MS,
     run: async () => {
-      // Whatever happens to the list, Bitcoin is asked for.
+      // Whatever happens to the lists, Bitcoin is asked for.
+      let isListed = true;
       const others = await assetsInTime().catch((error: unknown): PriceSource[] => {
+        isListed = false;
         tools.log.warn('prices of the other assets left out of a run', { error: messageOf(error) });
         return [];
       });
       const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
+      // The pending reloads are read before the source is asked: one that is asked for from here on waits for a later
+      // answer. A run that compares only Bitcoin because the list could not be read ends none, and reads none: its
+      // answer holds no price of the other assets.
+      const open = isListed
+        ? await reloadsInTime().catch((error: unknown): OpenReloads => {
+            tools.log.warn('price reloads left out of a run', { error: messageOf(error) });
+            return NONE_OPEN;
+          })
+        : NONE_OPEN;
       // The read time of every price of the answer, also of those the job of the other assets stores later: the time of
       // the database when the answer came, read once. No later write and no clock of this process changes it. An answer
       // out of the cache of the price proxy counts as read when the cache was filled, so it renews no sync time, and a
@@ -192,8 +234,22 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       // names, the same at every read of it, and never for a time made up from the clock of a read. It counts as synced
       // from `filledAfter` on, a time the cache was certainly filled after, so a price that such hits keep confirming
       // stays current.
-      const { body, readAt, filledAfter } = await askQuotes(market, marketIds);
+      let answer: QuotesAnswer;
+      try {
+        answer = await askQuotes(market, marketIds);
+      } catch (error) {
+        await reloads?.unanswered(open);
+        throw error;
+      }
+      const { body, readAt, filledAfter } = answer;
       tools.answered?.(body);
+      // Only an answer the source gave to the request of this run is a comparison for the reloads: one out of the cache
+      // of the proxy is what the source said to an earlier request, which may be older than theirs, and ends none. That
+      // holds for a hit with a noted read and for one without a read time alike.
+      const from = reloadStatus(answer);
+      const served = (await reloads?.answered(open, from)) ?? NO_RELOADS;
+      // Without a stored price of Bitcoin the comparison is not complete, and no reload ends.
+      let ended: ReloadRun = NO_RELOADS;
       try {
         const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, readAt?.getTime() ?? now());
         if (!parsed) {
@@ -201,12 +257,30 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         }
         const { quotes: prices, sourceTime } = parsed;
         // The writer takes a source time ahead of the read time as that time.
-        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt, filledAfter }]);
+        const bitcoin: AssetQuotes = { asset: PRICE_ASSET, quotes: prices, sourceTime, readAt, filledAfter };
+        const synced = await writer.saveQuotes([bitcoin]);
+        if (synced === null) {
+          // Nothing of Bitcoin was stored: the answer has no read time and names a source time that has not come yet.
+          // That is no sync. The run is no success of the job and has no lag (`partial`): the state, the lag and the
+          // health stay those of the last run that stored a price, and no reload ends as compared on it.
+          return { partial: true };
+        }
+        ended = served;
+        if (others.length === 0) {
+          // No other asset: the comparison is complete with the price of Bitcoin.
+          await reloads?.complete(ended);
+        }
         const storedFor = Math.min(sourceTime.getTime(), readAt?.getTime() ?? Infinity);
         return { lagSeconds: lag(now(), storedFor / 1000) };
+      } catch (error) {
+        if (ended === NO_RELOADS && from === 'fresh') {
+          // The answer of the source could not be read or stored: for a reload that is late it is none.
+          await reloads?.unanswered(open);
+        }
+        throw error;
       } finally {
-        // Not awaited, and also without a price of Bitcoin.
-        assetQuotes.take({ body, assets: others, readAt, filledAfter });
+        // Not awaited, and also without a price of Bitcoin; the reloads go along only with one.
+        assetQuotes.take({ body, assets: others, readAt, filledAfter, reloads: ended });
       }
     },
   };
@@ -264,7 +338,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
  * `read`, given up after `ms`. A read that is given up may still hold a connection of the pool, so the next call waits for
  * that one instead of starting another: a database that does not answer never costs more than one connection here.
  */
-function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
+function withinTime<T>(read: () => Promise<T>, ms: number, what: string): () => Promise<T> {
   let reading: Promise<T> | null = null;
   return async () => {
     reading ??= read().finally(() => {
@@ -272,7 +346,7 @@ function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
     });
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no list of the assets within ${ms} ms`)), ms);
+      timer = setTimeout(() => reject(new Error(`no ${what} within ${ms} ms`)), ms);
     });
     try {
       return await Promise.race([reading, late]);
@@ -308,6 +382,8 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
   };
   // The error of the last batch the database refused, logged once as well.
   let batchError: string | null = null;
+  // Writes of the run under way that stored a price; a write that stored nothing is none, and tells no event.
+  let writes = 0;
   /** Stores the prices together, and one by one when that fails: one stops no other. Answers whether all were refused. */
   const save = async (prices: readonly AssetQuotes[], troubles: Map<string, string>): Promise<boolean> => {
     if (prices.length === 0) {
@@ -315,7 +391,10 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
     }
     const store = async (part: readonly AssetQuotes[]) => {
       const syncedAt = await writer.saveQuotes(part);
-      tools.stored?.(syncedAt);
+      if (syncedAt !== null) {
+        writes += 1;
+        tools.stored?.(syncedAt);
+      }
     };
     try {
       await store(prices);
@@ -352,7 +431,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (!waiting) {
         return;
       }
-      const { id, body, assets, readAt, filledAfter } = waiting;
+      const { id, body, assets, readAt, filledAfter, reloads } = waiting;
       waiting = null;
       const troubles = new Map<string, string>();
       const prices: AssetQuotes[] = [];
@@ -373,6 +452,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
           troubles.set(asset, messageOf(error));
         }
       }
+      writes = 0;
       const allRefused = await save(prices, troubles);
       // Now, not at the start: the answer may have been taken up just before its start came.
       if (prices.length > 0 && !started.has(id)) {
@@ -381,8 +461,16 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       started.forEach((answer) => answer <= id && started.delete(answer));
       report(assets, troubles);
       if (allRefused) {
+        // Its reloads stay pending: the next run of the quote job finds them again.
         throw new Error(`no price of ${prices.length} assets stored: ${batchError}`);
       }
+      if (prices.length > 0 && writes === 0) {
+        // The answer had prices and none was stored, because it has no read time and their source times have not come
+        // yet. Nothing was synced and nothing compared: the run is no success of the job, and the reloads that came
+        // along with an answer this one replaced stay pending for the next run of the quote job.
+        return { partial: true };
+      }
+      await tools.reloads?.complete(reloads);
     },
   };
   return {
@@ -390,7 +478,13 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
     take: (answer) => {
       if (answer.assets.length > 0) {
         taken += 1;
-        waiting = { ...answer, id: taken };
+        // An answer that replaces one not stored yet is the later comparison: it ends the reloads of both, compared
+        // with the prices stored before the earlier one.
+        const reloads: ReloadRun =
+          waiting && waiting.reloads.reloads.length > 0
+            ? { reloads: [...waiting.reloads.reloads, ...answer.reloads.reloads], prices: waiting.reloads.prices }
+            : answer.reloads;
+        waiting = { ...answer, reloads, id: taken };
         tools.retry(ASSET_QUOTE_JOB, 0, { name: QUOTE_ANSWER_EVENT, at: taken });
       }
     },
@@ -555,6 +649,16 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
     const tools = { log, retry, stopping: () => isStopping, migrated };
     const reloadJob = (source: PriceReloadDependencies['source'], stored?: PriceJobTools['stored']) =>
       new PriceReloadJob({ reloads: new PriceReloadStore(db), source, log, stored, stopping: tools.stopping });
+    // The reloads of the current prices accounts asked for are ended by the answers the quote job reads anyway; they
+    // start no run and send no request. Until `1799561700000-AssetPriceReload` has run there is no request to read.
+    // Whether an answer is a comparison for them says the answer itself (`ReadStatus`), for every source alike.
+    const accountReloads = new PriceReloads(new PriceReloadSyncStore(db), log, QUOTE_JOB);
+    const reloads: PriceJobTools['reloads'] = {
+      open: async () => ((await schema.accountReloads()) ? accountReloads.open() : NONE_OPEN),
+      answered: (open, cache) => accountReloads.answered(open, cache),
+      unanswered: (open) => accountReloads.unanswered(open),
+      complete: (run) => accountReloads.complete(run),
+    };
     const moduleOf = (jobs: readonly SyncJob[], reload: PriceReloadJob): SyncModule => {
       const listener = reloadListener(
         new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient),
@@ -587,7 +691,8 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
         { config: prices, client, requests, writer, budget: reloadBudget(writer), contracts },
         stored,
       );
-      const jobs = priceJobs(prices, client, writer, { ...tools, stored, requests, budget: historyBudget(writer) });
+      const budget = historyBudget(writer);
+      const jobs = priceJobs(prices, client, writer, { ...tools, stored, requests, budget, reloads });
       const derived = afterMigration(contractPriceJob(contracts.store, contracts.writer, log), migrated, log);
       return moduleOf([...jobs, derived], reload);
     }
@@ -599,7 +704,12 @@ export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModule
       // The simulator answers in this process: it has no cache a reload could be answered from.
       const requests = new UncachedRequests(db);
       const source = { config: SIMULATED_PRICE_CONFIG, client: new PriceSimulator(coins), requests };
-      const jobs = priceJobs(source.config, source.client, writer, { ...tools, requests, budget: UNLIMITED });
+      const jobs = priceJobs(source.config, source.client, writer, {
+        ...tools,
+        requests,
+        budget: UNLIMITED,
+        reloads,
+      });
       const reload = reloadJob({ ...source, writer, budget: UNLIMITED_RELOADS, contracts });
       return moduleOf([...jobs, afterMigration(simulatedMarksJob(writer), migrated, log)], reload);
     }

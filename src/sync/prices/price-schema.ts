@@ -23,6 +23,7 @@ export const MIGRATED: PriceSchemaState = { prices: async () => true, reloads: a
 export class PriceSchema implements PriceSchemaState {
   private hasPrices = false;
   private hasReloads = false;
+  private hasAccountReloads = false;
 
   constructor(private readonly db: Queryable) {}
 
@@ -39,6 +40,18 @@ export class PriceSchema implements PriceSchemaState {
       this.hasReloads = true;
     }
     return this.hasReloads;
+  }
+
+  /**
+   * `1799561700000-AssetPriceReload` has run: the requests for a reload of the current prices can be read and ended.
+   * It is a migration of its own, after those of the asset prices, and the quote job of Bitcoin, which works before
+   * them, is the one that reads these requests.
+   */
+  async accountReloads(): Promise<boolean> {
+    if (!this.hasAccountReloads && (await this.hasColumn('asset_price_reload', 'result'))) {
+      this.hasAccountReloads = true;
+    }
+    return this.hasAccountReloads;
   }
 
   private async hasColumn(table: string, column: string): Promise<boolean> {

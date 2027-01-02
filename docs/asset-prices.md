@@ -177,6 +177,9 @@ then:
   write nothing. Each logs once `price job waits for the migration of the asset prices` and ends its runs as `partial`,
   which is no success in `sync_job_state`. None of them is part of `/health`.
 - The first run after the migrations does its work: no restart is needed.
+- The reload of the current prices ("Reload of the current prices") has a migration of its own,
+  `1799561700000-AssetPriceReload`. Until the catalog has its table (`PriceSchema.accountReloads`:
+  `asset_price_reload.result`), `price-quotes` reads and ends no request of it and stores the price of Bitcoin as before.
 
 Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
@@ -266,6 +269,8 @@ which have a fixed limit of their own for all customers together.
 
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
+- Reloads of the current prices ("Reload of the current prices") send no request: the answers of these 2 requests a
+  minute end them. They cost neither the proxy nor the provider anything, however many accounts ask.
 - History of the assets other than Bitcoin, failed requests included (`history-budget.ts`): together at most 10 in any
   minute and 360 in a UTC day, whatever they are for. `price_request_day` counts them under one database lock, so a
   restart starts neither limit again, and two instances of the sync service share them.
@@ -315,7 +320,11 @@ which have a fixed limit of their own for all customers together.
     the point alike. That time is the same at every read of the answer, by every job and instance and after every
     restart, so one answer of the source leaves at most one tick, and the answer of the source that follows it with
     the same time leaves none beside it. While the time the source names is still ahead of the clock of the database,
-    nothing of that asset is stored; the first read after it has come stores it.
+    nothing of that asset is stored; the first read after it has come stores it. A write that stored nothing is no
+    sync (`PriceWriter.saveQuotes` answers `null` for it): the run of `price-quotes` counts as `partial` and leaves the
+    last success, the lag and the health of the job as the last run that stored the price left them, no event of a
+    write is told, `price-quotes-assets` does the same when nothing of its assets was stored, and no reload of the
+    current prices ends as compared on such a run.
 
     The sync time of such a price is another column, names no price and may differ from read to read. It is a time at
     which the source certainly still named the price: the clock of the database when the request was begun, less the
@@ -330,13 +339,15 @@ which have a fixed limit of their own for all customers together.
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
-| Case                                         | Current prices | History | Reloads | A day | In 30 days |
-| -------------------------------------------- | -------------- | ------- | ------- | ----- | ---------- |
-| the provider answers, the cache is filled    | 1,440          | 2,520   | 240     | 4,200 | 126,000    |
-| the provider fails, the cache stays unfilled | 2,880          | 2,520   | 240     | 5,640 | 169,200    |
+| Case                                                                                              | Current prices | History | Reloads | A day | In 30 days |
+| ------------------------------------------------------------------------------------------------- | -------------- | ------- | ------- | ----- | ---------- |
+| the provider answers, the cache is filled, with or without reloads of the current prices          | 1,440          | 2,520   | 240     | 4,200 | 126,000    |
+| the provider fails, the cache stays unfilled, no reloads of the current prices                    | 2,880          | 2,520   | 240     | 5,640 | 169,200    |
+| the provider fails, the cache stays unfilled, reloads of the current prices are asked for all day | 5,760          | 2,520   | 240     | 8,520 | 255,600    |
 
-`test/sync/prices.spec.ts` computes these bounds from the constants of the code, and runs the history job for days with a
-source that always fails: no day has more than 360 requests.
+`test/sync/prices.spec.ts` computes the bounds of the first two rows from the constants of the code, and runs the history
+job for days with a source that always fails: no day has more than 360 requests. `test/sync/price-reloads.spec.ts` holds
+the 5,760 of the third row to the constant of the gap.
 
 Each request costs one credit of the provider, whatever the number of coins it names. The key of DFX is on the Analyst
 plan with 500,000 credits a month for the whole account, which this service shares with the DFX API. On 2026-12-31 the
@@ -497,6 +508,64 @@ not built here. Point 7 applies to this path: before a merge it asks for the sou
 remains, as this section states them, and for a decision on the gap. The regular poll of the market prices, every 30 s
 behind the 60 s cache, is therefore an open point under the rule on events: the paid live access of the provider is the
 alternative, and no exception for the timer path is recorded.
+
+## Reload of the current prices
+
+Point 4 of the hard rule: a reload in the app starts a fresh comparison with the source, and the app shows that it runs
+until its result has arrived. The routes are `POST` and `GET /v1/wallet/prices/reload` (README.md, "Reload of the
+current prices"); they work like the reload of the balances, with a table and a budget of their own.
+It is the reload of the current prices of all assets at once, beside the reload of the price and the history of one
+asset ("Routes", "Reload"), which has its own routes, table, job and limits.
+
+- **Request.** `POST` writes the row of the account in `asset_price_reload` (migration
+  `1799561700000-AssetPriceReload`), in one statement; the time of the request names it (`PRICE_RELOAD_KEY`). It answers
+  202 at once and reaches no source. The database accepts 4 requests of an account in 60 seconds
+  (`PRICE_RELOADS_PER_MINUTE`) and refuses the next one, which the route answers with 429 `PriceReloadRateLimited`.
+- **No request of its own.** A reload sends nothing to the source and starts no run. `price-quotes` asks the URL of the
+  current prices every 30 s, and the pricing proxy answers a URL from its cache for 60 s ("Request budget"): a request
+  a reload sent itself would be answered from that cache, or would have to be refused inside that pause, and either
+  way nothing would have been compared. A run started for a reload would also move the 30 s of the job and so the next
+  answer that is one of the source. So the reload waits for the next answer of the job that is a comparison for it.
+- **Which answer is a comparison.** One the source itself gave to a request that was sent after the reload was asked
+  for. Every answer says where it comes from: the pricing proxy names it in `X-Cache-Status`, which the sync service
+  reads with the answer ("Request budget"). `MISS`, and an answer without the header (a source asked directly, the
+  simulator): the source answered the request of this run, which was sent after the run read the pending reloads. That
+  is the comparison. `HIT`: the proxy answered from its cache with what the source said to an earlier request, which
+  may have been sent before the reload was asked for. It never ends a reload as `changed` or `unchanged`; its prices
+  are stored like those of any answer, and the reload waits for the next run. That holds for a hit whose fill the
+  service noted and for one it did not note alike: an answer without a read time ("Request budget") is a hit for a
+  reload whatever else is said of it (`reloadStatus`), so no reload is ever compared on it. `STALE` is the failure of
+  the request,
+  like no answer at all. The record of the requests (`price_source_request`) is not read for a reload, and nothing is
+  remembered between two runs (`PriceReloads`): a restart and a second instance of the sync service change nothing.
+- **A run.** `price-quotes` reads the pending reloads before it asks the source, and nothing more while there is none.
+  With one pending it then reads the stored current market prices and the time of the database, in one statement.
+  Both happen within the second it also gives the list of the assets (`SOURCES_TIMEOUT_MS`): a database that does not
+  answer never keeps the price of Bitcoin from being asked for. It sends the same single request as without a reload.
+- **End.** After an answer of the source, the reloads the run found pending are ended once the price of Bitcoin of
+  that answer is stored and `price-quotes-assets` has stored the prices of the other assets of the same answer: as
+  `changed` when the stored current market prices (price and source time of every asset with a market source, per
+  currency) differ from those the run read before it asked, else as `unchanged`. A run whose answer is malformed,
+  whose prices the database refuses, whose write stored nothing (an answer without a read time that names a source
+  time ahead of the clock of the database; "Request budget"), or that asked for Bitcoin alone because the list of the
+  assets could not be read, ends none so: the reloads stay pending and the next run finds them. A reload asked for
+  after the run read the pending ones is not ended by it either.
+- **Bound.** The source answers a request of the job once the 60 s of the cache have run out, and the job asks every
+  30 s: a reload usually ends within a minute of its request, with the next `MISS`. One that is still pending more than
+  180 s after its request (`RELOAD_BOUND_MS`: two cache lifetimes and two intervals of the job, which leaves room for a
+  failed run and for a cache another user of the proxy filled) does not wait any longer. The next run whose answer is
+  no comparison ends it as `failed`, with the reason that run can name: `limit` when it was answered from the cache
+  (`HIT`), `source_failed` when it got no answer of the source, a `STALE` copy, or an answer it could not store. A run
+  the source answers still ends it as `changed` or `unchanged`. Where no quote job runs (`prd` and `loc` without a
+  source) nothing ends a reload.
+- **Result.** A changed price reaches every stream as the event `assets`, as without a reload. The accepted request and
+  the end reach the streams of the account as the live kind `priceReload`; the app reads the `GET` again, whose `state`
+  is `running` until the reload is over and then `changed`, `unchanged` or `failed`, with its `reason`.
+- **What a reload compares.** The current market prices. The contract prices of `FPS` and `WFPS` follow the stored
+  contract state, whose reload is the one of the contract state (README.md, "Reload of the contract state"); the series
+  of the charts are extended by the current prices and have no reload of their own.
+- **Simulator.** On `dev` and `stg` without a source the same jobs run on the simulator, which has no cache: the next
+  answer ends a reload, within 30 s.
 
 ## Known, stale and unknown
 

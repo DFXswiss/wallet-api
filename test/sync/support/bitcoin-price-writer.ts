@@ -10,7 +10,7 @@ export class BitcoinPriceWriter {
     this.prices = new PriceWriter(db, simulated);
   }
 
-  saveQuotes(quotes: readonly Quote[], sourceTime: Date): Promise<Date> {
+  saveQuotes(quotes: readonly Quote[], sourceTime: Date): Promise<Date | null> {
     return this.prices.saveQuotes([{ asset: PRICE_ASSET, quotes, sourceTime }]);
   }
 

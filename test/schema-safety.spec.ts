@@ -56,6 +56,7 @@ const migrations = [
   'src/migrations/1799561300000-ContactLiveEvents.ts',
   'src/migrations/1799561500000-AssetReload.ts',
   'src/migrations/1799561600000-BalanceReload.ts',
+  'src/migrations/1799561700000-AssetPriceReload.ts',
   'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   'src/migrations/1799573280000-SparkSendWait.ts',
   'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
@@ -177,6 +178,7 @@ describe('wallet schema safety', () => {
       'evm_prepared_payment',
       'evm_outgoing_transaction',
       'balance_reload',
+      'asset_price_reload',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

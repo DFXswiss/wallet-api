@@ -56,7 +56,10 @@ export const SYNCED_ASSETS_MAX = 100;
  *   (the migration `1799561500000-AssetReload`). Its notifications name no other kind either;
  * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
  *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). Its notifications name no other
- *   kind either. A changed balance itself is the kind `chain` or `portfolio`.
+ *   kind either. A changed balance itself is the kind `chain` or `portfolio`;
+ * - `priceReload`: for one account, a reload of the prices was asked for or has ended, which its progress tells
+ *   (`GET /v1/wallet/prices/reload`, the migration `1799561700000-AssetPriceReload`). Its notifications name no other
+ *   kind either. A changed price itself is the event `assets`, below.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
@@ -69,6 +72,7 @@ export const LIVE_EVENT_KINDS = [
   'contacts',
   'assetReload',
   'balanceReload',
+  'priceReload',
 ] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];

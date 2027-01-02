@@ -464,7 +464,8 @@ is off, 403 `WalletNetworkDisabled` while their network (`Lightning`, `Ethereum`
 effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
 family and network are on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `GET /v1/wallet/assets/:asset/price`,
-`GET /v1/wallet/assets/:asset/price/history`, `POST` and `GET /v1/wallet/balances/reload`, and
+`GET /v1/wallet/assets/:asset/price/history`, `POST` and `GET /v1/wallet/prices/reload`,
+`POST` and `GET /v1/wallet/balances/reload`, and
 `GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
 answers 400 `DestinationUnsupported` for a destination of that family, and 400 `DestinationUnrecognized` for text of the
@@ -2130,6 +2131,45 @@ account; one whose own account is locked for more than 200 ms, or that comes whi
 still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing
 changes. Both routes need no key: a password account (e-mail login) gets the
 reload exactly as a PRF account does ([docs/asset-prices.md](docs/asset-prices.md#reload)).
+
+### Reload of the current prices
+
+`POST /v1/wallet/prices/reload` (session, no body, no feature switch) starts a fresh comparison of the current prices
+with their source, for an app whose user reloads. It answers 202 at once, and `GET` of the same path answers 200 with
+the progress of the newest reload of the account:
+
+```json
+{ "state": "running", "reason": null, "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
+```
+
+`state` is `none` while the account never asked (both times are null then), `running` until the reload has ended, and
+then how it ended, with `doneAt` as the time of the end:
+
+- `changed`, `unchanged`: an answer the source itself gave to a request sent after the reload is stored, and the stored
+  current market prices differ from those before it, or do not.
+- `failed`: no such answer came within 3 minutes. `reason` says why, and is null in every other state: `limit` (the
+  pricing proxy answered from its cache, with what the source said to an earlier request) or `source_failed` (the source
+  gave no answer that could be stored).
+
+The request is a row of the account (`asset_price_reload`, migration `1799561700000-AssetPriceReload`), so it survives a
+lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last
+request counts. A reload sends no request to the source and starts no job: the job `price-quotes` asks the source for
+the current prices of every asset every 30 seconds anyway, and the next of its answers that is a comparison for the
+reload ends it, once the prices of that answer are stored. The pricing proxy answers the same URL from its cache for
+60 seconds and says with each answer whether it does (`X-Cache-Status`): only an answer of the source itself is a
+comparison, one out of the cache never ends a reload as `changed` or `unchanged`. So a
+reload usually ends within a minute of its request. A changed price reaches every stream as the event
+`assets`; the accepted request and the end of a reload reach the streams of the account that asked as the live kind
+`priceReload` (section "Live events"). The kind does not tell a request from an end: the app reads the `GET` again, and
+the reload is over only when `state` is neither `running` nor `none`. Only the sync service may write the end
+(`done_at`, `result`, `reason`); the database clears it with each accepted request.
+
+Both need a session (401 otherwise). The `POST` answers 429 `PriceReloadRateLimited` after 4 accepted requests of one
+account within 60 seconds. The database counts them in the row of the account (`accepted_at`, which neither service
+may write), so the budget holds for all instances together and over a restart; a refused request changes nothing,
+tells nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`. What a reload
+compares and what it costs the source: [docs/asset-prices.md](docs/asset-prices.md), "Reload of the current prices".
+Both routes need no key either: a password account gets this reload exactly as a PRF account does.
 
 Passkey relying party settings are strict:
 
@@ -6534,6 +6574,9 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
 - The kind `balanceReload` belongs to one account: a reload of its balances was accepted, or has ended; the progress tells
   which (section "Reload of the balances"). An app that shows the reload as running reads the progress again; any other
   ignores it.
+- The kind `priceReload` belongs to one account: a reload of the prices was accepted for it, or that reload has ended;
+  the progress tells which (section "Reload of the current prices"). An app that shows the reload as running reads the progress
+  again; any other ignores it.
 - Spark (feature `spark`) sends no notification to the streams yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -6563,7 +6606,8 @@ Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name
 only `deuroFrankencoin`, `swapAssets`, `evmHead` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
-`balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
+`balance_reload`, with the kind `balanceReload`, and those of `1799561700000-AssetPriceReload` on
+`asset_price_reload`, with the kind `priceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit
 on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
 migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
