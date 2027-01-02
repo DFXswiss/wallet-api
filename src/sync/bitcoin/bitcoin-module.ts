@@ -10,6 +10,7 @@ import { NextRun } from '../next-run';
 import type { SyncModuleFactory } from '../sync-app';
 import {
   ADDRESS_REQUESTED_CHANNEL,
+  KEY_RELEASES_CHANNEL,
   WALLET_GAPS_CHANNEL,
   WALLET_KEYS_CHANNEL,
 } from '../../migrations/1799470000000-DeviceAccounts';
@@ -27,6 +28,7 @@ import {
   ElectrumRole,
 } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
+import { presentReleaseWork, releaseBoundKeys } from './key-releases';
 import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
 import { extendWalletGaps, presentGapWork } from './wallet-gaps';
 
@@ -40,9 +42,12 @@ export type BitcoinModuleDependencies = {
   broadcast?: BroadcastSettings;
 };
 
-export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys' | 'gaps';
+export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys' | 'gaps' | 'releases';
 
-/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.keys`, `.gaps`. */
+/**
+ * The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.keys`, `.gaps`,
+ * `.releases`.
+ */
 export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string {
   return `bitcoin.${blockchain}.${kind}`;
 }
@@ -51,11 +56,13 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
- * from the database alone keys (missing public keys and states of wallet addresses) and gaps (the scan of `xpub` wallets
- * goes on behind a used address), and the index and subscription checks of `/health`. One database listener wakes the
+ * from the database alone keys (missing public keys and states of wallet addresses), gaps (the scan of `xpub` wallets
+ * goes on behind a used address) and releases (the payments of others from a key a proof bound end), and the index and
+ * subscription checks of `/health`. One database listener wakes the
  * jobs of a blockchain with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the
- * address job when an account asked for an address, keys and gaps by their marks. The job gaps is also woken when a request
- * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. A run of these four that fails or
+ * address job when an account asked for an address, keys and gaps by their marks, releases by a proof. The job gaps is also
+ * woken when a request
+ * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. A run of these five that fails or
  * leaves work is repeated from there on with a growing, bounded pause (`NextRun`), and an address or a transaction that
  * waits for a time of its own starts its job then, so none of their intervals is the way of an event. No blockchain
  * configured: no jobs.
@@ -222,6 +229,16 @@ export function bitcoinModule(
             WALLET_GAPS_CHANNEL,
             () => presentGapWork(db, blockchain),
             (work, job) => extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms), work),
+          ),
+        },
+        {
+          name: bitcoinJobName(blockchain, 'releases'),
+          intervalMs: WALLET_WORK_INTERVAL_MS,
+          run: woken(
+            'releases',
+            KEY_RELEASES_CHANNEL,
+            () => presentReleaseWork(db, blockchain),
+            (work) => releaseBoundKeys(db, blockchain, undefined, work),
           ),
         },
       );

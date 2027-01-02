@@ -65,9 +65,11 @@ the contract state of the feature `dEUROFrankencoin`, while the family `evm` is 
 row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
 user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
-([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
+no notification, and only two kinds of routes let the user ask for a comparison with the source (reload, point 4).
+`GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
+chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
+reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
@@ -289,21 +291,24 @@ locally:
   builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
   the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`) with the device accounts of
-  hardware wallets (their proof and the migration `1799470000000-DeviceAccounts`), and of the fiat balances
+  hardware wallets (their proof, the migration `1799470000000-DeviceAccounts`, and the migration
+  `1799578200000-DeviceAccountIndexes`, which builds its indexes and fills in the rows from before outside the
+  transaction of the run, with the helpers of `src/database/migration-steps.ts`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes and the migration
-  `1799492160000-WalletContacts`), of the opaque ids of the history (the migration
+  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes, the migration
+  `1799492160000-WalletContacts`, and its live event with the migration `1799561300000-ContactLiveEvents`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
   its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
-  start check, the head job, the account data with its jobs, the simulator, and the migrations
-  `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
+  start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
+  `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`), of the exchange of ZCHF, FPS
   and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
@@ -314,7 +319,8 @@ locally:
   migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799240000000-SparkLightningAddress`,
   `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
-  `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
+  `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`,
+  `1799573280000-SparkSendWait`).
 
 ### Heavy test runs
 

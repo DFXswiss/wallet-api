@@ -19,7 +19,7 @@ export const ADDRESS_KEYS_BATCH = 100;
 export const MARK_BATCH = 500;
 
 /**
- * The interval of the jobs `.keys` and `.gaps`: only a safety net (`WokenJob`). A notification wakes them with the commit
+ * The interval of the jobs `.keys`, `.gaps` and `.releases`: only a safety net (`WokenJob`). A notification wakes them with the commit
  * that leaves them work, and again when a sync that held an address back ends.
  */
 export const WALLET_WORK_INTERVAL_MS = 60_000;

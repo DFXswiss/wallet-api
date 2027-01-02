@@ -48,7 +48,7 @@ price source, Spark) and sending the answer. Two kinds of endpoint have a measur
   own work before and after its wait: the reads, the checks and the answer. The wait for a change of the send, up to
   20 s, is no part of it. It ends early when the client goes away.
 
-That this wait, and those of the sign requests and the LNURL lookups (section 3), find a change by polling the database is
+That the waits of the sign requests and the LNURL lookups (section 3) find a change by polling the database is
 a defect against the hard rule on events
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). This
 document only says how they are measured while they exist.
@@ -69,10 +69,9 @@ to the transport, they log a line that ends with `opened`; its time is the value
 
 The long poll of `GET /v1/wallet/spark/send/{id}` names the time it waited for a change at the end of the line
 (`waited 1000.000ms`): the time from handing its wait to the one watch of all waits of the process (`SparkSendWatch`) to
-the end the watch names, a scheduled time: the deadline, or the time the poll that saw the change was due, never past the
-deadline. The request does nothing in that time; the polls of the watch serve all waiting requests at once. The request's
-reads and checks before and after the wait, a timer that fired late and the poll that saw the change stay in the
-duration. A client that goes during the wait gets an `aborted` line without the time from the hand-over to the close, at
+the end the watch names: the time the process took the event of the change, or the deadline, never past the deadline.
+The request does nothing in that time, and no statement runs for it. The request's reads and checks before and after the
+wait and a timer that fired late stay in the duration. A client that goes during the wait gets an `aborted` line without the time from the hand-over to the close, at
 most up to the deadline.
 
 The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop
@@ -197,7 +196,7 @@ measures the whole request of every call on a new, small database and names each
   same. Measured on 2026-12-30 in the same way: 324.1 to 652.8 ms on `develop` and 266.6 to 503 ms with the device
   accounts, in a second measurement 355.8 to 435.0 ms and 287.1 to 357.0 ms; about 216 ms of it is the derivation. The same
   20 wallets below the cap took 25.5 to 61.8 ms and 13.8 to 28.9 ms. No pull request repairs it yet.
-- Known violation: `GET /v1/wallet/wallets`, `POST /v1/wallet/wallets/{id}/device`, `POST /v1/wallet/wallets/descriptor`,
+- Known violation: `GET /v1/wallet/wallets`, `POST /v1/wallet/wallets/descriptor`,
   and `POST /v1/wallet/bitcoin/{blockchain}/account` and `.../balance-history` with the `importId` of an `xpub` wallet,
   maximum 500 ms, when address wallets of the same account (up to 50 addresses each) hold many of its receive addresses. Such an
   address never comes to the `xpub` wallet, so its gap never counts as full and every request derives each of them again
@@ -211,29 +210,33 @@ measures the whole request of every call on a new, small database and names each
   | `account`                   | 522.6 / 554.7 / 637.7 | 320.8 / 336.3 / 391.4   | 419.0 / 444.0 / 482.7 | 258.6 / 277.5 / 342.9   |
   | `balance-history`           | 507.3 / 545.6 / 664.4 | 312.6 / 325.3 / 411.9   | 409.7 / 439.7 / 514.3 | 248.0 / 262.7 / 327.2   |
 
-  With the device accounts, which derive each address once per request, none of these reads was over the maximum. The two
-  routes that write were, once each in 32 requests, measured with the same 950 addresses (test run tr-9ea3a7814849,
-  `cd8e1d05`): the proof took 303.4 / 326.6 / 614.0 ms, and adding the wallet 381.4 / 416.0 / 614.7 ms, against 1,092.7 /
-  1,150.1 / 1,286.5 ms on `develop`, which has no proof. With 200 such addresses the slowest read on the faster machine took
+  With the device accounts, which derive each address once per request, none of these reads was over the maximum. Adding
+  the wallet was, once in 32 requests, measured with the same 950 addresses (test run tr-9ea3a7814849, `cd8e1d05`): it
+  took 381.4 / 416.0 / 614.7 ms, against 1,092.7 / 1,150.1 / 1,286.5 ms on `develop`. The proof
+  (`POST /v1/wallet/wallets/{id}/device`) derives at most 100 addresses in its answer and leaves the rest to the sync
+  service ([Bitcoin](sync-service.md#bitcoin)). With 200 such addresses the slowest read on the faster machine took
   165.6 ms on `develop` and 90.1 ms with the device accounts. `prepare` with the `importId` of a device account runs the
   same top-up; it was not measured in this shape. What remains is work that every request repeats; storing the derived
   address of an index another wallet holds would end it. No pull request does that yet.
 
-- Known violation: `POST /v1/wallet/wallets/{id}/device` and `POST /v1/wallet/wallets/{id}/delete` of a bound device
-  account, maximum 500 ms, for a key with thousands of addresses while the table of the prepared payments holds many dead
-  row versions. `releaseKey` (`src/bitcoin/chain/device-account.ts`) looks for the payments of others once per 250
-  addresses, so 13 times in a row for 3,040, and each look reads the dead versions of the payments it finds until a vacuum
-  removes them. Measured on 2026-12-31 with 3,040 addresses, 150,000 rows per table, 20,000 live payments and 1,000 live
-  payments of others from the key, which every call ends and the measurement then revives, on a test VM of 2 cores shared
-  with Postgres 16: one proof of 12 took 597.4 ms (test run tr-0e8e6d1fbd45), its slowest statement at most 77 ms. In a
-  trace of the state before the ownership of an address was stored for good (`701cd612`, tr-d5136b39f065) a move took
-  511.4 ms and a removal 512.6 ms, 218 and 306 ms of it the 13 looks. With a vacuum before each call none of 180 calls
-  took more than 120.9 ms (same run). Production ends the payments of a key once per proof, not dozens of times in a
-  row, so it is not known to reach this state. No pull request repairs it yet.
-- Known violation, cause unknown: one `POST /v1/wallet/wallets/{id}/device` took 843.0 ms on the small database of
+- Known violation: `POST /v1/wallet/wallets/{id}/delete` of a bound device account, maximum 500 ms, for a key with
+  thousands of addresses while the table of the prepared payments holds many dead row versions. `releaseKey`
+  (`src/bitcoin/chain/device-account.ts`) looks for the payments of others once per 250 addresses, so 13 times in a row
+  for 3,040, and each look reads the dead versions of the payments it finds until a vacuum removes them. Measured on
+  2026-12-31 with 3,040 addresses, 150,000 rows per table, 20,000 live payments and 1,000 live payments of others from
+  the key, which every call ends and the measurement then revives, on a test VM of 2 cores shared with Postgres 16: a
+  removal took 512.6 ms, 306 ms of it the 13 looks (tr-d5136b39f065, `701cd612`). With a vacuum before each call none of
+  180 calls took more than 120.9 ms (tr-0e8e6d1fbd45). Production ends the payments of a key once per removal, not
+  dozens of times in a row, so it is not known to reach this state. No pull request repairs it yet.
+- Cause unknown, not repeated: one `POST /v1/wallet/wallets/{id}/device` took 843.0 ms on the small database of
   `scripts/response-times/measure.js` (2026-12-31, tr-61c3a6e8184e), right after a measurement had filled the same
-  Postgres. Its statements were not recorded. 24 further requests took 57.9 to 89.3 ms, 23 of them with every statement
-  over 20 ms logged (tr-c2503aa68fd5, tr-987856c28882, tr-d5136b39f065); none repeated it.
+  Postgres. Its statements were not recorded, so nobody can say that the cause is gone. The call ends no payment of
+  another account (the job `.releases` does) and derives at most 100 addresses for its answer; what grows with the key
+  is the list of the wallet's stored addresses in the answer. Measured on 2027-01-02 with 300,000 rows per table, as a
+  call of the service on a test VM of 2 cores shared with Postgres 16 (tr-bd9f5c64151f), 40 calls each, fastest, median
+  and slowest in ms: a new account 11.3 / 19.0 / 28.3, with 950 addresses held by other wallets of the account 50.5 /
+  57.7 / 70.7, a key with 3,040 addresses and 1,000 live payments of others 24.6 / 28.5 / 60.0, and a move of that key
+  23.3 / 29.0 / 38.0.
 - Known violation, cause unknown: `POST /v1/wallet/bitcoin/{blockchain}/account`, maximum 500 ms, with the `importId` of
   an `xpub` wallet of 940 or 3,040 addresses with 5 or 20 coins each. Measured on 2026-12-31 as a call of the service, on
   a test VM of 2 cores shared with Postgres 16 and with 150,000 further rows per table, right after these were written

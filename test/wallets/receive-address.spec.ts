@@ -1,7 +1,7 @@
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT } from '../../src/bitcoin/chain/xpub-wallet';
-import { ReceiveAddressState, receiveAddress } from '../../src/wallets/receive-address';
+import { MOST_LACKING, ReceiveAddressState, deriveLacking, receiveAddress } from '../../src/wallets/receive-address';
 import { CORE, deviceAddress } from './device.fixtures';
 
 const descriptor = walletDescriptor.parseWalletDescriptor(CORE.descriptor, {
@@ -134,5 +134,44 @@ describe('the receive address of an xpub wallet', () => {
       ]);
     }
     derive.mockRestore();
+  });
+});
+
+describe('what a wallet lacks, derived for an answer without a top-up', () => {
+  const none = new Map<number, ReceiveAddressState>();
+  const lacking = (
+    chains: readonly [ReadonlyMap<number, ReceiveAddressState>, ReadonlyMap<number, ReceiveAddressState>],
+    elsewhere: (address: string) => ReceiveAddressState | undefined = () => undefined,
+    most?: number,
+  ) => {
+    const derived: Parameters<typeof deriveLacking>[3] = new Map();
+    return [deriveLacking(descriptor, chains, elsewhere, derived, most), [...derived.keys()]] as const;
+  };
+  const indexes = (chain: number, length: number) => Array.from({ length }, (_v, index) => `${chain}/${index}`);
+
+  it('is nothing where the windows of both chains are full', () => {
+    expect(lacking([own(20), own(20)])).toEqual(['held', []]);
+    expect(lacking([own(24, { 3: { used: true } }), own(20)])).toEqual(['held', []]);
+  });
+
+  it('waits for a top-up where no wallet of the account holds it', () => {
+    expect(lacking([own(20, { 3: { used: true } }), own(20)])).toEqual(['waiting', ['0/20', '0/21', '0/22', '0/23']]);
+    expect(lacking([own(20), own(20, { 7: null })])).toEqual(['waiting', ['1/7']]);
+  });
+
+  it('follows the addresses another wallet of the account holds, and their use moves the window on', () => {
+    const elsewhere = (used: boolean) => (address: string) =>
+      address === deviceAddress(0, 5) ? state(5, { used }) : undefined;
+    expect(lacking([own(20, { 5: null }), own(20)], elsewhere(false))).toEqual(['held', ['0/5']]);
+    expect(lacking([own(26, { 5: null }), own(20)], elsewhere(true))).toEqual(['held', ['0/5']]);
+    expect(lacking([own(20, { 5: null }), own(20)], elsewhere(true))[0]).toBe('waiting');
+  });
+
+  it('stops at its bound', () => {
+    const every = () => state(0, { used: true });
+    const [answer, keys] = lacking([none, none], every);
+    expect([answer, keys]).toEqual(['too-many', indexes(0, MOST_LACKING)]);
+    expect(lacking([none, none], undefined, 40)).toEqual(['waiting', [...indexes(0, 20), ...indexes(1, 20)]]);
+    expect(lacking([none, none], undefined, 39)[0]).toBe('too-many');
   });
 });

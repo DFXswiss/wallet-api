@@ -176,9 +176,15 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     await registerEvmAddress(owner, id, address);
     await registerEvmAddress(owner, other.id, otherAddress);
     const states = new DeuroFrankencoinAccountsStore(db);
+    const hash: Hex = `0x${'ab'.repeat(32)}`;
+    // The block the head job knows; nothing is stored at another one.
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 1, $1) ON CONFLICT DO NOTHING`,
+      [hash],
+    );
     const saveAt = (height: number, of: Hex, saved: bigint) => {
       const savings = { ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false };
-      return states.save({ height, hash: `0x${'ab'.repeat(32)}`, time: new Date() }, [
+      return states.save({ height, hash, time: new Date() }, [
         {
           address: of,
           zchfAllowance: 0n,
@@ -212,6 +218,23 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       stream.close();
       otherStream.close();
     }
+  });
+
+  it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {
+    const session = await signUp(kind);
+    const other = await signUp(KINDS.find((value) => value !== kind));
+    const asked = await call('POST', RELOAD, session);
+    await db.transaction(async (tx) => {
+      // The end of the reload has not committed, as when the sync service stalls.
+      await tx.query('UPDATE "deuro_frankencoin_reload" SET "done_at" = now() WHERE "done_at" IS NULL');
+      expect(await call('POST', RELOAD, session)).toMatchObject({
+        status: 503,
+        body: { code: 'ContractReloadBusy', retryAfter: 1 },
+      });
+      expect((await call('POST', RELOAD, other)).status).toBe(202);
+      expect(await call('GET', RELOAD, session)).toEqual({ status: 200, body: asked.body });
+    });
+    expect((await call('POST', RELOAD, session)).status).toBe(202);
   });
 
   it('a prf and a password account get the same quote and the same rates', async () => {

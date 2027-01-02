@@ -24,7 +24,10 @@ import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-s
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { fillAddressKeys } from '../../src/sync/bitcoin/address-keys';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { releaseBoundKeys } from '../../src/sync/bitcoin/key-releases';
+import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
 import { SyncDatabase } from '../../src/sync/database';
+import { MOST_LACKING } from '../../src/wallets/receive-address';
 import { MAX_OPEN_PROOF_CHALLENGES, WalletsStore } from '../../src/wallets/wallets.store';
 import { PASSKEY_WALLET_ID, WalletView, WalletsService } from '../../src/wallets/wallets.service';
 import { p2wpkh } from '../bitcoin-fixtures';
@@ -114,6 +117,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
       'btc_wallet_descriptor',
       'btc_chain_tip',
       'account_key_address',
+      'account_gap_work',
+      'key_release_work',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }
@@ -143,6 +148,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
   };
 
   const bind = async (account: string, id: string) => service.bindDevice(account, id, await proof(account, id));
+
+  /** A run of the job `.releases` of the sync service, which a proof wakes. */
+  const releases = () => releaseBoundKeys(syncDb, REGTEST);
 
   /** A watched, bound and synced device account of `account`. */
   const device = async (account = ACCOUNT): Promise<WalletView> => {
@@ -519,6 +527,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(watching).toMatchObject({ device: { bound: false }, watchOnly: true, syncState: 'synced' });
       expect(watching.addresses[0]).toMatchObject({ address: first, used: true });
       await settle();
+      await releases();
       await expect(send.prepare(ACCOUNT, REGTEST, pay(id))).resolves.toMatchObject({ amount: 40_000 });
     });
 
@@ -574,6 +583,11 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [OTHER, true],
         [third, true],
       ]);
+      await releases();
+      const open = await owner.query(
+        `SELECT "inputs"->0->>'address' AS "address" FROM "bitcoin_prepared_payment" WHERE "expires_at" > now()`,
+      );
+      expect(open).toEqual([{ address: elsewhere }, { address: elsewhere }]);
     });
 
     it('ends a payment another account prepared from an address the wallet gains only later', async () => {
@@ -712,6 +726,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       ).toBe('410 PrepareExpired');
       expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(earlier.id)))).toBe('409 ProofRequired');
       await settle();
+      await releases();
       await expect(send.prepare(OTHER, REGTEST, pay(next.id))).resolves.toMatchObject({ amount: 40_000 });
       // The earlier account may remove its wallet; nothing of the new one goes.
       await service.remove(ACCOUNT, earlier.id);
@@ -849,6 +864,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
           expect(await outcome(OTHER, prepared)).toEqual(['confirmable', true]);
           await bind(ACCOUNT, id);
           expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+          await releases();
           expect(await ended(prepared.prepareId)).toBe(true);
           if (when === 'after the proof') {
             await job();
@@ -903,8 +919,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const theirs = await insert(OTHER, far);
       const wallet = (await store.xpubWallet(ACCOUNT, id))!;
       const { challengeId } = await proof(ACCOUNT, id);
-      // The store alone: the answer of the service tops the wallet up, which gives the address its key as well.
+      // The store alone, and the job: a later list tops the wallet up, which gives the address its key as well.
       expect(await store.bindDevice(ACCOUNT, wallet, challengeId)).toBe(true);
+      await releases();
       expect(await ended(theirs)).toBe(true);
     });
 
@@ -915,6 +932,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await withoutKeys();
       const prepared = await prepare(OTHER);
       await bind(ACCOUNT, id);
+      await releases();
       expect(await ended(prepared.prepareId)).toBe(true);
       await service.remove(ACCOUNT, id);
       expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
@@ -947,6 +965,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const prepared = await prepare(OTHER);
       await withoutKeys();
       await whileJobWrites(() => bind(ACCOUNT, id));
+      await releases();
       expect(await ended(prepared.prepareId)).toBe(true);
       await service.remove(ACCOUNT, id);
       expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
@@ -974,6 +993,87 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await bound(OTHER);
       await bind(ACCOUNT, id);
       expect(await outcome(ACCOUNT, prepared)).toEqual(RELEASED);
+    });
+
+    const openWork = async (): Promise<number> =>
+      (await owner.query(`SELECT count(*)::int AS "n" FROM "key_release_work"`))[0].n;
+
+    it('is blocked by the answer of the proof, and ends for good with the job the proof leaves work for', async () => {
+      await funded(ACCOUNT, OTHER);
+      const prepared = await prepare(OTHER);
+      const { id } = await watch(ACCOUNT);
+      const statements: string[] = [];
+      const create = api.createQueryRunner.bind(api);
+      const runners = jest.spyOn(api, 'createQueryRunner').mockImplementation((...mode) => {
+        const runner = create(...mode);
+        const query = runner.query.bind(runner);
+        runner.query = (sql: string, ...rest: never[]) => {
+          statements.push(sql);
+          return query(sql, ...rest);
+        };
+        return runner;
+      });
+      const body = await proof(ACCOUNT, id);
+      statements.length = 0;
+      expect((await service.bindDevice(ACCOUNT, id, body)).device).toEqual({ bound: true });
+      runners.mockRestore();
+      // The request looks at no payment: neither their number nor the one of the addresses matters to it.
+      expect(statements.some((sql) => sql.includes('"account_wallet_binding"'))).toBe(true);
+      expect(statements.filter((sql) => sql.includes('"bitcoin_prepared_payment"'))).toEqual([]);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      expect([await ended(prepared.prepareId), await openWork()]).toEqual([false, 1]);
+      await settle();
+      await job();
+      // Until the job ran, a payment that names addresses finds the coin reserved; one of the device account does not.
+      expect(await failure(prepare(ACCOUNT))).toBe('422 InsufficientFunds');
+      const { prepareId } = await send.prepare(ACCOUNT, REGTEST, pay(id));
+      await send.cancel(ACCOUNT, REGTEST, prepareId);
+      expect(await failure(prepare(ACCOUNT))).toBe('422 InsufficientFunds');
+      expect(await releases()).toBe(1);
+      expect([await ended(prepared.prepareId), await openWork()]).toEqual([true, 0]);
+      await expect(prepare(ACCOUNT)).resolves.toMatchObject({ amount: 40_000 });
+    });
+
+    it('leaves the work where the job fails, and the next run ends the payment', async () => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      await bound(ACCOUNT);
+      const failing = {
+        query: syncDb.query.bind(syncDb),
+        transaction: (work: (tx: { query: unknown }) => Promise<unknown>) =>
+          syncDb.transaction((tx) =>
+            work({
+              query: async (sql: string, params?: readonly unknown[]) => {
+                if (sql.includes('UPDATE "bitcoin_prepared_payment"')) {
+                  throw new Error('the database is away');
+                }
+                return tx.query(sql, params);
+              },
+            }),
+          ),
+      } as unknown as SyncDatabase;
+      await expect(releaseBoundKeys(failing, REGTEST)).rejects.toThrow('the database is away');
+      expect([await ended(prepared.prepareId), await openWork()]).toEqual([false, 1]);
+      // Blocked all the time.
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      await releases();
+      expect([await ended(prepared.prepareId), await openWork()]).toEqual([true, 0]);
+    });
+
+    it('is left alone by a second proof of a bound wallet, which changes nothing and leaves no work', async () => {
+      await funded(OTHER);
+      const { id } = await watch(ACCOUNT);
+      const body = await proof(ACCOUNT, id);
+      const first = await service.bindDevice(ACCOUNT, id, body);
+      await releases();
+      const binding = () => owner.query(`SELECT * FROM "account_wallet_binding"`);
+      const before = await binding();
+      // The same request again: the proof is used up.
+      expect(await failure(service.bindDevice(ACCOUNT, id, body))).toBe('400 ProofInvalid');
+      // And a proof of its own.
+      expect(await bind(ACCOUNT, id)).toEqual(first);
+      expect(await binding()).toEqual(before);
+      expect(await openWork()).toBe(0);
     });
 
     it('stays as it is after a refused proof', async () => {
@@ -1071,6 +1171,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await funded(ACCOUNT);
       const prepared = await prepare(ACCOUNT);
       const id = await bound(ACCOUNT);
+      await releases();
       expect(await outcome(ACCOUNT, prepared)).toEqual(['confirmable', true]);
       expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
       await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
@@ -1316,6 +1417,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(before).toBe(true);
       const { id } = await watch();
       await bind(ACCOUNT, id);
+      await releases();
       expect(await ended(prepareId)).toBe(true);
       await service.remove(ACCOUNT, id);
       expect(await live(prepareId)).toBe(false);
@@ -2156,6 +2258,70 @@ describe('the device account (Postgres, role wallet_api)', () => {
           }),
         ),
       ).toBe(missing);
+    });
+  });
+
+  describe('the answer of a proof, before the jobs of the sync service ran', () => {
+    const used = 130;
+
+    it('derives no more than its bound, tells that the wallet is read, and is completed by the job', async () => {
+      const held = Array.from({ length: used }, (_v, index) => deviceAddress(0, index));
+      const { id } = await watch();
+      await owner.query(`DELETE FROM "account_wallet_address"`);
+      for (let start = 0; start < used; start += 50) {
+        await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: held.slice(start, start + 50) });
+      }
+      for (const [index, address] of held.entries()) {
+        await owner.query(
+          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+           VALUES ($1, $2, $3, 1000, 0, 100)`,
+          [REGTEST, address, index.toString(16).padStart(64, 'a')],
+        );
+      }
+      await syncPass();
+      const body = await proof(ACCOUNT, id);
+      const topUp = jest.spyOn(store, 'topUpXpubWallets');
+      const derive = jest.spyOn(walletDescriptor, 'deriveAddress');
+      const answer = await service.bindDevice(ACCOUNT, id, body);
+      expect(topUp).not.toHaveBeenCalled();
+      // The key of the proof is one of them.
+      expect(derive.mock.calls.length).toBeLessThanOrEqual(MOST_LACKING + 1);
+      topUp.mockRestore();
+      derive.mockRestore();
+      expect(answer).toMatchObject({
+        id,
+        device: { bound: true },
+        watchOnly: false,
+        spendableScriptTypes: ['wpkh'],
+        syncState: 'syncing',
+        receive: null,
+        receiveMissing: 'scanning',
+      });
+      await extendWalletGaps(syncDb, REGTEST);
+      await syncPass();
+      const complete = await listed(id);
+      expect(complete).toMatchObject({
+        syncState: 'synced',
+        receive: { index: used, address: deviceAddress(0, used) },
+        receiveMissing: null,
+      });
+      expect(Object.keys(answer).sort()).toEqual(Object.keys(complete).sort());
+    }, 60_000);
+
+    it('is syncing while the wallet lacks an address, and names the address a list would', async () => {
+      const { id } = await watch();
+      await syncPass();
+      const { receive } = await listed(id);
+      await transaction(deviceAddress(0, 0), 'a0'.repeat(32));
+      const answer = await bind(ACCOUNT, id);
+      expect(receive).toMatchObject({ index: 0 });
+      expect(answer).toMatchObject({ syncState: 'syncing', receive: { index: 1, address: deviceAddress(0, 1) } });
+      expect(answer.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      await extendWalletGaps(syncDb, REGTEST);
+      await syncPass();
+      const complete = await listed(id);
+      expect(complete).toMatchObject({ syncState: 'synced', receive: answer.receive });
+      expect(complete.addresses).toHaveLength(2 * XPUB_GAP_LIMIT + 1);
     });
   });
 

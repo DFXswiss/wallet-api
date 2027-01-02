@@ -6,7 +6,7 @@
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`) with the device accounts of hardware wallets
-// (migration `1799470000000-DeviceAccounts`), of the fiat balances (endpoint side in
+// (migrations `1799470000000-DeviceAccounts` and `1799578200000-DeviceAccountIndexes`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
@@ -17,10 +17,13 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
-// `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of OpenCryptoPay (routes, sync jobs, migration
-// `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+// `1799557300000-EvmLiveHeads`), of OpenCryptoPay (routes, sync jobs, migrations `1799552160000-OpenCryptoPay` and
+// `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
-// `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), and of the
+// `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+// `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
+// `1799577000000-DeuroFrankencoinReloadId`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -217,6 +220,7 @@ module.exports = {
     'src/migrations/1799490000000-AssetIdentity.ts',
     // The networks and assets of the EVM family in the registry.
     'src/migrations/1799520000000-EvmAssets.ts',
+    'src/migrations/1799548800000-EvmReceive.ts',
     // The coin of the Waystone test network in the registry.
     'src/migrations/1799555100000-WaystoneAsset.ts',
     // The swap through DFX: its assets and the swap of a payment.
@@ -245,6 +249,7 @@ module.exports = {
     'src/migrations/1799010000000-WalletManagement.ts',
     // The device account of a hardware wallet: its binding and the proof of its key.
     'src/migrations/1799470000000-DeviceAccounts.ts',
+    'src/migrations/1799578200000-DeviceAccountIndexes.ts',
     'src/bitcoin/signed-message.ts',
     'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.
@@ -260,6 +265,8 @@ module.exports = {
     // The contact book of a wallet account.
     'src/contacts/**/*.ts',
     'src/migrations/1799492160000-WalletContacts.ts',
+    // Its live event: the triggers that notify the account of a changed contact.
+    'src/migrations/1799561300000-ContactLiveEvents.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -285,11 +292,15 @@ module.exports = {
     'src/migrations/1799531400000-EvmChain.ts',
     // Their account data: addresses, balances, transactions, transfers.
     'src/migrations/1799541600000-EvmAccounts.ts',
+    'src/migrations/1799557300000-EvmLiveHeads.ts',
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',
     'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
     'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
+    'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
+    'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
+    'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

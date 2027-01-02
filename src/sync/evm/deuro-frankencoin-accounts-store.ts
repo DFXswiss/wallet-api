@@ -1,8 +1,10 @@
 import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
+import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { REQUESTED_MINUTES } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncDatabase } from '../database';
+import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
 /** What one savings contract holds of an address. The former one knows no claimable interest and always compounds. */
@@ -28,8 +30,16 @@ export type AccountState = {
   savings: readonly SavingsAccount[];
 };
 
-/** Addresses in the order of their text, those after `after`. */
-export type AddressPage = { after: string; limit: number };
+/** Addresses one statement of `closedAddresses` looks at, so its work does not grow with the number of accounts. */
+export const CLOSED_PAGE = 1_000;
+/** Accounts one statement of `requestedSince` looks at. */
+export const REQUESTED_PAGE = 1_000;
+/** Before every request: where `requestedSince` begins. */
+export const EVER = '-infinity';
+/** Longer than the write of a request by wallet-api takes: its time is that of its start. */
+const REQUEST_OVERLAP_SECONDS = 10;
+/** Before every account in the order of their ids. */
+const NO_ACCOUNT = '00000000-0000-0000-0000-000000000000';
 
 const hasPosition = (position: SavingsAccount): boolean =>
   position.saved > 0n || position.accruedInterest > 0n || position.claimableInterest > 0n || position.nonCompounding;
@@ -38,35 +48,79 @@ const hasPosition = (position: SavingsAccount): boolean =>
 export class DeuroFrankencoinAccountsStore {
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
-  /** The addresses of the open wallets whose state is not the one of this block or of a later one. */
-  async openAddresses(head: EvmBlock, { after, limit }: AddressPage): Promise<Hex[]> {
-    const rows = await this.db.query<{ address: Hex }>(
-      `SELECT DISTINCT a."address" FROM "evm_account_address" a
-       LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
-       WHERE a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}) AND a."address" > $1
-         AND (s."address" IS NULL OR s."height" < $2 OR (s."height" = $2 AND s."block_hash" <> $3))
-       ORDER BY a."address" LIMIT $4`,
-      [after, head.height, head.hash, limit],
-    );
-    return rows.map(({ address }) => address);
+  /**
+   * The addresses of the open wallets that were open or asked for since this time, the longest ago first, and the time to
+   * go on from: `EVER` at first, then the answer of the call before. It looks again at the last `REQUEST_OVERLAP_SECONDS`,
+   * because a request is seen only once it is committed. A page of the index
+   * `IDX_evm_account_address_requested` at a time, so no statement grows with the number of accounts.
+   */
+  async requestedSince(since: string): Promise<{ addresses: Hex[]; until: string }> {
+    const addresses: Hex[] = [];
+    let last = { id: NO_ACCOUNT, at: since, until: since };
+    let rows: ({ address: Hex } & typeof last)[];
+    do {
+      rows = await this.db.query(
+        `SELECT "wallet_account_id" AS "id", "address", "last_requested_at"::text AS "at",
+           ("last_requested_at" - make_interval(secs => ${REQUEST_OVERLAP_SECONDS}))::text AS "until"
+         FROM "evm_account_address"
+         WHERE "last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+           AND ("last_requested_at", "wallet_account_id") > ($1::timestamptz, $2::uuid)
+         ORDER BY "last_requested_at", "wallet_account_id" LIMIT ${REQUESTED_PAGE}`,
+        [last.at, last.id],
+      );
+      addresses.push(...rows.map(({ address }) => address));
+      last = rows.at(-1) ?? last;
+    } while (rows.length === REQUESTED_PAGE);
+    return { addresses, until: last.until };
   }
 
   /**
-   * The addresses of all accounts whose state was never read, or whose balances were read again since: something happened
-   * to them.
+   * Of these addresses, those no account has open any more, and the others whose state is not the one of this block or of
+   * a later one. Each is looked up by its keys.
    */
-  async outdatedAddresses({ after, limit }: AddressPage): Promise<Hex[]> {
-    const rows = await this.db.query<{ address: Hex }>(
-      `SELECT DISTINCT a."address" FROM "evm_account_address" a
-       LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
-       WHERE a."address" > $1 AND (s."address" IS NULL OR EXISTS (
-         SELECT 1 FROM "evm_balance" b
-         WHERE b."network_id" = 'Ethereum' AND b."address" = a."address" AND b."height" > s."height"
-       ))
-       ORDER BY a."address" LIMIT $2`,
+  async openDue(head: EvmBlock, addresses: readonly Hex[]): Promise<{ closed: Hex[]; due: Hex[] }> {
+    const rows = await this.db.query<{ address: Hex; open: boolean; known: boolean }>(
+      `SELECT w."address", EXISTS (
+           SELECT 1 FROM "evm_account_address" a WHERE a."address" = w."address"
+             AND a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+         ) AS "open", EXISTS (
+           SELECT 1 FROM "deuro_frankencoin_account" s WHERE s."address" = w."address"
+             AND (s."height" > $2 OR (s."height" = $2 AND s."block_hash" = $3))
+         ) AS "known"
+       FROM unnest($1::text[]) WITH ORDINALITY AS w("address", "turn") ORDER BY w."turn"`,
+      [addresses, head.height, head.hash],
+    );
+    const of = (wanted: readonly { address: Hex }[]) => wanted.map(({ address }) => address);
+    return { closed: of(rows.filter(({ open }) => !open)), due: of(rows.filter(({ open, known }) => open && !known)) };
+  }
+
+  /**
+   * Of the next `CLOSED_PAGE` addresses after this one, in the order of their text, those of the wallets that are not open
+   * and whose state was never read, was taken back by a reorg (`rollBackAccounts`), or is older than their balances:
+   * something happened to them. `next` is where to go on, empty once there is no address left: then it begins again.
+   * Each state is looked up by its key (`LATERAL` with a limit): a plain join reads the whole table for a page.
+   */
+  async closedAddresses(after: string, limit: number): Promise<{ addresses: Hex[]; next: string }> {
+    const [{ addresses, last }] = await this.db.query<{ addresses: Hex[]; last: string | null }>(
+      `WITH page AS MATERIALIZED (
+         SELECT a."address",
+           bool_or(a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})) AS "is_open"
+         FROM "evm_account_address" a WHERE a."address" > $1
+         GROUP BY a."address" ORDER BY a."address" LIMIT ${CLOSED_PAGE}
+       )
+       SELECT ARRAY(
+         SELECT p."address" FROM page p LEFT JOIN LATERAL (
+           SELECT "address", "height" FROM "deuro_frankencoin_account" WHERE "address" = p."address" LIMIT 1
+         ) s ON true
+         WHERE NOT p."is_open" AND (s."address" IS NULL OR s."height" = 0 OR EXISTS (
+           SELECT 1 FROM "evm_balance" b
+           WHERE b."network_id" = 'Ethereum' AND b."address" = p."address" AND b."height" > s."height"
+         ))
+         ORDER BY p."address" LIMIT $2
+       ) AS "addresses", (SELECT max("address") FROM page HAVING count(*) = ${CLOSED_PAGE}) AS "last"`,
       [after, limit],
     );
-    return rows.map(({ address }) => address);
+    return { addresses, next: (addresses.length === limit ? addresses.at(-1) : last) ?? '' };
   }
 
   /** The pending ones of these reloads, each with the address of the account that asked, null while it has none. */
@@ -80,11 +134,49 @@ export class DeuroFrankencoinAccountsStore {
   }
 
   /**
-   * Stores the states of these addresses at this block in one transaction. An address whose stored state is of a later
-   * block keeps it as a whole. The triggers of the tables tell the open apps what changed.
+   * Marks those of these reloads as done whose account has no address, or whose address has a state at a block that is
+   * still on the chain the head job knows and not older than 60 s at the time written to `done_at`. The others stay
+   * pending, also when a reorg took the state back after it was stored. Answers the name of each reload it ended.
+   *
+   * The rows are locked first, in a statement of its own: the second one then looks at the state and at the time only
+   * once nothing holds up its write any more.
    */
-  async save(block: EvmBlock, states: readonly AccountState[]): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  completeReloads(keys: readonly string[]): Promise<string[]> {
+    return this.db.transaction(async (tx) => {
+      const isAsked = `r."done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`;
+      await tx.query(
+        `SELECT 1 FROM "deuro_frankencoin_reload" r WHERE ${isAsked}
+         ORDER BY r."wallet_account_id" FOR NO KEY UPDATE`,
+        [keys],
+      );
+      const rows = await tx.query<{ key: string }>(
+        `UPDATE "deuro_frankencoin_reload" r SET "done_at" = statement_timestamp()
+         WHERE ${isAsked} AND (NOT EXISTS (
+           SELECT 1 FROM "evm_account_address" a WHERE a."wallet_account_id" = r."wallet_account_id"
+         ) OR EXISTS (
+           SELECT 1 FROM "evm_account_address" a
+           JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
+           JOIN "evm_block" b ON b."network_id" = 'Ethereum' AND b."height" = s."height" AND b."hash" = s."block_hash"
+           WHERE a."wallet_account_id" = r."wallet_account_id"
+             AND statement_timestamp() - s."block_time" <= make_interval(secs => $2)
+         ))
+         RETURNING ${RELOAD_KEY} AS "key"`,
+        [keys, STATE_MAX_AGE_MS / 1000],
+      );
+      return rows.map(({ key }) => key);
+    });
+  }
+
+  /**
+   * Stores the states of these addresses at this block in one transaction, and answers which ones it wrote: an address
+   * whose stored state is of a later block keeps it as a whole. Null when the block is no longer on the chain the head job
+   * knows; then nothing is stored. The triggers of the tables tell the open apps what changed.
+   */
+  async save(block: EvmBlock, states: readonly AccountState[]): Promise<Hex[] | null> {
+    return this.db.transaction(async (tx) => {
+      if (!(await lockHead(tx, 'Ethereum', block))) {
+        return null;
+      }
       // In one order for every process and run, so two of them never wait for each other.
       const rows = await tx.query<{ address: Hex }>(
         `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
@@ -148,6 +240,7 @@ export class DeuroFrankencoinAccountsStore {
            "non_compounding" = EXCLUDED."non_compounding"`,
         [kept],
       );
+      return [...stored];
     });
   }
 }

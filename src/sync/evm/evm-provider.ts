@@ -44,8 +44,11 @@ export interface EvmProvider {
   receipt(hash: Hex): Promise<EvmReceipt | null>;
   /** Gas of the transaction; a revert and missing funds are answers, not errors. */
   estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }>;
-  /** A read of a contract at the newest block. */
-  read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }>;
+  /**
+   * A read of a contract at this block (`EvmBlockUnknown` when the node does not have it), or at the newest one, which
+   * is asked for first.
+   */
+  read(contract: Hex, data: Hex, at?: EvmBlock): Promise<{ result: Hex; block: EvmBlock }>;
   /**
    * Fee of the L1 data of an unsigned transaction of this size; 0n where the network charges none. At the block of this
    * hash (`EvmBlockUnknown` when the node does not have it), or at the newest one the node knows.
@@ -88,6 +91,8 @@ export type EvmBlockTransactions = {
   hash: Hex;
   parentHash: Hex;
   time: Date;
+  /** It holds more authorizations than are read, so `authorities` lacks signers; absent when it names all of them. */
+  hasMoreAuthorities?: true;
   transactions: {
     hash: Hex;
     from: Hex;

@@ -26,6 +26,8 @@ function context(env: Record<string, string>) {
   };
   /** The rows of `address_request_work`. */
   const requestWork: { id: string; at: Date }[] = [];
+  /** The rows of `key_release_work`, all of one key. */
+  const releaseWork: string[] = [];
   /** Where the address job began to look for newer requests, per run. */
   const cursors: (Date | null)[] = [];
   /** The marks of the address `marked` the jobs keys (`wallets_left`) and gaps (`gaps_left`) follow, by their column. */
@@ -62,6 +64,18 @@ function context(env: Record<string, string>) {
       if (sql.includes('SELECT "id", "first_requested_at"')) {
         return { rows: [...requestWork] };
       }
+      if (sql.includes('array_agg("id"::text)')) {
+        const first = params[1] === '00000000-0000-0000-0000-000000000000';
+        return { rows: first && releaseWork.length > 0 ? [{ keyId: 'key', ids: [...releaseWork] }] : [] };
+      }
+      if (sql.includes('SELECT "id"::text AS "id" FROM "key_release_work"')) {
+        return { rows: releaseWork.map((id) => ({ id })) };
+      }
+      if (sql.includes('DELETE FROM "key_release_work"')) {
+        const done = params[2] as string[];
+        releaseWork.splice(0, Infinity, ...releaseWork.filter((id) => !done.includes(id)));
+        during.taken?.('releases');
+      }
       if (sql.includes('DELETE FROM "address_request_work"')) {
         const done = params[1] as string[];
         requestWork.splice(0, Infinity, ...requestWork.filter(({ id }) => !done.includes(id)));
@@ -80,6 +94,7 @@ function context(env: Record<string, string>) {
   return {
     triggered,
     requestWork,
+    releaseWork,
     cursors,
     marks,
     due,
@@ -109,7 +124,7 @@ describe('bitcoinModule', () => {
     expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
     mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
-    const { value, triggered, requestWork, cursors, marks, due, during } = context({
+    const { value, triggered, requestWork, releaseWork, cursors, marks, due, during } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
@@ -135,6 +150,7 @@ describe('bitcoinModule', () => {
         ['bitcoin.BitcoinRegtest.broadcast', 5000],
         ['bitcoin.BitcoinRegtest.keys', 60000],
         ['bitcoin.BitcoinRegtest.gaps', 60000],
+        ['bitcoin.BitcoinRegtest.releases', 60000],
       ]);
       await module.start?.();
       // The listener uses the sync service's own database URL and wakes the broadcaster: once after it connected,
@@ -147,6 +163,7 @@ describe('bitcoinModule', () => {
         'LISTEN "btc_address_requested"',
         'LISTEN "btc_wallet_keys"',
         'LISTEN "btc_wallet_gaps"',
+        'LISTEN "btc_key_releases"',
       ]);
       const wakes = (kind = 'broadcast') => triggered.filter((job) => job === `bitcoin.BitcoinRegtest.${kind}`).length;
       expect(wakes()).toBe(1);
@@ -155,6 +172,7 @@ describe('bitcoinModule', () => {
         ['btc_address_requested', 'addresses'],
         ['btc_wallet_keys', 'keys'],
         ['btc_wallet_gaps', 'gaps'],
+        ['btc_key_releases', 'releases'],
       ]) {
         const before = wakes(kind);
         listen.emit('notification', { channel, payload: 'Bitcoin:work' });
@@ -204,15 +222,17 @@ describe('bitcoinModule', () => {
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
       expect(wakes()).toBe(3);
-      // The jobs of the public keys and of the gaps need the database alone.
+      // The jobs of the public keys, of the gaps and of the bound keys need the database alone.
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
       await expect(module.jobs[5].run()).resolves.toBeUndefined();
+      await expect(module.jobs[6].run()).resolves.toBeUndefined();
       // The event of some work is lost, and a notification of its channel comes while the job works on it: of the job's own
       // writes, or of a further request. The lost event is logged, and the notification announces the work it names.
       const work = {
         requests: [2, 'btc_address_requested', (id: string) => requestWork.push({ id, at: new Date() })],
         wallets_left: [4, 'btc_wallet_keys', (id: string) => marks.set('wallets_left', id)],
         gaps_left: [5, 'btc_wallet_gaps', (id: string) => marks.set('gaps_left', id)],
+        releases: [6, 'btc_key_releases', (id: string) => releaseWork.push(id)],
       } as const;
       /** The defects each job logged: in the run with the lost event, the one after it, and for an event that came late. */
       const logged: Record<string, number[]> = {};
@@ -233,7 +253,7 @@ describe('bitcoinModule', () => {
         };
         await count();
         await count();
-        expect([requestWork.length, marks.size]).toEqual([0, 0]);
+        expect([requestWork.length, marks.size, releaseWork.length]).toEqual([0, 0, 0]);
         // A notification still on its way when the job reads the work it announces arrives before the job judges it.
         leave('late');
         const query = listen.query.bind(listen);
@@ -246,15 +266,15 @@ describe('bitcoinModule', () => {
         // Work the listener finds when it connects, and work of another id, lost in a run a notification woke.
         leave('present');
         listen.emit('error', new Error('connection reset'));
-        const connects = wakes(['', '', 'addresses', '', 'keys', 'gaps'][index]);
-        await pollUntil(() => wakes(['', '', 'addresses', '', 'keys', 'gaps'][index]) > connects);
+        const connects = wakes(['', '', 'addresses', '', 'keys', 'gaps', 'releases'][index]);
+        await pollUntil(() => wakes(['', '', 'addresses', '', 'keys', 'gaps', 'releases'][index]) > connects);
         await count();
         leave('lost too');
         listen.emit('notification', { channel, payload: 'BitcoinRegtest:another' });
         await count();
       }
       const expected = [1, 1, 1, 1, 2];
-      expect(logged).toEqual({ requests: expected, wallets_left: expected, gaps_left: expected });
+      expect(logged).toEqual({ requests: expected, wallets_left: expected, gaps_left: expected, releases: expected });
       // At the time a wallet was planned for, its row is no lost event; the one of a wallet that was added is.
       value.log.entries.length = 0;
       due.set('a-planned', true);

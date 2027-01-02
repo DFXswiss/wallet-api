@@ -19,6 +19,7 @@ import { bitcoinModule } from '../../src/sync/bitcoin/bitcoin-module';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, parseHeader, scripthash } from '../../src/sync/bitcoin/chain-data';
 import { socketConnector } from '../../src/sync/bitcoin/electrum-client';
+import { presentReleaseWork, releaseBoundKeys } from '../../src/sync/bitcoin/key-releases';
 import { extendWalletGaps, presentGapWork } from '../../src/sync/bitcoin/wallet-gaps';
 import { readSyncConfig } from '../../src/sync/config';
 import { SyncDatabase } from '../../src/sync/database';
@@ -54,7 +55,7 @@ const REGTEST_GENESIS_HEX =
 const LIVE = 'wallet_account_changed';
 const MARKERS = 'wallet_events_test_marker';
 /** The channels that wake the jobs of the sync service. */
-const WORK = ['btc_address_requested', 'btc_wallet_keys', 'btc_wallet_gaps'];
+const WORK = ['btc_address_requested', 'btc_wallet_keys', 'btc_wallet_gaps', 'btc_key_releases'];
 
 const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
 
@@ -143,6 +144,7 @@ describe('the events of the wallets (Postgres)', () => {
       'account_key_address',
       'account_gap_work',
       'address_request_work',
+      'key_release_work',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }
@@ -183,6 +185,7 @@ describe('the events of the wallets (Postgres)', () => {
       btc_address_requested: requests.map(({ id }: { id: string }) => id).sort(),
       btc_wallet_keys: (await presentKeyWork(syncDb, REGTEST)).sort(),
       btc_wallet_gaps: (await presentGapWork(syncDb, REGTEST)).sort(),
+      btc_key_releases: (await presentReleaseWork(syncDb, REGTEST)).sort(),
     };
   }
 
@@ -262,7 +265,11 @@ describe('the events of the wallets (Postgres)', () => {
       expect(await listed(id)).toMatchObject({ device: { bound: false }, spendableScriptTypes: [] });
       const bound = await notified(() => service.bindDevice(ACCOUNT, id, body));
       // Its addresses leave the count of the cap, so the wallets of the account may have room.
-      expect(bound).toEqual({ live: chain(ACCOUNT), work: [`btc_wallet_gaps ${REGTEST}`] });
+      // And the payments others prepared from its key end.
+      expect(bound).toEqual({
+        live: chain(ACCOUNT),
+        work: [`btc_key_releases ${REGTEST}`, `btc_wallet_gaps ${REGTEST}`],
+      });
       expect(await listed(id)).toMatchObject({ device: { bound: true }, spendableScriptTypes: ['wpkh'] });
     });
 
@@ -392,7 +399,13 @@ describe('the events of the wallets (Postgres)', () => {
         // The requests the job of the gaps made.
         await owner.query(`DELETE FROM "address_request_work"`);
         await extendWalletGaps(syncDb, REGTEST);
-        expect(await present()).toEqual({ btc_address_requested: [], btc_wallet_keys: [], btc_wallet_gaps: [] });
+        await releaseBoundKeys(syncDb, REGTEST);
+        expect(await present()).toEqual({
+          btc_address_requested: [],
+          btc_wallet_keys: [],
+          btc_wallet_gaps: [],
+          btc_key_releases: [],
+        });
       };
       /** Every row `write` left is named; answers how many there are per channel. */
       const left = async (write: () => Promise<unknown>): Promise<number[]> => {
@@ -410,12 +423,14 @@ describe('the events of the wallets (Postgres)', () => {
         await left(async () => {
           id = await watch();
         }),
-      ).toEqual([expect.any(Number), 0, 1]);
+      ).toEqual([expect.any(Number), 0, 1, 0]);
       await syncWrites(owner, true);
       await follow();
-      // The proof leaves work for the account.
+      // The proof leaves work for the account and for the key.
       const body = await proof(ACCOUNT, id);
-      expect((await left(() => service.bindDevice(ACCOUNT, id, body)))[2]).toBeGreaterThan(0);
+      const [, , gaps, releases] = await left(() => service.bindDevice(ACCOUNT, id, body));
+      expect(gaps).toBeGreaterThan(0);
+      expect(releases).toBe(1);
       // An address gets its first transaction, and a sync of an earlier image takes the keys of two.
       await notified(() => fund(deviceAddress(0, 0)));
       const marks = await owner.query(
@@ -452,15 +467,18 @@ describe('the events of the wallets (Postgres)', () => {
       expect((await notified(() => send.cancel(ACCOUNT, REGTEST, prepareId).catch(() => undefined))).live).toEqual([]);
     });
 
-    it('tell every account whose payment a proof ends', async () => {
+    it('tell every account whose payment the job ends that a proof wakes', async () => {
       const address = deviceAddress(0, 0);
       const id = await watch();
       await service.createAddressWallet(THIRD, { blockchain: REGTEST, addresses: [address] });
       await fund(address);
       await send.prepare(THIRD, REGTEST, ofAddress(address));
       const body = await proof(ACCOUNT, id);
-      const { live } = await notified(() => service.bindDevice(ACCOUNT, id, body));
-      expect([...live].sort()).toEqual(chain(ACCOUNT, THIRD));
+      const bound = await notified(() => service.bindDevice(ACCOUNT, id, body));
+      expect(bound.live).toEqual(chain(ACCOUNT));
+      expect(bound.work).toContain(`btc_key_releases ${REGTEST}`);
+      expect((await notified(() => releaseBoundKeys(syncDb, REGTEST))).live).toEqual(chain(THIRD));
+      expect((await notified(() => releaseBoundKeys(syncDb, REGTEST))).live).toEqual([]);
     });
   });
 
@@ -950,6 +968,25 @@ describe('the events of the wallets (Postgres)', () => {
         expect(defects()).toEqual([lost('gaps', expected)]);
       }, 60_000);
 
+      it('are logged for a proof, whose work the run does all the same, and no announced one is', async () => {
+        pay([]);
+        const [id, other] = [await watch(), await watch(OTHER)];
+        const run = await manual('releases');
+        const bind = async (account: string, wallet: string) => {
+          const body = await proof(account, wallet);
+          return () => service.bindDevice(account, wallet, body);
+        };
+        await change(false, await bind(ACCOUNT, id));
+        expect(await count('key_release_work')).toBe(1);
+        await run('releases');
+        expect(defects()).toEqual([lost('releases')]);
+        expect(await count('key_release_work')).toBe(0);
+        await change(true, await bind(OTHER, other));
+        await run('releases');
+        expect(await count('key_release_work')).toBe(0);
+        expect(defects()).toHaveLength(1);
+      }, 60_000);
+
       it('are logged in the run at the time a wallet was planned for, whose own row is no lost event', async () => {
         pay([]);
         const id = await watch();
@@ -1067,6 +1104,27 @@ describe('the events of the wallets (Postgres)', () => {
         await pollUntil(async () => (await presentGapWork(syncDb, REGTEST)).length === 0, 20);
         expect([...failing.values()]).toEqual([0, 0]);
         expect([failures('gaps'), failures('addresses')]).toEqual([2, 2]);
+        expect(log.messages('warn')).toEqual([]);
+      }, 60_000);
+
+      it('of the job a proof wakes, the payment of another account ends', async () => {
+        pay([]);
+        await start(unreliable());
+        failing.set('UPDATE "bitcoin_prepared_payment" SET "expires_at"', 2);
+        const id = await watch();
+        await owner.query(
+          `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+             "amount", "fee", "fee_rate", "expires_at")
+           VALUES ($1, $2, $3, 'x', $4, '[]', 1, 1, 1, now() + interval '5 minutes')`,
+          [THIRD, REGTEST, 'dd'.repeat(32), JSON.stringify([{ address: deviceAddress(0, 0) }])],
+        );
+        await service.bindDevice(ACCOUNT, id, await proof(ACCOUNT, id));
+        await pollUntil(async () => (await presentReleaseWork(syncDb, REGTEST)).length === 0, 20);
+        expect([...failing.values()]).toEqual([0]);
+        expect(failures('releases')).toBe(2);
+        expect(await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"`)).toEqual([
+          { ended: true },
+        ]);
         expect(log.messages('warn')).toEqual([]);
       }, 60_000);
 

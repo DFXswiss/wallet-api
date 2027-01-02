@@ -45,7 +45,14 @@ import {
   parseExtendedKey,
   publicKeyAddresses,
 } from './wallet-keys';
-import { ReceiveMissing, ReceiveAddress, ReceiveView, receiveAddress } from './receive-address';
+import {
+  ReceiveMissing,
+  ReceiveAddress,
+  ReceiveView,
+  deriveLacking,
+  readFailed,
+  receiveAddress,
+} from './receive-address';
 import {
   WalletAddressRow,
   WalletDescriptorRow,
@@ -228,7 +235,9 @@ function addressScriptType(type: string): FixedAddress['scriptType'] {
 /**
  * The receive address of an `xpub` wallet from its addresses and what the account sees of one another wallet of it holds
  * (`receiveAddress`). `derived` holds what the request derived for the wallet, of both chains every address its top-up
- * found missing.
+ * found missing; without a top-up (`toppedUp` false) it is derived here, as far as its bound allows (`deriveLacking`).
+ * Then `waiting` says that the wallet lacks addresses a top-up will add or look at; beyond the bound no address is named,
+ * because a used one may follow.
  */
 function receiveOf(
   row: WalletRow,
@@ -236,15 +245,31 @@ function receiveOf(
   elsewhere: (address: string) => WalletAddressRow | undefined,
   stopped: boolean,
   derived: DerivedAddresses,
-): ReceiveView & { scanEnded: boolean; keyId: string } {
+  toppedUp: boolean,
+): ReceiveView & { scanEnded: boolean; keyId: string; waiting: boolean } {
   // The descriptor was checked when the wallet was stored, on its blockchain.
   const network = bitcoinNetwork(row.blockchain) as BitcoinNetwork;
   const descriptor = parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, {
     anyOrigin: true,
   });
+  const keyId = accountKeyId(descriptor.scriptType, descriptorAccountKey(descriptor));
+  const ofChain = (chain: 0 | 1) =>
+    new Map(addresses.filter((entry) => entry.chain === chain).map((entry) => [entry.index as number, entry]));
+  const own = ofChain(0);
+  const lacking = toppedUp ? 'held' : deriveLacking(descriptor, [own, ofChain(1)], elsewhere, derived);
+  if (lacking === 'too-many') {
+    const failed = addresses.some((entry) => readFailed(entry, row.bound));
+    return {
+      receive: null,
+      receiveMissing: failed ? 'sync-error' : 'scanning',
+      scanEnded: false,
+      keyId,
+      waiting: true,
+    };
+  }
   const view = receiveAddress({
     descriptor,
-    own: new Map(addresses.filter((entry) => entry.chain === 0).map((entry) => [entry.index as number, entry])),
+    own,
     change: [
       ...addresses.filter((entry) => entry.chain === 1),
       ...[...derived.values()].flatMap((entry) => (entry.chain === 1 && elsewhere(entry.address)) || []),
@@ -255,7 +280,7 @@ function receiveOf(
     bound: row.bound,
     derived,
   });
-  return { ...view, keyId: accountKeyId(descriptor.scriptType, descriptorAccountKey(descriptor)) };
+  return { ...view, keyId, waiting: lacking === 'waiting' };
 }
 
 function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddressRow[]): WalletSyncState {
@@ -375,14 +400,24 @@ export class WalletsService {
    * it by that row alone. The top-up stores it for the addresses of the gap; a transaction committed between the top-up
    * and the reads can move the receive address behind them, to one no wallet holds: then both run once more (`again`),
    * and what is still not a row of the wallet is stored on its own (`WalletsStore.storeDerived`).
+   *
+   * With `proven`, the bound `xpub` wallet whose proof is answered, the top-up is left to the job `.gaps`, which the
+   * proof woke: it derives every address other wallets of the account hold, whose number only the cap of the account
+   * bounds. Of the wallets of `account_wallet` only this one is listed then, from what is stored. While it lacks an
+   * address it is `syncing`, and the account gets an event with every address the job adds.
    */
   private async all(
     walletAccountId: string,
     derived = new RequestAddresses(),
     again = true,
+    proven?: string,
   ): Promise<{ items: WalletView[] }> {
-    const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, derived);
-    const [createdAt, rows, allDescriptors, allAddresses, seeds, keys] = await Promise.all([
+    const toppedUp = proven === undefined;
+    // No cap stops a bound wallet.
+    const stopped = toppedUp
+      ? await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, derived)
+      : new Set<string>();
+    const [createdAt, allRows, allDescriptors, allAddresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
       this.store.wallets(walletAccountId),
       this.store.descriptors(walletAccountId),
@@ -390,6 +425,7 @@ export class WalletsService {
       this.secrets.list(walletAccountId, 'imported-seed'),
       this.secrets.list(walletAccountId, 'private-key'),
     ]);
+    const rows = toppedUp ? allRows : allRows.filter((row) => row.id === proven);
     const shown = (blockchain: string) => this.networks.answers(blockchain);
     const descriptors = allDescriptors.filter((row) => shown(row.blockchain));
     const addresses = allAddresses.filter((row) => shown(row.blockchain));
@@ -412,6 +448,7 @@ export class WalletsService {
     // The addresses of an `xpub` wallet's key that another wallet of the account holds: not of its list, but of its state.
     const heldElsewhere = new Map<string, WalletAddressRow[]>();
     const scanned: string[] = [];
+    const waitingWallets = new Set<string>();
     const unstored: { blockchain: string; keyId: string; address: string; held: boolean }[] = [];
     for (const row of rows.filter((entry) => entry.kind === 'xpub')) {
       if (!shown(row.blockchain)) {
@@ -420,14 +457,18 @@ export class WalletsService {
         continue;
       }
       const known = (address: string) => byAddress.get(`${row.blockchain}/${address}`);
-      const { receive, receiveMissing, scanEnded, keyId } = receiveOf(
+      const { receive, receiveMissing, scanEnded, keyId, waiting } = receiveOf(
         row,
         ofWallet(row.id),
         known,
         stopped.has(row.id),
         derived.of(row.id),
+        toppedUp,
       );
       receives.set(row.id, { receive, receiveMissing });
+      if (waiting) {
+        waitingWallets.add(row.id);
+      }
       heldElsewhere.set(
         row.id,
         [...derived.of(row.id).values()].flatMap(({ address }) => known(address) ?? []),
@@ -473,6 +514,7 @@ export class WalletsService {
           ? { device: { bound: xpub.bound } }
           : {};
       const spendable = !watchOnly && (kind === 'passkey' || scriptTypes.includes(SPENDABLE)) ? [SPENDABLE] : [];
+      const syncState = syncStateOf(ownDescriptors, [...ownAddresses, ...((xpub && heldElsewhere.get(xpub.id)) ?? [])]);
       return {
         id: id ?? PASSKEY_WALLET_ID,
         kind,
@@ -495,7 +537,9 @@ export class WalletsService {
         syncState:
           id !== null && stopped.has(id) && (row === undefined || rowShown)
             ? 'error'
-            : syncStateOf(ownDescriptors, [...ownAddresses, ...((xpub && heldElsewhere.get(xpub.id)) ?? [])]),
+            : id !== null && waitingWallets.has(id) && syncState !== 'error'
+              ? 'syncing'
+              : syncState,
         descriptor: rowShown ? (row.descriptor ?? null) : null,
         descriptors: ownDescriptors.map((row) => ({
           descriptorId: row.id,
@@ -543,6 +587,12 @@ export class WalletsService {
   /** The view of one wallet of the account, right after it was stored, as the list shows it. */
   private async one(walletAccountId: string, id: string, derived?: RequestAddresses): Promise<WalletView> {
     const { items } = await this.all(walletAccountId, derived);
+    return items.find((item) => item.id === id) as WalletView;
+  }
+
+  /** The view of the `xpub` wallet a proof just bound: the one of the list, but for what the job `.gaps` still adds. */
+  private async proven(walletAccountId: string, id: string, derived: RequestAddresses): Promise<WalletView> {
+    const { items } = await this.all(walletAccountId, derived, false, id);
     return items.find((item) => item.id === id) as WalletView;
   }
 
@@ -845,7 +895,10 @@ export class WalletsService {
   /**
    * Binds an `xpub` wallet to the account with a proof of its key: a Bitcoin signed message over the challenge by the
    * key of its first receive address. A key another wallet account had bound moves to this one. Answers the wallet as the
-   * list shows it. 400 `ProofInvalid` for a wrong, expired or used proof; a wrong signature leaves the challenge usable.
+   * list shows it. The request stores the binding, from which the key is this account's, and leaves the work that grows
+   * with the addresses to the sync service in the same transaction: the missing addresses of the wallet to the job
+   * `.gaps`, the end of the payments others had prepared from the key to the job `.releases`. 400 `ProofInvalid` for a
+   * wrong, expired or used proof; a wrong signature leaves the challenge usable.
    */
   async bindDevice(
     walletAccountId: string,
@@ -869,7 +922,7 @@ export class WalletsService {
     if (bound !== true) {
       throw bound === 'not-found' ? walletError(404, 'WalletNotFound') : walletError(400, 'ProofInvalid');
     }
-    return this.one(walletAccountId, wallet.id, derived);
+    return this.proven(walletAccountId, wallet.id, derived);
   }
 
   /**

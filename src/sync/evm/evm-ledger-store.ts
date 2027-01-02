@@ -111,7 +111,8 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks.
+ * next run of `changes` reads the new blocks. What the contracts of `dEUROFrankencoin` held of an address above the block
+ * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
@@ -152,6 +153,43 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
         forkHeight,
       ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
+  }
+  if (network === 'Ethereum') {
+    await rollBackStates(tx, forkHeight);
+  }
+}
+
+/** States above a block one statement reads from their index. */
+export const STATES_ABOVE_PAGE = 10_000;
+
+/**
+ * Sets the height of the states above this block to 0. First it reads which ones they are, page by page from the index
+ * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
+ * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
+ * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.)
+ */
+async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
+  const above: string[] = [];
+  let last = { height: String(forkHeight + 1), address: '' };
+  let rows: (typeof last)[];
+  do {
+    rows = await tx.query(
+      `SELECT "height", "address" FROM "deuro_frankencoin_account" WHERE ("height", "address") > ($1::bigint, $2::text)
+       ORDER BY "height", "address" LIMIT ${STATES_ABOVE_PAGE}`,
+      [last.height, last.address],
+    );
+    rows.forEach(({ address }) => above.push(address));
+    last = rows.at(-1);
+  } while (rows.length === STATES_ABOVE_PAGE);
+  above.sort();
+  for (let at = 0; at < above.length; at += ROLL_BACK_ROWS) {
+    await tx.query(
+      `UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" IN (
+         SELECT "address" FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[])
+         ORDER BY "address" FOR UPDATE
+       )`,
+      [above.slice(at, at + ROLL_BACK_ROWS)],
+    );
   }
 }
 

@@ -1,19 +1,36 @@
-import { DataSource } from 'typeorm';
+import { DataSource, QueryRunner } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import { accountKeyId, descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT } from '../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { TABLE_LOCK_TIMEOUT_MS, lockTables } from '../../src/database/migration-steps';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
+import {
+  DEVICE_ACCOUNT_INDEXES,
+  DeviceAccountIndexes1799578200000,
+  KEY_ADDRESS_BATCH,
+} from '../../src/migrations/1799578200000-DeviceAccountIndexes';
 import { syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
 import { SyncDatabase } from '../../src/sync/database';
 import { testAccount } from './support/chain-fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
 import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 const WALLET = '00000000-0000-4000-8000-0000000000e2';
+
+/** Both migrations of the feature, in the order of the runner and back. */
+const up = async (runner: QueryRunner) => {
+  await new DeviceAccounts1799470000000().up(runner);
+  await new DeviceAccountIndexes1799578200000().up(runner);
+};
+const down = async (runner: QueryRunner) => {
+  await new DeviceAccountIndexes1799578200000().down(runner);
+  await new DeviceAccounts1799470000000().down(runner);
+};
 
 const present = async (source: DataSource) => {
   const [row] = await source.query(
@@ -21,6 +38,7 @@ const present = async (source: DataSource) => {
             to_regclass('key_proof_challenge') IS NOT NULL AS "challenge",
             to_regclass('account_gap_work') IS NOT NULL AS "gapWork",
             to_regclass('address_request_work') IS NOT NULL AS "requestWork",
+            to_regclass('key_release_work') IS NOT NULL AS "releaseWork",
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
@@ -38,12 +56,14 @@ const present = async (source: DataSource) => {
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
             to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
             (SELECT count(*)::int FROM pg_trigger
-             WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched')
-               OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
+             WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched',
+               'key_bound') OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
             (SELECT count(*)::int FROM pg_proc
              WHERE "proname" LIKE 'wallet_address_%' OR "proname" LIKE 'account_key_%'
                OR "proname" LIKE 'wallet_view_%' OR "proname" LIKE 'address_requested%'
-               OR "proname" = 'bitcoin_payment_addresses') AS "functions"`,
+               OR "proname" IN ('bitcoin_payment_addresses', 'key_bound')) AS "functions",
+            (SELECT count(*)::int FROM pg_constraint
+             WHERE "conrelid" = 'account_wallet_address'::regclass AND NOT "convalidated") AS "unvalidated"`,
   );
   return row;
 };
@@ -66,7 +86,38 @@ const columnUpdate = async (
   return row.may;
 };
 
-describe('migration DeviceAccounts1799470000000', () => {
+const ABSENT = {
+  binding: false,
+  challenge: false,
+  gapWork: false,
+  requestWork: false,
+  releaseWork: false,
+  columns: 0,
+  indexes: 0,
+  earlierIndex: true,
+  keyAddresses: false,
+  triggers: 0,
+  functions: 0,
+  unvalidated: 0,
+};
+const PRESENT = {
+  binding: true,
+  challenge: true,
+  gapWork: true,
+  requestWork: true,
+  releaseWork: true,
+  columns: 16,
+  indexes: 11,
+  earlierIndex: false,
+  keyAddresses: true,
+  triggers: 21,
+  functions: 23,
+  unvalidated: 0,
+};
+/** After the first migration alone: the index of its own new table, and the checks of the rows from before to come. */
+const CATALOG = { ...PRESENT, indexes: 1, earlierIndex: true, unvalidated: 2 };
+
+describe('the migrations DeviceAccounts1799470000000 and DeviceAccountIndexes1799578200000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -95,6 +146,9 @@ describe('migration DeviceAccounts1799470000000', () => {
     // And for the address job.
     expect(await privileges(source, API_ROLE, 'address_request_work')).toEqual(['INSERT']);
     expect(await privileges(source, SYNC_ROLE, 'address_request_work')).toEqual(['SELECT', 'INSERT', 'DELETE']);
+    // And for the job that ends the payments of others from a bound key.
+    expect(await privileges(source, API_ROLE, 'key_release_work')).toEqual(['INSERT']);
+    expect(await privileges(source, SYNC_ROLE, 'key_release_work')).toEqual(['SELECT', 'DELETE']);
     // But which wallet is bound with a key, and what the job of the gaps reads and ends as a top-up of wallet-api does.
     const columns = async (table: string, privilege: string): Promise<string[]> => {
       const [row] = await source.query(
@@ -282,36 +336,20 @@ describe('migration DeviceAccounts1799470000000', () => {
   it('goes down and up again, with the keys of the addresses derived before', async () => {
     const runner = source.createQueryRunner();
     try {
+      await new DeviceAccountIndexes1799578200000().down(runner);
+      expect(await present(source)).toEqual({ ...CATALOG, unvalidated: 0 });
       await new DeviceAccounts1799470000000().down(runner);
-      expect(await present(source)).toEqual({
-        binding: false,
-        challenge: false,
-        gapWork: false,
-        requestWork: false,
-        columns: 0,
-        indexes: 0,
-        earlierIndex: true,
-        keyAddresses: false,
-        triggers: 0,
-        functions: 0,
-      });
+      expect(await present(source)).toEqual(ABSENT);
       const key = '3'.repeat(130);
       await wallet('k4', 'wpkh', ['w4', 'w5']);
       await descriptor('wpkh(three)', key, 'd4');
       await descriptor('tr(four)', '4'.repeat(130), 'd5');
       await new DeviceAccounts1799470000000().up(runner);
-      expect(await present(source)).toEqual({
-        binding: true,
-        challenge: true,
-        gapWork: true,
-        requestWork: true,
-        columns: 16,
-        indexes: 11,
-        earlierIndex: false,
-        keyAddresses: true,
-        triggers: 20,
-        functions: 22,
-      });
+      expect(await present(source)).toEqual(CATALOG);
+      // The first one reads no row; an address written from here on is stored by the triggers.
+      expect(await keys()).toEqual({});
+      await new DeviceAccountIndexes1799578200000().up(runner);
+      expect(await present(source)).toEqual(PRESENT);
       expect(await keys()).toEqual({
         w1: accountKeyId('wpkh', 'k3'),
         w4: accountKeyId('wpkh', 'k4'),
@@ -335,7 +373,7 @@ describe('migration DeviceAccounts1799470000000', () => {
     const runner = source.createQueryRunner();
     try {
       await source.query(`DELETE FROM "account_wallet"`);
-      await new DeviceAccounts1799470000000().down(runner);
+      await down(runner);
       const add = async (kind: string, descriptor: string | null, accountKey: string | null): Promise<string> =>
         (
           await source.query(
@@ -377,7 +415,7 @@ describe('migration DeviceAccounts1799470000000', () => {
           );
         }
       }
-      await new DeviceAccounts1799470000000().up(runner);
+      await up(runner);
       const jobs = async () => {
         await syncAddressKeys(syncDb, network);
         await extendWalletGaps(syncDb, REGTEST);
@@ -405,5 +443,288 @@ describe('migration DeviceAccounts1799470000000', () => {
       await runner.release();
       await syncDb.close();
     }
+  });
+
+  describe('the indexes and the rows from before, outside the transaction of the run', () => {
+    const NAMES = DEVICE_ACCOUNT_INDEXES.map(({ name }) => name);
+    /** The indexes of the migration that exist, by name: their object id, whether Postgres reads them, their definition. */
+    const built = async (): Promise<Record<string, { oid: string; valid: boolean; definition: string }>> => {
+      const rows: { name: string; oid: string; valid: boolean; definition: string }[] = await source.query(
+        `SELECT c."relname" AS "name", c."oid"::text AS "oid", i."indisvalid" AND i."indisready" AS "valid",
+           pg_get_indexdef(c."oid") AS "definition"
+         FROM pg_index i JOIN pg_class c ON c."oid" = i."indexrelid" WHERE c."relname" = ANY($1::text[])`,
+        [NAMES],
+      );
+      return Object.fromEntries(rows.map(({ name, ...index }) => [name, index]));
+    };
+    const valid = async () =>
+      Object.entries(await built())
+        .filter(([, index]) => index.valid)
+        .map(([name]) => name)
+        .sort();
+    const all = [...NAMES].sort();
+    /** An index of the migration that a build left invalid, with another definition; it goes with a column of the migration too. */
+    const leftover = async (name: string) => {
+      await source.query(`DROP INDEX IF EXISTS "${name}"`);
+      await expect(
+        source.query(`CREATE UNIQUE INDEX CONCURRENTLY "${name}" ON "account_wallet_address" ("script_type")
+           WHERE NOT "used"`),
+      ).rejects.toThrow('could not create unique index');
+    };
+    let runner: QueryRunner;
+
+    beforeEach(async () => {
+      runner = source.createQueryRunner();
+      await source.query(`DELETE FROM "account_wallet"`);
+      await source.query(`DELETE FROM "btc_watched_address"`);
+      await source.query(`DELETE FROM "btc_wallet_descriptor"`);
+      await source.query(`DELETE FROM "account_key_address"`);
+      await source.query(`DELETE FROM "account_gap_work"`);
+    });
+
+    afterEach(async () => {
+      if (runner.isTransactionActive) {
+        await runner.rollbackTransaction();
+      }
+      await runner.release();
+    });
+
+    it('commits the run before its work and leaves a transaction open for the runner, up and down', async () => {
+      const migration = new DeviceAccountIndexes1799578200000();
+      const probe = '00000000-0000-4000-8000-0000000000b1';
+      const committed = async () =>
+        (await source.query(`SELECT 1 FROM "wallet_account" WHERE "id" = $1`, [probe])).length > 0;
+      expect(await valid()).toEqual(all);
+      await runner.startTransaction();
+      await runner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [probe]);
+      await migration.down(runner);
+      expect([await committed(), runner.isTransactionActive, await built()]).toEqual([true, true, {}]);
+      await runner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [probe]);
+      await migration.up(runner);
+      expect([await committed(), runner.isTransactionActive, await valid()]).toEqual([false, true, all]);
+    });
+
+    it('goes down and up on a database without a row', async () => {
+      await down(runner);
+      expect(await present(source)).toEqual(ABSENT);
+      await up(runner);
+      expect(await present(source)).toEqual(PRESENT);
+      expect(await valid()).toEqual(all);
+      expect(await source.query(`SELECT * FROM "account_key_address"`)).toEqual([]);
+      expect(await source.query(`SELECT * FROM "account_gap_work"`)).toEqual([]);
+    });
+
+    it('stores the key of every address from before in several batches, and keeps the one that is there', async () => {
+      const [first, second] = ['5'.repeat(130), '6'.repeat(130)];
+      const count = KEY_ADDRESS_BATCH + 7;
+      await down(runner);
+      await wallet(
+        'b1',
+        'wpkh',
+        Array.from({ length: count }, (_v, index) => `a${index}`),
+      );
+      const id = await descriptor('wpkh(first)', first, 'x');
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         SELECT 'BitcoinRegtest', 'c' || n, $1, 0, n FROM generate_series(1, $2::int) n`,
+        [id, count],
+      );
+      await descriptor('tr(second)', second, 'y');
+      // Held by a wallet and derived by a descriptor of another key: the wallet comes first, as in one statement.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ('BitcoinRegtest', 'a3', $1, 0, 900000)`,
+        [id],
+      );
+      await new DeviceAccounts1799470000000().up(runner);
+      const reads: string[] = [];
+      const query = runner.query.bind(runner);
+      const spy = jest.spyOn(runner, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('"batch"')) {
+          reads.push(sql);
+        }
+        return query(sql, params);
+      });
+      await new DeviceAccountIndexes1799578200000().up(runner);
+      spy.mockRestore();
+      // Two full or partial batches and the empty one, for each of the two tables.
+      expect(reads).toHaveLength(6);
+      const stored = await source.query(
+        `SELECT "key_id" AS "key", count(*)::int AS "count" FROM "account_key_address" GROUP BY 1 ORDER BY 2, 1`,
+      );
+      expect(new Map(stored.map((row: { key: string; count: number }) => [row.key, row.count]))).toEqual(
+        new Map([
+          [accountKeyId('wpkh', 'b1'), count],
+          [accountKeyId('wpkh', first), count + 1],
+        ]),
+      );
+      expect((await keys()).a3).toBe(accountKeyId('wpkh', 'b1'));
+      expect(await source.query(`SELECT "blockchain", "wallet_account_id" FROM "account_gap_work"`)).toEqual([
+        { blockchain: 'BitcoinRegtest', wallet_account_id: ACCOUNT },
+      ]);
+    }, 60_000);
+
+    it('is repeated after an interruption: its rows stay, an invalid index is built again and a valid one kept', async () => {
+      await down(runner);
+      await wallet('b2', 'wpkh', ['r1', 'r2']);
+      await new DeviceAccounts1799470000000().up(runner);
+      const query = runner.query.bind(runner);
+      const spy = jest.spyOn(runner, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('IDX_account_wallet_address_waiting')) {
+          throw new Error('the container stops');
+        }
+        return query(sql, params);
+      });
+      await runner.startTransaction();
+      await expect(new DeviceAccountIndexes1799578200000().up(runner)).rejects.toThrow('the container stops');
+      spy.mockRestore();
+      await runner.rollbackTransaction();
+      const before = await built();
+      expect(Object.keys(before)).toHaveLength(NAMES.indexOf('IDX_account_wallet_address_waiting'));
+      await leftover('IDX_account_wallet_address_free');
+      expect((await built()).IDX_account_wallet_address_free.valid).toBe(false);
+      await new DeviceAccountIndexes1799578200000().up(runner);
+      const after = await built();
+      expect(await valid()).toEqual(all);
+      expect(after.IDX_account_wallet_address_free.definition).not.toContain('UNIQUE');
+      for (const name of Object.keys(before)) {
+        expect(after[name]).toEqual(before[name]);
+      }
+      expect(Object.keys(await keys()).sort()).toEqual(['r1', 'r2']);
+      expect(await present(source)).toEqual(PRESENT);
+      // And once more over a finished one.
+      await new DeviceAccountIndexes1799578200000().up(runner);
+      expect(await built()).toEqual(after);
+    });
+
+    it('leaves nothing behind when the first one goes down after the second did a part of its work', async () => {
+      await wallet('b3', 'wpkh', ['p1', 'p2']);
+      await leftover('IDX_account_wallet_address_free');
+      // The concurrent build of the earlier index, in the `down` of the second one, was interrupted as well.
+      await leftover('IDX_account_wallet_address_address');
+      await new DeviceAccounts1799470000000().down(runner);
+      expect([await present(source), await built()]).toEqual([ABSENT, {}]);
+      const [{ definition }] = await source.query(
+        `SELECT pg_get_indexdef('"IDX_account_wallet_address_address"'::regclass) AS "definition"`,
+      );
+      expect(definition).toMatch(/^CREATE INDEX .*\(blockchain, address\)$/);
+      await up(runner);
+      expect(await present(source)).toEqual(PRESENT);
+    });
+
+    it('stops no read and no write of a table while it works', async () => {
+      await wallet('b4', 'wpkh', ['l1', 'l2']);
+      await new DeviceAccountIndexes1799578200000().down(runner);
+      // What the open transaction of a service holds while it reads and writes: the strongest lock it lets others take is
+      // the one of a concurrent build.
+      const strong: string[] = [];
+      const query = runner.query.bind(runner);
+      const spy = jest.spyOn(runner, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+        // Each statement is a transaction of its own, so the locks are read from within it.
+        if (sql.startsWith('ALTER TABLE') || sql.includes('"batch"')) {
+          await runner.startTransaction();
+          const answer = await query(sql, params);
+          const rows: { mode: string }[] = await query(
+            `SELECT DISTINCT "mode" FROM pg_locks WHERE "pid" = pg_backend_pid() AND "locktype" = 'relation'`,
+          );
+          strong.push(
+            ...rows.map(({ mode }) => mode).filter((mode) => /^(Share|Exclusive|AccessExcl|ShareRow)/.test(mode)),
+          );
+          await runner.commitTransaction();
+          return answer;
+        }
+        if (/ INDEX /.test(sql)) {
+          expect(sql).toContain('CONCURRENTLY');
+        }
+        return query(sql, params);
+      });
+      await new DeviceAccountIndexes1799578200000().up(runner);
+      spy.mockRestore();
+      // `SHARE UPDATE EXCLUSIVE` conflicts with no read and no write of a row.
+      expect(new Set(strong)).toEqual(new Set(['ShareUpdateExclusiveLock']));
+      expect(await present(source)).toEqual(PRESENT);
+    });
+  });
+
+  describe('the table locks of the first one', () => {
+    const LOCKS = [
+      { table: 'btc_utxo', mode: 'ACCESS EXCLUSIVE' },
+      { table: 'btc_watched_address', mode: 'SHARE ROW EXCLUSIVE' },
+    ] as const;
+    let runner: QueryRunner;
+    let other: QueryRunner;
+
+    beforeEach(() => {
+      runner = source.createQueryRunner();
+      other = source.createQueryRunner();
+    });
+
+    afterEach(async () => {
+      for (const each of [other, runner]) {
+        if (each.isTransactionActive) {
+          await each.rollbackTransaction();
+        }
+        await each.release();
+      }
+    });
+
+    const held = async (): Promise<string[]> =>
+      (
+        await runner.query(
+          `SELECT "relation"::regclass::text AS "table" FROM pg_locks
+           WHERE "pid" = pg_backend_pid() AND "mode" IN ('AccessExclusiveLock', 'ShareRowExclusiveLock') ORDER BY 1`,
+        )
+      ).map((row: { table: string }) => row.table);
+    const timeout = async () =>
+      (await runner.query(`SELECT current_setting('lock_timeout') AS "value"`))[0].value as string;
+
+    it('are all taken at once, with the earlier lock timeout after them', async () => {
+      await runner.startTransaction();
+      await runner.query(`SET LOCAL lock_timeout = '7s'`);
+      await lockTables(runner, LOCKS);
+      expect([await held(), await timeout()]).toEqual([['btc_utxo', 'btc_watched_address'], '7s']);
+    });
+
+    it('are given back while another session holds one of the tables, and taken once it ended', async () => {
+      await other.startTransaction();
+      await other.query(`LOCK TABLE "btc_watched_address" IN ROW EXCLUSIVE MODE`);
+      await runner.startTransaction();
+      const locking = lockTables(runner, LOCKS);
+      // The other session writes the table the migration had already: it waits for one attempt at most, in no circle.
+      await pollUntil(
+        async () =>
+          (
+            await source.query(
+              `SELECT 1 FROM pg_locks WHERE "relation" = 'btc_watched_address'::regclass AND NOT "granted"`,
+            )
+          ).length > 0,
+      );
+      await other.query(`DELETE FROM "btc_utxo"`);
+      await other.commitTransaction();
+      await locking;
+      expect(await held()).toEqual(['btc_utxo', 'btc_watched_address']);
+    });
+
+    it('fail the migration after the last attempt, and at once for another error', async () => {
+      await other.startTransaction();
+      await other.query(`LOCK TABLE "btc_watched_address" IN ROW EXCLUSIVE MODE`);
+      await runner.startTransaction();
+      await expect(lockTables(runner, LOCKS, 2)).rejects.toThrow('lock timeout');
+      expect(await held()).toEqual([]);
+      const spy = jest.spyOn(runner, 'query');
+      await expect(lockTables(runner, [{ table: 'no_table', mode: 'ACCESS EXCLUSIVE' }])).rejects.toThrow('no_table');
+      expect(spy.mock.calls.filter(([sql]) => sql.startsWith('LOCK TABLE'))).toHaveLength(1);
+      spy.mockRestore();
+    });
+
+    it('are none without a transaction', async () => {
+      await lockTables(runner, LOCKS);
+      expect(await held()).toEqual([]);
+      // Below the second after which Postgres looks for a deadlock, so none is ever found.
+      const [{ ms }] = await source.query(
+        `SELECT (extract(epoch FROM current_setting('deadlock_timeout')::interval) * 1000)::int AS "ms"`,
+      );
+      expect(TABLE_LOCK_TIMEOUT_MS).toBeLessThan(ms);
+    });
   });
 });

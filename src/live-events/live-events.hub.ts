@@ -2,6 +2,7 @@ import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@ne
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -125,10 +126,14 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    * notified while its routes answer 403 here.
    */
   private serves(kind: LiveEventKind): boolean {
-    return (
-      kind !== 'deuroFrankencoin' ||
-      (this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum'))
-    );
+    switch (kind) {
+      case 'deuroFrankencoin':
+        return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+      case 'evmHead':
+        return this.networks.anyEffective(EVM_NETWORK_IDS);
+      default:
+        return true;
+    }
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {

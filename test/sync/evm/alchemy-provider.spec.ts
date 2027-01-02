@@ -414,6 +414,19 @@ describe('the Alchemy client against the simulator', () => {
     await expect(provider('Ethereum').read(fps, '0x12345678')).rejects.toThrow(EvmProviderUnavailable);
   });
 
+  it('reads a contract at a block it is given, with one request, and not at another one', async () => {
+    const fps: Hex = '0x1ba26788dfde592fec8bcb0eaff472a42be341b2';
+    const block = await provider('Ethereum').block('latest');
+    simulator.requests.length = 0;
+    expect(await provider('Ethereum').read(fps, encodeCall('price()'), block)).toEqual({
+      result: encodeWord(1_350n * COIN),
+      block,
+    });
+    expect(simulator.requests.map(({ method }) => method)).toEqual(['eth_call']);
+    const gone = { ...block, hash: encodeWord(5n) };
+    await expect(provider('Ethereum').read(fps, encodeCall('price()'), gone)).rejects.toThrow(EvmBlockUnknown);
+  });
+
   it('estimates gas, and tells a revert and missing funds from no answer', async () => {
     const rpc = provider('Arbitrum');
     const [usdc] = tokensOf('Arbitrum');
@@ -564,16 +577,22 @@ describe('the Alchemy client with answers of its own', () => {
       const transactions = lists.map((authorizationList) => ({ ...transaction, authorizationList }));
       const block = { number: '0x1', hash: encodeWord(2n), parentHash: encodeWord(3n), timestamp: '0x5', transactions };
       const answer = await answering('Ethereum', [{ result: block }]).blockTransactions(1);
-      return answer.transactions.map(({ authorities }) => authorities);
+      const { hasMoreAuthorities } = answer;
+      return { found: answer.transactions.map(({ authorities }) => authorities), hasMoreAuthorities };
     };
     const broken = [{}, { ...entry, address: '0x1' }, { ...entry, yParity: '0x5' }, { ...entry, r: '0x0' }];
-    expect(await read([...broken, entry], broken, [])).toEqual([[ALICE.address], undefined, undefined]);
-    const full = Array(MAX_AUTHORIZATIONS_PER_BLOCK - 1).fill(entry);
-    expect((await read(full, [entry, entry], [entry])).map((found) => found?.length)).toEqual([
-      full.length,
-      1,
-      undefined,
-    ]);
+    expect(await read([...broken, entry], broken, [])).toEqual({ found: [[ALICE.address], undefined, undefined] });
+    const most = Array(MAX_AUTHORIZATIONS_PER_BLOCK - 1).fill(entry);
+    for (const [lists, lengths, hasMore] of [
+      [[most, [entry], []], [most.length, 1, undefined], undefined],
+      // It says so when one of them was left out.
+      [[most, [entry, entry], []], [most.length, 1, undefined], true],
+      [[most, [entry], [entry]], [most.length, 1, undefined], true],
+    ] as const) {
+      const { found, hasMoreAuthorities } = await read(...(lists as unknown as unknown[][]));
+      expect(found.map((signers) => signers?.length)).toEqual(lengths);
+      expect(hasMoreAuthorities).toBe(hasMore);
+    }
   });
 
   it('takes the lowest priority fee where every block was empty', async () => {
