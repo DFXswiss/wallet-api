@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
 import { LOCK_ACCOUNT_REQUESTS, LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
+import { STATEMENT_TIME } from '../bitcoin/in-flight';
 import { SeedProtection } from '../entities/wallet-account.entity';
 import {
   ENCRYPTED_SECRET_ALG,
@@ -352,14 +353,6 @@ export class EncryptedSecretStore {
       if (pending.length > 0) {
         return 'payment-pending';
       }
-      await manager.query(
-        // By the clock, not by `now()`, the start of this transaction before it waited for the lock: one that ended
-        // meanwhile keeps its time and its reason (`canEnd` in src/bitcoin/bitcoin-send.store.ts).
-        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = 'released'
-         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL
-           AND "end_reason" IS NULL AND "expires_at" > clock_timestamp()`,
-        [id, walletAccountId],
-      );
       // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of
       // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
       // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows
@@ -385,6 +378,20 @@ export class EncryptedSecretStore {
         `SELECT 1 FROM "btc_watched_address" k JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
          WHERE d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
          ORDER BY k."blockchain", k."address" FOR UPDATE OF k`,
+        [id, walletAccountId],
+      );
+      // The prepared payments only after the watch rows, and in the order of their ids: a wallet write that ends the
+      // payments of others (`src/bitcoin/chain/device-account.ts`), which another account may run at the same moment,
+      // locks both in this order, so the two never wait for each other in a circle. The watch rows that go with the seed
+      // take no ownership along: which key derives an address stays stored (`account_key_address`). By the clock, not by
+      // `now()`, the start of this transaction before it waited for its locks: one that ended meanwhile keeps its time
+      // and its reason (`canEnd` in src/bitcoin/bitcoin-send.store.ts).
+      await manager.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = ${STATEMENT_TIME}, "end_reason" = 'released' WHERE "id" IN (
+           SELECT p."id" FROM "bitcoin_prepared_payment" p
+           WHERE p."encrypted_secret_id" = $1 AND p."wallet_account_id" = $2 AND p."submitted_at" IS NULL
+             AND p."end_reason" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
+           ORDER BY p."id" FOR UPDATE)`,
         [id, walletAccountId],
       );
       // A fixed address of a wallet of this account had no request while the account's own descriptor derived it

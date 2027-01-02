@@ -1478,6 +1478,66 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
     });
 
+    // README.md of wallet-api, "Hardware wallets": the coins of a key are read by the key alone, so each sync marks them.
+    it('marks the coins of an address of an xpub wallet and stores what its account sees of the address', async () => {
+      const holder = '00000000-0000-4000-8000-0000000000a7';
+      const keyId = '00000000-0000-4000-8000-0000000000a9';
+      const [address, plain] = [account.address(0, 0), account.address(0, 1)];
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [holder]);
+      const wallet = await one<{ id: string }>(
+        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+         VALUES ($1, 'xpub', 'BitcoinRegtest', $2, 'key') RETURNING "id"`,
+        [holder, account.descriptor],
+      );
+      await insertAddresses(address, plain);
+      await source.query(`UPDATE "btc_watched_address" SET "key_id" = $1 WHERE "address" = $2`, [keyId, address]);
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
+        [holder, address],
+      );
+      await source.query(
+        `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+           "descriptor", "chain", "derivation_index") VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh', $4, 0, 0)`,
+        [wallet.id, holder, address, account.descriptor],
+      );
+      const state = () =>
+        one(
+          `SELECT "sync_state" AS "state", "used", "unconfirmed_balance"::int AS "unconfirmed" FROM "account_wallet_address"`,
+        );
+      const coins = () => source.query(`SELECT "address", "key_id" AS "keyId" FROM "btc_utxo" ORDER BY "vout"`);
+      await connect();
+      await sync.syncAddresses();
+      expect(await state()).toEqual({ state: 'synced', used: false, unconfirmed: 0 });
+      const funding = fundingTx([
+        [address, 1_000n],
+        [plain, 2_000n],
+      ]);
+      addTx(funding);
+      [address, plain].forEach((_, index) => {
+        histories.set(hashOf(0, index), [{ tx_hash: funding.txid, height: 0 }]);
+        unspent.set(hashOf(0, index), [
+          { tx_hash: funding.txid, tx_pos: index, height: 0, value: (index + 1) * 1_000 },
+        ]);
+      });
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'pending'`);
+      expect(await state()).toEqual({ state: 'pending', used: false, unconfirmed: 0 });
+      await sync.syncAddresses();
+      expect(await state()).toEqual({ state: 'synced', used: true, unconfirmed: 1_000 });
+      expect(await coins()).toEqual([
+        { address, keyId },
+        { address: plain, keyId: null },
+      ]);
+      expect(
+        await source.query(`SELECT "address" FROM "btc_address_transaction" WHERE "key_id" = $1`, [keyId]),
+      ).toEqual([{ address }]);
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = $1`,
+        [address],
+      );
+      expect(await state()).toMatchObject({ state: 'refused', used: false });
+      await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet.id]);
+    });
+
     it('extends the gap at most MAX_GAP_ROUNDS times per run, then triggers itself', async () => {
       await addDescriptor();
       const addresses = Array.from({ length: GAP * (MAX_GAP_ROUNDS + 2) }, (_, index) => account.address(0, index));
@@ -4329,10 +4389,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       const address = account.address(0, 0);
       await insertAddresses(address);
       await sync.syncAddresses();
+      expect(sync.unfinished).toBe(false);
       await pay(address, hashOf(0, 0));
-      // Its read is cut by the timeout: a suspect.
+      // Its read is cut by the timeout: a suspect, for which the job is repeated.
       pingTimesOutDuringNextRead();
       await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(sync.unfinished).toBe(true);
       expect(await watched(address)).toMatchObject({ unconfirmed_balance: '0', failed_attempts: 0 });
       // The decision: the control request passes, then another timeout comes first while the suspect is read alone.
       const before = controlRequests();
@@ -4353,6 +4415,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         unconfirmed_balance: '2000',
         failed_attempts: 0,
       });
+      expect(sync.unfinished).toBe(false);
     });
 
     it('sends no further subscription after the timeout, and subscribes the rest in the next run', async () => {

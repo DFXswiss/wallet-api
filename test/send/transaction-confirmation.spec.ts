@@ -88,7 +88,7 @@ async function confirmationSetup(options: { on?: boolean; passwords?: PasswordCo
   ) => {
     expect(purpose).toBe('confirm');
     held.store.confirmations.set(id, { challenge, walletAccountId, sessionKey, expiresAt: Date.now() + 300_000 });
-    return { id, challenge };
+    return { id, challenge, expiresAt: new Date(Date.now() + 300_000) };
   }) as never);
   const confirmations = new TransactionConfirmations(features, passkeys, options.passwords);
   const context = sendSetup({ features, confirmations });

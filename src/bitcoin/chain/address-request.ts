@@ -52,6 +52,16 @@ export const refusedForHistory = (table = ''): string => {
 };
 
 /**
+ * SQL: every coin and transaction of the watched address row `watched` (an alias of `btc_watched_address`) carries the id
+ * of its key: none was ever written, or the last sync wrote them with it (`rows_synced_at`, `rows_key_id`), or it found
+ * none. The trigger `wallet_address_synced` judges the same way. Read from the row alone, whatever their number.
+ */
+export const rowsMarked = (watched: string): string => `(${watched}."synced_at" IS NULL
+  OR COALESCE(${watched}."rows_synced_at" = ${watched}."synced_at", false)
+    AND (COALESCE(${watched}."rows_tx_count" = 0, false)
+      OR COALESCE(${watched}."rows_key_id" = ${watched}."key_id", false)))`;
+
+/**
  * SQL: the row `request` (an alias of `btc_address_request`) expired by its own last request: `windowDays` (a
  * parameter) ago, or `activeWindowDays` ago for an address with activity (transactions or outputs, and not refused for
  * its long history), whether or not the address stays watched for someone else. The expiry of the address itself

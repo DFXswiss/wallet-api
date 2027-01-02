@@ -60,6 +60,32 @@ describe('the swap of a payment', () => {
     expect(await service.swaps(ACCOUNT, NETWORK)).toEqual(new Map([[prepared.txid, SWAP]]));
   });
 
+  it.each([
+    [true, { swap: SWAP }],
+    [false, {}],
+  ])('is answered on the prepared payment of a device account only while it is on (%s)', async (dfxSwap, expected) => {
+    const { service, store } = funded(dfxSwap);
+    jest.spyOn(store, 'preparedOfDevice').mockResolvedValue([
+      {
+        prepareId: 'p',
+        txid: 'ab'.repeat(32),
+        amount: '40000',
+        fee: '200',
+        outputs: [{ address: p2wpkh(3, MAINNET_PARAMS), value: 40_000, kind: 'destination' }],
+        createdAt: new Date(0),
+        expiresAt: new Date(1),
+        replacesTxid: null,
+        replacementKind: null,
+        parentTxid: null,
+        sale: null,
+        swap: SWAP,
+        openCryptoPayId: null,
+      },
+    ]);
+    const [{ status, ...rest }] = await service.outgoing(ACCOUNT, NETWORK, 'wallet');
+    expect([status, 'swap' in rest ? { swap: rest.swap } : {}]).toEqual(['prepared', expected]);
+  });
+
   it('on: still submits a prepared swap whose target DFX stopped offering', async () => {
     const { service, swapTargets } = funded(true);
     const prepared = await service.prepare(ACCOUNT, NETWORK, prepareDto({ swap: SWAP }));

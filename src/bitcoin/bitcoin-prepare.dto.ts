@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Allow, IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { Allow, IsArray, IsBoolean, IsNumber, IsString, ValidateIf } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import {
@@ -55,25 +55,44 @@ export class PaymentSwapDto {
   targetAmount: string;
 }
 
+/** `addresses` and `changeAddress` stay required for a prepare that names no wallet (400 `BadRequest`). */
+const withoutImportId = (dto: { importId?: unknown }) => dto.importId === undefined;
+
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
 // BitcoinService, which answers the documented codes (`AddressInvalid`, `DestinationInvalid`, `AmountInvalid`,
 // `FeeRateChoiceInvalid`, ...).
 export class BitcoinPrepareRequestDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
+    format: 'uuid',
     description:
-      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). The prepare replaces the ' +
+      'A bound `xpub` wallet of the account (README.md "Hardware wallets"), in place of `addresses` and ' +
+      '`changeAddress` and with `bip32Derivation: true`: the payment spends the coins of that wallet only, and the ' +
+      "service chooses the change address. It replaces the account's earlier unsubmitted prepared payments of the wallet.",
+  })
+  // Only kept through the whitelist: the service checks its form (400 `ImportIdInvalid`).
+  @Allow()
+  importId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). Required without `importId`. ' +
+      'The prepare replaces the ' +
       "account's earlier unsubmitted prepared payments with an input at one of them; their submit then answers 410.",
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,
   })
+  @ValidateIf(withoutImportId)
   @IsArray()
   @IsString({ each: true })
-  addresses: string[];
+  addresses?: string[];
 
-  @ApiProperty({ description: 'P2WPKH change address on the route network, derived by the device.' })
+  @ApiPropertyOptional({
+    description: 'P2WPKH change address on the route network, derived by the device. Required without `importId`.',
+  })
+  @ValidateIf(withoutImportId)
   @IsString()
-  changeAddress: string;
+  changeAddress?: string;
 
   @ApiProperty({ description: 'P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the route network.' })
   @IsString()
@@ -134,7 +153,7 @@ export class BitcoinPrepareRequestDto {
     default: false,
     description:
       'For a hardware wallet: add the BIP-32 derivation (master fingerprint and full path) of every input and of the ' +
-      'change output to the PSBT, from the registered descriptor that derives the addresses. Feature `hardwareWallets`; ' +
+      'change output to the PSBT, from the registered descriptor or the bound wallet that derives the addresses. Feature `hardwareWallets`; ' +
       'while it is off, `true` answers 403 `WalletFeatureDisabled`.',
   })
   @IsAbsentOr()

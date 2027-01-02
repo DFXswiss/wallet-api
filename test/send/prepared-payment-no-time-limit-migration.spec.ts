@@ -115,7 +115,7 @@ describe('a transaction that waited for its locks', () => {
     await store.remove(ID, 'imported-seed', ID);
     const [sql, ...others] = statements.filter((each) => each.includes('UPDATE "bitcoin_prepared_payment"'));
     expect(others).toEqual([]);
-    expect(sql).toMatch(/SET "expires_at" = clock_timestamp\(\), "end_reason" = 'released'/);
-    expect(sql).toMatch(/"end_reason" IS NULL AND "expires_at" > clock_timestamp\(\)/);
+    expect(sql).toMatch(/SET "expires_at" = \(SELECT clock_timestamp\(\)\), "end_reason" = 'released'/);
+    expect(sql).toMatch(/"end_reason" IS NULL\s+AND p\."expires_at" > \(SELECT clock_timestamp\(\)\)/);
   });
 });

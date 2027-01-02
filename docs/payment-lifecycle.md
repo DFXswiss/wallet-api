@@ -23,7 +23,8 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
 - `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for the account. It
   has no time limit: it can be confirmed and submitted however long its review is open. Only a payment the provider of
   OpenCryptoPay broadcasts has one, the provider's own ("OpenCryptoPay payments").
-- `ended`: it was released or superseded before it was submitted ("What ends a prepared payment"). Its inputs are free
+- `ended`: it was released or superseded before it was submitted, or another wallet account proved the key of one of its
+  input addresses ("What ends a prepared payment"). Its inputs are free
   again. A submit answers 410 `PrepareExpired` with its `reason` for 24 hours, then the row is deleted and a submit
   answers 404 `PrepareNotFound`. This service sent nothing; when its own transaction is out all the same, it is kept and
   answered as sent ("What ends a prepared payment").
@@ -77,6 +78,12 @@ says why:
 | `inputsSpent` | the 410 with this `reason`, below                                                                                               |
 | `feeTooLow`   | the 410 with this `reason`, below                                                                                               |
 
+The removal of a device account ends its unsubmitted payments as `released`, like the delete of an imported seed.
+One end has no `end_reason`: another wallet account proved the key of one of the payment's input addresses, or the wallet
+that had proved it was removed (README, "Hardware wallets"; `src/bitcoin/chain/device-account.ts`). Until the sync service
+has stored that end, the payment is refused all the same. The answer is 410 `PrepareExpired` without a `reason`, which
+tells the account nothing about the other one.
+
 So the coins of a review that was left (a closed tab, a lost connection, another device) never stay blocked: the next
 prepare ends the unsubmitted payment in the transaction that stores the new one, before it selects its coins. When the
 new prepare is refused, that transaction rolls back and the older payment stays as it was.
@@ -84,6 +91,7 @@ new prepare is refused, that transaction rolls back and the older payment stays 
 | The next prepare                   | ends of the account's unsubmitted payments on this blockchain                                                         |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `POST prepare`                     | every single-key one that spends from one of its `addresses` (also a cancellation, a speed-up or a child)             |
+| `POST prepare` with `importId`     | every single-key one that spends from that device account                                                             |
 | a cancellation                     | every cancellation and speed-up of the same payment                                                                   |
 | a speed-up of an outgoing payment  | every cancellation and speed-up of the same payment, and every single-key one that spends from one of its `addresses` |
 | a child of an incoming transaction | every child of the same transaction, and every single-key one that spends from one of its `addresses`                 |
@@ -107,7 +115,7 @@ A live payment can still lose what it needs. Three moments check that, each with
 They refuse with 410 `PrepareExpired` and `reason`:
 
 - `released`, `superseded`: the payment ended, as above. A row that ended without a recorded cause has no `reason`, nor
-  has a payment of OpenCryptoPay whose quote ended.
+  has one whose key another account proved, nor a payment of OpenCryptoPay whose quote ended.
 - `inputsSpent`: an input is spent or gone as far as this service's database knows: a transaction in the mempool spends
   it (also one of another wallet with the same seed), a `queued` or `broadcast` payment of any account reserves it, it is
   no longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
@@ -384,7 +392,8 @@ The queued payment may belong to any wallet of the account: the DFX Web Wallet's
 whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is
 account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
 only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
-while `outgoing` lists the payments of the wallet the view answers.
+while `outgoing` lists the payments of the wallet the view answers (for a bound device account also the live prepared
+ones, `status` `prepared`; they block nothing).
 
 Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
 never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not

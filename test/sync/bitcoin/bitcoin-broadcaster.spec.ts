@@ -37,9 +37,12 @@ class FakeStore {
     superseded: [],
   };
   rebroadcastMs: number[] = [];
+  /** The ids whose wait for the first attempt ends as their status follows the chain. */
+  followed: string[] = [];
 
-  async followChain(rebroadcastMs: number): Promise<ChainFollow> {
+  async followChain(rebroadcastMs: number, first: (ids: readonly string[]) => void): Promise<ChainFollow> {
     this.rebroadcastMs.push(rebroadcastMs);
+    first(this.followed);
     return this.follow;
   }
 
@@ -243,6 +246,20 @@ describe('BitcoinBroadcaster', () => {
     ]);
     expect(electrum.request).toHaveBeenCalledTimes(1);
     expect(broadcasts(metrics, 'failed')).toBe(1);
+  });
+
+  it('names the payments whose first attempt it made or the chain made needless, also in a run that fails', async () => {
+    const { store, broadcaster } = setup(async () => TXID);
+    store.followed = ['in-a-block'];
+    store.rows = [due(), due({ id: 'row-2', attempts: 1 }), due({ id: 'row-3', status: 'broadcast' })];
+    const first: string[] = [];
+    await broadcaster.run((id) => first.push(id));
+    expect(first).toEqual(['in-a-block', 'row-1']);
+    const offline = setup(async () => TXID, false);
+    offline.store.followed = ['in-the-mempool'];
+    first.length = 0;
+    await expect(offline.broadcaster.run((id) => first.push(id))).rejects.toThrow('not connected');
+    expect(first).toEqual(['in-the-mempool']);
   });
 
   it('lets the status follow the chain, then fails the run without a connection and sends nothing', async () => {

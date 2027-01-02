@@ -1,6 +1,14 @@
 import { BELOW_NODE_MINIMUM } from './fee-estimates';
 
 /**
+ * SQL: the moment of the statement, by which every statement decides whether a prepared payment is live, and which it
+ * writes as the end of one. Never `now()`: that is the start of the transaction, before it waited for its locks, so a
+ * payment another transaction ended meanwhile would still count as live, be ended a second time with another reason, and
+ * take a place of the cap. As a subquery it is read once per statement and the partial index on `expires_at` serves it.
+ */
+export const STATEMENT_TIME = '(SELECT clock_timestamp())';
+
+/**
  * SQL: the coins of the queued and broadcast outbox rows of `blockchain` (an SQL expression) as a derived table, one row
  * per outbox row and coin: `txid` of the outbox row, `coin_txid` and `coin_vout` of the coin, and `freed`. A row
  * reserves its coins unless they are `freed`: the node took the payment, dropped it, and refuses it now only because its

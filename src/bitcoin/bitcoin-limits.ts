@@ -137,6 +137,13 @@ export const WAITING_REQUESTS_WINDOW_HOURS = 24;
 export const REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS = 180;
 
 /**
+ * Most blocks below the tip a reorg can take away: the highest `SYNC_BITCOIN_REORG_DEPTH` the sync service accepts, the
+ * newest blocks it compares and rolls back. Only a row of an address in these blocks can hold another height than its
+ * transaction.
+ */
+export const MAX_REORG_DEPTH_BLOCKS = 2_016;
+
+/**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
  * counted once per input, since every input carries its own copy; outputs whose previous transaction does not fit the
  * rest of this bound are left out of the selection (`oversizedUtxos`). Anyone can pay a wallet from a large

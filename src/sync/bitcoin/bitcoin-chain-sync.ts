@@ -274,6 +274,10 @@ export class BitcoinChainSync {
   private unsubscribed: string[] = [];
   /** Whether the last pass ended its stage with the server working and no timeout or reconnect in the way. */
   private stageDone = false;
+  /** Whether the last pass read a whole `PROBE_BATCH` on probation, so more addresses may wait. */
+  private probesLeft = false;
+  /** Whether a pass of the run left addresses it was to read (`syncRows`). */
+  private rowsLeft = false;
   private readonly progress = new SubscriptionProgress();
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
@@ -796,7 +800,8 @@ export class BitcoinChainSync {
 
   /**
    * One run of the address work: first the confirmed addresses (synced before, not failed since) on the address
-   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. A round subscribes
+   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection; a full batch
+   * triggers the next run for the rest. A round subscribes
    * at most one stage of the confirmed addresses (`subscribeStage`); while some are left, the run triggers the next one,
    * so after a start with many addresses a newly requested one is read after a stage, not after all of them. An address on
    * probation whose read or confirming subscription times out, and an address that fails otherwise while the server
@@ -835,15 +840,25 @@ export class BitcoinChainSync {
    * for the whole run, so the tip runs in between. First of all the run takes up the reloads of the balances accounts
    * asked for (`AddressReloads`), before it asks the server anything; their confirmed addresses are read after everything
    * else (`readReloads`), where a change goes first, and the others by the probe.
+   *
+   * `requestedSince` is the time of the earliest request that left work for this run (`BitcoinStore.requestWork`), null
+   * without one: the run looks at the requests from there on, also when their transaction ended so late that an earlier
+   * run went past that time without seeing them.
    */
-  async syncAddresses(): Promise<void> {
+  async syncAddresses(requestedSince: Date | null = null): Promise<void> {
     await this.reloads.look();
+    if (requestedSince && this.requestCursor && requestedSince <= this.requestCursor) {
+      // The time has microseconds in the database and milliseconds here, and the cursor itself is left out.
+      this.requestCursor = new Date(requestedSince.getTime() - 1);
+    }
     if (!this.addressElectrum.connected) {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
     // A subscription that timed out before the run (at a reconnect) counts for it; none of them is this run's own.
     this.runTimedOut = [...this.subscribeFailures.values()].some((error) => error instanceof ElectrumTimeoutError);
     this.firstTimeout = undefined;
+    this.probesLeft = false;
+    this.rowsLeft = false;
     if (!this.runTimedOut) {
       // Unsubscribes expired addresses: requests to the server, whose answers nobody awaits; a timeout of one is reported
       // (`onTimeout`) and ends the run.
@@ -858,6 +873,10 @@ export class BitcoinChainSync {
       if (round === MAX_GAP_ROUNDS - 1) {
         this.trigger('addresses');
       }
+    }
+    if (this.probesLeft) {
+      // The rest right after this run, not at the next interval: a wallet's window is two batches.
+      this.trigger('addresses');
     }
     await this.readReloads();
     // A run that sent no stage (a decision or a reconnect in the way) triggers nothing: it would repeat without a pause.
@@ -882,6 +901,15 @@ export class BitcoinChainSync {
       this.labels,
       await this.store.countFailing(),
     );
+  }
+
+  /**
+   * Whether the last run of {@link syncAddresses} ended without a failure but left work to a later one: a timeout or a
+   * reconnect cut it short, a suspect waits for its decision, or confirmed addresses have to be loaded and subscribed
+   * again. The job repeats it after a pause (`Work.unfinished`), which a slow server gets that way too.
+   */
+  get unfinished(): boolean {
+    return this.rowsLeft || this.suspects.size > 0 || !this.loadedAll;
   }
 
   /**
@@ -1332,7 +1360,8 @@ export class BitcoinChainSync {
     if (everyRequestedRead && !cut && this.addressElectrum.connected) {
       // Every requested row was subscribed and read in this pass (a read that failed otherwise than by a timeout put the
       // row into quarantine, out of the confirmed addresses); later passes look at newer requests only, with a margin for
-      // requests whose transaction started earlier but committed later. When a requested row was left out, or a timeout
+      // requests whose transaction started earlier but committed later (one that took longer than the margin takes the
+      // cursor back with the work it left, `syncAddresses`). When a requested row was left out, or a timeout
       // closed the connection (also when it is open again by now), the cursor stays and the same requests are looked at
       // again, however long that takes.
       this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);
@@ -1353,7 +1382,8 @@ export class BitcoinChainSync {
    */
   private async probeAddresses(): Promise<boolean> {
     const rows: ProbationAddress[] = [];
-    for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
+    const listed = await this.store.probationAddresses(PROBE_BATCH);
+    for (const row of listed) {
       if (row.scripthash === null) {
         let hash: string;
         try {
@@ -1373,9 +1403,12 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
+    const { used, cut } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
       this.store.takeTurn(row.turnAccountId),
     );
+    // After a timeout or a lost connection the rest waits for the repetition (`unfinished`), so a slow server gets its
+    // pause.
+    this.probesLeft = listed.length === PROBE_BATCH && !cut;
     return used;
   }
 
@@ -1455,6 +1488,7 @@ export class BitcoinChainSync {
       { ...this.labels, result: 'ok' },
       ok,
     );
+    this.rowsLeft ||= cut;
     return { used: descriptorUsed, cut };
   }
 

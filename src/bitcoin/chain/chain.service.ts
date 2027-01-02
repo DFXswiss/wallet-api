@@ -21,7 +21,7 @@ import { chainNetwork } from './chain-networks';
 import { ChainStore, FeeRow, PASSKEY_WALLET, WalletSelector } from './chain.store';
 import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
-import { walletFixedAddresses } from './xpub-wallet';
+import { AccountWallet, accountWallet, walletReads } from './xpub-wallet';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
@@ -123,6 +123,7 @@ export class ChainService {
     let given: string[] | null = null;
     let fresh = new Set<string>();
     let ordered: string[] | null = null;
+    let stored: AccountWallet | null = null;
     if (hasReceive) {
       // The gap-limit scan: only the receive addresses up to the gap after the last one the account sees as used are
       // watched and answered; the others are neither stored nor counted.
@@ -134,26 +135,20 @@ export class ChainService {
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
       fresh = await this.requestAddresses(blockchain, walletAccountId, given);
     } else {
-      // An address or private-key wallet (README, "Wallets") answers from its fixed addresses, requested like given
-      // ones, so an address not synced since the account first asked for it is answered as not synced.
-      given = await walletFixedAddresses(this.store, blockchain, walletAccountId, wallet);
-      fresh = given ? await this.requestAddresses(blockchain, walletAccountId, given) : fresh;
+      // A wallet of `account_wallet` (README, "Wallets") answers from its addresses; those of an address or
+      // private-key wallet are requested like given ones.
+      stored = await accountWallet(this.store, blockchain, walletAccountId, wallet);
+      if (stored && 'fixed' in stored) {
+        given = stored.fixed;
+        fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+      }
     }
     const view = await this.store.snapshot(async (chain, db) => {
-      let addresses: string[];
-      if (given) {
-        addresses = given;
-      } else if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
-        throw walletError(404, 'DescriptorNotRegistered');
-      } else {
-        addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
-      }
-      // An address not synced since the account first asked for it is answered as not synced, whatever its rows hold.
-      const read = addresses.filter((address) => !fresh.has(address));
+      const reads = await walletReads(chain, blockchain, walletAccountId, wallet, { stored, given, fresh });
+      const { addresses, rows } = reads;
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, read);
-      const utxos = await chain.utxos(blockchain, read);
-      const history = await chain.history(blockchain, read, historyLimit + 1);
+      const utxos = await reads.utxos();
+      const history = await reads.history(historyLimit + 1);
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       const extra = alongside ? await alongside(db, wallet, view) : undefined;
       return { ...view, alongside: extra };
