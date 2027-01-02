@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { LoopbackRequest, WaystoneStopped, loopbackCall } from '../../../src/sync/waystone/waystone-http';
 import {
   NodeLateError,
@@ -7,6 +8,11 @@ import {
 import { SubmitUnreachableError, WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { pollUntil } from '../../support/poll';
 import { CUT_OFF, RawServer, answerJson, headersOnly, trickle } from '../support/raw-server';
+
+jest.mock('node:fs/promises', () => {
+  const files = jest.requireActual('node:fs/promises');
+  return { ...files, readFile: jest.fn(files.readFile) };
+});
 
 async function failure(promise: Promise<unknown>): Promise<Error> {
   try {
@@ -135,6 +141,39 @@ describe('the HTTP call of both Waystone clients', () => {
       arrive();
       await call();
       expect(server.asked).toBe(1);
+    });
+
+    it('leaves at most three reads open however many calls time out, and reads again once they ended', async () => {
+      const read = readFile as unknown as jest.Mock;
+      const actual = read.getMockImplementation();
+      const arrive: (() => void)[] = [];
+      read.mockClear();
+      read.mockImplementation(() => new Promise<string>((resolve) => arrive.push(() => resolve('a:b'))));
+      const paths = () => read.mock.calls.map(([path]) => path);
+      try {
+        const node = new WaystoneNodeClient(port, '/cookie', undefined, undefined, 20);
+        const queue = new WaystoneSubmitClient(port, '/token', undefined, undefined, 20);
+        for (let n = 0; n < 4; n++) {
+          expect(await failure(node.within(() => Infinity).getBlockCount())).toBeInstanceOf(NodeLateError);
+        }
+        // One read that hangs does not stop the next call from reading for itself.
+        expect(paths()).toEqual(['/cookie', '/cookie']);
+        for (let n = 0; n < 4; n++) {
+          expect(await failure(queue.status('ab'.repeat(32)))).toBeInstanceOf(SubmitUnreachableError);
+        }
+        expect(paths()).toEqual(['/cookie', '/cookie', '/token']);
+        expect(server.asked).toBe(0);
+        arrive.forEach((resolve) => resolve());
+        await new Promise((resolve) => setImmediate(resolve));
+        read.mockResolvedValue('a:b');
+        for (let n = 0; n < 3; n++) {
+          await failure(new WaystoneNodeClient(port, '/cookie', undefined, undefined, LONG_MS).getBlockCount());
+        }
+        expect(paths()).toHaveLength(6);
+        expect(server.asked).toBe(3);
+      } finally {
+        read.mockImplementation(actual);
+      }
     });
 
     it('ends the call at the stop of the service', async () => {

@@ -8,6 +8,8 @@ import {
 } from '../../../src/sync/waystone/waystone-node-client';
 import { WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import { SCAN_CHUNK, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
+import { GRANT_AMOUNT_SATS, GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
+import { OWN_CHANGE_GRANTS, WaystoneGrantStore } from '../../../src/sync/waystone/waystone-grant-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -43,7 +45,7 @@ describe('the shared Waystone job at volume (Postgres)', () => {
 
   beforeEach(async () => {
     await owner.query(
-      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_chain_block" CASCADE`,
+      `TRUNCATE "wallet_account", "waystone_grant", "waystone_utxo", "waystone_node_state", "waystone_chain_block" CASCADE`,
     );
     node = new WaystoneNodeMock();
   });
@@ -57,6 +59,50 @@ describe('the shared Waystone job at volume (Postgres)', () => {
     );
     return rows.map((row: { n: number }) => row.n);
   };
+
+  it.each(ACCOUNTS)(
+    'finds the change of the newest of %s confirmed grants',
+    async (grants) => {
+      // A test scalar only, never an operator key. The bytes are those of a real grant, the txid is one of its own.
+      const reserve = GrantReserve.fromHex('01'.repeat(32));
+      const input = { txid: 'aa'.repeat(32), vout: 0, amountSats: 10 * GRANT_AMOUNT_SATS };
+      const { hex, changeSats } = reserve.sign([input], `5220${'07'.repeat(32)}`);
+      await owner.query(
+        `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey", "rules_version", "status", "txid", "signed_tx",
+           "height", "block_hash")
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'address-' || n,
+             '5220' || lpad(n::text, 64, '0'), 3, 'confirmed', lpad(n::text, 64, 'a'), $2, 100 + n, lpad(n::text, 64, '0')
+           FROM generate_series(1, $1::int) n ORDER BY md5(n::text)`,
+        [grants, hex],
+      );
+      // Each but the newest spends the change of the one before it.
+      await owner.query(
+        `INSERT INTO "waystone_grant_input" ("grant_id", "txid", "vout", "amount_sats")
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, lpad((n - 1)::text, 64, 'a'), 1, 1
+           FROM generate_series(1, $1::int) n`,
+        [grants],
+      );
+      await owner.query('ANALYZE "waystone_grant", "waystone_grant_input"');
+      const store = new WaystoneGrantStore(db);
+      const ms: number[] = [];
+      for (let n = 0; n < 11; n++) {
+        const started = performance.now();
+        expect(await store.ownChange(reserve)).toEqual([
+          {
+            txid: String(grants).padStart(64, 'a'),
+            vout: 1,
+            amountSats: changeSats,
+            height: 100 + grants,
+            held: false,
+          },
+        ]);
+        ms.push(Math.round(performance.now() - started));
+      }
+      ms.sort((a, b) => a - b);
+      figures.push({ grants, run: `change of the newest ${OWN_CHANGE_GRANTS}`, medianMs: ms[5], slowestMs: ms[10] });
+    },
+    3_600_000,
+  );
 
   it.each(ACCOUNTS)(
     'asks for %s addresses in bounded calls and writes only what changed',
