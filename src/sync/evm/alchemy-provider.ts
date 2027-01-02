@@ -106,7 +106,8 @@ const STATE_PRUNED =
 // How they say that the block of a hash is not on their chain (geth, bor, op-geth, nitro, BNB, erigon, reth). A text that
 // matches none of them, or that names the state, is an ordinary failure, after which the caller asks for the block
 // itself. Code 3 is a revert, whose text the contract chooses.
-const BLOCK_UNKNOWN = /^(?!.*\bstate\b).*(?:\b(?:header|block)\b.*\bnot found\b|\bnot (?:currently )?canonical\b)/i;
+const BLOCK_UNKNOWN =
+  /^(?!.*\bstate\b).*(?:\b(?:header|block)\b.*\bnot found\b|\bnot (?:currently )?canonical\b|\bunknown block\b)/i;
 const REVERTED_CODE = 3;
 
 const REVERTED = /revert|out of gas|gas required exceeds|invalid opcode|invalid jump|stack underflow/i;
@@ -244,6 +245,12 @@ export class AlchemyProvider implements EvmProvider {
       }
     }
     return [...found.values()];
+  }
+
+  async eventAddresses(contracts: readonly Hex[], blockHash: Hex): Promise<Hex[]> {
+    return this.askAt('eth_getLogs', [{ address: contracts, blockHash }], (logs: Json[]) => [
+      ...new Set(logs.filter((log) => log.removed !== true).flatMap(addressesIn)),
+    ]);
   }
 
   async indexedTransfers(
@@ -450,6 +457,14 @@ export class AlchemyProvider implements EvmProvider {
       throw this.rpc.unavailable(method, 'malformed answer');
     }
   }
+}
+
+/** The words of a log that can be an address: those of its topics but the first, which names the event, and of its data. */
+function addressesIn({ topics, data }: Json): Hex[] {
+  const words = [...topics.slice(1).map(parseHash), ...(parseData(data).slice(2).match(/.{64}/g) ?? [])];
+  return words
+    .flatMap((word: string) => /^(?:0x)?0{24}([0-9a-f]{40})$/.exec(word)?.slice(1) ?? [])
+    .map((hex): Hex => `0x${hex}`);
 }
 
 const valueOf = (result: MulticallResult): bigint | null => (result.success ? decodeUint(result.data) : null);

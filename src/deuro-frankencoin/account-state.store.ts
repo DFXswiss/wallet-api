@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { Queryable } from '../database/read-snapshot';
 import type { Hex } from '../evm/evm-hex';
 import { StateBlock } from './contract-state.store';
+import { stateIsKnown } from './known-state';
 import { SavingsVersion } from './savings';
 
 /** What one savings contract answered about an address. */
@@ -85,12 +86,12 @@ export class AccountStateStore {
 
   /**
    * Null while the account has no EVM address. One statement, so a position belongs to the state beside it, and both
-   * tables are read by the key of the one address. A reorg sets the height of what it takes back to 0.
+   * tables are read by the key of the one address. Whether the row is known says `stateIsKnown`.
    */
   async account(walletAccountId: string): Promise<StoredAccount | null> {
     const rows: AccountRow[] = await this.dataSource.query(
       `SELECT a."address", s."height", s."block_time", s."can_redeem", s."holding_duration",
-         coalesce(s."height" <> 0 AND s."balances_hash" = s."block_hash", false) AS "is_known",
+         ${stateIsKnown('s')} AS "is_known",
          s."fps_balance" AS "fps", s."wfps_balance" AS "wfps",
          (SELECT coalesce(jsonb_agg(jsonb_build_object('version', p."version", 'saved', p."saved"::text,
             'accrued', p."accrued_interest"::text, 'claimable', p."claimable_interest"::text,

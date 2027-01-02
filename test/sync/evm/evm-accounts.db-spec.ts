@@ -1674,7 +1674,9 @@ describe('the account data of an EVM network', () => {
       expect(await afterHead()).toEqual(chainOf(first, second));
       net.chain.reorg(1);
       const reorg = await notified(() => net.jobs.head.run());
-      expect(reorg.filter((payload) => payload !== '*:evmHead')).toEqual(chainOf(first, second));
+      // Every open app hears that what the contracts hold of an address is taken back.
+      const others = reorg.filter((payload) => payload !== '*:evmHead');
+      expect(others).toEqual(['*:deuroFrankencoin', ...chainOf(first, second)]);
       net.chain.mine(1);
       await setDue(key.address);
       expect(await afterHead()).toEqual(chainOf(first, second));

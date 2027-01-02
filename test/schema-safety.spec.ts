@@ -158,6 +158,7 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_reload',
       'deuro_frankencoin_account',
       'deuro_savings_account',
+      'deuro_frankencoin_reorg',
       'balance_reload',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);

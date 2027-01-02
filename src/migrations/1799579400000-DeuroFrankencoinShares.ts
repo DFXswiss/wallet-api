@@ -1,4 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
+import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 import { ACCOUNT_STATE_FUNCTION } from './1799561200000-DeuroFrankencoinAccount';
 
@@ -9,25 +10,35 @@ import { ACCOUNT_STATE_FUNCTION } from './1799561200000-DeuroFrankencoinAccount'
  *
  * - `fps_balance`, `wfps_balance`: both with 18 decimals; null when the contract did not answer.
  * - `balances_hash`: the hash of the block the balances were asked at. The row is known only while this is its
- *   `block_hash` and its height is not 0. So neither a row of before this migration, nor one a wallet-sync of before wrote
- *   over, nor one a reorg took back passes for an answer; the sync service reads each of them again.
+ *   `block_hash`, its height is not 0 and no reorg took its block back (`src/deuro-frankencoin/known-state.ts`). So
+ *   neither a row of before this migration, nor one a wallet-sync of before wrote over, nor one a reorg took back passes
+ *   for an answer; the sync service reads each of them again.
+ * - `reorgs`: how many reorgs were recorded when the row was written.
+ *
+ * `deuro_frankencoin_reorg` has a row for each reorg of Ethereum, by its number from 1 on without a gap: `height` is the
+ * last valid block of this one, or of a later one that went deeper, and `is_done` says whether the account data of the
+ * network was taken back as well. Recording one makes every state above it unknown at once without a write to any of them,
+ * so the open apps hear of it after milliseconds however many states there are. There are a few a day at most, and each
+ * lookup is by the key. wallet-api reads the table, only the sync service writes it.
  *
  * Live events (README.md, "Live events"): the function of `1799561200000-DeuroFrankencoinAccount` names the address of the
  * row instead of the accounts that have it. wallet-api looks them up once the notification has reached it, which is after
  * the commit. An account that registers the address at the same time is found then, or its registration commits later and
- * tells the account itself. No transaction waits for another one for that. Three triggers join those of that migration:
+ * tells the account itself. No transaction waits for another one for that. Four triggers join those of that migration:
  *
- * - a row that is known again or no longer, and another balance;
- * - a reorg that takes a row back (`rollBackAccounts` sets its height to 0) sends `*:deuroFrankencoin`, one notification
- *   however many rows it takes back;
+ * - a row that is known again or no longer, another balance, and the first write of a row after a reorg, which can have
+ *   taken it back;
+ * - the record of a reorg sends `*:deuroFrankencoin`, one notification to every open app;
+ * - so does a wallet-sync of before, which sets the height of the rows its reorg takes back to 0;
  * - the address of an account, which can have been read for another account already.
  *
  * Fits the wallet-api and wallet-sync of before, which run beside it during a rollout: the columns are nullable, the
  * triggers see the writes of either version, and a wallet-api of before, which has no route that answers this state,
- * ignores a payload with an address. The columns have no default, so no row is rewritten. It locks the state first and
+ * ignores a payload with an address. No column has a default that rewrites a row. It locks the state first and
  * `evm_account_address` last: no transaction holds a lock that stops one of them and waits for the other.
  */
-export const STATE_COLUMNS = ['fps_balance', 'wfps_balance', 'balances_hash'] as const;
+export const REORG_TABLE = 'deuro_frankencoin_reorg';
+export const STATE_COLUMNS = ['fps_balance', 'wfps_balance', 'balances_hash', 'reorgs'] as const;
 export const TELL_ALL_FUNCTION = 'deuro_frankencoin_tell_all';
 export const TELL_ACCOUNT_FUNCTION = 'deuro_frankencoin_tell_account';
 
@@ -58,6 +69,7 @@ export const STATE_TRIGGERS: readonly { name: string; table: string; sql: string
     table: 'deuro_frankencoin_account',
     sql: `AFTER UPDATE ON "deuro_frankencoin_account" FOR EACH ROW
       WHEN (NEW."height" <> 0 AND (${isKnown('OLD')} <> ${isKnown('NEW')}
+        OR OLD."reorgs" <> NEW."reorgs"
         OR OLD."fps_balance" IS DISTINCT FROM NEW."fps_balance"
         OR OLD."wfps_balance" IS DISTINCT FROM NEW."wfps_balance"))
       EXECUTE FUNCTION "${ACCOUNT_STATE_FUNCTION}"()`,
@@ -67,6 +79,11 @@ export const STATE_TRIGGERS: readonly { name: string; table: string; sql: string
     table: 'deuro_frankencoin_account',
     sql: `AFTER UPDATE ON "deuro_frankencoin_account" FOR EACH ROW
       WHEN (OLD."height" <> 0 AND NEW."height" = 0) EXECUTE FUNCTION "${TELL_ALL_FUNCTION}"()`,
+  },
+  {
+    name: 'deuro_frankencoin_reorg_recorded',
+    table: REORG_TABLE,
+    sql: `AFTER INSERT ON "${REORG_TABLE}" FOR EACH ROW EXECUTE FUNCTION "${TELL_ALL_FUNCTION}"()`,
   },
   {
     name: 'evm_account_address_registered',
@@ -79,10 +96,21 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
   name = 'DeuroFrankencoinShares1799579400000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`CREATE TABLE "deuro_frankencoin_reorg" (
+      "number" bigint PRIMARY KEY CHECK ("number" > 0),
+      "height" bigint NOT NULL CHECK ("height" >= 0),
+      "is_done" boolean NOT NULL DEFAULT false,
+      "created_at" timestamptz NOT NULL DEFAULT now()
+    )`);
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
+    await queryRunner.query(`GRANT SELECT ON "${REORG_TABLE}" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "${REORG_TABLE}" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`ALTER TABLE "deuro_frankencoin_account"
       ADD COLUMN "fps_balance" numeric(78,0) CHECK ("fps_balance" >= 0),
       ADD COLUMN "wfps_balance" numeric(78,0) CHECK ("wfps_balance" >= 0),
-      ADD COLUMN "balances_hash" text CHECK ("balances_hash" ~ '^0x[0-9a-f]{64}$')`);
+      ADD COLUMN "balances_hash" text CHECK ("balances_hash" ~ '^0x[0-9a-f]{64}$'),
+      ADD COLUMN "reorgs" bigint NOT NULL DEFAULT 0`);
     await queryRunner.query(
       functionSql(
         ACCOUNT_STATE_FUNCTION,
@@ -115,5 +143,6 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
     await queryRunner.query(
       `ALTER TABLE "deuro_frankencoin_account" ${STATE_COLUMNS.map((name) => `DROP COLUMN "${name}"`).join(', ')}`,
     );
+    await queryRunner.query(`DROP TABLE "${REORG_TABLE}"`);
   }
 }

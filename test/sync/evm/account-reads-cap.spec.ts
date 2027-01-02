@@ -21,18 +21,20 @@ describe('the cap of the reads of the state per address', () => {
   it('is 400 in any minute for all uses together, and free again a minute later', () => {
     let now = 0;
     const cap = new AccountReadsCap(() => now);
-    expect([taken(cap, 'closed'), taken(cap, 'open'), taken(cap, 'reload')]).toEqual([200, 160, 40]);
+    const all = (['closed', 'open', 'reload', 'changed'] as const).map((use) => taken(cap, use));
+    expect(all).toEqual([200, 120, 40, 40]);
     now += 59_999;
-    expect(taken(cap, 'reload')).toBe(0);
+    expect(taken(cap, 'changed')).toBe(0);
     now += 1;
-    expect([taken(cap, 'reload'), taken(cap, 'closed')]).toEqual([360, 40]);
+    expect([taken(cap, 'reload'), taken(cap, 'closed')]).toEqual([320, 40]);
     expect(() => cap.take('reload')).toThrow('of the minute are used up');
   });
 
   it.each<[string, AccountReadUse[], number[]]>([
-    ['the open wallets', ['open', 'closed'], [320, 40]],
-    ['the reloads', ['reload', 'closed'], [360, 40]],
-    ['both', ['open', 'reload', 'closed'], [320, 40, 40]],
+    ['the open wallets', ['open', 'closed'], [280, 40]],
+    ['the reloads', ['reload', 'closed'], [320, 40]],
+    ['what changed', ['changed', 'closed'], [360, 40]],
+    ['all of them', ['open', 'reload', 'changed', 'closed'], [280, 40, 40, 40]],
   ])('keeps the reserve of the closed wallets from %s, and never goes beyond 400', (_case, uses, counts) => {
     const cap = new AccountReadsCap(() => 0);
     expect(uses.map((use) => taken(cap, use))).toEqual(counts);
@@ -43,7 +45,21 @@ describe('the cap of the reads of the state per address', () => {
     for (let read = 0; read < 100; read += 1) {
       cap.take('open');
     }
-    expect([taken(cap, 'closed'), taken(cap, 'open'), taken(cap, 'reload')]).toEqual([100, 160, 40]);
+    expect([taken(cap, 'closed'), taken(cap, 'open'), taken(cap, 'reload')]).toEqual([100, 120, 40]);
+  });
+
+  it('counts a request that costs more as often as a read fits into it, and only where there is room for all of it', () => {
+    const cap = new AccountReadsCap(() => 0);
+    expect([taken(cap, 'open'), taken(cap, 'reload')]).toEqual([280, 40]);
+    // The events of five blocks and 25 reads, 1,000 addresses, fit whatever the others took.
+    for (let block = 0; block < 5; block += 1) {
+      cap.take('changed', 60);
+    }
+    for (let read = 0; read < 24; read += 1) {
+      cap.take('changed');
+    }
+    expect(() => cap.take('changed', 60)).toThrow('of the minute are used up');
+    expect(taken(cap, 'changed')).toBe(1);
   });
 
   it('leaves the jobs of the balances more than half of the budget of a minute, with 4,000 open wallets', async () => {
@@ -68,10 +84,10 @@ describe('the cap of the reads of the state per address', () => {
       }
     }
     expect(now).toBeLessThan(60_000);
-    // 12,800 addresses: each of the 4,000 wallets three times within the minute.
-    expect(reads).toBe(320);
+    // 11,200 addresses: each of the 4,000 wallets nearly three times within the minute.
+    expect(reads).toBe(280);
     for (; reads < ACCOUNT_READS_PER_MINUTE; reads += 1) {
-      await send(reads < 360 ? 'reload' : 'closed');
+      await send(reads < 320 ? 'reload' : reads < 360 ? 'changed' : 'closed');
     }
     // What the jobs of the balances still get within the same minute.
     let left = 0;

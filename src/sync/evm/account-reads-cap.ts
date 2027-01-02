@@ -1,22 +1,32 @@
 import { SlidingWindow } from './compute-budget';
 import { EvmBudgetUsedUp } from './evm-provider';
 
-/** Whom the state per address of `dEUROFrankencoin` is read for. */
-export type AccountReadUse = 'reload' | 'open' | 'closed';
+/**
+ * Whom the state per address of `dEUROFrankencoin` is read for: open wallets the events of a block name (`changed`), an
+ * account that asked for it (`reload`), the round of all open wallets (`open`) and the wallets that are not open.
+ */
+export type AccountReadUse = 'changed' | 'reload' | 'open' | 'closed';
 
 const MINUTE = 60_000;
 
+/** The compute units of one read of up to 40 addresses, an `eth_call`. */
+const READ_UNITS = 26;
 /**
  * The requests to the provider for the state per address in any minute, for all uses together: each `eth_call` of 26
  * compute units for up to 40 addresses, and each question of 20 units whether a block is still on the chain
- * (`requireAnswer`). So they take at most 10,400 of the 30,600 units the jobs of the accounts may use in a minute
+ * (`requireAnswer`). One that costs more counts as often as it fits into its cost, so the events of a block, 60 units,
+ * count as three. So they take at most 10,400 of the 30,600 units the jobs of the accounts may use in a minute
  * (`ComputeBudget`): 20,200 always stay for `changes` and `addresses`, however many wallets are open.
  */
 export const ACCOUNT_READS_PER_MINUTE = 400;
 /** Of them only for the wallets that are not open, so these never wait for all others: 1,600 addresses a minute. */
 export const CLOSED_READS_RESERVED = 40;
-/** What the open wallets may take together with the closed ones beyond their reserve. The rest is for reloads alone. */
-const OPEN_READS = 320;
+/**
+ * How much may be taken, by these uses together and by the closed wallets beyond their reserve, until a use gets no more.
+ * So the last 40 are for what changed alone: the events of five blocks (15) and 1,000 addresses a minute, whatever the
+ * round and the reloads took. The 40 before are for the reloads and for what changed.
+ */
+const READS_UP_TO = { changed: ACCOUNT_READS_PER_MINUTE - CLOSED_READS_RESERVED, reload: 320, open: 280 } as const;
 /** Beyond their reserve the closed wallets read only while less than this is taken in all. */
 const CLOSED_READS = 200;
 
@@ -31,19 +41,20 @@ export class AccountReadsCap {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  take(use: AccountReadUse): void {
+  take(use: AccountReadUse, units: number = READ_UNITS): void {
     const now = this.now();
-    if (!this.fits(use, this.closed.usedAt(now), this.others.usedAt(now))) {
+    const count = Math.ceil(units / READ_UNITS);
+    if (!this.fits(use, count, this.closed.usedAt(now), this.others.usedAt(now))) {
       throw new EvmBudgetUsedUp('Ethereum: the reads of the state per address of the minute are used up');
     }
-    (use === 'closed' ? this.closed : this.others).take(1, now);
+    (use === 'closed' ? this.closed : this.others).take(count, now);
   }
 
-  private fits(use: AccountReadUse, closed: number, others: number): boolean {
+  private fits(use: AccountReadUse, count: number, closed: number, others: number): boolean {
     if (use === 'closed') {
-      return closed < CLOSED_READS_RESERVED || closed + others < CLOSED_READS;
+      return closed + count <= CLOSED_READS_RESERVED || closed + others + count <= CLOSED_READS;
     }
     const taken = others + Math.max(0, closed - CLOSED_READS_RESERVED);
-    return taken < (use === 'open' ? OPEN_READS : ACCOUNT_READS_PER_MINUTE - CLOSED_READS_RESERVED);
+    return taken + count <= READS_UP_TO[use];
   }
 }

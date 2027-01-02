@@ -16,7 +16,7 @@ import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { AccountState, DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
-import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
+import { recordReorg } from '../../../src/sync/evm/deuro-frankencoin-reorgs';
 import type { EvmBlock, EvmHead, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -273,9 +273,9 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         [() => saveState(address, first, { fps: null }), { shares: { fps: null, redeemable: null } }],
         [() => saveState(address, first), known],
         [() => saveRates(70_000n), ratesAre(70_000)],
-        [() => rollBackAccounts(db, 'Ethereum', 100), unknown],
-        // The next read has the same values.
-        [() => saveState(address, first), known],
+        [() => recordReorg(db, 100), unknown],
+        // The same block came back, and the next read has the same values.
+        [async () => saveState(address, await checkpoint(101)), known],
         [async () => saveStateBefore(address, await checkpoint(102)), unknown],
         [async () => saveState(address, await checkpoint(102)), { ...known, state: { block: 102 } }],
       ] as const) {
@@ -437,6 +437,48 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         NO_FPS,
         at(101),
       ],
+      [
+        'a reorg, and read again at the same block, which came back',
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(100);
+          await ask(101);
+        },
+        SAVED,
+        ALL,
+        at(101),
+      ],
+      [
+        'read after a reorg, and a later reorg of later blocks',
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(99);
+          await ask(101, { fork: 1, fps: 60n });
+          await reorg(101);
+        },
+        SAVED,
+        { ...ALL, fps: '60' },
+        at(101),
+      ],
+      [
+        'below a reorg, and a later reorg that went deeper',
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(102);
+          await reorg(100);
+        },
+        ...UNKNOWN,
+      ],
+      [
+        'read after a reorg, and a later reorg that took it back as well',
+        async ({ ask, reorg }) => {
+          await ask(101);
+          await reorg(100);
+          await ask(102, { fork: 1 });
+          await reorg(101);
+        },
+        ...UNKNOWN,
+      ],
       ['stored by a wallet-sync of before alone', ({ askBefore }) => askBefore(101), ...UNKNOWN],
       [
         'written over by a wallet-sync of before at a later block',
@@ -481,10 +523,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       ask: async (height, { fork, ageSeconds, ...state } = {}) =>
         saveState(address, await checkpoint(height, { fork, ageSeconds }), state),
       askBefore: async (height, options) => saveStateBefore(address, await checkpoint(height, options)),
-      reorg: async (forkHeight) => {
-        await owner.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" > $1`, [forkHeight]);
-        await rollBackAccounts(db, 'Ethereum', forkHeight);
-      },
+      reorg: (forkHeight) => recordReorg(db, forkHeight),
     });
     let accounts: { id: string; session: string }[] = [];
 
@@ -542,6 +581,39 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       for (const { session } of accounts) {
         expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(101) });
       }
+    });
+
+    it('is unknown, and the app hears it, while a reorg still takes the account data of all addresses back', async () => {
+      const address = await newAddress();
+      const orphan = await checkpoint(1101);
+      await saveState(address, orphan);
+      const head: EvmBlock = { height: 1101, hash: `0x${'c1'.repeat(32)}`, time: new Date() };
+      const stream = await openStream(accounts[1].session);
+      const holder = owner.createQueryRunner();
+      await holder.startTransaction();
+      let reorganised: Promise<void>;
+      try {
+        // The transaction that stores the new head cannot end.
+        await holder.query('LOCK TABLE "evm_chain_head" IN EXCLUSIVE MODE');
+        reorganised = new EvmStore(db).saveHead('Ethereum', 1n, head, { forkHeight: 1100, anchor: null });
+        await stream.until((text) => changes(text).length > 0);
+        for (const { session } of accounts) {
+          expect(await answerOf(session)).toMatchObject({ savings: null, shares: null, state: null });
+        }
+        // Nothing of the replaced block is stored any more, nor of the new one before it is the head.
+        expect([await saveState(address, orphan), await saveState(address, head)]).toEqual([null, null]);
+      } finally {
+        await holder.rollbackTransaction();
+        await holder.release();
+        stream.close();
+      }
+      await reorganised;
+      expect(await answerOf(accounts[0].session)).toMatchObject({ state: null });
+      await saveState(address, head);
+      for (const { session } of accounts) {
+        expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(1101) });
+      }
+      await owner.query(`DELETE FROM "evm_chain_head" WHERE "network_id" = 'Ethereum'`);
     });
 
     /**
@@ -654,7 +726,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     const WRITES: [string, Write, object][] = [
       ['a state', (address, block, on) => saveState(address, block, { fps: 2n }, on), { shares: { fps: '2' } }],
       ['a state by a wallet-sync of before', (address, block, on) => saveStateBefore(address, block, on), unknown],
-      ['a reorg', (_address, _block, on) => rollBackAccounts(on, 'Ethereum', 199), unknown],
+      ['a reorg', (_address, _block, on) => recordReorg(on, 199), unknown],
     ];
     const ORDERS = (['the registration', 'the write'] as const).flatMap((first) =>
       (['the registration', 'the write'] as const).map((committed) => [first, committed] as const),

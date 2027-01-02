@@ -13,6 +13,7 @@ import { ComputeBudget, ComputeUse } from './compute-budget';
 import { DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
 import {
   DeuroFrankencoinAccountsJob,
+  DeuroFrankencoinChangedAccountsJob,
   DeuroFrankencoinClosedAccountsJob,
   DeuroFrankencoinReloadsJob,
 } from './deuro-frankencoin-accounts.job';
@@ -88,7 +89,7 @@ export function evmModule(
           { network: network.id },
           units,
         );
-      const providerFor = (use: ComputeUse, charge?: () => void) =>
+      const providerFor = (use: ComputeUse, charge?: (units: number) => void) =>
         createEvmProvider(network, access, use, budget, {
           fetchImpl: options.fetchImpl,
           openSocket: options.openSocket,
@@ -150,12 +151,12 @@ export function evmModule(
       });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
-      // One cap for every request of the three jobs of the state per address, each in the share of its use. It bounds the
+      // One cap for every request of the four jobs of the state per address, each in the share of its use. It bounds the
       // closed wallets too, so they need not wait behind the histories for the rest of the budget.
       const reads = new AccountReadsCap();
       const states = new DeuroFrankencoinAccountsStore(context.db);
       const statesFor = (use: AccountReadUse) => {
-        const charge = () => reads.take(use);
+        const charge = (units: number) => reads.take(use, units);
         return {
           ...accounts('accounts'),
           provider: providerFor('accounts', charge),
@@ -164,6 +165,7 @@ export function evmModule(
         };
       };
       const openStates = hasFrankencoin ? new DeuroFrankencoinAccountsJob(statesFor('open')) : null;
+      const changedStates = hasFrankencoin ? new DeuroFrankencoinChangedAccountsJob(statesFor('changed')) : null;
       const closedStates: DeuroFrankencoinClosedAccountsJob | null = hasFrankencoin
         ? new DeuroFrankencoinClosedAccountsJob({ ...statesFor('closed'), onMore: () => trigger(closedStates.name) })
         : null;
@@ -203,6 +205,9 @@ export function evmModule(
         // A run that waits for its turn takes the head along.
         if (contractState?.headStored(height)) {
           trigger(contractState.name);
+        }
+        if (changedStates !== null) {
+          trigger(changedStates.name);
         }
         readAccountStates();
       };
@@ -245,7 +250,9 @@ export function evmModule(
         });
         listener.onListening = (time) => contractState.listening(time);
       }
-      const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
+      const frankencoin = [contractState, openStates, changedStates, closedStates, reloadStates].filter(
+        (job) => job !== null,
+      );
       const jobs: SyncJob[] = [head, changes, addresses, index, history, ...frankencoin];
       return { guard, confirm, heads, contractState, jobs };
     });

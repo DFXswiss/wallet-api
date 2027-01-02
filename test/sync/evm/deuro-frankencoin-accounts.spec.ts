@@ -16,7 +16,9 @@ import {
   ADDRESSES_PER_READ,
   AccountStatesDependencies,
   CLOSED_PAGES_PER_RUN,
+  CHANGED_BLOCKS,
   DeuroFrankencoinAccountsJob,
+  DeuroFrankencoinChangedAccountsJob,
   DeuroFrankencoinClosedAccountsJob,
   DeuroFrankencoinReloadsJob,
   READS_AT_ONCE,
@@ -159,6 +161,9 @@ describe('the jobs of the state per address', () => {
   let closed: Hex[];
   let stored: Map<Hex, EvmBlock>;
   let pending: { key: string; address: Hex | null }[];
+  /** What the events of a block name, by its hash. */
+  let named: Map<Hex, Hex[]>;
+  let eventAddresses: jest.Mock<Promise<Hex[]>, [readonly Hex[], Hex]>;
   let provider: ReturnType<typeof providerOf>;
   let broken: Set<Hex>;
   let confirmed: boolean;
@@ -194,6 +199,8 @@ describe('the jobs of the state per address', () => {
     head = chain = blockAt(100);
     [open, closed, pending] = [[], [], []];
     stored = new Map();
+    named = new Map();
+    eventAddresses = jest.fn(async (_contracts, hash) => named.get(hash) ?? []);
     broken = new Set();
     confirmed = true;
     gone = false;
@@ -232,8 +239,12 @@ describe('the jobs of the state per address', () => {
           return written;
         },
       },
-      provider,
+      provider: Object.assign(provider, { eventAddresses }),
       headProvider: { block: async () => chain },
+      blocks: {
+        downTo: async (from: number, { height }: EvmBlock) =>
+          Array.from({ length: height - from + 1 }, (_, below) => (below === 0 ? head : blockAt(height - below))),
+      },
       isConfirmed: () => confirmed,
       metrics,
       log,
@@ -358,31 +369,52 @@ describe('the jobs of the state per address', () => {
       expect(reads()[0][0]).toBe(A);
     });
 
-    it('reads 4,000 of them within the cap, each at least every half minute at five heads a minute', async () => {
-      open = addressesOf(4_000);
-      let now = 0;
-      const cap = new AccountReadsCap(() => now);
-      // The order of the reads and the cap are what counts here, so the reads themselves only store.
-      let count = 0;
-      const readPart = async (at: EvmBlock, addresses: Hex[]) => {
-        cap.take('open');
-        count += 1;
-        addresses.forEach((address) => stored.set(address, at));
-        return { asked: addresses, stored: addresses };
-      };
-      Object.assign(job, { readPart });
-      const oldest: number[] = [];
-      for (let run = 0; run < 15; run += 1) {
-        await job.run();
-        const age = open.map((address) => head.height - (stored.get(address)?.height ?? 0));
-        oldest.push(Math.max(...age));
-        nextHead();
-        now += 12_000;
-      }
-      // All that the cap allows in three minutes, and no state is ever older than two heads.
-      expect(count).toBe(3 * 320);
-      expect(Math.max(...oldest)).toBe(2);
-    });
+    it.each([
+      ['no', 0],
+      ['1,000', 200],
+    ])(
+      'reads 4,000 of them in turn within the cap, and %s changed ones a minute with their block',
+      async (_, changes) => {
+        open = addressesOf(4_000);
+        let now = 0;
+        const cap = new AccountReadsCap(() => now);
+        // The order of the reads and the cap are what counts here, so the reads themselves only store.
+        const counts = { open: 0, changed: 0 };
+        const readPart = (use: 'open' | 'changed') => async (at: EvmBlock, addresses: Hex[]) => {
+          cap.take(use);
+          counts[use] += 1;
+          addresses.forEach((address) => stored.set(address, at));
+          return { asked: addresses, stored: addresses };
+        };
+        Object.assign(job, { readPart: readPart('open') });
+        const changedJob = new DeuroFrankencoinChangedAccountsJob(deps);
+        Object.assign(changedJob, { readPart: readPart('changed') });
+        eventAddresses.mockImplementation(async (_contracts, hash) => {
+          cap.take('changed', 60);
+          return named.get(hash) ?? [];
+        });
+        let late = 0;
+        const oldest: number[] = [];
+        for (let run = 0; run < 15; run += 1) {
+          await job.run();
+          const behind = open.filter((address) => stored.get(address)?.height !== head.height);
+          late += Math.min(behind.length, changes);
+          // What the block of this head changed: first of all wallets the round has not come to.
+          named.set(head.hash, [...behind, ...open].slice(0, changes));
+          await changedJob.run();
+          expect(named.get(head.hash).filter((address) => stored.get(address).height !== head.height)).toEqual([]);
+          const age = open.map((address) => head.height - (stored.get(address)?.height ?? 0));
+          oldest.push(Math.max(...age));
+          nextHead();
+          now += 12_000;
+        }
+        // The round takes what the cap leaves it, and no state is ever older than three heads.
+        expect(late).toBeGreaterThanOrEqual(5 * changes);
+        expect(counts.open).toBeGreaterThanOrEqual(3 * 240);
+        expect(counts.open + counts.changed + 15 * 3).toBeLessThanOrEqual(3 * 320);
+        expect(Math.max(...oldest)).toBeLessThanOrEqual(3);
+      },
+    );
 
     it('asks a node again after a moment that does not have the block yet', async () => {
       open = [A];
@@ -701,6 +733,110 @@ describe('the jobs of the state per address', () => {
     });
   });
 
+  describe('for what a block changed', () => {
+    let job: DeuroFrankencoinChangedAccountsJob;
+    /** The block of the head changed something of these. */
+    const changes = (...addresses: Hex[]) => named.set(head.hash, addresses);
+    const askedFor = () => eventAddresses.mock.calls.map(([, hash]) => hash);
+
+    beforeEach(() => {
+      job = new DeuroFrankencoinChangedAccountsJob(deps);
+    });
+
+    it('reads the open wallets its events name at once, and no other', async () => {
+      open = [A, B];
+      changes(B, C);
+      await job.run();
+      expect(reads()).toEqual([[B]]);
+      expect(stored.get(B)).toEqual(head);
+      const contracts = [CONTRACTS.fps, CONTRACTS.wfps, CONTRACTS.savingsV2, CONTRACTS.savingsV3];
+      expect(eventAddresses.mock.calls[0][0]).toEqual(contracts.map(({ address }) => address.toLowerCase()));
+      expect([job.name, job.intervalMs]).toEqual([`${NAME}-changed`, 60_000]);
+    });
+
+    it('does not wait for the round of all open wallets, whose reads are in flight and whose part of the cap is used up', async () => {
+      const count = ADDRESSES_PER_READ * READS_AT_ONCE;
+      open = addressesOf(count + 1);
+      const last = open.at(-1);
+      changes(last);
+      const plain = answer();
+      const released: (() => void)[] = [];
+      provider.read.mockImplementation(async (...call) => {
+        if (!askedIn(call[1]).includes(last)) {
+          await new Promise<void>((resolve) => released.push(resolve));
+        }
+        return plain(...call);
+      });
+      const round = new DeuroFrankencoinAccountsJob(deps).run();
+      await pollUntil(() => released.length === READS_AT_ONCE);
+      await job.run();
+      expect([...stored]).toEqual([[last, head]]);
+      released.forEach((release) => release());
+      await round;
+      expect(stored.size).toBe(count + 1);
+    });
+
+    it('asks for the events of the newest blocks after a start and a reorg, and of each block once', async () => {
+      await job.run();
+      const newest = Array.from({ length: CHANGED_BLOCKS }, (_, below) => blockAt(100 - below).hash);
+      expect(askedFor()).toEqual(newest);
+      await job.run();
+      nextHead();
+      await job.run();
+      expect(askedFor().slice(CHANGED_BLOCKS)).toEqual([blockAt(101).hash]);
+      head = { ...head, hash: encodeWord(7) };
+      await job.run();
+      expect(askedFor().slice(CHANGED_BLOCKS + 1)).toEqual([encodeWord(7)]);
+    });
+
+    it('goes on in the next run with what this one had no budget for', async () => {
+      open = addressesOf(ADDRESSES_PER_READ + 1);
+      changes(...open);
+      const restore = budgetOf(1);
+      await job.run();
+      restore();
+      expect(stored.size).toBe(ADDRESSES_PER_READ);
+      nextHead();
+      await job.run();
+      expect(stored.get(open.at(-1))).toEqual(head);
+      expect(reads().at(-1)).toEqual([open.at(-1)]);
+    });
+
+    it('asks again for the events of a block that were not answered, and keeps those of the others', async () => {
+      open = [A, B];
+      named.set(blockAt(99).hash, [A]);
+      changes(B);
+      eventAddresses.mockRejectedValueOnce(new EvmProviderUnavailable('no answer'));
+      await expect(job.run()).rejects.toThrow('no answer');
+      expect(stored.size).toBe(0);
+      await job.run();
+      expect([...stored.keys()].sort()).toEqual([A, B]);
+      expect(askedFor()).toHaveLength(CHANGED_BLOCKS + 1);
+    });
+
+    it('asks a node again after a moment that does not have the block yet', async () => {
+      open = [A];
+      changes(A);
+      eventAddresses.mockRejectedValueOnce(new EvmBlockUnknown('no block'));
+      await job.run();
+      expect(waited).toEqual([NODE_BEHIND_PAUSES_MS[0]]);
+      expect(stored.get(A)).toEqual(head);
+    });
+
+    it('asks nothing before a head is stored, and reads one that could not be read no more than once', async () => {
+      head = null;
+      await job.run();
+      expect(eventAddresses).not.toHaveBeenCalled();
+      head = chain = blockAt(100);
+      open = [A];
+      broken.add(A);
+      changes(A);
+      await job.run();
+      await job.run();
+      expect(provider.read).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('within their cap', () => {
     let now: number;
     let cap: AccountReadsCap;
@@ -727,6 +863,10 @@ describe('the jobs of the state per address', () => {
           };
           return new Response(JSON.stringify({ result: block }));
         }
+        if (method === 'eth_getLogs') {
+          const topics = [encodeWord(1), ...open.slice(0, 1_000).map((address) => encodeWord(BigInt(address)))];
+          return new Response(JSON.stringify({ result: [{ topics, data: '0x' }] }));
+        }
         if (sent.filter((request) => request.method === 'eth_call').length % behindEvery === 0) {
           return new Response(JSON.stringify({ error: { code: -32_000, message: 'header not found' } }));
         }
@@ -736,12 +876,19 @@ describe('the jobs of the state per address', () => {
       const providerFor = (share: 'accounts' | 'head') =>
         createEvmProvider(EVM_NETWORKS.Ethereum, { kind: 'simulator', origin: 'http://simulator' }, share, budget, {
           fetchImpl,
-          charge: () => cap.take(use),
+          charge: (units) => cap.take(use, units),
         });
       return { ...deps, provider: providerFor('accounts'), headProvider: providerFor('head') };
     };
-    const most = (length: number) =>
-      Math.max(...sent.map(({ at }) => sent.filter((other) => other.at >= at && other.at < at + length).length));
+    /** The most that was sent in any time of this length, each request by its weight. */
+    const most = (length: number, weights: Record<string, number>) =>
+      Math.max(
+        ...sent.map(({ at }) =>
+          sent
+            .filter((other) => other.at >= at && other.at < at + length)
+            .reduce((sum, { method }) => sum + weights[method], 0),
+        ),
+      );
 
     beforeEach(() => {
       now = 0;
@@ -766,6 +913,7 @@ describe('the jobs of the state per address', () => {
         new DeuroFrankencoinAccountsJob(forUse('open')),
         new DeuroFrankencoinClosedAccountsJob({ ...forUse('closed'), onMore: () => undefined }),
         new DeuroFrankencoinReloadsJob({ ...forUse('reload'), endReloads: async () => undefined }),
+        new DeuroFrankencoinChangedAccountsJob(forUse('changed')),
       ] as const;
       pending = Array.from({ length: 400 }, (_, index) => ({ key: `${index}`, address: addressOf(20_000 + index) }));
       while (now < 200_000) {
@@ -776,17 +924,21 @@ describe('the jobs of the state per address', () => {
         nextHead();
         now += 1_000;
       }
-      expect(new Set(sent.map(({ method }) => method))).toEqual(new Set(['eth_call', 'eth_getBlockByNumber']));
-      // Nearly all of it is used, and never more.
-      expect(most(60_000)).toBeGreaterThan(ACCOUNT_READS_PER_MINUTE * 0.95);
-      expect(most(60_000)).toBeLessThanOrEqual(ACCOUNT_READS_PER_MINUTE);
+      expect(new Set(sent.map(({ method }) => method))).toEqual(
+        new Set(['eth_call', 'eth_getBlockByNumber', 'eth_getLogs']),
+      );
+      // Nearly all of it is used, and never more; the events of a block count as three requests.
+      const counted = most(60_000, { eth_call: 1, eth_getBlockByNumber: 1, eth_getLogs: 3 });
+      expect(counted).toBeGreaterThan(ACCOUNT_READS_PER_MINUTE * 0.95);
+      expect(counted).toBeLessThanOrEqual(ACCOUNT_READS_PER_MINUTE);
+      expect(most(60_000, { eth_call: 26, eth_getBlockByNumber: 20, eth_getLogs: 60 })).toBeLessThanOrEqual(10_400);
       expect(slept).toBeGreaterThan(0);
     });
 
     it('count the question whether the block is still on the chain, and end the run where there is no room for it', async () => {
       open = [A];
       behindEvery = 1;
-      for (let read = 1; read < 320; read += 1) {
+      for (let read = 1; read < 280; read += 1) {
         cap.take('open');
       }
       await new DeuroFrankencoinAccountsJob(forUse('open')).run();
@@ -805,7 +957,7 @@ describe('the jobs of the state per address', () => {
           break;
         }
       }
-      expect(left).toBe(320 - 2 * attempts);
+      expect(left).toBe(280 - 2 * attempts);
     });
 
     it('read every closed wallet in the end, however many are open and ask for reloads', async () => {
@@ -865,6 +1017,36 @@ describe('the state per address in the simulator', () => {
       ]);
       const other = await provider('Base').block('latest');
       expect(await readAccountStates(provider('Base'), other, [address])).toEqual([]);
+    } finally {
+      await simulator.close();
+    }
+  });
+
+  it('shows FPS and WFPS that arrived, in this state as in every other read of a token, and who got them', async () => {
+    const { simulator, provider } = await startSimulator();
+    try {
+      const chain = simulator.chain('Ethereum');
+      const rpc = provider('Ethereum');
+      const { address } = new TestKey(1);
+      const [fps, wfps] = [CONTRACTS.fps, CONTRACTS.wfps].map((contract) => contract.address.toLowerCase() as Hex);
+      const before = await rpc.block('latest');
+      chain.deposit(address, fps, 3n);
+      chain.deposit(address, wfps, 4n);
+      chain.mine();
+      chain.deposit(address, fps, 2n);
+      chain.mine();
+      const after = await rpc.block('latest');
+      for (const [block, amounts] of [
+        [before, [0n, 0n]],
+        [after, [5n, 4n]],
+      ] as const) {
+        const [state] = await readAccountStates(rpc, block, [address]);
+        expect([state.fps, state.wfps]).toEqual(amounts);
+        const { tokens } = (await rpc.balances([address], [fps, wfps], block.hash)).get(address);
+        expect([tokens.get(fps), tokens.get(wfps)]).toEqual(amounts);
+      }
+      expect(await rpc.eventAddresses([fps, wfps], after.hash)).toContain(address);
+      expect(await rpc.eventAddresses([wfps], after.hash)).toEqual([]);
     } finally {
       await simulator.close();
     }

@@ -708,8 +708,9 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
-  (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again, and the state of its contracts goes. A trigger holds that checkpoint for its writes
+  (`FOR SHARE`), so none can store what a reorg just took back. The state of
+  `dEUROFrankencoin`, per address and of its contracts, is taken back before that in a short transaction of its own, which
+  removes the checkpoints and records the reorg (docs/sync-service.md, "EVM networks"). A trigger holds that checkpoint for its writes
   as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.

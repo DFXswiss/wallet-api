@@ -488,7 +488,7 @@ describe('the start check with the wallet family evm on', () => {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
         const jobs = on.running.runner.health().map((job) => job.job);
-        const frankencoin = ['', '-accounts', '-accounts-closed', '-accounts-reload'].map(
+        const frankencoin = ['', '-accounts', '-accounts-changed', '-accounts-closed', '-accounts-reload'].map(
           (part) => `evm.Ethereum.deuro-frankencoin${part}`,
         );
         expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), ...frankencoin]);

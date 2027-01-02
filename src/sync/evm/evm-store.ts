@@ -2,6 +2,7 @@ import { REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
+import { finishReorgs, recordReorg, unfinishedReorg } from './deuro-frankencoin-reorgs';
 import { rollBackAccounts } from './evm-ledger-store';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
@@ -72,6 +73,10 @@ export class EvmStore {
    * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
    * below the first head. `checkedAt` is the time of the database before the provider was asked for its newest block,
    * null for a block it only told.
+   *
+   * A reorg of Ethereum is recorded in a short transaction before that (`recordReorg`), so what it took back of
+   * `dEUROFrankencoin` is not answered while the account data of all addresses is taken back. When the process ends in
+   * between, the checkpoints are gone and the next head finds no reorg: the record says that the rest is still to do.
    */
   async saveHead(
     network: EvmNetworkId,
@@ -79,13 +84,24 @@ export class EvmStore {
     head: EvmBlock,
     change: { forkHeight: number | null; anchor: EvmBlock | null; checkedAt?: string | null },
   ): Promise<void> {
+    if (network === 'Ethereum' && change.forkHeight !== null) {
+      await recordReorg(this.db, change.forkHeight);
+    }
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
         await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2`, [
           network,
           change.forkHeight,
         ]);
-        await rollBackAccounts(tx, network, change.forkHeight);
+      }
+      const unfinished = network === 'Ethereum' ? await unfinishedReorg(tx) : null;
+      // A recorded one includes the one of this head.
+      const forkHeight = unfinished ?? change.forkHeight;
+      if (forkHeight !== null) {
+        await rollBackAccounts(tx, network, forkHeight);
+      }
+      if (unfinished !== null) {
+        await finishReorgs(tx);
       }
       for (const block of change.anchor === null ? [head] : [change.anchor, head]) {
         await tx.query(

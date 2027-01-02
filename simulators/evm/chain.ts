@@ -200,7 +200,9 @@ export class SimulatedChain {
       FAUCET_CONTRACT,
       ...this.tokens.keys(),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
-      ...(network.id === 'Ethereum' ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS }) as Hex[]) : []),
+      ...(network.id === 'Ethereum'
+        ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS, ...ACCOUNT_VIEWS }) as Hex[])
+        : []),
     ]);
   }
 

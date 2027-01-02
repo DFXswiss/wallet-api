@@ -13,6 +13,11 @@ export const ACCOUNTS_INTERVAL_MS = 60_000;
 export const ADDRESSES_PER_READ = 40;
 /** Reads of one job that are in flight at once. */
 export const READS_AT_ONCE = 4;
+/**
+ * The newest blocks whose events are read for the addresses they name. What an older one changed was read since: the round
+ * comes to each of 4,000 open wallets within three heads.
+ */
+export const CHANGED_BLOCKS = 5;
 /** Pages of `closedAddresses` a run looks through at most while it finds no full batch. */
 export const CLOSED_PAGES_PER_RUN = 10;
 
@@ -136,7 +141,7 @@ export type AccountStatesDependencies = EvmAccountDependencies & { states: Deuro
 type ReadPart = { asked: readonly Hex[]; stored: readonly Hex[] };
 
 /**
- * What the three jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
+ * What the four jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
  * (docs/sync-service.md, "EVM networks"): FPS and WFPS, the allowances, whether and since when FPS can be redeemed, and
  * the savings.
  * Everything is read at the stored head, by its hash, and stored only while that block is on the chain. Each job has a
@@ -169,6 +174,11 @@ abstract class AccountStatesJob<T extends AccountStatesDependencies> implements 
     for (let at = 0; at < addresses.length; at += ADDRESSES_PER_READ) {
       parts.push(this.readPart(head, addresses.slice(at, at + ADDRESSES_PER_READ)).then(onPart));
     }
+    await this.allOrFailure(head, parts);
+  }
+
+  /** Waits for all of these requests at this head, and fails only then when one of them did. */
+  protected async allOrFailure(head: EvmBlock, parts: readonly Promise<void>[]): Promise<void> {
     const over = await Promise.allSettled(parts);
     const failed = over.find((part): part is PromiseRejectedResult => part.status === 'rejected');
     if (failed === undefined) {
@@ -206,8 +216,67 @@ function* first<T>(all: Iterable<T>, count: number): Iterable<T> {
   }
 }
 
+/** Whose events name an address when its balances, its holding time or its savings change. */
+const CHANGED_BY = (['fps', 'wfps', 'savingsV2', 'savingsV3'] as const).map(
+  (name) => CONTRACTS[name].address.toLowerCase() as Hex,
+);
+
 /**
- * Reads the open wallets with each head. A stored head and an address that is new, opened or asked for start a run
+ * Reads the open wallets a new block changed something of, with that block: the events of FPS, WFPS and the two savings
+ * contracts name them. It has a run and a part of the cap of its own, so none of them waits for its turn in the round of
+ * all open wallets (`DeuroFrankencoinAccountsJob`), however many are open. A stored head starts it.
+ *
+ * Every address an event names is looked up in the database, and only those of open wallets are read. What a run could not
+ * read stays in memory and comes first in the next one; a block whose events could not be read is asked for again while it
+ * is one of the newest. After a start, a gap or a reorg, the events of the newest `CHANGED_BLOCKS` blocks are read. The
+ * round reads every open wallet as well, so an address that is missed here is behind by its turn and no more.
+ */
+export class DeuroFrankencoinChangedAccountsJob extends AccountStatesJob<AccountStatesDependencies> {
+  /** The blocks whose events were read. */
+  private noted = new Set<Hex>();
+  /** The addresses they named that were not looked at since. */
+  private readonly waiting = new Set<Hex>();
+
+  constructor(deps: AccountStatesDependencies) {
+    super(deps, '-changed');
+  }
+
+  run(): Promise<void> {
+    return untilStopped(this.deps, async () => {
+      const head = await this.head();
+      if (head === null) {
+        return;
+      }
+      await this.noteEvents(head);
+      while (this.waiting.size > 0) {
+        const next = [...first(this.waiting, ADDRESSES_AT_ONCE)];
+        const { due } = await this.deps.states.openDue(head, next);
+        const isDue = new Set(due);
+        next.filter((address) => !isDue.has(address)).forEach((address) => this.waiting.delete(address));
+        await this.read(head, due, ({ asked }) => asked.forEach((address) => this.waiting.delete(address)));
+      }
+    });
+  }
+
+  private async noteEvents(head: EvmBlock): Promise<void> {
+    // The job `changes` reads the same blocks: whoever needs one first asks for it, for both.
+    const blocks = await this.deps.blocks.downTo(head.height - CHANGED_BLOCKS + 1, head);
+    const hashes = new Set([head.hash, ...blocks.map(({ hash }) => hash)]);
+    this.noted = new Set([...this.noted].filter((hash) => hashes.has(hash)));
+    const open = [...hashes].filter((hash) => !this.noted.has(hash));
+    await this.allOrFailure(
+      head,
+      open.map(async (hash) => {
+        const named = await this.deps.provider.eventAddresses(CHANGED_BY, hash);
+        named.forEach((address) => this.waiting.add(address));
+        this.noted.add(hash);
+      }),
+    );
+  }
+}
+
+/**
+ * Reads the open wallets in a round, as many with each head as the cap allows. A stored head and an address that is new, opened or asked for start a run
  * (`eventRaised`). The job keeps in memory whose turn it is: first the wallets that opened since the last run, then those
  * whose turn was the longest ago. So a run that ends early leaves the ones that had theirs last, and no wallet is left out
  * for long. An address that could not be read had its turn like any other: it holds up none, and comes round again with
