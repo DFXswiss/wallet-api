@@ -1,24 +1,38 @@
-import { INestApplication } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { INestApplication } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { API_ROLE } from '../../src/database/database-roles';
+import {
+  BitcoinPreparedPayment,
+  PasskeyAddress,
+  PasskeyChallenge,
+  PasskeyCredential,
+  PasskeyDiagnostic,
+  WalletAccount,
+} from '../../src/entities';
+import { PasskeyService } from '../../src/passkey/passkey.service';
 import { p2pkh, p2wpkh } from '../bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
-import { MESSAGE, askProof, proofApp, proofKey, signerOf } from './dfx-proof.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
+import { SignText, bitcoinKey, evmAddress, evmKey, sparkKey } from './address-keys.fixtures';
+import { MESSAGE, askChallenge, askProof, proofApp, proofKey, prove, signerOf } from './dfx-proof.fixtures';
 
 // CONTRIBUTING.md "Password accounts are equal to PRF accounts": the session `one` is of a PRF account, `two` of a
 // password account.
 const PRF = '00000000-0000-4000-8000-0000000000e6';
 const PASSWORD = '00000000-0000-4000-8000-0000000000e7';
 const OTHER = '00000000-0000-4000-8000-0000000000e8';
-const SESSIONS = { one: PRF, two: PASSWORD };
-const ACCOUNTS: [string, string][] = Object.entries(SESSIONS);
+const SESSIONS = { one: PRF, two: PASSWORD, other: OTHER };
+const ACCOUNTS: [string, string][] = [
+  ['one', PRF],
+  ['two', PASSWORD],
+];
 const SECRET = '00000000-0000-4000-8000-0000000000c1';
 
 const address = (seed: number) => p2wpkh(seed, MAINNET_PARAMS);
-const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
+const EVM = evmAddress(1);
 
 describe('the addresses a statement is made for (README, "DFX sign-in statement")', () => {
   const { key: signingKey, signer } = proofKey();
@@ -57,35 +71,57 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
     );
   };
 
-  const own = (account: string, value: string) =>
-    owner.query(
-      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
-      [value, account],
-    );
-
-  /** The address when the answer is the signature for it, else the error. */
-  const outcome = async (token: string, value: string) => {
-    const { status, body } = await askProof(baseUrl, { address: value }, token);
+  /** The address when the answer is the signature for it, else the code of the refusal. */
+  const outcome = async (token: string, value: string, sign: SignText) => {
+    const { status, body } = await prove(baseUrl, value, sign, token);
     if (status !== 200) {
-      return body;
+      return body.code;
     }
     expect(signerOf(body.signature, `${MESSAGE}${value}`)).toBe(signer);
     return value;
   };
-  const UNKNOWN = { statusCode: 404, code: 'DfxProofAddressUnknown', message: 'DfxProofAddressUnknown' };
+  const UNKNOWN = 'DfxProofAddressUnknown';
+  const INVALID = 'DfxProofInvalid';
+
+  /** The body of a statement with a fresh challenge, signed with the key of the address `address(1)`. */
+  const signedBody = async (token: string) => {
+    const { body } = await askChallenge(baseUrl, { address: address(1) }, token);
+    return { address: address(1), challenge: body.challenge as string, signature: bitcoinKey(1)(body.message) };
+  };
 
   beforeAll(async () => {
     owner = await freshSchema();
     const url = new URL(testDatabaseUrl());
     url.searchParams.set('options', `-c role=${API_ROLE}`);
-    api = new DataSource({ type: 'postgres', url: url.toString() });
+    api = new DataSource({
+      type: 'postgres',
+      url: url.toString(),
+      entities: [
+        WalletAccount,
+        PasskeyCredential,
+        PasskeyChallenge,
+        PasskeyAddress,
+        PasskeyDiagnostic,
+        BitcoinPreparedPayment,
+      ],
+    });
     await api.initialize();
+    const passkeys = new PasskeyService(
+      api.getRepository(PasskeyCredential),
+      api.getRepository(PasskeyChallenge),
+      {} as any,
+      {} as any,
+      api,
+      {} as any,
+      featuresWith({}),
+    );
     ({ app, baseUrl } = await proofApp({
       sessions: SESSIONS,
       dataSource: api,
+      passkeys,
       config: { key: signingKey, message: MESSAGE },
     }));
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.close();
@@ -95,6 +131,7 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
 
   beforeEach(async () => {
     await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(`DELETE FROM "passkey_challenge"`);
     await owner.query(
       `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password'), ($3, 'prf')`,
       [PRF, PASSWORD, OTHER],
@@ -107,8 +144,15 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
       await register(account, 'bitcoin', address(1));
       await register(account, 'ethereum', EVM);
       await register(account, 'spark', VALID_SPARK_ADDRESS);
-      for (const value of [address(1), address(1).toUpperCase(), EVM, EVM.toLowerCase(), VALID_SPARK_ADDRESS]) {
-        expect(await outcome(token, value)).toBe(value);
+      const proofs: [string, SignText][] = [
+        [address(1), bitcoinKey(1)],
+        [address(1).toUpperCase(), bitcoinKey(1)],
+        [EVM, evmKey(1)],
+        [EVM.toLowerCase(), evmKey(1)],
+        [VALID_SPARK_ADDRESS, sparkKey(1n)],
+      ];
+      for (const [value, sign] of proofs) {
+        expect(await outcome(token, value, sign)).toBe(value);
       }
     },
   );
@@ -122,15 +166,18 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
        VALUES ($1, $2, 'imported-seed', 1, 'A256GCM', $3, $4)`,
         [SECRET, account, Buffer.alloc(12), Buffer.alloc(32)],
       );
-      const legacy = p2pkh(3, MAINNET_PARAMS);
+      const legacy = p2pkh(5, MAINNET_PARAMS);
       const test = p2wpkh(4, TESTNET_PARAMS);
       await derive(account, address(2));
-      await derive(account, legacy, { script: 'pkh', secret: SECRET });
+      await derive(account, address(3), { secret: SECRET });
       await derive(account, test, { blockchain: 'BitcoinMutinynet' });
-      for (const value of [address(2), address(2).toUpperCase(), legacy, test]) {
-        expect(await outcome(token, value)).toBe(value);
-      }
-      expect(await outcome(token, legacy.toLowerCase())).toEqual(UNKNOWN);
+      await derive(account, legacy, { script: 'pkh', secret: SECRET });
+      expect(await outcome(token, address(2), bitcoinKey(2))).toBe(address(2));
+      expect(await outcome(token, address(2).toUpperCase(), bitcoinKey(2))).toBe(address(2).toUpperCase());
+      expect(await outcome(token, address(3), bitcoinKey(3))).toBe(address(3));
+      expect(await outcome(token, test, bitcoinKey(4))).toBe(test);
+      // A kind of address whose signature is not checked here.
+      expect(await outcome(token, legacy, bitcoinKey(5))).toBe(UNKNOWN);
     },
   );
 
@@ -168,22 +215,84 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
     }
     // An address several keys sign for.
     await derive(account, address(6), { script: 'wsh' });
-    // 7 is nobody's.
-    for (const value of [1, 2, 3, 4, 5, 6, 7].map(address).concat(EVM)) {
-      expect(await outcome(token, value)).toEqual(UNKNOWN);
+    // 7 is nobody's. The right key alone is not enough for any of them.
+    for (const seed of [1, 2, 3, 4, 5, 6, 7]) {
+      expect(await outcome(token, address(seed), bitcoinKey(seed))).toBe(UNKNOWN);
     }
+    expect(await outcome(token, EVM, evmKey(1))).toBe(UNKNOWN);
   });
 
-  it('leaves an address to the account that owns it', async () => {
-    await register(PRF, 'bitcoin', address(1));
-    await derive(PRF, address(2));
-    await own(PRF, address(1));
-    await own(PRF, address(2));
-    expect(await outcome('one', address(1))).toBe(address(1));
-    expect(await outcome('one', address(2))).toBe(address(2));
+  it.each(ACCOUNTS)('needs the signature of the address key from the session %s', async (token, account) => {
+    await register(account, 'bitcoin', address(1));
+    await register(account, 'ethereum', EVM);
+    await register(account, 'spark', VALID_SPARK_ADDRESS);
+    // A registered descriptor alone makes no statement either.
+    await derive(account, address(2));
+    const others: [string, SignText][] = [
+      [address(1), () => 'none'],
+      [address(1), bitcoinKey(9)],
+      [EVM, evmKey(9)],
+      [VALID_SPARK_ADDRESS, sparkKey(9n)],
+      [address(2), () => 'none'],
+      [address(2), bitcoinKey(9)],
+    ];
+    for (const [value, sign] of others) {
+      expect(await outcome(token, value, sign)).toBe(INVALID);
+    }
+    expect((await askProof(baseUrl, { address: address(1) }, token)).status).toBe(400);
+  });
 
-    await owner.query(`UPDATE "btc_address_owner" SET "wallet_account_id" = $1`, [OTHER]);
-    expect(await outcome('one', address(1))).toEqual(UNKNOWN);
-    expect(await outcome('one', address(2))).toEqual(UNKNOWN);
+  it('gives the statement to the account that has the key, whoever else registered the address', async () => {
+    await register(PRF, 'bitcoin', address(1));
+    await register(OTHER, 'bitcoin', address(1));
+    await owner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+      [address(1), OTHER],
+    );
+    expect(await outcome('other', address(1), bitcoinKey(9))).toBe(INVALID);
+    expect(await outcome('one', address(1), bitcoinKey(1))).toBe(address(1));
+  });
+
+  it('takes a challenge once, within its lifetime, and only in its own session', async () => {
+    await register(PRF, 'bitcoin', address(1));
+    await register(PASSWORD, 'bitcoin', address(1));
+    const code = async (body: unknown, token = 'one') => (await askProof(baseUrl, body, token)).body.code;
+
+    const used = await signedBody('one');
+    expect((await askProof(baseUrl, used)).status).toBe(200);
+    expect(await code(used)).toBe(INVALID);
+
+    const expired = await signedBody('one');
+    await owner.query(`UPDATE "passkey_challenge" SET "expires_at" = now() WHERE "challenge" = $1`, [
+      expired.challenge,
+    ]);
+    expect(await code(expired)).toBe(INVALID);
+
+    const foreign = await signedBody('one');
+    expect(await code(foreign, 'two')).toBe(INVALID);
+    expect((await askProof(baseUrl, foreign)).status).toBe(200);
+
+    // A challenge of another purpose is none of these.
+    const other = await signedBody('one');
+    await owner.query(`UPDATE "passkey_challenge" SET "purpose" = 'step-up' WHERE "challenge" = $1`, [other.challenge]);
+    expect(await code(other)).toBe(INVALID);
+  });
+
+  it('keeps a challenge for 5 minutes, and the five newest of a session', async () => {
+    await register(PRF, 'bitcoin', address(1));
+    const bodies = [];
+    for (let count = 0; count < 6; count += 1) {
+      bodies.push(await signedBody('one'));
+    }
+    const rows = await owner.query(
+      `SELECT "wallet_account_id" AS "account", round(extract(epoch FROM "expires_at" - now()) / 60)::int AS "minutes"
+       FROM "passkey_challenge" WHERE "purpose" = 'address-proof'`,
+    );
+    expect(rows).toEqual(Array(5).fill({ account: PRF, minutes: 5 }));
+    const statuses = [];
+    for (const body of bodies) {
+      statuses.push((await askProof(baseUrl, body)).status);
+    }
+    expect(statuses).toEqual([403, 200, 200, 200, 200, 200]);
   });
 });

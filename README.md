@@ -83,8 +83,8 @@ may use the DFX API directly (exact routes in the architecture rule), through th
 This service only shows their business transactions in the merged history (section "DFX history") and the EUR and CHF
 balances of the DFX account (section "Fiat balances"), which the sync service reads with a read-only credential the
 user grants; through it nothing can be bought, sold, changed, refunded, or ordered. For the DFX login this service signs
-a statement that an address belongs to the wallet account (section "DFX sign-in statement"). Apart from that DFX link
-and this statement there are no claim, link, or account-merge endpoints.
+a statement about an address of the wallet account whose key answered a challenge (section "DFX sign-in statement").
+Apart from that DFX link and this statement there are no claim, link, or account-merge endpoints.
 
 ## Requirements
 
@@ -124,7 +124,7 @@ Optional variables:
 - `WALLET_DFX_PROOF_PRIVATE_KEY` and `WALLET_DFX_PROOF_MESSAGE`: the secp256k1 key (64 lower-case hex digits) that signs
   the statements for the DFX login, one per environment, and the text it signs in front of the address, exactly the text
   the DFX API of the same environment expects (section "DFX sign-in statement", which also says how to make the key and
-  its address for the DFX API). Without both `POST /v1/wallet/dfx-proof` answers 503 `DfxProofNotConfigured`; a
+  its address for the DFX API). Without both the two routes of that section answer 503 `DfxProofNotConfigured`; a
   malformed key stops boot.
 - `WALLET_EMAIL_LOOKUP_SECRET` and `WALLET_EMAIL_VERIFIER_SECRET`: the two keys of the e-mail login (section "E-mail
   login"), each at least 32 characters, set together, different from each other and from `WALLET_SESSION_SECRET`;
@@ -5877,16 +5877,45 @@ no-store`.
 ## DFX sign-in statement
 
 When the DFX Web Wallet signs in to the DFX API (the DFX login, the first exception of the architecture rule), it hands
-over a signature of this service, which confirms that the address it signs in with belongs to a wallet account here. The
-statement is no login: it opens nothing at this service, and the DFX API checks the signature of the address as for
-every sign-in.
+over a signature of this service. It states that the address is registered for a wallet account here and that a live
+session of this account answered a fresh challenge with a signature of the key of this address. It says nothing about
+other accounts, which may have registered the same address, and nothing about who has the key later. The statement is no
+login: it opens nothing at this service, and the DFX API checks the signature of the address as for every sign-in.
 
-`POST /v1/wallet/dfx-proof` with `{ "address": "<address>" }` answers 200 `{ "signature": "0x…" }`, with
-`Cache-Control: no-store`. It needs a wallet session and no key of the wallet, so a password account gets it exactly as
-a PRF account does. There is no switch, and the route belongs to no wallet network. It reads only the database of this
-service, signs in memory and stores nothing.
+Two requests make a statement. Both need the same wallet session, answer with `Cache-Control: no-store`, belong to no
+switch and no wallet network, and use only the database of this service. A password account gets the statement exactly as
+a PRF account does.
 
-The address must belong to a wallet of the session's account whose key is on the device:
+1. `POST /v1/wallet/dfx-proof/challenge` with `{ "address": "<address>" }` answers 200 `{ "challenge", "message",
+"expiresAt" }`. The challenge, 32 random bytes in lower-case hex, is a `passkey_challenge` row of purpose
+   `address-proof`, bound to the account and the session: 5 minutes, single use, with the limits of a revoke challenge
+   under its own purpose.
+2. The device signs `message` with the key of the address, and `POST /v1/wallet/dfx-proof` with `{ "address",
+"challenge", "signature" }` answers 200 `{ "signature": "0x…" }`.
+
+`message` is UTF-8 text with `\n` between its lines and none at the end (`addressProofMessage`,
+`src/dfx-proof/address-signature.ts`). The address is the one of the request in the same letters, so both requests send
+it alike:
+
+```
+DFX wallet: prove address
+purpose: dfx-proof
+account: <id of the wallet account>
+address: <address>
+challenge: <challenge>
+```
+
+How the key signs follows from the kind of the address:
+
+- Bitcoin P2WPKH (`bc1q…`, `tb1q…`, `bcrt1q…`): BIP-137, base64 of 65 bytes: the header 39 to 42, r and s.
+- EVM: `personal_sign` (EIP-191), 65 bytes as 0x hex: r, s and v (27 or 28).
+- Spark: the identity key over SHA-256 of the text, r and s as 64 bytes in lower-case hex. The first line of this text is
+  `DFX wallet: prove Spark identity`, the title of the identity proofs, which the sync service forwards to no device.
+
+Bitcoin and EVM signatures need the low s. This service checks no signature of another kind of address (P2PKH, P2SH,
+P2WSH, P2TR, a contract wallet, any other chain), so there is no statement for one.
+
+The address must also be one of the session's account:
 
 - the address registered for a chain with `PUT /v1/wallet/addresses` (`passkey_address`), among them the first receive
   address, which the DFX login uses;
@@ -5894,18 +5923,22 @@ The address must belong to a wallet of the session's account whose key is on the
   seeds (`btc_wallet_descriptor`, `btc_watched_address`).
 
 An address of a wallet of section "Wallets" (watch-only or a single private key), of a DFX Ultra account, or one that
-was only asked for is none of them, and neither is an address another account owns (`btc_address_owner`). Addresses are
-compared by the rules of their chain as in section "DFX history" (`addressKey`, `src/common/address-key.ts`).
+was only asked for is none of them. Addresses are compared by the rules of their chain as in section "DFX history"
+(`addressKey`, `src/common/address-key.ts`).
 
-The signed text is `WALLET_DFX_PROOF_MESSAGE` directly followed by the address exactly as the request sent it
+The text this service signs is `WALLET_DFX_PROOF_MESSAGE` directly followed by the address exactly as the request sent it
 (`proofText`, `src/dfx-proof/dfx-proof.signature.ts`), so the DFX API gets the address in the same letters as this route.
 The signature is the one of `personal_sign` (EIP-191) with the key of this service: r, s and v (27 or 28), 65 bytes in
 hex.
 
-The checks run in this order, and the first refusal answers: session (401), the body (400 `BadRequest` unless `address`
-is a text of 1 to 512 characters without white space), the budget of the account (120 statements per hour and instance;
-429 `DfxProofRateLimited` with `Retry-After`), the key and the message (503 `DfxProofNotConfigured`), the address (404
-`DfxProofAddressUnknown`, the same answer for every address that is not one of the account's).
+The checks run in this order, and the first refusal answers: session (401), the body (400 `BadRequest`; `address` is a
+text of 1 to 512 characters without white space), the budget of the account (240 requests to the two routes together per
+hour and instance; 429 `DfxProofRateLimited` with `Retry-After`), the key and the message of this service (503
+`DfxProofNotConfigured`), the address (404 `DfxProofAddressUnknown`, the same answer for every address that is not one
+of the account's or of a kind without a check). Then the challenge route stores its challenge (429
+`ChallengeRateLimited`, 503 `ChallengeLockBusy` with `Retry-After`), and the statement route uses up the challenge and
+checks the signature: 403 `DfxProofInvalid` when the challenge is unknown, used, expired or of another session, or when
+the signature is not the one of the address key over the text. A refused signature also uses up its challenge.
 
 Each environment has a key of its own: it is `WALLET_DFX_PROOF_PRIVATE_KEY` of this service, and the DFX API of the same
 environment gets its EVM address. The first command makes the key; the second one prints its address, with the variable

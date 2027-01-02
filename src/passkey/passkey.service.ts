@@ -183,13 +183,15 @@ FROM "client", "network"`;
  * and client, per account and network), each purpose apart. `confirm` is the passkey confirmation of one prepared
  * payment (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"); `password-confirm` is the
  * transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"), which stores no
- * WebAuthn challenge but the nonce and digest of the payment its device signs with its confirmation key.
+ * WebAuthn challenge but the nonce and digest of the payment its device signs with its confirmation key;
+ * `address-proof` is answered with the key of an address (README.md, "DFX sign-in statement").
  */
 const ACCOUNT_CEREMONIES: ReadonlySet<PasskeyChallengePurpose> = new Set<PasskeyChallengePurpose>([
   'revoke',
   'step-up',
   'confirm',
   'password-confirm',
+  'address-proof',
 ]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -702,6 +704,28 @@ export class PasskeyService {
     return stored.id;
   }
 
+  /**
+   * Stores a challenge the key of an address signs (`DfxProofService`) under the purpose `address-proof`, bound to the
+   * account and the session, for 5 minutes, with the limits of a revoke challenge under its own purpose (429
+   * `ChallengeRateLimited`, 503 `ChallengeLockBusy`). Answers when it expires.
+   */
+  async storeAddressProof(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    challenge: string,
+  ): Promise<Date> {
+    const stored = await this.storeChallenge(
+      challenge,
+      'address-proof',
+      walletAccountId,
+      client,
+      randomUUID(),
+      sessionKey,
+    );
+    return stored.expiresAt;
+  }
+
   /** The begin of a ceremony of one session of an account (`revoke`, `step-up` or `confirm`). */
   private async beginAccountCeremony(
     purpose: 'revoke' | 'step-up' | 'confirm',
@@ -897,7 +921,7 @@ export class PasskeyService {
     sessionKey: string | null = null,
     lockTimeoutMs?: number,
   ): Promise<PasskeyChallenge> {
-    // A step-up, confirm or password-confirm challenge is counted like a revoke challenge, under its own purpose.
+    // A challenge of any other account purpose is counted like a revoke challenge, under its own purpose.
     const revoke = ACCOUNT_CEREMONIES.has(purpose);
     // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
     if (revoke && (!walletAccountId || !sessionKey)) {

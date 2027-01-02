@@ -2,15 +2,16 @@ import { Column, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } 
 import { WalletAccount } from './wallet-account.entity';
 
 /**
- * `revoke`, `step-up`, `confirm` and `password-confirm` belong to one session of one account: `revoke` before a passkey
- * is revoked, `step-up` before a change that could cost the user the wallet seed (the password change, README "Password
- * wallet"), `confirm` before one prepared payment is queued (feature `transactionPasskeyConfirmation`, README
- * "Transaction confirmation"; its challenge carries the digest of the payment, `src/passkey/transaction-confirmation.ts`),
- * and `password-confirm` the same for an e-mail account, answered with its confirmation key instead of a passkey
- * (the provider of the e-mail login).
+ * `revoke`, `step-up`, `confirm`, `password-confirm` and `address-proof` belong to one session of one account: `revoke`
+ * before a passkey is revoked, `step-up` before a change that could cost the user the wallet seed (the password change,
+ * README "Password wallet"), `confirm` before one prepared payment is queued (feature `transactionPasskeyConfirmation`,
+ * README "Transaction confirmation"; its challenge carries the digest of the payment,
+ * `src/passkey/transaction-confirmation.ts`), `password-confirm` the same for an e-mail account, answered with its
+ * confirmation key instead of a passkey (the provider of the e-mail login), and `address-proof` before a statement about
+ * an address, answered with the key of the address (README "DFX sign-in statement").
  */
 export type PasskeyChallengePurpose =
-  'register' | 'authenticate' | 'revoke' | 'step-up' | 'confirm' | 'password-confirm';
+  'register' | 'authenticate' | 'revoke' | 'step-up' | 'confirm' | 'password-confirm' | 'address-proof';
 
 @Entity('passkey_challenge')
 @Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])

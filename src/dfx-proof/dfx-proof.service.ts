@@ -1,8 +1,12 @@
+import { randomBytes } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
-import { DfxProofDto } from './dfx-proof.dto';
+import { PasskeyService } from '../passkey/passkey.service';
+import { AddressSigning, addressProofMessage, addressSigning } from './address-signature';
+import { DfxProofChallengeDto, DfxProofDto, DfxProofRequestDto } from './dfx-proof.dto';
 import { proofText, signPersonalMessage } from './dfx-proof.signature';
 import { DfxProofStore } from './dfx-proof.store';
 
@@ -18,8 +22,9 @@ function parsePrivateKey(value: string): string {
 }
 
 /**
- * The signed statement that an address belongs to the wallet account (README.md, "DFX sign-in statement"): read from the
- * database of this service and signed in memory.
+ * The signed statement that an address belongs to the wallet account (README.md, "DFX sign-in statement"): the key of
+ * the address signs a challenge of this service first. Everything is read from the database of this service and checked
+ * and signed in memory.
  */
 @Injectable()
 export class DfxProofService {
@@ -29,6 +34,7 @@ export class DfxProofService {
 
   constructor(
     private readonly store: DfxProofStore,
+    private readonly passkeys: PasskeyService,
     config: ConfigService,
   ) {
     const key = config.get<string>(KEY_VARIABLE)?.trim();
@@ -37,17 +43,60 @@ export class DfxProofService {
     this.message = message?.trim() ? message : undefined;
   }
 
+  /** The text the key of the address has to sign, with a fresh challenge bound to the account and the session. */
+  async challenge(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    address: string,
+  ): Promise<DfxProofChallengeDto> {
+    this.configured();
+    const { title } = await this.signingOf(walletAccountId, address);
+    const challenge = randomBytes(32).toString('hex');
+    const expiresAt = await this.passkeys.storeAddressProof(walletAccountId, sessionKey, client, challenge);
+    return {
+      challenge,
+      message: addressProofMessage(title, { accountId: walletAccountId, address, challenge }),
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
   /**
-   * 503 `DfxProofNotConfigured` without the key or the message, 404 `DfxProofAddressUnknown` for every address that is
-   * not one of the account's wallets, whoever else has it.
+   * 403 `DfxProofInvalid` unless the key of the address signed the text of a live challenge of this account and session.
+   * The challenge is taken before the signature is checked, so each one is answered once.
    */
-  async issue(walletAccountId: string, address: string): Promise<DfxProofDto> {
+  async issue(
+    walletAccountId: string,
+    sessionKey: string,
+    { address, challenge, signature }: DfxProofRequestDto,
+  ): Promise<DfxProofDto> {
+    const { key, message } = this.configured();
+    const { title, verify } = await this.signingOf(walletAccountId, address);
+    const taken = await this.store.takeChallenge(walletAccountId, sessionKey, challenge);
+    const text = addressProofMessage(title, { accountId: walletAccountId, address, challenge });
+    if (!taken || !verify(text, signature)) {
+      throw walletError(403, 'DfxProofInvalid');
+    }
+    return { signature: signPersonalMessage(proofText(message, address), key) };
+  }
+
+  /** 503 `DfxProofNotConfigured` without the key or the message. */
+  private configured(): { key: string; message: string } {
     if (!this.key || !this.message) {
       throw walletError(503, 'DfxProofNotConfigured');
     }
-    if (!(await this.store.holds(walletAccountId, address))) {
+    return { key: this.key, message: this.message };
+  }
+
+  /**
+   * 404 `DfxProofAddressUnknown` for every address that is not one of the account's, and for a kind of address whose
+   * signature this service cannot check.
+   */
+  private async signingOf(walletAccountId: string, address: string): Promise<AddressSigning> {
+    const signing = addressSigning(address);
+    if (!signing || !(await this.store.holds(walletAccountId, address))) {
       throw walletError(404, 'DfxProofAddressUnknown');
     }
-    return { signature: signPersonalMessage(proofText(this.message, address), this.key) };
+    return signing;
   }
 }

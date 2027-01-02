@@ -12,6 +12,7 @@ import { BitcoinReceiptService } from '../src/bitcoin/receipt/bitcoin-receipt.se
 import { ReceiptLimiter } from '../src/bitcoin/receipt/receipt-limiter';
 import { BusinessReceiptController, HistoryFeatureGuard } from '../src/business-receipts/business-receipt.controller';
 import { BusinessReceiptService } from '../src/business-receipts/business-receipt.service';
+import { ClientKeyService } from '../src/common/client-key.service';
 import { walletError } from '../src/common/wallet-error';
 import { WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -87,6 +88,7 @@ const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
 // Nor do the contact book and the statement for the DFX login.
 const NO_SWITCH = [
   { method: 'POST', path: '/v1/wallet/dfx-proof' },
+  { method: 'POST', path: '/v1/wallet/dfx-proof/challenge' },
   { method: 'GET', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts/00000000-0000-4000-8000-0000000000c1' },
@@ -133,6 +135,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: ContactsLimiter, useValue: {} },
       { provide: DfxProofService, useValue: {} },
       { provide: DfxProofLimiter, useValue: {} },
+      { provide: ClientKeyService, useValue: {} },
       WalletFeatureGuard,
       SessionGuard,
       BitcoinFamilyGuard,
