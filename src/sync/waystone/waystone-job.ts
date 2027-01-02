@@ -591,6 +591,8 @@ export function waystoneJob(
     if (typeof scanned === 'string') {
       log.warn('waystone regtest scan left out: the node is busy or slow', { reason: scanned });
       pass.outputsLeftOut = scanned;
+      // wallet-api marks the balances as old from this commit on, not only once the last scan has aged.
+      await store.utxosMissed(scanned);
       run.retry();
       return undefined;
     }
@@ -603,6 +605,7 @@ export function waystoneJob(
         height: unspent.height,
         coinbase: unspent.coinbase,
       })),
+      scripts,
     );
     return scanned;
   };

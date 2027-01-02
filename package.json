@@ -10,7 +10,7 @@
   "scripts": {
     "build": "nest build",
     "start": "nest start",
-    "lint": "eslint \"{src,test,simulators}/**/*.ts\" --no-fix",
+    "lint": "tsc --noEmit --incremental false && eslint \"{src,test,simulators}/**/*.ts\" --no-fix",
     "test": "jest",
     "check:architecture": "jest -c jest.architecture.config.js",
     "test:sync": "jest -c jest.sync.config.js --runInBand",

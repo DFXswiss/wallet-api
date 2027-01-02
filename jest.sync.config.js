@@ -287,6 +287,8 @@ module.exports = {
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
     // The triple key of the DFX test network v2: the hard cut of the shared mode.
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
+    // The proof that a scan read a live address, and the push of every change of `balanceStale`.
+    'src/migrations/1799561400000-WaystoneAddressScan.ts',
     // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',

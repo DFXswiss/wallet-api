@@ -268,7 +268,9 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
   10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
   the first head, which is stored only together with it. The newest one of confirmed depth
-  always stays, so a reorg has a block to end at also after the first run and after a long stop.
+  always stays, so a reorg has a block to end at also after the first run and after a long stop. The newest one of
+  confirmed depth below that one stays too, or the lowest there is: after a stop the first of the two is the last head of
+  before, and a reorg can have replaced it.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
   of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
