@@ -1,6 +1,7 @@
 import { Client, Pool, PoolConfig, QueryResultRow } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { LiveEventAccounts } from '../../../src/live-events/live-event-accounts';
 import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../../src/live-events/live-events.listener';
@@ -1239,7 +1240,12 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       };
       const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
       await source.initialize();
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+      const hub = new LiveEventsHub(
+        featuresWith({}),
+        networksWith(),
+        poolConnectionSource(source),
+        new LiveEventAccounts(source),
+      );
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening, 10);
