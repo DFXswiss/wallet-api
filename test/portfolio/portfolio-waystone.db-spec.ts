@@ -383,6 +383,23 @@ describe('the Waystone test network in the portfolio', () => {
     expect(await holdings(PRF)).toEqual(waystone('synced', '500', 0.25));
   });
 
+  it('reads the keys without compiling their statement, which takes far longer than running it', async () => {
+    const plans: string[] = [];
+    const explaining = {
+      query: async (sql: string, params?: unknown[]) => {
+        plans.push(JSON.stringify(await db.query(`EXPLAIN (FORMAT JSON) ${sql}`, params)));
+        return [];
+      },
+    } as unknown as SyncDatabase;
+    const store = new PortfolioStore(explaining, { fiat: true, spark: true, waystone: true });
+    await store.accountKeys(Date.now());
+    await store.accountKeysOf(explaining, PRF, Date.now());
+    expect(plans.map((plan) => [plan.includes('"Plan"'), plan.includes('"JIT"')])).toEqual([
+      [true, false],
+      [true, false],
+    ]);
+  });
+
   it('logs each written change a run finds without its event, and no state that only grew old', async () => {
     const log = new MemoryLogger();
     const late: (() => void)[] = [];

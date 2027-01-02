@@ -204,8 +204,10 @@ export class WaystonePortfolio1799581500000 implements MigrationInterface {
           JOIN "waystone_balance_change" c ON c."rules_version" = "rules" AND c."script_pubkey" = l."script_pubkey"
         WHERE c."amount_sats" <> 0
     $$`);
+    // Without `ROWS 1` the planner takes 1000 rows for the one: joined with the accounts it then expects a million, and
+    // compiles the statement (JIT) at every call, which takes hundreds of times as long as running it.
     await queryRunner.query(`CREATE FUNCTION "waystone_portfolio_current"("rules" smallint)
-      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz, "usable" boolean) LANGUAGE sql AS $$
+      RETURNS TABLE ("current" boolean, "scanned_at" timestamptz, "usable" boolean) LANGUAGE sql ROWS 1 AS $$
         SELECT EXISTS (SELECT 1 FROM "waystone_node_state" n WHERE n."id" = 1 AND n."rules_version" = "rules"
               AND ${foundUsable('n')} AND n."checked_at" > clock_timestamp() - ${FRESH})
             AND EXISTS (SELECT 1 FROM "sync_job_state" s WHERE s."job" = '${SCAN_STATE_ROW}' AND s."last_error" IS NULL

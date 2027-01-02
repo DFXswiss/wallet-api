@@ -946,7 +946,10 @@ describe('the key and the rules generations of the live path in the database', (
       if (down) {
         await up();
       }
+      // In a transaction, as the runner of the migrations has it: it locks its tables.
+      await runner.startTransaction();
       await portfolio.up(runner);
+      await runner.commitTransaction();
     } finally {
       await runner.release();
     }
@@ -1144,12 +1147,13 @@ describe('the key and the rules generations of the live path in the database', (
       }
       // The state of the node is reset only once nothing refuses any more.
       expect(await service.nodeState()).toEqual({ status: 'ok', height: 300 });
+      // Two of them belong to the later migration of the portfolio.
       expect(
         await owner.query(
           `SELECT count(*)::int AS "n" FROM information_schema.columns
             WHERE "table_name" LIKE 'waystone%' AND "column_name" = 'rules_version'`,
         ),
-      ).toEqual([{ n: 10 }]);
+      ).toEqual([{ n: 12 }]);
       expect(
         await owner.query(`SELECT count(*)::int AS "n" FROM pg_constraint WHERE conname = $1`, [
           'CHK_waystone_live_address_rules',
