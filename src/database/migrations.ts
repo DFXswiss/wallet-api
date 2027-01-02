@@ -59,6 +59,7 @@ import { SparkSwapPackage1799430000000 } from '../migrations/1799430000000-Spark
 import { SparkSendConfirmation1799440000000 } from '../migrations/1799440000000-SparkSendConfirmation';
 import { SparkLeafKey1799450000000 } from '../migrations/1799450000000-SparkLeafKey';
 import { PriceQuoteSimulated1799460000000 } from '../migrations/1799460000000-PriceQuoteSimulated';
+import { DeviceAccounts1799470000000 } from '../migrations/1799470000000-DeviceAccounts';
 import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-WatchedAddressLookup';
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
@@ -83,6 +84,7 @@ import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/179956200
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
 import { DeuroFrankencoinBounds1799573500000 } from '../migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../migrations/1799577000000-DeuroFrankencoinReloadId';
+import { DeviceAccountIndexes1799578200000 } from '../migrations/1799578200000-DeviceAccountIndexes';
 import { WaystoneScanRights1799578260000 } from '../migrations/1799578260000-WaystoneScanRights';
 import { EvmPayments1799580060000 } from '../migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../migrations/1799580120000-EvmSend';
@@ -93,7 +95,8 @@ import { OpenCryptoPayEvm1799583000000 } from '../migrations/1799583000000-OpenC
  *
  * The runner applies all pending migrations in one transaction. A migration that has to build an index of a live table
  * without stopping its writes commits that transaction and opens a new one behind its work
- * (`1799512100000-DfxSwapIndexes`): the migrations before it are then applied and recorded, whatever a later one does.
+ * (`1799512100000-DfxSwapIndexes`, `1799578200000-DeviceAccountIndexes`): the migrations before it are then applied and
+ * recorded, whatever a later one does.
  *
  * One runner of a database runs them at a time (`WalletMigrationSource`, migration-source.ts): two containers that
  * start together never apply or record a migration twice, and the one that waits holds nothing a concurrent index
@@ -161,6 +164,7 @@ export const WALLET_MIGRATIONS = [
   SparkSendConfirmation1799440000000,
   SparkLeafKey1799450000000,
   PriceQuoteSimulated1799460000000,
+  DeviceAccounts1799470000000,
   WatchedAddressLookup1799480000000,
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
@@ -185,6 +189,7 @@ export const WALLET_MIGRATIONS = [
   SparkSendWait1799573280000,
   DeuroFrankencoinBounds1799573500000,
   DeuroFrankencoinReloadId1799577000000,
+  DeviceAccountIndexes1799578200000,
   WaystoneScanRights1799578260000,
   EvmPayments1799580060000,
   EvmSend1799580120000,

@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { CheckedConfirmation, TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import { WalletErrorDetails, WalletErrors, walletError } from '../common/wallet-error';
 import { WalletEnvironment, parseEnvironment } from '../config/environment';
+import type { Queryable } from '../database/read-snapshot';
 import type { OpenCryptoPayKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import type { EvmConfirmationTarget } from '../passkey/transaction-confirmation';
 import { evmAction } from './actions';
@@ -14,7 +15,7 @@ import { EvmPrice, EvmStoredFees, paymentPrice, replacementPrice } from './evm-f
 import type { Hex } from './evm-hex';
 import { EVM_NETWORKS, EvmNetwork, EvmNetworkId, evmChainId } from './evm-networks';
 import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds, spendsOf } from './evm-payment';
-import { ceilingOf, fieldsOf, paymentAnswer } from './evm-payment-answer';
+import { ceilingOf, fieldsOf, nativeAssetOf, paymentAnswer } from './evm-payment-answer';
 import { EvmImpossible, decisiveOf, possibleOf, unsentAnswer } from './evm-payment-states';
 import { EvmPaymentRow, EvmPaymentStore, EvmPaymentTransaction } from './evm-payment.store';
 import type { EvmPrepareRequestDto, EvmSubmitRequestDto } from './evm-payment.dto';
@@ -185,7 +186,10 @@ export class EvmPayments {
     return this.answer(network, await this.store.payment(accountId, network, prepareId));
   }
 
-  /** Prepares the next version of a sent payment: the same again with higher fees, or nothing to the own address. */
+  /**
+   * Prepares the next version of a sent payment: the same again with higher fees, or nothing to the own address. A payment
+   * of everything there is of the native coin has nothing else to pay the higher fee from, so its amount becomes less.
+   */
   async replace(
     accountId: string,
     network: EvmNetworkId,
@@ -208,6 +212,8 @@ export class EvmPayments {
       // The payment that was sent first has its completed action. The one that is named can be a replacement without one:
       // it is not estimated yet, or its estimate was refused.
       const first = payment.replacesId === null ? payment : await payments.payment(accountId, payment.replacesId);
+      const handler = evmAction(first.action);
+      const isLeftByFee = handler.leavesFee(handler.parse(first.params), nativeAssetOf(EVM_NETWORKS[network]));
       await payments.release(accountId);
       return payments.prepare(accountId, {
         kind,
@@ -215,7 +221,8 @@ export class EvmPayments {
         nonce: payment.nonce,
         version: versions.length,
         action: payment.action,
-        params: first.result,
+        // Of everything there is, the higher fee leaves less: the estimate says how much. Any other amount stays.
+        params: kind === 'speedUp' && isLeftByFee ? first.params : first.result,
         type: payment.type,
         price: replacementPrice(EVM_NETWORKS[network], fees, fee, {
           maxFee: BigInt(before.maxFee),
@@ -235,14 +242,14 @@ export class EvmPayments {
     return this.answer(network, row);
   }
 
-  /** The signed payments of the account, for the account route. */
-  async outgoing(accountId: string, network: EvmNetworkId): Promise<EvmPayment[]> {
-    return (await this.store.outgoing(accountId, network)).map((row) => this.answer(network, row));
+  /** The signed payments of the account, for the account route, as the snapshot `db` has them. */
+  async outgoing(accountId: string, network: EvmNetworkId, db?: Queryable): Promise<EvmPayment[]> {
+    return (await this.store.outgoing(accountId, network, db)).map((row) => this.answer(network, row));
   }
 
   /** Whether the account waits for a payment before it can start another one: of all its payments, not of a page. */
-  unresolved(accountId: string, network: EvmNetworkId): Promise<boolean> {
-    return this.store.unresolved(accountId, network);
+  unresolved(accountId: string, network: EvmNetworkId, db?: Queryable): Promise<boolean> {
+    return this.store.unresolved(accountId, network, db);
   }
 
   /** Releases a payment that was not submitted. */

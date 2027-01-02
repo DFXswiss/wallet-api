@@ -2,13 +2,14 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
 import {
+  MAX_REORG_DEPTH_BLOCKS,
   MAX_WAITING_REQUESTS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
-import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
+import { DescriptorScriptType, accountKeyId, descriptorScriptType } from './wallet-descriptor';
 
 /**
  * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
@@ -77,6 +78,16 @@ const ownWalletAddress = (address: string) => `EXISTS (
   WHERE own_fixed."blockchain" = $1 AND own_fixed."wallet_account_id" = $2 AND own_fixed."address" = ${address})`;
 
 /**
+ * SQL: `address` (an SQL expression) is an address of a bound device account of the account `$2` on the blockchain `$1`
+ * (`account_wallet_binding`). Like the address of a registered descriptor it does not count toward the account's cap of
+ * requested addresses. The subquery's aliases (`own_bound`, `own_binding`) are used nowhere else.
+ */
+const ownBoundAddress = (address: string) => `EXISTS (
+  SELECT 1 FROM "account_wallet_address" own_bound
+  JOIN "account_wallet_binding" own_binding ON own_binding."wallet_id" = own_bound."wallet_id"
+  WHERE own_bound."blockchain" = $1 AND own_bound."wallet_account_id" = $2 AND own_bound."address" = ${address})`;
+
+/**
  * The LIKE pattern of the DFX Ultra descriptors (`wsh(sortedmulti(2,...))`, `src/bitcoin/ultra/`). They are wallets of
  * their own: the selectors of the single-key wallets (passkey wallet, imported seeds) never include them.
  */
@@ -141,6 +152,22 @@ const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id"
   AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
 
 /**
+ * When the account's count of requested addresses falls next, as text of a `timestamptz`: the first of its counted
+ * requests leaves the count `REQUESTED_ADDRESSES_WINDOW_DAYS` after its last request, whether or not its row is deleted
+ * then ({@link requestExpired} keeps one with activity for longer). `infinity` when only addresses of its wallets count,
+ * which do not leave by time.
+ */
+export async function capRoomAt(runner: Queryable, blockchain: string, walletAccountId: string): Promise<string> {
+  const [row]: { at: string }[] = await runner.query(
+    `SELECT COALESCE(min(r."last_requested_at") + make_interval(days => $3::int), 'infinity')::text AS "at"
+     FROM "btc_address_request" r
+     WHERE ${current('$3')} AND NOT ${ownWalletAddress('r."address"')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+    [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
+  );
+  return row.at;
+}
+
+/**
  * SQL: one row per request `r` of the blockchain `$1` that waits for its first sync, made within the last `$3` hours.
  * The address of each request is looked up on its own (`LATERAL` with `LIMIT 1`; the primary key makes it one row): as
  * a plain join Postgres reads the whole of `btc_watched_address` once it is large, for a few requests of one day. The
@@ -179,7 +206,8 @@ export async function newAddressRequests(
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` and
+ * watched already; only the addresses of its own registered descriptors and of its bound device accounts do not count.
+ * With `cap` null (the addresses of a bound device account) neither this cap nor the next one applies. It also answers `undefined` and
  * writes nothing when the new requests would take the requests of all accounts waiting for their first sync over
  * `MAX_WAITING_REQUESTS` and one of them is the account's; that count reads requests and sync times only, never an
  * owner (`btc_address_owner`). So, for an address no descriptor of the account derives, neither the refusal nor the
@@ -193,22 +221,29 @@ export async function newAddressRequests(
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
  * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
  * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
- * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it.
+ * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it. With
+ * `backlog` false (a scan the sync service drives itself, one window per used one) only `cap` applies. The first request
+ * of an address wakes the address job of the sync service with its commit (the trigger `address_requested`).
+ *
+ * The count below is the one definition of what counts toward `cap`. Every change of the database that can lower it leaves
+ * work for the wallets the cap stopped, by triggers on the tables it reads (migration `1799470000000-DeviceAccounts`,
+ * "Events"): a condition added here needs its trigger there.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
   blockchain: string,
   walletAccountId: string,
   addresses: readonly string[],
-  cap: number,
+  cap: number | null,
+  backlog = true,
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
   const fresh = await newAddressRequests(runner, blockchain, walletAccountId, sorted);
-  if (fresh.length > 0) {
+  if (fresh.length > 0 && cap !== null) {
     const [counts] = await runner.query(
       `SELECT count(*) AS "requested" FROM "btc_address_request" r
-       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')} AND NOT ${ownBoundAddress('r."address"')}`,
       [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
     );
     if (number(counts.requested) + fresh.length > cap) {
@@ -219,11 +254,13 @@ export async function requestWatchedAddresses(
     // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
     // example), which another account's watch could decide. The requests of all accounts are read only when one of the
     // account's own waits, and counted up to the cap: at least one new request comes on top, so more change nothing.
-    const [row] = await runner.query(
-      `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
-         THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
-      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
-    );
+    const [row] = backlog
+      ? await runner.query(
+          `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
+             THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
+          [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
+        )
+      : [{ waiting: 0 }];
     const waiting = number(row.waiting);
     if (waiting > 0 && waiting + fresh.length > MAX_WAITING_REQUESTS) {
       return undefined;
@@ -232,12 +269,15 @@ export async function requestWatchedAddresses(
   // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
   // expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests), so the two never wait on each
   // other in a circle. A request claims no address (`btc_address_owner`): only a submit with valid signatures does, for
-  // the addresses of its inputs (`SpendTransaction.claimOwnership`).
+  // the addresses of its inputs (`SpendTransaction.claimOwnership`). The time of a request is the start of its transaction
+  // (`now()`), which may have waited for the lock behind one that began later: neither statement takes the last request
+  // back, because the job `.gaps` has planned the end of it (`capRoomAt`).
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
+     ON CONFLICT ("blockchain", "address") DO UPDATE
+       SET "last_requested_at" = GREATEST("btc_watched_address"."last_requested_at", now())`,
     [blockchain, walletAccountId, sorted],
   );
   // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or
@@ -249,8 +289,8 @@ export async function requestWatchedAddresses(
      SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
      WHERE NOT ${ownDescriptorAddress('a."address"')}
      ORDER BY a."address"
-     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now(),
-       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} AND NOT ${ownWalletAddress('r."address"')}
+     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE
+       SET "last_requested_at" = GREATEST(r."last_requested_at", now()), "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} AND NOT ${ownWalletAddress('r."address"')}
          THEN now() ELSE r."first_requested_at" END`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );
@@ -276,6 +316,68 @@ export async function requestWatchedAddresses(
 /** The wallet's net change through one confirmed transaction; `time` is its block time, null while it is unknown. */
 export type ConfirmedNetRow = { txid: string; time: number | null; net: number };
 
+/** An `xpub` wallet of the account; `keyId` is the id its addresses, coins and transactions carry (`accountKeyId`). */
+export type XpubWallet = { id: string; blockchain: string; scriptType: DescriptorScriptType; keyId: string };
+
+/**
+ * What the account view and the balance history read of the addresses of one wallet, on one snapshot: the addresses in
+ * the order of the answer, the rows of those the account sees, and the reads over these.
+ */
+export type WalletReads = {
+  addresses: readonly string[];
+  rows: AddressRow[];
+  utxos(): Promise<UtxoRow[]>;
+  /** The rows of (at least) the newest `limit` transactions. */
+  history(limit: number): Promise<HistoryRow[]>;
+  /** The net change of the addresses together by block time; `time` null for transactions whose time is unknown. */
+  confirmedNets(): Promise<Pick<ConfirmedNetRow, 'time' | 'net'>[]>;
+};
+
+/**
+ * SQL: the row `f` of `account_wallet_address` holds what the account sees of the address, and its coins and transactions
+ * carry the id of the key; the other rows are the ones of `IDX_account_wallet_address_waiting`, or refused.
+ */
+const readByKey = (f: string) => `(${f}."sync_state" = 'synced' AND ${f}."public_key" IS NOT NULL)`;
+
+/** SQL: `address` (a column of the caller) is one of wallet `$3` read by its key; one primary-key lookup (`LIMIT`). */
+const ofWallet = (address: string) => `CROSS JOIN LATERAL (
+  SELECT 1 FROM "account_wallet_address" f WHERE f."wallet_id" = $3 AND f."address" = ${address} AND ${readByKey('f')}
+  LIMIT 1) own_address`;
+
+const utxoRow = (row: Record<string, unknown>): UtxoRow => ({
+  txid: row.txid as string,
+  vout: row.vout as number,
+  address: row.address as string,
+  value: number(row.value),
+  blockHeight: row.block_height as number | null,
+});
+
+const historyRow = (row: Record<string, unknown>): HistoryRow => ({
+  txid: row.txid as string,
+  address: row.address as string,
+  received: number(row.received),
+  sent: number(row.sent),
+  blockHeight: row.block_height as number | null,
+  blockTime: row.block_time as Date | null,
+  fee: nullableNumber(row.fee),
+  rawHex: row.raw_hex as string,
+});
+
+const netRow = (row: Record<string, unknown>): ConfirmedNetRow => ({
+  txid: row.txid as string,
+  time: nullableNumber(row.time),
+  net: number(row.net),
+});
+
+/**
+ * SQL: no queued or broadcast outgoing transaction spends the output `u` (step 6): its input is reserved until the chain
+ * sync shows the spend.
+ */
+const NOT_OUTGOING = `NOT EXISTS (
+  SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+  WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
+    AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`;
+
 /**
  * The reads (and the request writes) of the Bitcoin routes on the tables the sync service fills
  * (docs/sync-migration-plan.md, 2.3). It reaches nothing but the database of wallet-api. Built on the DataSource for
@@ -286,7 +388,7 @@ export class ChainStore {
   constructor(@Inject(DataSource) private readonly db: Queryable) {}
 
   /** The DataSource for writes in a transaction and for snapshots; a store on a snapshot has none. */
-  private dataSource(): DataSource {
+  dataSource(): DataSource {
     return this.db as DataSource;
   }
 
@@ -390,11 +492,6 @@ export class ChainStore {
     return number(row.count);
   }
 
-  /** Runs `work` in one transaction of the DataSource. */
-  inTransaction<T>(work: (runner: Queryable) => Promise<T>): Promise<T> {
-    return this.dataSource().transaction((manager) => work(manager));
-  }
-
   /**
    * The fixed addresses of the selected wallet of the blockchain when it is a wallet of `account_wallet` of the account
    * (an address, private-key, or `xpub` wallet, README "Wallets"), the derived ones of an `xpub` wallet in derivation
@@ -448,19 +545,10 @@ export class ChainStore {
     const rows = await this.db.query(
       `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-           WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
-             AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`,
+         AND ${NOT_OUTGOING}`,
       [blockchain, addresses],
     );
-    return rows.map((row: Record<string, unknown>) => ({
-      txid: row.txid as string,
-      vout: row.vout as number,
-      address: row.address as string,
-      value: number(row.value),
-      blockHeight: row.block_height as number | null,
-    }));
+    return rows.map(utxoRow);
   }
 
   /**
@@ -484,16 +572,7 @@ export class ChainStore {
        ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, a."txid", a."address"`,
       [blockchain, addresses, limit],
     );
-    return rows.map((row: Record<string, unknown>) => ({
-      txid: row.txid as string,
-      address: row.address as string,
-      received: number(row.received),
-      sent: number(row.sent),
-      blockHeight: row.block_height as number | null,
-      blockTime: row.block_time as Date | null,
-      fee: nullableNumber(row.fee),
-      rawHex: row.raw_hex as string,
-    }));
+    return rows.map(historyRow);
   }
 
   /**
@@ -508,11 +587,209 @@ export class ChainStore {
        GROUP BY "txid"`,
       [blockchain, addresses],
     );
-    return rows.map((row: Record<string, unknown>) => ({
-      txid: row.txid as string,
-      time: nullableNumber(row.time),
-      net: number(row.net),
-    }));
+    return rows.map(netRow);
+  }
+
+  /** The `xpub` wallet of the account with that id, or undefined (also for a wallet of another kind). */
+  async xpubWallet(walletAccountId: string, id: string): Promise<XpubWallet | undefined> {
+    const [row]: { blockchain: string; descriptor: string; accountKey: string }[] = await this.db.query(
+      `SELECT "blockchain", "descriptor", "account_key" AS "accountKey" FROM "account_wallet"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" = 'xpub'`,
+      [id, walletAccountId],
+    );
+    if (!row) {
+      return undefined;
+    }
+    // The descriptor was checked when the wallet was stored.
+    const scriptType = descriptorScriptType(row.descriptor) as DescriptorScriptType;
+    return { id, blockchain: row.blockchain, scriptType, keyId: accountKeyId(scriptType, row.accountKey) };
+  }
+
+  /**
+   * The reads over `addresses`; an address of `fresh` was not synced since the account first asked for it and is answered
+   * as not synced, whatever its rows hold.
+   */
+  async addressReads(
+    blockchain: string,
+    addresses: readonly string[],
+    fresh: ReadonlySet<string>,
+  ): Promise<WalletReads> {
+    const read = addresses.filter((address) => !fresh.has(address));
+    return {
+      addresses,
+      rows: await this.addresses(blockchain, read),
+      utxos: () => this.utxos(blockchain, read),
+      history: (limit) => this.history(blockchain, read, limit),
+      confirmedNets: () => this.confirmedNets(blockchain, read),
+    };
+  }
+
+  /**
+   * The reads over the addresses of an `xpub` wallet, whose number has no bound once it is a device account. What the
+   * account sees of an address is stored with it, and its coins and transactions are read by the id of the key, each from
+   * one index, so nothing is looked up per address. Only the few addresses that wait for a sync or for their key, and
+   * those the sync service refused, are read as given ones are, with what the account may see of them
+   * (`requestWatchedAddresses`); so are those a sync wrote while the job `.keys` has not stored it with every wallet yet
+   * (`wallets_left`): the balance stored with this one may be older than the coins. Their requests are not renewed: they
+   * do not expire while the wallet exists.
+   */
+  async xpubReads(walletAccountId: string, wallet: XpubWallet): Promise<WalletReads> {
+    const { blockchain } = wallet;
+    const stored: (Record<string, unknown> & { address: string; byKey: boolean; late: boolean })[] =
+      await this.db.query(
+        `SELECT f."address", ${readByKey('f')} AND w."address" IS NULL AS "byKey", w."address" IS NOT NULL AS "late",
+           f."confirmed_balance", f."unconfirmed_balance", f."tx_count"
+         FROM "account_wallet_address" f
+         LEFT JOIN "btc_watched_address" w
+           ON w."blockchain" = f."blockchain" AND w."address" = f."address" AND w."wallets_left" IS NOT NULL
+         WHERE f."wallet_id" = $1 ORDER BY f."chain", f."derivation_index"`,
+        [wallet.id],
+      );
+    const late = stored.filter((row) => row.late).map((row) => row.address);
+    const others = stored.filter((row) => !row.byKey).map((row) => row.address);
+    const waiting: { address: string }[] =
+      others.length === 0
+        ? []
+        : await this.db.query(
+            `SELECT w."address" FROM "btc_watched_address" w
+             JOIN "btc_address_request" r
+               ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+             WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[]) AND w."synced_at" >= r."first_requested_at"`,
+            [blockchain, walletAccountId, others],
+          );
+    const seen = waiting.map((row) => row.address);
+    const also = <T>(read: () => Promise<T[]>): Promise<T[]> => (seen.length === 0 ? Promise.resolve([]) : read());
+    const rows = stored
+      .filter((row) => row.byKey)
+      .map((row) => ({
+        address: row.address,
+        status: 'synced' as const,
+        confirmedBalance: number(row.confirmed_balance),
+        unconfirmedBalance: number(row.unconfirmed_balance),
+        txCount: number(row.tx_count),
+      }));
+    const key = [blockchain, wallet.keyId, wallet.id, late];
+    const byKey = new Set(rows.map((row) => row.address));
+    return {
+      addresses: stored.map((row) => row.address),
+      rows: [...rows, ...(await also(() => this.addresses(blockchain, seen)))],
+      utxos: async () => {
+        // Every coin of the key; which of them are at an address read by its key, the addresses read above say, so no coin
+        // needs a lookup of its own. The reserved outputs are one list the statement reads once (`NOT IN`): a join would
+        // depend on how many coins the planner expects, and after many rows were written it expects one.
+        const own: Record<string, unknown>[] = await this.db.query(
+          `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL
+             AND (u."txid", u."vout") NOT IN (
+               SELECT i->>'txid', (i->>'vout')::int
+               FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+               WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+                 AND i->>'txid' IS NOT NULL AND i->>'vout' IS NOT NULL)`,
+          [blockchain, wallet.keyId],
+        );
+        return [
+          ...own.filter((row) => byKey.has(row.address as string)).map(utxoRow),
+          ...(await also(() => this.utxos(blockchain, seen))),
+        ];
+      },
+      history: async (limit) => {
+        // The newest by the height of the transaction itself, each once, as `history` reads them. Each address is synced on
+        // its own, so the row of an address may hold another height than the transaction: none while the address is not
+        // read again yet, or one of the blocks a reorg took away until the rollback. Each of the four parts goes by the
+        // height of the transaction (none comes first), and the limit applies to all of them together:
+        // - `unconfirmed`: no height in the row nor in the transaction, among the first rows without a height in the order
+        //   of the txid. Bounded by ten times the limit.
+        // - `waiting`: every row without a height, whatever the transaction has. Read only when `unconfirmed` does not
+        //   reach the limit, as nothing comes before those. Bounded by the rows of the key without a height; they have to
+        //   be read all, as only the transaction says which of them is the newest.
+        // - `confirmed`: the same height in both, so a transaction counts once. Read from the highest block down, up to
+        //   the limit.
+        // - `moved`: another height in the row than in the transaction, or none there. Only blocks a reorg can take away
+        //   have such rows (`MAX_REORG_DEPTH_BLOCKS`), so it is bounded by the transactions of the key in these blocks.
+        // All four come from `IDX_btc_address_transaction_key`, with one look at the transaction by its primary key per
+        // row. `waiting` and `moved` are ranked before the address of a row is looked up in the wallet, so only the rows up
+        // to the limit need that lookup. The rows of each of the newest transactions come from
+        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps these steps in their order: as a plain join the planner may
+        // look up every address first, or read every transaction of the key for each of the newest.
+        const transactionOf = `CROSS JOIN LATERAL (
+               SELECT b."block_height" FROM "btc_transaction" b
+               WHERE b."blockchain" = $1 AND b."txid" = a."txid" LIMIT 1) t`;
+        const ofKey = `a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END`;
+        const ranked = (condition: string) => `SELECT r."txid", r."block_height" FROM (
+               SELECT a."txid", a."address", t."block_height" FROM "btc_address_transaction" a
+               ${transactionOf}
+               WHERE ${ofKey} ${condition}
+               ORDER BY t."block_height" DESC, a."txid" OFFSET 0) r
+             ${ofWallet('r."address"')}
+             GROUP BY r."block_height", r."txid"
+             ORDER BY r."block_height" DESC, r."txid"
+             LIMIT $5`;
+        const own = await this.db.query(
+          `WITH "unconfirmed" AS (
+             SELECT a."txid" FROM (
+               SELECT a."txid", a."address" FROM "btc_address_transaction" a
+               WHERE ${ofKey} = 0
+               ORDER BY a."block_height" DESC, a."txid"
+               LIMIT $5::int * 10) a
+             ${ofWallet('a."address"')}
+             ${transactionOf}
+             WHERE t."block_height" IS NULL
+             GROUP BY a."txid"
+             ORDER BY a."txid"
+             LIMIT $5
+           ), "waiting" AS (
+             ${ranked('= 0 AND (SELECT count(*) FROM "unconfirmed") < $5')}
+           ), "confirmed" AS (
+             SELECT a."txid", a."block_height" FROM "btc_address_transaction" a
+             ${ofWallet('a."address"')}
+             ${transactionOf}
+             WHERE ${ofKey} = 1 AND t."block_height" = a."block_height"
+             GROUP BY a."block_height", a."txid"
+             ORDER BY a."block_height" DESC, a."txid"
+             LIMIT $5
+           ), "moved" AS (
+             ${ranked(`= 1
+                 AND a."block_height" > (
+                   SELECT COALESCE(max(c."height"), 0) - ${MAX_REORG_DEPTH_BLOCKS} FROM "btc_chain_tip" c
+                   WHERE c."blockchain" = $1)
+                 AND t."block_height" IS DISTINCT FROM a."block_height"`)}
+           ), "newest" AS (
+             SELECT c."txid" FROM (
+               SELECT "txid", NULL::int AS "block_height" FROM "unconfirmed"
+               UNION SELECT "txid", "block_height" FROM "waiting"
+               UNION SELECT "txid", "block_height" FROM "confirmed"
+               UNION SELECT "txid", "block_height" FROM "moved") c
+             ORDER BY (c."block_height" IS NOT NULL), c."block_height" DESC, c."txid"
+             LIMIT $5
+           )
+           SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
+           FROM "newest" n
+           CROSS JOIN LATERAL (
+             SELECT r."txid", r."address", r."received", r."sent", r."key_id" FROM "btc_address_transaction" r
+             WHERE r."blockchain" = $1 AND r."txid" = n."txid" OFFSET 0) a
+           ${ofWallet('a."address"')}
+           CROSS JOIN LATERAL (
+             SELECT b."block_height", b."block_time", b."fee", b."raw_hex" FROM "btc_transaction" b
+             WHERE b."blockchain" = $1 AND b."txid" = n."txid" LIMIT 1) t
+           WHERE a."key_id" = $2 AND a."address" <> ALL($4::text[])`,
+          [...key, limit],
+        );
+        return [...own.map(historyRow), ...(await also(() => this.history(blockchain, seen, limit)))];
+      },
+      confirmedNets: async () => {
+        const own = await this.db.query(
+          `SELECT sum(a."received" - a."sent") AS "net", extract(epoch FROM a."block_time")::bigint AS "time"
+           FROM "btc_address_transaction" a
+           JOIN "account_wallet_address" f ON f."wallet_id" = $3 AND f."address" = a."address" AND ${readByKey('f')}
+           WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+             AND a."block_height" IS NOT NULL
+           GROUP BY a."block_time"`,
+          key,
+        );
+        return [...own.map(netRow), ...(await also(() => this.confirmedNets(blockchain, seen)))];
+      },
+    };
   }
 
   /**

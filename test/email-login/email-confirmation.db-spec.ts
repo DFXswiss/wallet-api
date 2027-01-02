@@ -37,6 +37,7 @@ import { MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION, PasskeyService } from '../../sr
 import { b64, failure, kdf, passphraseSlot, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 import { SESSION_SECRET, configOf, confirmPublicKey, confirmSignature, emailLoginKeys, proof } from './fixtures';
 
 const LOGIN = 'wallet_api_email_confirm_test';
@@ -248,6 +249,30 @@ describe('the transaction confirmation of an e-mail account', () => {
         short: true,
       });
       expect((await begin()).challenge).not.toBe(begun.challenge);
+    });
+
+    it('gives the challenge the lifetime of a transaction confirmation of the deployment', async () => {
+      const short = new PasskeyService(
+        api.getRepository(PasskeyCredential),
+        api.getRepository(PasskeyChallenge),
+        {} as any,
+        sessions,
+        api,
+        {} as any,
+        featuresWith({}),
+        lifetimesWith({ transactionConfirmationSeconds: 60 }),
+      );
+      const { challengeId } = await new EmailConfirmations(api, limiter, short).beginConfirmation({
+        accountId: account,
+        sessionKey: SESSION,
+        client: client('a'),
+        digest: DIGEST,
+      });
+      const [row] = await owner.query(
+        `SELECT "expires_at" - now() <= interval '60 seconds' AS "short" FROM "passkey_challenge" WHERE "id" = $1`,
+        [challengeId],
+      );
+      expect(row).toEqual({ short: true });
     });
 
     it('keeps at most 5 live challenges per session, like a revocation', async () => {
