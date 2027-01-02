@@ -6,7 +6,7 @@ import { API_ROLE } from '../../src/database/database-roles';
 import { p2pkh, p2wpkh } from '../bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
-import { askProof, proofApp, proofKeys, readProof } from './dfx-proof.fixtures';
+import { MESSAGE, askProof, proofApp, proofKey, signerOf } from './dfx-proof.fixtures';
 
 // CONTRIBUTING.md "Password accounts are equal to PRF accounts": the session `one` is of a PRF account, `two` of a
 // password account.
@@ -21,7 +21,7 @@ const address = (seed: number) => p2wpkh(seed, MAINNET_PARAMS);
 const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
 
 describe('the addresses a statement is made for (README, "DFX sign-in statement")', () => {
-  const { privateKey, publicKey } = proofKeys();
+  const { key: signingKey, signer } = proofKey();
   let owner: DataSource;
   let api: DataSource;
   let app: INestApplication;
@@ -63,12 +63,14 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
       [value, account],
     );
 
+  /** The address when the answer is the signature for it, else the error. */
   const outcome = async (token: string, value: string) => {
     const { status, body } = await askProof(baseUrl, { address: value }, token);
     if (status !== 200) {
       return body;
     }
-    return readProof(body.proof, publicKey).payload.address;
+    expect(signerOf(body.signature, `${MESSAGE}${value}`)).toBe(signer);
+    return value;
   };
   const UNKNOWN = { statusCode: 404, code: 'DfxProofAddressUnknown', message: 'DfxProofAddressUnknown' };
 
@@ -78,7 +80,11 @@ describe('the addresses a statement is made for (README, "DFX sign-in statement"
     url.searchParams.set('options', `-c role=${API_ROLE}`);
     api = new DataSource({ type: 'postgres', url: url.toString() });
     await api.initialize();
-    ({ app, baseUrl } = await proofApp({ sessions: SESSIONS, dataSource: api, privateKey }));
+    ({ app, baseUrl } = await proofApp({
+      sessions: SESSIONS,
+      dataSource: api,
+      config: { key: signingKey, message: MESSAGE },
+    }));
   });
 
   afterAll(async () => {

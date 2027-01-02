@@ -121,9 +121,11 @@ Optional variables:
 - `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`: the public X25519 key (32 bytes, base64url) of the sync service that the DFX
   history credentials are sealed to (section "DFX history"); its private key is `SYNC_DFX_CREDENTIAL_KEY` of the sync
   service. Without it `PUT /v1/wallet/dfx-link` answers 503 `DfxLinkNotConfigured`; a malformed value stops boot.
-- `WALLET_DFX_PROOF_PRIVATE_KEY`: the private Ed25519 key (PKCS#8 DER, base64) that signs the statements for the DFX
-  login, one per environment (section "DFX sign-in statement", which also says how to make it and its public key for the
-  DFX API). Without it `POST /v1/wallet/dfx-proof` answers 503 `DfxProofNotConfigured`; a malformed value stops boot.
+- `WALLET_DFX_PROOF_PRIVATE_KEY` and `WALLET_DFX_PROOF_MESSAGE`: the secp256k1 key (64 lower-case hex digits) that signs
+  the statements for the DFX login, one per environment, and the text it signs in front of the address, exactly the text
+  the DFX API of the same environment expects (section "DFX sign-in statement", which also says how to make the key and
+  its address for the DFX API). Without both `POST /v1/wallet/dfx-proof` answers 503 `DfxProofNotConfigured`; a
+  malformed key stops boot.
 - `WALLET_EMAIL_LOOKUP_SECRET` and `WALLET_EMAIL_VERIFIER_SECRET`: the two keys of the e-mail login (section "E-mail
   login"), each at least 32 characters, set together, different from each other and from `WALLET_SESSION_SECRET`;
   anything else stops boot. Without them the e-mail routes answer 503 `EmailLoginNotConfigured`. The lookup secret
@@ -5875,14 +5877,14 @@ no-store`.
 ## DFX sign-in statement
 
 When the DFX Web Wallet signs in to the DFX API (the DFX login, the first exception of the architecture rule), it hands
-over a short signed statement of this service that the address it signs in with belongs to a wallet account here. So
-the DFX API knows that the address is one of the DFX Web Wallet. The statement is no login: it opens nothing at this
-service, and the DFX API checks the signature of the address as for every sign-in.
+over a signature of this service, which confirms that the address it signs in with belongs to a wallet account here. The
+statement is no login: it opens nothing at this service, and the DFX API checks the signature of the address as for
+every sign-in.
 
-`POST /v1/wallet/dfx-proof` with `{ "address": "<address>" }` answers 200 `{ "proof": "<compact JWS>", "expiresAt":
-"<ISO 8601>" }`, with `Cache-Control: no-store`. It needs a wallet session and no key of the wallet, so a password
-account gets it exactly as a PRF account does. There is no switch, and the route belongs to no wallet network. It reads
-only the database of this service, signs in memory and stores nothing.
+`POST /v1/wallet/dfx-proof` with `{ "address": "<address>" }` answers 200 `{ "signature": "0x…" }`, with
+`Cache-Control: no-store`. It needs a wallet session and no key of the wallet, so a password account gets it exactly as
+a PRF account does. There is no switch, and the route belongs to no wallet network. It reads only the database of this
+service, signs in memory and stores nothing.
 
 The address must belong to a wallet of the session's account whose key is on the device:
 
@@ -5895,26 +5897,29 @@ An address of a wallet of section "Wallets" (watch-only or a single private key)
 was only asked for is none of them, and neither is an address another account owns (`btc_address_owner`). Addresses are
 compared by the rules of their chain as in section "DFX history" (`addressKey`, `src/common/address-key.ts`).
 
-The statement has the header `{"alg":"EdDSA","typ":"dfx-web-wallet-proof+jwt"}`, an Ed25519 signature over
-`<header>.<payload>`, and the payload:
-
-- `iss`: `dfx-wallet-api`, `aud`: `dfx-api`, `purpose`: `dfx-sign-in`;
-- `address`: the address exactly as the request sent it;
-- `iat` and `exp`: seconds since 1970, `exp` 120 seconds after `iat` and the same time as `expiresAt`;
-- `jti`: a random UUID.
+The signed text is `WALLET_DFX_PROOF_MESSAGE` directly followed by the address exactly as the request sent it
+(`proofText`, `src/dfx-proof/dfx-proof.signature.ts`), so the DFX API gets the address in the same letters as this route.
+The signature is the one of `personal_sign` (EIP-191) with the key of this service: r, s and v (27 or 28), 65 bytes in
+hex.
 
 The checks run in this order, and the first refusal answers: session (401), the body (400 `BadRequest` unless `address`
 is a text of 1 to 512 characters without white space), the budget of the account (120 statements per hour and instance;
-429 `DfxProofRateLimited` with `Retry-After`), the key (503 `DfxProofNotConfigured`), the address (404
+429 `DfxProofRateLimited` with `Retry-After`), the key and the message (503 `DfxProofNotConfigured`), the address (404
 `DfxProofAddressUnknown`, the same answer for every address that is not one of the account's).
 
-Each environment has a key pair of its own: the private key is `WALLET_DFX_PROOF_PRIVATE_KEY` of this service, and the
-DFX API of the same environment gets the public key (SPKI DER, base64). The first command makes the private key, the
-second one derives the public key from it:
+Each environment has a key of its own: it is `WALLET_DFX_PROOF_PRIVATE_KEY` of this service, and the DFX API of the same
+environment gets its EVM address. The first command makes the key; the second one prints its address, with the variable
+set, in a checkout after `npm ci` and `npm run build`:
 
 ```bash
-openssl genpkey -algorithm ed25519 -outform DER | openssl base64 -A
-printf %s "$WALLET_DFX_PROOF_PRIVATE_KEY" | openssl base64 -d -A | openssl pkey -inform DER -pubout -outform DER | openssl base64 -A
+openssl rand -hex 32
+node -e "
+const { secp256k1 } = require('@noble/curves/secp256k1');
+const { keccak256 } = require('./dist/ens/keccak');
+const { checksumAddress } = require('./dist/evm/evm-address');
+const publicKey = secp256k1.getPublicKey(process.env.WALLET_DFX_PROOF_PRIVATE_KEY, false);
+console.log(checksumAddress('0x' + keccak256(publicKey.subarray(1)).subarray(12).toString('hex')));
+"
 ```
 
 ## Password wallet

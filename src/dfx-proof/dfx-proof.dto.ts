@@ -8,9 +8,10 @@ export class DfxProofRequestDto {
 }
 
 export class DfxProofDto {
-  @ApiProperty({ description: 'The signed statement, a compact JWS (README.md, "DFX sign-in statement").' })
-  proof: string;
-
-  @ApiProperty({ format: 'date-time', description: 'The time of `exp`: 120 seconds after the statement was made.' })
-  expiresAt: string;
+  @ApiProperty({
+    description:
+      'The signature (EIP-191 `personal_sign`, 65 bytes as 0x hex) over the configured message followed by the address ' +
+      'as it was sent (README.md, "DFX sign-in statement").',
+  })
+  signature: string;
 }

@@ -1,68 +1,53 @@
-import { createPrivateKey, KeyObject, randomUUID, sign } from 'node:crypto';
+import { secp256k1 } from '@noble/curves/secp256k1';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
 import { DfxProofDto } from './dfx-proof.dto';
+import { proofText, signPersonalMessage } from './dfx-proof.signature';
 import { DfxProofStore } from './dfx-proof.store';
 
 const KEY_VARIABLE = 'WALLET_DFX_PROOF_PRIVATE_KEY';
-export const DFX_PROOF_LIFETIME_SECONDS = 120;
+const MESSAGE_VARIABLE = 'WALLET_DFX_PROOF_MESSAGE';
 
-const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const HEADER = encode({ alg: 'EdDSA', typ: 'dfx-web-wallet-proof+jwt' });
-
-/** A private Ed25519 key from its PKCS#8 DER form in base64; an error otherwise (it never names the value). */
-function parsePrivateKey(encoded: string): KeyObject {
-  try {
-    const key = createPrivateKey({ key: Buffer.from(encoded, 'base64'), format: 'der', type: 'pkcs8' });
-    if (key.asymmetricKeyType === 'ed25519') {
-      return key;
-    }
-  } catch {
-    // malformed below
+/** The private key as it is configured; an error when it is none (it never names the value). */
+function parsePrivateKey(value: string): string {
+  if (!/^[0-9a-f]{64}$/.test(value) || !secp256k1.utils.isValidPrivateKey(value)) {
+    throw new Error(`${KEY_VARIABLE} must be a secp256k1 private key as 64 lower-case hex digits`);
   }
-  throw new Error(`${KEY_VARIABLE} must be an Ed25519 private key (PKCS#8 DER) in base64`);
+  return value;
 }
 
 /**
- * The statement that an address belongs to the wallet account (README.md, "DFX sign-in statement"): read from the
+ * The signed statement that an address belongs to the wallet account (README.md, "DFX sign-in statement"): read from the
  * database of this service and signed in memory.
  */
 @Injectable()
 export class DfxProofService {
-  private readonly key: KeyObject | undefined;
+  private readonly key: string | undefined;
+  /** Exactly as configured: the DFX API checks the signature over the same text. */
+  private readonly message: string | undefined;
 
   constructor(
     private readonly store: DfxProofStore,
     config: ConfigService,
   ) {
-    const encoded = config.get<string>(KEY_VARIABLE)?.trim();
-    this.key = encoded ? parsePrivateKey(encoded) : undefined;
+    const key = config.get<string>(KEY_VARIABLE)?.trim();
+    this.key = key ? parsePrivateKey(key) : undefined;
+    const message = config.get<string>(MESSAGE_VARIABLE);
+    this.message = message?.trim() ? message : undefined;
   }
 
   /**
-   * 503 `DfxProofNotConfigured` without the key, 404 `DfxProofAddressUnknown` for every address that is not one of the
-   * account's wallets, whoever else has it.
+   * 503 `DfxProofNotConfigured` without the key or the message, 404 `DfxProofAddressUnknown` for every address that is
+   * not one of the account's wallets, whoever else has it.
    */
   async issue(walletAccountId: string, address: string): Promise<DfxProofDto> {
-    if (!this.key) {
+    if (!this.key || !this.message) {
       throw walletError(503, 'DfxProofNotConfigured');
     }
     if (!(await this.store.holds(walletAccountId, address))) {
       throw walletError(404, 'DfxProofAddressUnknown');
     }
-    const iat = Math.floor(Date.now() / 1000);
-    const exp = iat + DFX_PROOF_LIFETIME_SECONDS;
-    const payload = encode({
-      iss: 'dfx-wallet-api',
-      aud: 'dfx-api',
-      purpose: 'dfx-sign-in',
-      address,
-      iat,
-      exp,
-      jti: randomUUID(),
-    });
-    const signature = sign(null, Buffer.from(`${HEADER}.${payload}`), this.key).toString('base64url');
-    return { proof: `${HEADER}.${payload}.${signature}`, expiresAt: new Date(exp * 1000).toISOString() };
+    return { signature: signPersonalMessage(proofText(this.message, address), this.key) };
   }
 }

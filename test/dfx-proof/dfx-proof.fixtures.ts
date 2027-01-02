@@ -1,8 +1,10 @@
-import { KeyObject, generateKeyPairSync, verify } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { secp256k1 } from '@noble/curves/secp256k1';
 import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
+import { addressOf } from '../../simulators/evm/transaction';
 import { configureWalletApp } from '../../src/app-setup';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
@@ -10,22 +12,34 @@ import { walletError } from '../../src/common/wallet-error';
 import { DfxProofController } from '../../src/dfx-proof/dfx-proof.controller';
 import { DfxProofLimiter } from '../../src/dfx-proof/dfx-proof.limiter';
 import { DfxProofService } from '../../src/dfx-proof/dfx-proof.service';
+import { personalMessageDigest } from '../../src/dfx-proof/dfx-proof.signature';
 import { DfxProofStore } from '../../src/dfx-proof/dfx-proof.store';
 
-/** A key pair as a deployment makes it: the private key for this service, the public one for the DFX API. */
-export function proofKeys(): { privateKey: string; publicKey: KeyObject } {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  return { privateKey: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), publicKey };
+/** What a deployment configures; undefined is a variable that is not set. */
+export type ProofConfig = { key: string | undefined; message: string | undefined };
+
+export const MESSAGE = 'Test_message_of_the_statement:_';
+
+/** A key as a deployment makes it, and its EVM address, which the DFX API knows. */
+export function proofKey(): { key: string; signer: string } {
+  const key = randomBytes(32).toString('hex');
+  return { key, signer: addressOf(secp256k1.getPublicKey(key, false)) };
 }
 
-export const configOf = (privateKey: string | undefined) => ({ get: () => privateKey }) as unknown as ConfigService;
+export const configOf = ({ key, message }: ProofConfig) => {
+  const values: Record<string, string | undefined> = {
+    WALLET_DFX_PROOF_PRIVATE_KEY: key,
+    WALLET_DFX_PROOF_MESSAGE: message,
+  };
+  return { get: (name: string) => values[name] } as unknown as ConfigService;
+};
 
 /** The route with its real guard, limiter, service and store behind the pipeline of production. */
 export async function proofApp(options: {
   /** The account of each session token; any other token is no live session. */
   sessions: Record<string, string>;
   dataSource: unknown;
-  privateKey: string | undefined;
+  config: ProofConfig;
 }): Promise<{ app: INestApplication; baseUrl: string }> {
   const requireAccountId = async (token: string) => {
     if (!Object.hasOwn(options.sessions, token)) {
@@ -38,7 +52,7 @@ export async function proofApp(options: {
     providers: [
       { provide: SessionAccountService, useValue: { requireAccountId } },
       { provide: DataSource, useValue: options.dataSource },
-      { provide: ConfigService, useValue: configOf(options.privateKey) },
+      { provide: ConfigService, useValue: configOf(options.config) },
       DfxProofService,
       DfxProofStore,
       DfxProofLimiter,
@@ -65,11 +79,12 @@ export async function askProof(baseUrl: string, body: unknown, token = 'one') {
   };
 }
 
-/** The header and the payload of a statement whose signature the public key verifies, as the DFX API reads it. */
-export function readProof(proof: string, publicKey: KeyObject) {
-  const [header, payload, signature, ...rest] = proof.split('.');
-  expect(rest).toEqual([]);
-  expect(verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, 'base64url'))).toBe(true);
-  const read = (part: string) => Buffer.from(part, 'base64url').toString('utf8');
-  return { header: read(header), payload: JSON.parse(read(payload)) as Record<string, unknown> };
+/** The EVM address whose key signed `text` with `personal_sign`, as the DFX API reads it. */
+export function signerOf(signature: string, text: string): string {
+  expect(signature).toMatch(/^0x[0-9a-f]{128}(1b|1c)$/);
+  const recovery = parseInt(signature.slice(-2), 16) - 27;
+  const publicKey = secp256k1.Signature.fromCompact(signature.slice(2, 130))
+    .addRecoveryBit(recovery)
+    .recoverPublicKey(personalMessageDigest(text));
+  return addressOf(publicKey.toRawBytes(false));
 }

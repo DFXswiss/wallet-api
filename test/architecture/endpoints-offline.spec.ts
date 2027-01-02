@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
@@ -254,10 +254,9 @@ const UPSTREAMS = {
     'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
   // The sync service's public key, so linking a DFX account runs its whole logic (seal, store) offline.
   WALLET_DFX_CREDENTIAL_PUBLIC_KEY: generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x as string,
-  // The key of the statement for the DFX login, so its route signs.
-  WALLET_DFX_PROOF_PRIVATE_KEY: generateKeyPairSync('ed25519')
-    .privateKey.export({ format: 'der', type: 'pkcs8' })
-    .toString('base64'),
+  // The key and the message of the statement for the DFX login, so its route signs.
+  WALLET_DFX_PROOF_PRIVATE_KEY: randomBytes(32).toString('hex'),
+  WALLET_DFX_PROOF_MESSAGE: 'Test_message_of_the_statement:_',
 };
 
 type Case = {

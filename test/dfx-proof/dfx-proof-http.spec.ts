@@ -1,4 +1,3 @@
-import { generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { SessionGuard } from '../../src/auth/session.guard';
@@ -7,9 +6,10 @@ import { DfxProofController } from '../../src/dfx-proof/dfx-proof.controller';
 import { DFX_PROOFS_PER_HOUR, DFX_PROOF_WINDOW_MS, DfxProofLimiter } from '../../src/dfx-proof/dfx-proof.limiter';
 import { DfxProofModule } from '../../src/dfx-proof/dfx-proof.module';
 import { DfxProofService } from '../../src/dfx-proof/dfx-proof.service';
+import { signPersonalMessage } from '../../src/dfx-proof/dfx-proof.signature';
 import { DfxProofStore } from '../../src/dfx-proof/dfx-proof.store';
 import { p2pkh, p2wpkh } from '../bitcoin-fixtures';
-import { askProof, configOf, proofApp, proofKeys, readProof } from './dfx-proof.fixtures';
+import { MESSAGE, ProofConfig, askProof, configOf, proofApp, proofKey, signerOf } from './dfx-proof.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e5';
 const OTHER = '00000000-0000-4000-8000-0000000000e6';
@@ -18,17 +18,13 @@ const LEGACY = p2pkh(1, MAINNET_PARAMS);
 const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
 
 describe('POST /v1/wallet/dfx-proof', () => {
-  const { privateKey, publicKey } = proofKeys();
+  const { key, signer } = proofKey();
   let app: INestApplication | undefined;
   /** The candidates the database answers. */
   const query = jest.fn();
 
-  async function start(key: string | undefined = privateKey): Promise<string> {
-    const started = await proofApp({
-      sessions: { one: ACCOUNT, two: OTHER },
-      dataSource: { query },
-      privateKey: key,
-    });
+  async function start(config: ProofConfig = { key, message: MESSAGE }): Promise<string> {
+    const started = await proofApp({ sessions: { one: ACCOUNT, two: OTHER }, dataSource: { query }, config });
     app = started.app;
     return started.baseUrl;
   }
@@ -45,32 +41,27 @@ describe('POST /v1/wallet/dfx-proof', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, DfxProofController)).toEqual([SessionGuard]);
   });
 
-  it('answers a statement of exactly the agreed header and payload that the public key verifies', async () => {
-    const baseUrl = await start();
-    const before = Math.floor(Date.now() / 1000);
-    const answer = await askProof(baseUrl, { address: ADDRESS });
-    const after = Math.floor(Date.now() / 1000);
-
+  it('answers only the signature of its key over the message and the address', async () => {
+    const answer = await askProof(await start(), { address: ADDRESS });
     expect(answer).toMatchObject({ status: 200, cache: 'no-store' });
-    expect(Object.keys(answer.body).sort()).toEqual(['expiresAt', 'proof']);
-    const { header, payload } = readProof(answer.body.proof, publicKey);
-    expect(header).toBe('{"alg":"EdDSA","typ":"dfx-web-wallet-proof+jwt"}');
-    const iat = payload.iat as number;
-    expect(payload).toEqual({
-      iss: 'dfx-wallet-api',
-      aud: 'dfx-api',
-      purpose: 'dfx-sign-in',
-      address: ADDRESS,
-      iat: expect.any(Number),
-      exp: iat + 120,
-      jti: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
-    });
-    expect(iat).toBeGreaterThanOrEqual(before);
-    expect(iat).toBeLessThanOrEqual(after);
-    expect(answer.body.expiresAt).toBe(new Date((iat + 120) * 1000).toISOString());
+    expect(Object.keys(answer.body)).toEqual(['signature']);
+    expect(signerOf(answer.body.signature, `${MESSAGE}${ADDRESS}`)).toBe(signer);
+  });
 
-    const second = readProof((await askProof(baseUrl, { address: ADDRESS })).body.proof, publicKey);
-    expect(second.payload.jti).not.toBe(payload.jti);
+  it('signs as personal_sign does', () => {
+    // The example of web3.eth.accounts.sign in the web3.js documentation.
+    expect(
+      signPersonalMessage('Some data', '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'),
+    ).toBe(
+      '0xb91467e570a6466aa9e9876cbcd013baba02900b8979d43fe208a4a4f339f5fd' +
+        '6007e74cd82e037b800186422fc2da167c747ef045e5d18a5f5d4300f8e1a0291c',
+    );
+  });
+
+  it('takes the message exactly as it is configured', async () => {
+    const message = ' Message with white space around: ';
+    const answer = await askProof(await start({ key, message }), { address: ADDRESS });
+    expect(signerOf(answer.body.signature, `${message}${ADDRESS}`)).toBe(signer);
   });
 
   it.each([
@@ -82,7 +73,7 @@ describe('POST /v1/wallet/dfx-proof', () => {
     query.mockResolvedValue([{ address: stored }]);
     const answer = await askProof(await start(), { address: sent });
     expect(answer.status).toBe(200);
-    expect(readProof(answer.body.proof, publicKey).payload.address).toBe(sent);
+    expect(signerOf(answer.body.signature, `${MESSAGE}${sent}`)).toBe(signer);
   });
 
   it.each([
@@ -119,21 +110,26 @@ describe('POST /v1/wallet/dfx-proof', () => {
     },
   );
 
-  it.each(['', '  '])('answers 503 while the key is not configured (%j)', async (key) => {
-    expect(await askProof(await start(key), { address: ADDRESS })).toMatchObject({
+  it.each<[string, ProofConfig]>([
+    ['no key', { key: undefined, message: MESSAGE }],
+    ['a blank key', { key: '  ', message: MESSAGE }],
+    ['no message', { key, message: undefined }],
+    ['a blank message', { key, message: '  ' }],
+  ])('answers 503 with %s', async (_name, config) => {
+    expect(await askProof(await start(config), { address: ADDRESS })).toMatchObject({
       status: 503,
       body: { code: 'DfxProofNotConfigured' },
     });
     expect(query).not.toHaveBeenCalled();
   });
 
-  it('starts without the variable, and not with a value that is no such key, which the error never names', () => {
-    const store = {} as DfxProofStore;
-    expect(() => new DfxProofService(store, configOf(undefined))).not.toThrow();
-    const x25519 = generateKeyPairSync('x25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
-    for (const value of ['not-a-key', x25519]) {
-      expect(() => new DfxProofService(store, configOf(value))).toThrow(
-        /^WALLET_DFX_PROOF_PRIVATE_KEY must be an Ed25519 private key \(PKCS#8 DER\) in base64$/,
+  it('starts without the variables, and not with a value that is no such key, which the error never names', () => {
+    const create = (value: string | undefined) => () =>
+      new DfxProofService({} as DfxProofStore, configOf({ key: value, message: undefined }));
+    expect(create(undefined)).not.toThrow();
+    for (const value of ['not-a-key', `0x${key}`, '0'.repeat(64), 'f'.repeat(64)]) {
+      expect(create(value)).toThrow(
+        /^WALLET_DFX_PROOF_PRIVATE_KEY must be a secp256k1 private key as 64 lower-case hex digits$/,
       );
     }
   });
