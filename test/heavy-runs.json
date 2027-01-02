@@ -116,6 +116,7 @@
         "test/wallets",
         "test/wallet-settings",
         "test/contacts",
+        "test/dfx-proof",
         "test/encrypted-secret",
         "test/assets",
         "test/swap"
@@ -127,6 +128,7 @@
         "src/wallet",
         "src/wallet-settings",
         "src/contacts",
+        "src/dfx-proof",
         "src/encrypted-secret",
         "src/assets",
         "src/swap"

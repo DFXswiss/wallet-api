@@ -14,6 +14,7 @@ import { ContactsModule } from './contacts/contacts.module';
 import { DestinationModule } from './destination/destination.module';
 import { DeuroFrankencoinModule } from './deuro-frankencoin/deuro-frankencoin.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
+import { DfxProofModule } from './dfx-proof/dfx-proof.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EmailLoginModule } from './email-login/email-login.module';
 import { EncryptedSecretModule } from './encrypted-secret/encrypted-secret.module';
@@ -91,6 +92,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     DestinationModule,
     OpenCryptoPayModule,
     DfxHistoryModule,
+    DfxProofModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,
     PortfolioModule,

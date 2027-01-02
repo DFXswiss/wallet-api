@@ -15,7 +15,7 @@
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
-// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
+// statement for the DFX login (test/dfx-proof/), of the EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
 // `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
 // `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of the reload of the balances
 // (migration `1799561600000-BalanceReload`), of OpenCryptoPay (routes, sync jobs, migrations
@@ -113,6 +113,9 @@ module.exports = {
     // The contact book of a wallet account (README, "Contacts").
     '<rootDir>/test/contacts/**/*.spec.ts',
     '<rootDir>/test/contacts/**/*.db-spec.ts',
+    // The statement that an address belongs to a wallet account (README, "DFX sign-in statement").
+    '<rootDir>/test/dfx-proof/**/*.spec.ts',
+    '<rootDir>/test/dfx-proof/**/*.db-spec.ts',
     // The live account events (README, "Live events"): the stream, its listener, and the triggers.
     '<rootDir>/test/live-events/**/*.spec.ts',
     '<rootDir>/test/live-events/**/*.db-spec.ts',
@@ -266,6 +269,8 @@ module.exports = {
     'src/migrations/1799492160000-WalletContacts.ts',
     // Its live event: the triggers that notify the account of a changed contact.
     'src/migrations/1799561300000-ContactLiveEvents.ts',
+    // The statement that an address belongs to a wallet account.
+    'src/dfx-proof/**/*.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.

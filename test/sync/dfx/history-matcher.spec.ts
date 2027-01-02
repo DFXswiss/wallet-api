@@ -1,11 +1,4 @@
-import {
-  addressKey,
-  coinAmount,
-  dfxState,
-  fingerprint,
-  matchHistory,
-  ownDfxRows,
-} from '../../../src/sync/dfx/history-matcher';
+import { coinAmount, dfxState, fingerprint, matchHistory, ownDfxRows } from '../../../src/sync/dfx/history-matcher';
 import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import { OTHER_ADDRESS, OWN_ADDRESS, TXID, chainTx, dfxRow, matchOwn } from './fixtures';
 
@@ -825,14 +818,6 @@ describe('history matcher: only the DFX transactions of the wallet', () => {
 
   it('compares addresses by the rules of their chain', () => {
     const evm = '0x52908400098527886E0F7030069857D2E4169EE7';
-    expect(addressKey(evm)).toBe(addressKey(evm.toLowerCase()));
-    expect(addressKey('BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ')).toBe('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
-    // a bech32 address in mixed case is no valid form and is compared as it is
-    expect(addressKey('bc1QAR0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq')).toBe('bc1QAR0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
-    // base58 (legacy Bitcoin, Monero): the case is part of the address
-    expect(addressKey('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2')).toBe('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2');
-    expect(addressKey(' 1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2 ')).toBe('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2');
-
     const row = (outputAddress: string) =>
       dfxRow({ uid: 'E', kind: 'buy', state: 'Completed', inputAddress: null, outputAddress });
     expect(ownDfxRows([row(evm.toLowerCase())], [], [evm])).toHaveLength(1);
