@@ -295,7 +295,7 @@ type Context = {
   sparkSessionBody: () => Promise<unknown>;
   /**
    * The body of a Spark send in fiat, after the sync service wrote the price again: a send is converted only with a
-   * price of the last 60 seconds, and the cases before this one may take longer.
+   * price of the last 120 seconds, and the cases before this one may take longer.
    */
   sparkFiatSendBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
@@ -324,6 +324,11 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
+  /**
+   * Stores the prices of every asset at the volume of Production, so that its price routes are measured at it: each
+   * series of each asset full, `all` with one point a day since the first day CoinGecko has of Bitcoin. Gives no body.
+   */
+  pricesAtVolume: () => Promise<undefined>;
   /** The body of a device proof: a fresh challenge of the device wallet, signed with its key. */
   deviceProofBody: () => Promise<unknown>;
   /** The body of a payment of the device wallet, bound, synced and funded for this case. */
@@ -333,6 +338,8 @@ type Context = {
    * the contract state or in that of the balances. It gives no body: the reload takes none.
    */
   reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'balance_reload') => Promise<undefined>;
+  /** The same for the keeper's reload of an asset, which has ended, with 99 accepted reloads in the last 24 hours. */
+  assetReloadsWithin: (recent: number) => Promise<undefined>;
   /**
    * The body of a Waystone submit: a payment of eight inputs, prepared for this case and signed. With `behind`, another
    * submit of that size is on its way first, whose last signature does not hold, so all its inputs are checked too.
@@ -956,6 +963,45 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
+    // The price and the price history of every asset (docs/asset-prices.md); they have no feature switch.
+    {
+      route: 'GET /v1/wallet/assets/:asset/price',
+      label: 'price of an asset',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/assets/BTC/price',
+      json: () => context.pricesAtVolume(),
+    },
+    {
+      route: 'GET /v1/wallet/assets/:asset/price/history',
+      label: 'price history of an asset',
+      status: 200,
+      method: 'GET',
+      // The longest series there is.
+      path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
+      json: () => context.pricesAtVolume(),
+    },
+    // Its reload is a request row. The keeper has one already, among those of 2,000 other accounts (storeAssetReloads):
+    // the progress of its reload, one more request while its window has room for one, and one that finds it full. The
+    // routes need no key, so a password account (e-mail login) asks and reads the same way: its first reload, and the
+    // progress of an account that may not have asked yet.
+    ...(
+      [
+        ['GET', 'the progress of a reload of an asset', 'keeper', 10, { status: 200 }],
+        ['POST', 'the last reload of an asset of a minute', 'keeper', 9, { status: 202 }],
+        ['POST', 'a reload of an asset over the limit', 'keeper', 10, { status: 429, code: 'AssetReloadRateLimited' }],
+        ['GET', 'the progress of a reload of an asset of an e-mail account', 'email', 10, { status: 200 }],
+        ['POST', 'a reload of an asset of an e-mail account', 'email', 10, { status: 202 }],
+      ] as const
+    ).map(([method, label, session, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/assets/:asset/price/reload`,
+      label,
+      method,
+      path: `/v1/wallet/assets/BTC/price/reload${method === 'POST' ? '?currency=chf&period=all' : ''}`,
+      session,
+      json: () => context.assetReloadsWithin(recent),
+      ...answer,
+    })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
@@ -2593,6 +2639,31 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return body;
     },
+    pricesAtVolume: async () => {
+      const dataSource = app.get(DataSource);
+      const keys = `(SELECT DISTINCT "price_asset" AS "asset" FROM "price_source" WHERE "price_asset" IS NOT NULL) AS k
+         CROSS JOIN unnest(ARRAY['chf', 'eur', 'usd']) AS c("currency")`;
+      await dataSource.query(
+        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
+         SELECT k."asset", c."currency", 72000, now(), now() FROM ${keys}
+         ON CONFLICT ("asset", "currency") DO UPDATE SET "source_time" = now(), "synced_at" = now()`,
+      );
+      await dataSource.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         SELECT k."asset", c."currency", r."resolution", t."time", 72000, now() FROM ${keys}
+         CROSS JOIN (VALUES
+           ('1d', interval '5 minutes', now() - interval '1 day'),
+           ('1w', interval '1 hour', now() - interval '7 days'),
+           ('1m', interval '1 hour', now() - interval '30 days'),
+           ('1y', interval '1 day', now() - interval '365 days'),
+           ('all', interval '1 day', '2013-04-28T00:00:00Z'::timestamptz)
+         ) AS r("resolution", "step", "from")
+         CROSS JOIN LATERAL generate_series(r."from", now(), r."step") AS t("time")
+         ON CONFLICT DO NOTHING`,
+      );
+      await dataSource.query('ANALYZE "price_quote", "price_point"');
+      return undefined;
+    },
     deviceProofBody: async () => {
       const path = `/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device/challenge`;
       const { challengeId, message } = await post(path, {}, keeperToken);
@@ -2648,6 +2719,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         `UPDATE "${table}" SET "accepted_at" =
            ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
                  FROM generate_series(10, 1, -1) n)
+         WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
+        [keeper.credentialId, recent],
+      );
+      return undefined;
+    },
+    assetReloadsWithin: async (recent) => {
+      await app.get(DataSource).query(
+        `UPDATE "asset_reload" SET "done_at" = now(), "result" = 'unchanged', "reason" = NULL, "accepted_at" =
+           ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
+                 FROM generate_series(99, 1, -1) n)
          WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
         [keeper.credentialId, recent],
       );
@@ -2938,6 +3019,80 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await sync.query('BEGIN');
       await sync.query(
         'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
+  });
+
+  // The name is that of a case, so scripts/response-times/measure.js sends these requests too, after the single ones: the
+  // value of the endpoint is that of the last answer of many requests that arrive together.
+  it('POST /v1/wallet/assets/:asset/price/reload (reloads of 60 accounts at once) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Of the 2,000 other accounts of storeAssetReloads, whose reload has ended now: every third one has used its budget
+    // of the minute, the others have room for one more.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "done_at" = clock_timestamp(), "result" = 'unchanged', "accepted_at" =
+         ARRAY(SELECT now() - CASE WHEN a.n % 3 > 0 AND i = 1 THEN interval '2 minutes' ELSE interval '1 second' END
+               FROM generate_series(1, 10) i)
+       FROM (SELECT n, md5('account' || n)::uuid AS id FROM generate_series(1, 60) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const sessions = await Promise.all(accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)));
+    guard.take();
+    const answers = await Promise.all(
+      sessions.map((session) =>
+        fetch(`${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=chf&period=all`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${session}` },
+        }),
+      ),
+    );
+    const statuses = answers.map(({ status }) => status);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(guard.take()).toEqual([]);
+    expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+    // Each accepted request has a time of its own, which names it.
+    const [{ times, rows }] = await dataSource.query(
+      `SELECT count(DISTINCT "requested_at")::int AS "times", count(*)::int AS "rows" FROM "asset_reload"`,
+    );
+    expect(times).toBe(rows);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/assets/:asset/price/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeAssetReloads than above, whose reload runs; the row of the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    // Another series than the one that runs, so each request is a new one and not one that joins.
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=eur&period=1d`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        `UPDATE "asset_reload" SET "done_at" = clock_timestamp(), "result" = 'unchanged'
+         WHERE "wallet_account_id" = $1`,
         [accounts[0].id],
       );
       guard.take();
@@ -3610,7 +3765,24 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
   );
   await storeContacts(dataSource, account);
   await storeReloads(dataSource, account);
+  await storeAssetReloads(dataSource, account);
   await storeHistory(dataSource, account);
+}
+
+/** A reload of Bitcoin for `account` and for each of the 2,000 other accounts of storeContacts; `account`'s has ended. */
+async function storeAssetReloads(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO asset_reload (wallet_account_id, asset, part, currency, period, requested_at)
+     SELECT a.id, 'BTC', 'price', 'chf', 'all', now() FROM (
+       SELECT $1::uuid AS id UNION ALL SELECT md5('account' || n)::uuid FROM generate_series(1, 2000) n
+     ) a`,
+    [account],
+  );
+  await dataSource.query(
+    `UPDATE asset_reload SET done_at = clock_timestamp(), result = 'unchanged' WHERE wallet_account_id = $1`,
+    [account],
+  );
+  await dataSource.query('ANALYZE asset_reload');
 }
 
 /**

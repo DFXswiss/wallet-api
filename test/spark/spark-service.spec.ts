@@ -3,6 +3,7 @@ import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { WalletErrors, walletError } from '../../src/common/wallet-error';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { QUOTE_FRESH_MS } from '../../src/prices/price-periods';
 import { SPARK_REFRESH_TIMEOUT_SECONDS } from '../../src/spark/spark-refresh';
 import { sendWaitPayload, sessionWaitPayload } from '../../src/spark/spark-send-wait.channel';
 import { LATE_EVENT_MS, SparkSendWatch } from '../../src/spark/spark-send-watch';
@@ -389,10 +390,10 @@ describe('SparkService sessions', () => {
       stale: false,
     };
     expect((await service.state(ACCOUNT)).wallet).toMatchObject({ balanceSats: 2500, balanceFiat: fresh });
-    // The clock of the service decides: 60 seconds after the sync the prices still count, a millisecond later not.
-    clock.now = NOW + 55_000;
+    // The clock of the service decides: 120 seconds after the sync the prices still count, a millisecond later not.
+    clock.now = NOW + 115_000;
     expect((await service.state(ACCOUNT)).wallet.balanceFiat).toEqual(fresh);
-    clock.now = NOW + 55_001;
+    clock.now = NOW + 115_001;
     expect((await service.state(ACCOUNT)).wallet.balanceFiat).toEqual({
       chf: null,
       eur: null,
@@ -1524,11 +1525,11 @@ describe('SparkService payments, receive and send', () => {
       expect(store.createReceive).not.toHaveBeenCalled();
     });
 
-    it('answers 503 PricesNotSynced without a price, and once the price is older than 60 seconds', async () => {
+    it('answers 503 PricesNotSynced without a price, and once the price is older than 120 seconds', async () => {
       const { service, store } = setup();
       const request = { method: 'bolt11' as const, amountFiat: FIAT };
       expect(await code(service.createReceive(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
-      store.quote.mockResolvedValue({ ...QUOTE, syncedAt: new Date(NOW - 60_001) });
+      store.quote.mockResolvedValue({ ...QUOTE, syncedAt: new Date(NOW - QUOTE_FRESH_MS - 1) });
       expect(await code(service.createReceive(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
       expect(store.createReceive).not.toHaveBeenCalled();
     });
@@ -1899,16 +1900,32 @@ describe('SparkService payments, receive and send', () => {
       );
     });
 
-    it('answers 503 PricesNotSynced without a price, and once the price is older than 60 seconds', async () => {
+    it('answers 503 PricesNotSynced without a price, and once the price is older than 120 seconds', async () => {
       const { service, store, clock } = setup();
       expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
       store.quote.mockResolvedValue(QUOTE);
-      clock.now = QUOTE.syncedAt.getTime() + 60_001;
+      clock.now = QUOTE.syncedAt.getTime() + QUOTE_FRESH_MS + 1;
       expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
       expect(store.createSend).not.toHaveBeenCalled();
-      // At exactly 60 seconds the price still counts as fresh, as on GET /v1/wallet/prices.
-      clock.now = QUOTE.syncedAt.getTime() + 60_000;
+      // At exactly 120 seconds the price still counts as fresh, as on GET /v1/wallet/prices.
+      clock.now = QUOTE.syncedAt.getTime() + QUOTE_FRESH_MS;
       store.createSend.mockResolvedValue({ row: sendRow, created: true });
+      await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({ id: ID });
+    });
+
+    it('converts with a price from one answer of the source to the next behind the 60 s cache of the proxy', async () => {
+      const { service, store, clock } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      store.createSend.mockResolvedValue({ row: sendRow, created: true });
+      // The source answered at the sync time. The read 30 s later gets the cached answer and renews nothing; the read
+      // at 90 s gets the next answer of the source and has until 120 s to store it. No refusal in between.
+      for (const age of [0, 30_000, 60_000, 60_001, 90_000, 119_999]) {
+        clock.now = QUOTE.syncedAt.getTime() + age;
+        await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({ id: ID });
+      }
+      // The next answer is stored: its sync time counts from then on.
+      store.quote.mockResolvedValue({ ...QUOTE, syncedAt: new Date(QUOTE.syncedAt.getTime() + 90_000) });
+      clock.now = QUOTE.syncedAt.getTime() + 90_000 + QUOTE_FRESH_MS;
       await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({ id: ID });
     });
 

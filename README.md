@@ -464,7 +464,8 @@ is off, 403 `WalletNetworkDisabled` while their network (`Lightning`, `Ethereum`
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off, and those of no
 effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
 family and network are on. `GET /v1/wallet/prices`,
-`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `POST` and `GET /v1/wallet/balances/reload`, and
+`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `GET /v1/wallet/assets/:asset/price`,
+`GET /v1/wallet/assets/:asset/price/history`, `POST` and `GET /v1/wallet/balances/reload`, and
 `GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
 answers 400 `DestinationUnsupported` for a destination of that family, and 400 `DestinationUnrecognized` for text of the
@@ -1035,28 +1036,28 @@ row the answer is `pending`. Response 200, one of:
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
-| Code                          | Status | When                                                                                         |
-| ----------------------------- | ------ | -------------------------------------------------------------------------------------------- |
-| `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                        |
-| `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                               |
-| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                        |
-| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails       |
-| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                        |
-| `SparkSessionRequired`        | 409    | sign requests are polled, or a refresh is started, without a live device session             |
-| `SparkRefreshRateLimited`     | 429    | the account started 10 refreshes in the last 60 seconds (`retryAfter`, `Retry-After`)        |
-| `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                                 |
-| `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step      |
-| `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                         |
-| `SparkAnswerTooLarge`         | 413    | an answer or signature is larger than 512 KiB as serialized JSON, or not JSON                |
-| `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                           |
-| `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice              |
-| `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                      |
-| `SparkAmountConflict`         | 400    | a send or a receive with `amountSats` and `amountFiat` at once                               |
-| `SparkAmountInvalid`          | 400    | `amountFiat` is malformed, worth more than all bitcoin, or given for a Spark-address receive |
-| `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet; `sendId` names it    |
-| `SparkInvoiceExpired`         | 410    | the invoice of a new send, or of a send to renew, has expired                                |
-| `SparkRequestIdConflict`      | 409    | `clientRequestId` belongs to a send of the account with another destination or amount        |
-| `PricesNotSynced`             | 503    | `amountFiat` without a real price of the last 60 seconds for its currency (code of "Prices") |
+| Code                          | Status | When                                                                                          |
+| ----------------------------- | ------ | --------------------------------------------------------------------------------------------- |
+| `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                         |
+| `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                                |
+| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                         |
+| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails        |
+| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                         |
+| `SparkSessionRequired`        | 409    | sign requests are polled, or a refresh is started, without a live device session              |
+| `SparkRefreshRateLimited`     | 429    | the account started 10 refreshes in the last 60 seconds (`retryAfter`, `Retry-After`)         |
+| `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                                  |
+| `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step       |
+| `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                          |
+| `SparkAnswerTooLarge`         | 413    | an answer or signature is larger than 512 KiB as serialized JSON, or not JSON                 |
+| `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                            |
+| `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice               |
+| `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                       |
+| `SparkAmountConflict`         | 400    | a send or a receive with `amountSats` and `amountFiat` at once                                |
+| `SparkAmountInvalid`          | 400    | `amountFiat` is malformed, worth more than all bitcoin, or given for a Spark-address receive  |
+| `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet; `sendId` names it     |
+| `SparkInvoiceExpired`         | 410    | the invoice of a new send, or of a send to renew, has expired                                 |
+| `SparkRequestIdConflict`      | 409    | `clientRequestId` belongs to a send of the account with another destination or amount         |
+| `PricesNotSynced`             | 503    | `amountFiat` without a real price of the last 120 seconds for its currency (code of "Prices") |
 
 A send of an LNURL lookup and the confirmation of a send add the codes of "A send of an LNURL lookup"
 (`SparkLookupConflict`, `LnurlLookupNotFound`, `LnurlLookupNotReady`, `LnurlLookupFailed`) and of the confirmation
@@ -1168,7 +1169,7 @@ text and its own host list, and from the offer only the quote id; an OpenCryptoP
 that currency from `price_quote`, and rounds up to the next sat, so the send never falls short of the amount entered
 (`"10.50"` at a price of 72514.31 is 14480 sats). The conversion is exact: the amount is counted in cents, the price is
 taken as the decimal number it is stored as, and no step uses floating-point arithmetic. A price that is missing, or
-whose last sync is more than 60 seconds ago (what `GET /v1/wallet/prices` calls `stale`), answers 503
+whose last sync is more than 120 seconds ago (what `GET /v1/wallet/prices` calls `stale`), answers 503
 `PricesNotSynced`: a send is never converted with a stale price. A price of the price simulator (docs/sync-service.md,
 "Price simulator") answers the same 503: an invented price never decides how many sats move. The send stores the sats (`amountSats`), the fiat
 amount, and the price used; they never change afterwards, also not when the send is renewed.
@@ -2098,7 +2099,7 @@ Errors:
 `value` is a decimal string with 2 decimals, rounded half-up once. It is computed exactly on integers: the price is
 taken as the shortest decimal of the stored number (as `GET /v1/wallet/prices` shows it), multiplied with the sats and
 divided by 100,000,000, so a value never shows a binary rounding error. `sourceTime` is the source time of the price of
-the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
+the currency, and `stale` is `true` once that price was synced more than 120 seconds ago; it is still answered. The
 DFX Web Wallet shows it next to the amount a user types in.
 
 `blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
@@ -2108,7 +2109,7 @@ the BTC mainnet price, as `balance-history` and the portfolio mark it. It is `fa
 
 The route needs no session, like `GET /v1/wallet/prices`: the answer is the same for every caller and tells nothing
 about an account. It reads one table of this service's database and reaches nothing else. It has no rate limit of its
-own: a fresh answer carries `Cache-Control: public, max-age=<seconds>` (what is left of the 60 seconds), so the CDN may
+own: a fresh answer carries `Cache-Control: public, max-age=<seconds>` (what is left of the 120 seconds), so the CDN may
 keep it that long; a stale one carries `no-cache`. Every error answer carries `no-store`, the 403 of the switched-off
 feature included, so no cache keeps a refusal past switching the feature on.
 
@@ -2141,12 +2142,37 @@ Checks, in this order:
 `sourceTime` is the oldest of the source times the currencies hold, each the newest time the price source gave for that
 currency (at most the time of its sync); `syncedAt` the last successful sync of the prices (the oldest of them), also
 one that brought no newer price; `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than
-60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored; a simulated price
+120 seconds; they are still answered. That limit is what the source can deliver: its answers reach the sync service
+through a cache of 60 seconds, which is read every 30 seconds, and a read of the cached answer renews no sync time
+(docs/asset-prices.md, "Known, stale and unknown"). 503 `PricesNotSynced` while no price is stored; a simulated price
 (docs/sync-service.md, "Price simulator") counts as none here. The values of an amount of sats in these prices: section
 "BTC value".
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the sync service reads the prices at an interval, and no live event tells the open app of a new price.
+the sync service reads the prices at an interval. The live event `assets` names `BTC` when a new price is stored, but it
+belongs to the routes of the next section: a cache may still answer the Bitcoin routes with the former price then.
+
+## Prices of the assets
+
+`GET /v1/wallet/assets/:asset/price` answers the current price of one asset in CHF, EUR and USD, and
+`GET /v1/wallet/assets/:asset/price/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` its price history with the
+change over the period, for every asset listed in `price_source`, for example `BTC`, `ETH` or `ZCHF`. Both need no
+session and have no feature switch. Their `state` is `known`, `stale` or `unknown`; an unknown price is `null` with a
+`reason`, never 0 and never a 503. The live event `assets` (section "Live events") names an asset as soon as a new price or
+history of it is stored, or its `state` changes with time. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
+`CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
+[docs/asset-prices.md](docs/asset-prices.md).
+
+With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
+their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
+`changed` or `failed` with a `reason`; a reload within 60 seconds of the last answer of the source for the same thing, whichever job
+or instance of the sync service asked for it, ends as `failed` with `limit`: that part, the price or the history, is not
+compared, while the other one may still be compared and stored. The live event `changed` with the kind `assetReload` tells the account when to read
+it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`. No request waits for another
+account; one whose own account is locked for more than 200 ms, or that comes while another request of the account is
+still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing
+changes. Both routes need no key: a password account (e-mail login) gets the
+reload exactly as a PRF account does ([docs/asset-prices.md](docs/asset-prices.md#reload)).
 
 Passkey relying party settings are strict:
 
@@ -2497,7 +2523,8 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
   offered for an asset says `receive` alone.
 - `outgoing` are the signed payments of the account on this network, each as `GET payments/:prepareId` answers it (section
   "Sending on an EVM network"): first those that are `queued` or `broadcast`, then those that ended in the last 7 days,
-  each newest first, together at most 50. A speed-up and a cancellation are rows of their own.
+  each newest first, together at most 50. A speed-up and a cancellation are rows of their own. `balances` and `outgoing`
+  are of one moment.
 - `unresolved` is true while a payment of the account is `queued`: nobody knows yet whether the network took it, and
   `prepare` refuses a new one.
 
@@ -2697,6 +2724,8 @@ writes the database only; no route passes a request on to a node. The routes are
   would answer: being checked, in a block but not final, confirmed, failed or cancelled are five answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
   signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
   `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
+  A speed-up of `max` of the native coin pays its higher fee from the amount: `action.amount` is null until the estimate
+  is there, and then lower than before, never higher. Show it before the customer confirms. Every other amount stays.
   A cancellation is no guarantee: the payment can be faster.
 - **Being checked.** `speedUp.reason` and `cancel.reason` `PaymentBeingChecked`: the chain counts the nonce of the payment
   as used, and the service does not know yet by which transaction. It can be this payment. Its status stays `queued` or
@@ -4589,7 +4618,7 @@ What is left:
   counted asset out. An account without any wallet answers `total` 0 and no assets. The points of `portfolio/history`
   follow the same rule.
 - `pricesSyncedAt` is when the sync service wrote the current price of `currency`; `pricesStale` is `true` once it is
-  older than 60 seconds (as `GET prices`). The values are still answered.
+  older than 120 seconds (as `GET prices`). The values are still answered.
 - `testValue` of an asset marks a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its coins
   are valued with the BTC mainnet price, as in `balance-history`. At the top it is `true` when the total is such a
   value, that is when the account holds assets of test networks only.
@@ -4724,14 +4753,14 @@ none.
 `wallet.balanceFiat` is the value of `balanceSats` at the current prices the sync service keeps (`price_quote`, the
 prices of `GET /v1/wallet/prices`):
 
-| Field               | Type           | Meaning                                                                                                                                                                      |
-| ------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `balanceFiat`       | object or null | `null` while `balanceSats` is `null` (no balance synced yet); else the object below                                                                                          |
-| `chf`, `eur`, `usd` | string or null | the value in that currency, a decimal string with two places, rounded half up; `null` when the price of that currency is missing or was last synced more than 60 seconds ago |
-| `priceTime`         | string or null | the oldest source time of the prices the values were computed with, ISO 8601; `null` when no currency has a value                                                            |
-| `stale`             | boolean        | `true` when at least one of the three currencies has no value                                                                                                                |
+| Field               | Type           | Meaning                                                                                                                                                                       |
+| ------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanceFiat`       | object or null | `null` while `balanceSats` is `null` (no balance synced yet); else the object below                                                                                           |
+| `chf`, `eur`, `usd` | string or null | the value in that currency, a decimal string with two places, rounded half up; `null` when the price of that currency is missing or was last synced more than 120 seconds ago |
+| `priceTime`         | string or null | the oldest source time of the prices the values were computed with, ISO 8601; `null` when no currency has a value                                                             |
+| `stale`             | boolean        | `true` when at least one of the three currencies has no value                                                                                                                 |
 
-The freshness rule is the one of the price routes (60 seconds since the last sync of the price, section "Prices").
+The freshness rule is the one of the price routes (120 seconds since the last sync of the price, section "Prices").
 Unlike `GET /v1/wallet/prices`, which still answers an old price with `stale: true`, a balance is never valued at an
 old price: the currency then has no value. The conversion is exact (the price is taken as the decimal number it is
 stored as; no floating-point arithmetic).
@@ -5513,8 +5542,8 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
   payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
   the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet or
-  the last one had to leave it out (its own outputs are more than one answer of the node takes), or
-  `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
+  the last one had to leave it out (its own outputs are more than one answer of the node takes, or all live addresses
+  together have more than the 400000 outputs a scan keeps and it is one of those with the most), or `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
   after the next scan that gets through, and without an address. `balanceSyncedAt` is when the last scan got through
   (ISO 8601), or null without one, without an address, or while no scan has read this address. A missed scan alone
   closes no route: `node.status` stays `ok`, and `address`, `prepare` and `submit` go on.
@@ -5530,8 +5559,17 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   - Every change of `balanceStale` that the sync service causes is pushed as `chain` over `GET /v1/wallet/events`
     (section "Live events") in the transaction that causes it: a scan that is missed after one that got through, one
     that gets through again, the first scan that reads an address, and the node that becomes unavailable or available.
-    Only the age of the last scan passes without an event, because a sync service that has stopped sends nothing: a
-    client that keeps the answer open takes it for stale once `balanceSyncedAt` is 60 seconds old.
+    A full run that is rolled back counts as a missed scan. A short run, which an event starts between two full ones,
+    scans at most new addresses, so one that is rolled back counts as none.
+  - Two things come without an event: a scan that ends like the one before, which only makes `balanceSyncedAt` newer, and
+    the age of the last scan, because a sync service that has stopped sends nothing. So a client that keeps an answer
+    with `balanceStale` `false` open reads `account` once 60 seconds after it got that answer, and shows what the new one
+    says: with a sync service that runs it is current, and the 60 seconds count again from it; else it has `balanceStale`
+    `true`, and the next event tells when that ends. The client measures the time that has passed on its own device and
+    never compares `balanceSyncedAt` with its own clock, which may be ahead: every answer would look old at once, and it
+    would read in a loop. (The `Date` header is no help: a page of another origin cannot read it.) So the balance of a sync
+    service that has stopped is shown as current for at most about two minutes after the last scan. The age alone is no
+    reason to show a balance as stale.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a P2MR address of
   the network (`bcrt1z...`, else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
@@ -6488,6 +6526,9 @@ data: {}
 event: changed
 data: {"kinds":["chain","portfolio"]}
 
+event: assets
+data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
+
 : hb
 ```
 
@@ -6518,6 +6559,11 @@ data: {"kinds":["chain","portfolio"]}
   How a change of the network gets here within a second is described in [docs/sync-service.md](docs/sync-service.md),
   "Events of the operators". While the family `spark` is off in this service, or both networks `Spark` and `Lightning`
   are, no stream gets the kind, whatever the sync service stores.
+- `assets` names the assets whose answer of the price (`price`) or price history (`history`) route changed, by asset key
+  (section "Prices of the assets"): because a new one was stored, because time alone made it `stale` or `unknown`,
+  which this service tells at that instant, or because it is `known` again. Prices are the same for every account, so every open stream gets it, those
+  of 100 ms in one event. It carries no price; the client reads the routes of the assets it shows and ignores the other
+  keys ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 - The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
   stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
@@ -6541,6 +6587,9 @@ data: {"kinds":["chain","portfolio"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `assetReload` belongs to one account: a reload of an asset was accepted for it, or has ended. The app reads the
+  progress of the reload it shows (section "Prices of the assets"); it also does so after `ready`. What the reload found
+  new comes as `assets`.
 - The kind `balanceReload` belongs to one account: a reload of its balances was accepted, or has ended; the progress tells
   which (section "Reload of the balances"). An app that shows the reload as running reads the progress again; any other
   ignores it.
@@ -6595,6 +6644,13 @@ Each process of wallet-api holds one
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all. The
 waiting `GET /v1/wallet/spark/send/:id` have a channel and a connection of their own (section "Spark sends", "Waiting
 for a change"): its payloads name a send or a session, which no stream gets, and it does not depend on `liveUpdates`.
+The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
+`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
+`asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
+last told. Those of the migration `1799561500000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
+that asked. While a stream is open, each
+process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
+([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

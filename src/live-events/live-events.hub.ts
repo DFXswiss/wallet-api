@@ -3,16 +3,28 @@ import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { SPARK_WALLET_SHARED, WalletNetworks } from '../config/wallet-networks';
 import { EVM_NETWORK_IDS } from '../evm/evm-networks';
-import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
+import { AssetStateStore } from '../prices/asset-states';
+import { AssetStateWatch } from './asset-state-watch';
+import {
+  EVERY_ACCOUNT,
+  LiveAssetChange,
+  LiveEventKind,
+  parseAssetNotification,
+  parseLiveNotification,
+  parseSyncedAssets,
+} from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
-import type { LiveSink } from './live-events.stream';
+import { LiveSink, assetsEvent } from './live-events.stream';
 
 export type LiveEventsLimits = {
   /** Open streams of one account; a further one closes the oldest. */
   perAccount: number;
   /** Open streams of the process; a further one is refused with 503 `LiveEventsBusy`. */
   perProcess: number;
-  /** Notifications of one account within this window go out as one `changed` (`LiveEventsHub`). */
+  /**
+   * Notifications of one account within this window go out as one `changed` (`LiveEventsHub`), those of all assets as
+   * one `assets`.
+   */
   coalesceMs: number;
 };
 
@@ -32,7 +44,11 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
  * all of them, and a kind whose routes are switched off here reaches none (`serves`: `deuroFrankencoin`, `evmHead` and
- * `spark` have such switches). Those of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * `spark` have such switches). Those of one account within `coalesceMs` are merged into one `changed` with the union of
+ * their kinds. A notification of an asset reaches every open stream, because prices are the same for all: those within
+ * `coalesceMs` are merged into one `assets` that names each asset once per change, built once for all streams. The same
+ * event tells of an answer that time alone changes (`AssetStateWatch`), whose reads are per process, never per account
+ * or stream.
  *
  * The kind `spark` never waits: each of its notifications is a `changed` of its own, at once, and leaves the window of
  * the other kinds as it is. What bounds their number is the database: a transaction sends one however many rows it
@@ -42,15 +58,24 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly streams = new Map<string, LiveSink[]>();
   private readonly pending = new Map<string, PendingChange>();
+  private pendingAssets: { changes: Record<LiveAssetChange, Set<string>>; timer: NodeJS.Timeout } | undefined;
   private total = 0;
   private listener: LiveEventsListener | undefined;
+  /** Tells what time alone changes in the prices, only while a stream is open. */
+  private readonly states: AssetStateWatch;
 
   constructor(
     private readonly features: WalletFeatures,
     private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
+    states: AssetStateStore,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
-  ) {}
+  ) {
+    this.states = new AssetStateWatch(states, ({ price, history }) => {
+      price.forEach((asset) => this.notifyAsset('price', asset));
+      history.forEach((asset) => this.notifyAsset('history', asset));
+    });
+  }
 
   /** The number of open streams of the process. */
   get open(): number {
@@ -84,8 +109,11 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    */
   onModuleDestroy(): void {
     this.listener?.stop();
+    this.states.close();
     this.pending.forEach((entry) => clearTimeout(entry.timer));
     this.pending.clear();
+    clearTimeout(this.pendingAssets?.timer);
+    this.pendingAssets = undefined;
     [...this.streams.values()].flat().forEach((sink) => sink.close());
   }
 
@@ -105,6 +133,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     const list = this.streams.get(accountId) ?? [];
     this.streams.set(accountId, [...list, sink]);
     this.total += 1;
+    if (this.total === 1) {
+      this.states.start();
+    }
     const excess = list.length + 1 - this.limits.perAccount;
     list.slice(0, Math.max(0, excess)).forEach((oldest) => oldest.close());
     return () => this.remove(accountId, sink);
@@ -112,6 +143,18 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
+    const synced = parseSyncedAssets(payload);
+    if (synced) {
+      this.states.announced(synced);
+      this.states.refresh();
+      return;
+    }
+    const changed = parseAssetNotification(payload);
+    if (changed) {
+      this.states.announced([changed.asset]);
+      this.notifyAsset(changed.change, changed.asset);
+      return;
+    }
     const notification = parseLiveNotification(payload);
     if (!notification) {
       return;
@@ -167,6 +210,24 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Queues a change for the event `assets`: one the database told of, or one `AssetStateWatch` found. */
+  private notifyAsset(change: LiveAssetChange, asset: string): void {
+    if (this.total === 0) {
+      return;
+    }
+    if (!this.pendingAssets) {
+      const changes = { price: new Set<string>(), history: new Set<string>() };
+      const timer = setTimeout(() => {
+        this.pendingAssets = undefined;
+        const event = assetsEvent({ price: [...changes.price].sort(), history: [...changes.history].sort() });
+        [...this.streams.values()].flat().forEach((sink) => sink.assets(event));
+        this.states.refresh();
+      }, this.limits.coalesceMs);
+      this.pendingAssets = { changes, timer };
+    }
+    this.pendingAssets.changes[change].add(asset);
+  }
+
   private send(accountId: string, kinds: LiveEventKind[]): void {
     // A sink that closes while it is written to changes the list, so a copy is walked. The last one of the account may
     // have closed that way: then nobody is left to tell.
@@ -176,6 +237,8 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */
   private resync(): void {
     [...this.streams.values()].flat().forEach((sink) => sink.ready());
+    this.states.announced();
+    this.states.refresh();
   }
 
   private remove(accountId: string, sink: LiveSink): void {
@@ -185,6 +248,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.total -= 1;
+    if (this.total === 0) {
+      this.states.stop();
+    }
     if (rest.length === 0) {
       this.streams.delete(accountId);
       const entry = this.pending.get(accountId);
