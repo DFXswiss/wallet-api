@@ -1991,8 +1991,9 @@ The sync service runs no migrations, so during a rollout it can start before wal
 `deuro_frankencoin_reload`, the only channel that schema sends on; the statements read the ID from the row as a whole
 (`RELOAD_KEY`), so they work with and without the column. No restart is needed: the first notification that carries an ID
 ends the use of the other channel. A run that is in flight while the migration commits ends none of the requests it found
-by their times, and the run of the next stored head ends them. Requests up to the newest time heard there are not judged,
-so the change of their names is no `evm reload event missed`. The time alone names a request less well, as said above:
+by their times, and the run of the next stored head ends them. The job keeps each time it heard there until the request
+with exactly that time ends, also when the migration has given it an ID meanwhile. So the change of its name is no
+`evm reload event missed`, and an earlier request whose own notification was lost is still reported. The time alone names a request less well, as said above:
 before the migration, a run can end the request of an account that asked after it began, at a time another account has
 just freed.
 

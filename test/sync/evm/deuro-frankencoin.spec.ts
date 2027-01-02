@@ -497,6 +497,49 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toEqual([missed(1)]);
   });
 
+  it.each([
+    ['before the migration of their IDs', false],
+    ['across it', true],
+  ])('report the lost one of two reloads also when the later one is heard, %s', async (_case, isMigrated) => {
+    await job.run();
+    // The notification of a is lost, that of b arrives.
+    Object.assign(pending, { a: '1', b: '2' });
+    job.reloadRequestedAt('2');
+    if (isMigrated) {
+      // The migration commits while the run is in flight that found both by their times, so it ends none.
+      duringSave = () => (pending = { a: 'a1:1', b: 'b1:2' });
+      await job.run();
+      expect([Object.keys(pending), log.entries]).toEqual([['a', 'b'], []]);
+      duringSave = () => undefined;
+    }
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+    expect(job['announced'].size).toBe(0);
+  });
+
+  it('let the time of a reload tell of no other one once its ID is heard too', async () => {
+    await job.run();
+    // After the migration a request sends both, here the time first.
+    pending.a = 'a1:5';
+    job.reloadRequestedAt('5');
+    job.reloadRequested('a1:5');
+    // It asks again, which frees its time, and b gets that one; nobody hears of b.
+    ask('a', 'a2:6');
+    pending.b = 'b1:5';
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+  });
+
+  it('start for a notification without a time, and go on judging the others', async () => {
+    await job.run();
+    expect(job.reloadRequestedAt('soon')).toBe(true);
+    expect(job.reloadRequested('a1:soon')).toBe(true);
+    expect(job['announced'].size).toBe(0);
+    pending.a = '1';
+    await job.run();
+    expect([pending, log.entries]).toEqual([{}, [missed(1)]]);
+  });
+
   it('keep a limited number of names, and judge no request as old as a forgotten one', async () => {
     for (let key = 1; key <= ANNOUNCED_MAX; key += 1) {
       job.reloadRequested(String(key));

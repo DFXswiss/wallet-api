@@ -25,6 +25,9 @@ export const READ_GAP_MS = 1_000;
  */
 export const ANNOUNCED_MAX = 100_000;
 
+/** The name of a request without its ID, as a database gives it before the migration of the ID. */
+const timeNameOf = (key: string): string => String(reloadTimeOf(key));
+
 type ContractName = keyof typeof CONTRACTS;
 
 const SAVINGS: readonly (readonly [SavingsVersion, ContractName])[] = [
@@ -189,10 +192,7 @@ export class DeuroFrankencoinJob implements SyncJob {
     this.asked += 1;
     if (key !== undefined) {
       this.isNamed = true;
-      // Named again it moves to the end, which keeps the order of the last use.
-      this.announced.delete(key);
-      this.announced.add(key);
-      this.forgetOldest();
+      this.announce(key);
     }
     return this.endWait === undefined;
   }
@@ -200,15 +200,32 @@ export class DeuroFrankencoinJob implements SyncJob {
   /**
    * The same of a notification with the time of the request alone. Before the migration
    * `1799577000000-DeuroFrankencoinReloadId` it is the only one; after it a request sends both, and this one says nothing
-   * new. The migration may give the request its ID before a run ends it, so the time is not kept as its name: no request
-   * up to this time is judged.
+   * new. The time is the name of the request until the migration gives it an ID, and tells of it also afterwards
+   * (`timeNameOf`): of this request alone, not of an earlier one.
    */
   reloadRequestedAt(time: string): boolean {
     if (this.isNamed) {
       return false;
     }
-    this.judgedAfter = Math.max(this.judgedAfter, Number(time));
+    this.announce(time);
     return this.reloadRequested(undefined);
+  }
+
+  /** Keeps the name of a request. One without a time names none, and the limit could not go by it. */
+  private announce(key: string): void {
+    if (Number.isNaN(reloadTimeOf(key))) {
+      return;
+    }
+    // Named again it moves to the end, which keeps the order of the last use. A name with an ID replaces the time alone.
+    this.forget(key);
+    this.announced.add(key);
+    this.forgetOldest();
+  }
+
+  /** Forgets what named this request, and says whether anything did. */
+  private forget(key: string): boolean {
+    const hadTime = this.announced.delete(timeNameOf(key));
+    return this.announced.delete(key) || hadTime;
   }
 
   /** Keeps the names within their limit. What is forgotten cannot be judged any more, nor can an older request. */
@@ -265,11 +282,11 @@ export class DeuroFrankencoinJob implements SyncJob {
     complete: (keys: readonly string[]) => Promise<string[]> = (all) => this.deps.store.completeReloads(all),
   ): Promise<void> {
     // Noted first: a run that looks for the pending requests meanwhile forgets the names of those that end here.
-    const named = new Set(keys.filter((key) => this.announced.has(key)));
+    const named = new Set(keys.filter((key) => this.announced.has(key) || this.announced.has(timeNameOf(key))));
     const ended = await complete(keys);
-    named.forEach((key) => this.announced.delete(key));
-    // Judged last: a notification that arrived until now was not missed.
-    const missed = this.takeMissed(ended.filter((key) => !named.has(key)));
+    // Judged last: a notification that arrived until now was not missed. What did not end keeps its name: it may be
+    // pending still, also under the ID the migration gave it meanwhile.
+    const missed = this.takeMissed(ended, named);
     if (missed > 0) {
       this.deps.log.warn('evm reload event missed', { job: this.name, reloads: missed });
     }
@@ -279,14 +296,18 @@ export class DeuroFrankencoinJob implements SyncJob {
   private async pendingReloads(): Promise<string[]> {
     const known = [...this.announced];
     const pending = await this.deps.store.pendingReloads();
-    const isPending = new Set(pending);
+    const isPending = new Set(pending.flatMap((key) => [key, timeNameOf(key)]));
     known.filter((key) => !isPending.has(key)).forEach((key) => this.announced.delete(key));
     return pending;
   }
 
-  /** How many of these ended requests no notification named although the listener would have heard it. */
-  private takeMissed(ended: readonly string[]): number {
-    return ended.filter((key) => !this.announced.delete(key) && reloadTimeOf(key) > this.judgedAfter).length;
+  /**
+   * How many of these ended requests no notification named although the listener would have heard it; `named` are those
+   * that had a name before they ended.
+   */
+  private takeMissed(ended: readonly string[], named: ReadonlySet<string>): number {
+    const silent = ended.filter((key) => !this.forget(key) && !named.has(key));
+    return silent.filter((key) => reloadTimeOf(key) > this.judgedAfter).length;
   }
 
   /**
