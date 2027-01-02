@@ -1,11 +1,12 @@
 import { ConfigService } from '@nestjs/config';
 import * as btc from '@scure/btc-signer';
 import { DataSource, EntityManager } from 'typeorm';
+import { WAITING_REQUESTS_WINDOW_HOURS } from '../../src/bitcoin/bitcoin-limits';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
-import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { ChainStore, WAITING_REQUESTS, WAITING_REQUESTS_OF_ALL } from '../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey } from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, lockWallets, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
 import { HISTORY_TOO_LONG, LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-request';
@@ -1607,6 +1608,67 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await owner.query(`SELECT "wallet_account_id", "address" FROM "btc_address_request"`)).toEqual([
         { wallet_account_id: ACCOUNT, address },
       ]);
+    });
+
+    it('keeps the newest request of the addresses the delete of an imported seed requests, as of their last sync', async () => {
+      const keyOf = () => accountKey('t', "m/84'/1'/9'");
+      const addressOf = (index: number) =>
+        btc.p2wpkh(keyOf().deriveChild(0).deriveChild(index).publicKey as Uint8Array, REGTEST_PARAMS).address as string;
+      const [synced, never] = [addressOf(0), addressOf(1)];
+      const seed = uuid('f', 9);
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        seed,
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 99) })]),
+        20,
+      );
+      const registered = await chain.registerDescriptor(
+        ACCOUNT,
+        REGTEST,
+        `wpkh([${fingerprint()}/84h/1h/9h]${keyOf().publicExtendedKey}/<0;1>/*)`,
+        seed,
+      );
+      // The sync service derived both addresses; it synced the first an hour ago and the second never.
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "synced_at")
+         VALUES ($1, $2, $4, 0, 0, 'synced', now() - interval '1 hour'), ($1, $3, $4, 0, 1, 'pending', NULL)`,
+        [REGTEST, synced, never, registered.descriptorId],
+      );
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [synced, never] });
+      const rows = () =>
+        owner.query(
+          `SELECT w."address", w."newest_request_at" = r."first_requested_at" AS "kept",
+                  r."first_requested_at" = w."synced_at" AS "as_of_sync",
+                  (SELECT count(*)::int FROM (${WAITING_REQUESTS}) d) AS "defined",
+                  (SELECT count(*)::int FROM (${WAITING_REQUESTS_OF_ALL}) c) AS "counted"
+           FROM "btc_watched_address" w
+           LEFT JOIN "btc_address_request" r ON r."blockchain" = w."blockchain" AND r."address" = w."address"
+           WHERE w."blockchain" = $1 AND $2::int = 0 ORDER BY w."address" = $4`,
+          [REGTEST, 0, WAITING_REQUESTS_WINDOW_HOURS, never],
+        );
+      // Its own descriptor derives them, so the account has no request of them, and no address has a newest one.
+      expect(await rows()).toEqual([
+        { address: synced, kept: null, as_of_sync: null, defined: 0, counted: 0 },
+        { address: never, kept: null, as_of_sync: null, defined: 0, counted: 0 },
+      ]);
+
+      await service.remove(ACCOUNT, seed);
+      // The delete detaches the rows and requests them in one statement: each address has the time of its request. The
+      // synced one was requested as of its sync, so it does not wait; the other one as of now, and it waits, counted from
+      // the addresses as the definition counts it.
+      expect(await rows()).toEqual([
+        { address: synced, kept: true, as_of_sync: true, defined: 1, counted: 1 },
+        { address: never, kept: true, as_of_sync: null, defined: 1, counted: 1 },
+      ]);
+      expect(
+        await owner.query(
+          `SELECT "address" FROM "btc_watched_address"
+           WHERE "newest_request_at" IS NOT NULL AND ("synced_at" IS NULL OR "synced_at" < "newest_request_at")`,
+        ),
+      ).toEqual([{ address: never }]);
     });
 
     it('waits for a wallet write in progress and keeps the fixed address it adds', async () => {
