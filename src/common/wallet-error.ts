@@ -44,7 +44,7 @@ export type WalletErrorBody = {
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
-  /** For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused. */
+  /** For a code answered with a sentence of its own for one reason: that reason (`WALLET_ERROR_REASONS`). */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
   index?: number;
@@ -164,6 +164,11 @@ export const WalletErrors = {
   destinationNameNotSupported: () => walletError(400, 'DestinationUnsupported', { reason: 'nameNotSupported' }),
   destinationAssetNotListed: () => walletError(400, 'DestinationUnsupported', { reason: 'assetNotListed' }),
   destinationEvmAddressInvalid: () => walletError(400, 'DestinationInvalid', { reason: 'evmAddressInvalid' }),
+  // The payments of the EVM networks (docs/evm-foundation.md, section 10): codes of Bitcoin, whose sentences name it.
+  evmAmountInvalid: () => walletError(400, 'AmountInvalid', { reason: 'evmAmountInvalid' }),
+  evmBroadcastRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmBroadcastRejected' }),
+  evmChainSyncStale: () => walletError(503, 'ChainSyncStale', { reason: 'evmChainSyncStale' }),
+  evmPaymentNotBroadcast: () => walletError(409, 'PaymentNotBroadcast', { reason: 'evmPaymentNotBroadcast' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),
   destinationExpired: () => walletError(400, 'DestinationExpired'),
 };

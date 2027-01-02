@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { walletError } from '../src/common/wallet-error';
+import { WalletErrors, walletError } from '../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 
 /** Every source file below `dir`. */
@@ -138,6 +138,50 @@ describe('the codes of the payment routes', () => {
       reason: 'hostNotAllowed',
     });
   });
+
+  // Codes of Bitcoin the EVM routes answer too. Released clients translate by the sentence of the code, so it stays as it
+  // is; the EVM routes answer the code with a reason, whose sentence names no network.
+  it.each([
+    [
+      'AmountInvalid',
+      'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
+      WalletErrors.evmAmountInvalid(),
+      'This amount is not valid. Please enter another amount.',
+      400,
+      false,
+    ],
+    [
+      'BroadcastRejected',
+      'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
+      WalletErrors.evmBroadcastRejected(),
+      'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+      422,
+      false,
+    ],
+    [
+      'ChainSyncStale',
+      'The Bitcoin network data is not up to date. Please try again in a few seconds.',
+      WalletErrors.evmChainSyncStale(),
+      'The network data is not up to date. Please try again in a few seconds.',
+      503,
+      true,
+    ],
+    [
+      'PaymentNotBroadcast',
+      'This payment is still being sent. Please try again once the Bitcoin network has accepted it.',
+      WalletErrors.evmPaymentNotBroadcast(),
+      'This payment is still being sent. Please try again once the network has accepted it.',
+      409,
+      true,
+    ],
+  ])(
+    'keeps the sentence of %s and gives the EVM routes one of their own',
+    (code, sentence, evm, own, status, retry) => {
+      const body = { statusCode: status, code, message: code, retryable: retry };
+      expect(walletError(status, code).getResponse()).toEqual({ ...body, userMessage: sentence });
+      expect(evm.getResponse()).toEqual({ ...body, userMessage: own, reason: `evm${code}` });
+    },
+  );
 
   it('puts the sentence, the retry hint, and the details into the error', () => {
     expect(walletError(409, 'PaymentUnresolved', { prepareId: 'p' }).getResponse()).toEqual({

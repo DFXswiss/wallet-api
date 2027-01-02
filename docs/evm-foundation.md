@@ -563,6 +563,17 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
   by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
   receipt (`hasTransfer`, section 9).
+- **No token takes a fee from a transfer today.** The exact value is right only for a token that moves what was asked.
+  Checked on 2 January 2027 for all 87 tokens of the registry: a transfer simulated at the latest block of the real chain
+  moved exactly the amount, in its event and in both balances. The list has no rebasing token, such as stETH or AMPL. Two
+  kinds have a fee that is 0 today and that their issuer can raise. A new token is checked the same way before `send` is
+  on for it, and these again when their fee changes:
+  - `Ethereum:USDT` (`basisPointsRate`, `maximumFee`): the event to the recipient would carry the amount less the fee, and
+    a mined payment would end as `reverted` although it paid. Before such a fee is used, `send` of it goes off or the
+    proof accepts the lower value.
+  - `Polygon:DGC` and `Polygon:DSC` (`feeRate`, at most 5 % a year, at least 182.5 days between two raises): a fee for
+    holding, taken from the balance over time. The event of a payment keeps the exact amount, so its proof holds; the
+    balance would fall without an event until the contract collects the fee, and a `max` payment could revert.
 - **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
   of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
   address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
@@ -690,8 +701,10 @@ The lock and the unique index on `nonce` and `version` decide between two paymen
 address: the second submit gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves nothing
 against other accounts.
 
-**What can be spent** is the balance that was read, without what the open payments of the address take: those that are
-`queued` or `broadcast` and that the balance does not show yet. Of several versions of one nonce the one that takes most
+**What can be spent** is the balance that was read, without what the payments of the address take that it does not show
+yet: those that are `queued` or `broadcast`, and those in a block after the one the address was read at, also when they
+are `confirmed` or `reverted` by now. A payment is followed by its receipt, so it can end while the read of its address
+fails. Of several versions of one nonce the one that takes most
 counts, with its fee ceiling. So a second payment right after the first one cannot be signed for coins that are gone.
 
 **Idempotent.** One outgoing row per prepared payment. A repeated submit answers its state, also with another valid
@@ -860,8 +873,23 @@ the same answer. The first that applies:
 - the newest version is `queued`, or the payment was not submitted: `PaymentNotBroadcast`;
 - the newest version is a cancellation: `CancelPending`, for a speed-up only.
 
-The codes exist for Bitcoin. Where the text of an existing code names Bitcoin, the pull request that uses the code here
-gives it a text that fits both.
+The codes exist for Bitcoin. Where the sentence of an existing code names Bitcoin, it stays as it is, because released
+clients use it as their translation key. The EVM routes answer such a code with a `reason` that has a sentence of its own,
+as `DestinationInvalid` with `evmAddressInvalid` (below); code and status are the same. Sending needs these sentences as
+new translation keys in the app:
+
+| Code                  | `reason`                 | `userMessage`                                                                                 |
+| --------------------- | ------------------------ | --------------------------------------------------------------------------------------------- |
+| `AmountInvalid`       | `evmAmountInvalid`       | This amount is not valid. Please enter another amount.                                        |
+| `BroadcastRejected`   | `evmBroadcastRejected`   | The network refused this payment. Nothing left your wallet. Please start a new payment.       |
+| `ChainSyncStale`      | `evmChainSyncStale`      | The network data is not up to date. Please try again in a few seconds.                        |
+| `PaymentNotBroadcast` | `evmPaymentNotBroadcast` | This payment is still being sent. Please try again once the network has accepted it.          |
+| `DestinationInvalid`  | `evmAddressInvalid`      | This address is not valid. Please check what you scanned or entered.                          |
+| `AssetUnsupported`    | none                     | The wallet cannot send this asset.                                                            |
+| `NonceTaken`          | none                     | Another payment of this address was sent first. Nothing was sent. Please start a new payment. |
+
+`speedUp.reason` and `cancel.reason` carry the code alone: for `PaymentNotBroadcast` of an EVM payment the client shows
+the sentence of `evmPaymentNotBroadcast`.
 
 ### Types
 

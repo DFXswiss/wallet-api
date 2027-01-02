@@ -98,8 +98,9 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused; ' +
-      '`userMessage` is then the sentence of that reason.',
+      'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
+      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale` and `PaymentNotBroadcast`; `userMessage` ' +
+      'is then the sentence of that reason.',
   })
   reason?: string;
 

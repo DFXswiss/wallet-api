@@ -39,7 +39,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   BroadcastRejected: {
-    userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+    userMessage: 'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
   BroadcastFailed: {
@@ -57,7 +57,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   PaymentNotBroadcast: {
-    userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
+    userMessage: 'This payment is still being sent. Please try again once the Bitcoin network has accepted it.',
     retryable: true,
   },
   PaymentNotCancellable: {
@@ -211,7 +211,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   AmountInvalid: {
-    userMessage: 'This amount is not valid. Please enter another amount.',
+    userMessage: 'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
     retryable: false,
   },
   AmountBelowDust: {
@@ -398,7 +398,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: true,
   },
   ChainSyncStale: {
-    userMessage: 'The network data is not up to date. Please try again in a few seconds.',
+    userMessage: 'The Bitcoin network data is not up to date. Please try again in a few seconds.',
     retryable: true,
   },
   FeeEstimatesStale: {
@@ -601,7 +601,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
  * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
  * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
- * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10).
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10), and so are
+ * `evmAmountInvalid`, `evmBroadcastRejected`, `evmChainSyncStale` and `evmPaymentNotBroadcast`, each for the code it is
+ * named after: the sentence of that code names Bitcoin and is the translation key of released clients, so it stays.
  */
 export const WALLET_ERROR_REASONS = {
   notAPayment: {
@@ -619,6 +621,22 @@ export const WALLET_ERROR_REASONS = {
   evmAddressInvalid: {
     userMessage: 'This address is not valid. Please check what you scanned or entered.',
     retryable: false,
+  },
+  evmAmountInvalid: {
+    userMessage: 'This amount is not valid. Please enter another amount.',
+    retryable: false,
+  },
+  evmBroadcastRejected: {
+    userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  evmChainSyncStale: {
+    userMessage: 'The network data is not up to date. Please try again in a few seconds.',
+    retryable: true,
+  },
+  evmPaymentNotBroadcast: {
+    userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
+    retryable: true,
   },
   hostNotAllowed: {
     userMessage:

@@ -57,7 +57,7 @@ async function start(
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
     if (sql.includes('AS "oldestSeconds"')) {
-      return [answer?.(sql)[0] ?? { queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
+      return [answer?.(sql, params)[0] ?? { queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
     }
     if (sql.includes('AS "waiting"')) {
       return [{ now: '2026-01-01 00:00:00+00', waiting: false }];

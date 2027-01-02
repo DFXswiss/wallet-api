@@ -4,6 +4,7 @@ import { Client } from 'pg';
 import { DataSource, QueryRunner } from 'typeorm';
 import { PROFILES } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
+import { WALLET_ERROR_REASONS } from '../../../src/common/wallet-error-catalog';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import type { EvmPayment } from '../../../src/evm/evm-api.types';
 import { l1FeeCeiling } from '../../../src/evm/evm-fees';
@@ -106,16 +107,27 @@ describe('the payments of an EVM network', () => {
       states: async () =>
         (await payments.outgoing(account, id)).map(({ prepareId, state }) => [prepareId, state] as const),
       row: async ({ prepareId }: EvmPayment) =>
-        (
-          await source.query(
-            `SELECT *, (extract(epoch FROM "next_attempt_at" - clock_timestamp()) * 1000)::float AS "dueMs"
-             FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`,
-            [prepareId],
-          )
-        )[0],
+        (await source.query(`SELECT * FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`, [prepareId]))[0],
+      /**
+       * Whether the next look is exactly `ms` after a moment of `run`. Both ends are read from the clock of the
+       * database, which also sets the next look, so it does not matter how long anything takes.
+       */
+      async waits({ prepareId }: EvmPayment, ms: number, run: () => Promise<unknown>): Promise<boolean> {
+        const since = await clock();
+        await run();
+        const [{ isSet }] = await source.query(
+          `SELECT "next_attempt_at" - $2::float * interval '1 millisecond'
+             BETWEEN $3::timestamptz AND clock_timestamp() AS "isSet"
+           FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`,
+          [prepareId, ms, since],
+        );
+        return isSet;
+      },
     };
   }
 
+  /** Now, as the database says it, to the microsecond. */
+  const clock = async (): Promise<string> => (await source.query(`SELECT clock_timestamp()::text AS "now"`))[0].now;
   /** As if the time until the next look had passed. */
   const makeDue = () =>
     source.query(`UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = now() - interval '1 second'
@@ -329,6 +341,26 @@ describe('the payments of an EVM network', () => {
       expect(await codeOf(own.ask({ assetId: 'Base:USDC', amount: '50000000' }))).toBe('ok');
     });
 
+    it('counts what a payment took until the address was read at its block, also once it is confirmed', async () => {
+      const own = await wallet();
+      const first = await own.sent({ assetId: 'Base:USDC', amount: '200000000' });
+      own.chain.mine(1);
+      await own.head.run();
+      await makeDue();
+      await own.broadcast.run();
+      // The address is not read all the time, while the receipt confirms the payment.
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'confirmed' });
+      const ask = (amount: string) => codeOf(own.ask({ assetId: 'Base:USDC', amount }));
+      expect(await ask('50000001')).toBe('InsufficientFunds');
+      expect(await own.prepared({ assetId: 'Base:USDC', amount: '50000000' })).toMatchObject({ state: 'prepared' });
+      own.chain.mine(1);
+      await own.round();
+      // The balance has it now, and it is not counted twice.
+      expect(await ask('50000001')).toBe('InsufficientFunds');
+      expect(await ask('50000000')).toBe('ok');
+    });
+
     it('answers 503 for an estimate that did not come in time, which nobody makes anymore', async () => {
       const own = await wallet();
       const { prepareId } = await own.ask();
@@ -342,6 +374,35 @@ describe('the payments of an EVM network', () => {
       await own.payments.release(own.account, 'Base', prepareId);
       expect(await own.read(prepareId)).toMatchObject({ state: 'expired' });
     });
+  });
+
+  it('answers the codes whose sentence names Bitcoin with a reason and a sentence of its own', async () => {
+    const own = await wallet();
+    const refusal = (work: Promise<unknown>) =>
+      work.then(
+        () => null,
+        (error: HttpException) => error.getResponse(),
+      );
+    const expected = (code: string, reason: keyof typeof WALLET_ERROR_REASONS) => ({
+      code,
+      reason,
+      ...WALLET_ERROR_REASONS[reason],
+    });
+    expect(await refusal(own.ask({ amount: '0' }))).toMatchObject(expected('AmountInvalid', 'evmAmountInvalid'));
+    const { prepareId } = await own.prepared();
+    const speedUp = own.payments.replace(own.account, 'Base', prepareId, 'speedUp', 'fast');
+    expect(await refusal(speedUp)).toMatchObject(expected('PaymentNotBroadcast', 'evmPaymentNotBroadcast'));
+    const refused = await own.sent({ recipient: recipientOf('c0de03') });
+    const outcome = own.payments.submit(own.account, 'Base', { prepareId: refused.prepareId }, 'session');
+    expect(await refusal(outcome)).toMatchObject(expected('BroadcastRejected', 'evmBroadcastRejected'));
+    const stale = expected('ChainSyncStale', 'evmChainSyncStale');
+    const waiting = await own.ask();
+    await source.query(
+      `UPDATE "evm_prepared_payment" SET "created_at" = now() - make_interval(secs => ${ESTIMATE_SECONDS + 1})`,
+    );
+    expect(await refusal(own.read(waiting.prepareId))).toMatchObject(stale);
+    await source.query(`DELETE FROM "evm_chain_head"`);
+    expect(await refusal(own.ask())).toMatchObject(stale);
   });
 
   describe('the nonce', () => {
@@ -683,11 +744,22 @@ describe('the payments of an EVM network', () => {
 
     it('takes it and loses the answer: the payment stays queued and is sent again after a pause', async () => {
       const own = await wallet();
-      const payment = await own.sent({ recipient: recipientOf('c0de07') });
-      expect(payment).toMatchObject({ state: 'queued' });
+      const payment = await own.prepared({ recipient: recipientOf('c0de07') });
+      await own.submit(payment);
+      const since = await clock();
+      expect(await own.waits(payment, MIN_BACKOFF_MS, () => own.broadcast.run())).toBe(true);
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'queued' });
       expect(own.count('unanswered')).toBe(1);
-      expect(own.wakes.broadcast.at(-1)).toBeGreaterThan(MIN_BACKOFF_MS - 2_000);
-      expect(own.wakes.broadcast.at(-1)).toBeLessThanOrEqual(MIN_BACKOFF_MS);
+      // The job asked to be woken at that moment: what was left of the pause at some time between two reads of the clock.
+      const [{ isWoken }] = await source.query(
+        `SELECT $2::float BETWEEN extract(epoch FROM "next_attempt_at" - clock_timestamp()) * 1000
+           AND extract(epoch FROM "next_attempt_at" - $3::timestamptz) * 1000 AS "isWoken"
+         FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`,
+        [payment.prepareId, own.wakes.broadcast.at(-1), since],
+      );
+      expect(isWoken).toBe(true);
+      // A run before that leaves it alone.
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = now() + interval '1 hour'`);
       await own.broadcast.run();
       expect(await own.row(payment)).toMatchObject({ attempts: 1, status: 'queued' });
       await makeDue();
@@ -711,10 +783,9 @@ describe('the payments of an EVM network', () => {
       expect(own.chain.pending(payment.hash)).toBeUndefined();
       expect(own.count('sentAgain')).toBe(0);
       await makeDue();
-      await own.broadcast.run();
+      expect(await own.waits(payment, LOOK_AGAIN_MS, () => own.broadcast.run())).toBe(true);
       expect(own.count('sentAgain')).toBe(1);
       expect(own.chain.pending(payment.hash)).toBeDefined();
-      expect((await own.row(payment)).dueMs).toBeGreaterThan(LOOK_AGAIN_MS - 5_000);
       own.chain.mine(1);
       await own.round();
       expect(await own.read(payment.prepareId)).toMatchObject({ confirmations: 1 });
@@ -781,17 +852,15 @@ describe('the payments of an EVM network', () => {
       own.chain.mine(EVM_NETWORKS.Base.confirmations);
       await own.head.run();
       await makeDue();
-      await own.broadcast.run();
+      expect(await own.waits(own.payment, REPLACED_LOOK_MS, () => own.broadcast.run())).toBe(true);
       expect(await own.read(own.payment.prepareId)).toMatchObject({
         state: 'replaced',
         speedUp: no('SpeedUpNotPossible'),
         cancel: no('PaymentNotCancellable'),
       });
       expect(own.count('replaced')).toBe(1);
-      expect((await own.row(own.payment)).dueMs).toBeGreaterThan(REPLACED_LOOK_MS - 5_000);
       await makeDue();
-      await own.broadcast.run();
-      expect((await own.row(own.payment)).dueMs).toBeGreaterThan(REPLACED_LOOK_MS - 5_000);
+      expect(await own.waits(own.payment, REPLACED_LOOK_MS, () => own.broadcast.run())).toBe(true);
       await source.query(`UPDATE "evm_outgoing_transaction" SET "ended_at" = now() - interval '25 hours'`);
       await makeDue();
       await own.broadcast.run();
@@ -834,10 +903,7 @@ describe('the payments of an EVM network', () => {
       const payment = await own.sent();
       for (const pause of [10_000, 20_000]) {
         await makeDue();
-        await own.broadcast.run();
-        const { dueMs } = await own.row(payment);
-        expect(dueMs).toBeGreaterThan(pause - 2_000);
-        expect(dueMs).toBeLessThanOrEqual(pause);
+        expect(await own.waits(payment, pause, () => own.broadcast.run())).toBe(true);
       }
       own.fake.broadcast = async () => ({ refused: 'invalid' });
       await makeDue();
@@ -874,9 +940,8 @@ describe('the payments of an EVM network', () => {
       const payment = await own.sent();
       own.fake.receipt = unavailable;
       await makeDue();
-      await own.broadcast.run();
+      expect(await own.waits(payment, MIN_BACKOFF_MS, () => own.broadcast.run())).toBe(true);
       expect(own.log.messages('warn')).toContain('evm payment not looked for');
-      expect((await own.row(payment)).dueMs).toBeLessThanOrEqual(MIN_BACKOFF_MS);
       const defect = async () => Promise.reject(new Error('a defect'));
       own.fake.receipt = defect;
       await makeDue();

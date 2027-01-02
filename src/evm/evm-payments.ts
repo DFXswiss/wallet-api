@@ -57,7 +57,7 @@ export class EvmPayments {
     }
     const isMax = dto.max === true;
     if (isMax ? dto.amount !== undefined : !AMOUNT.test(dto.amount ?? '')) {
-      throw walletError(400, 'AmountInvalid');
+      throw WalletErrors.evmAmountInvalid();
     }
     const spending = await this.spending(accountId, network, dto.assetId);
     if (!spending.isListed) {
@@ -155,7 +155,7 @@ export class EvmPayments {
   async payment(accountId: string, network: EvmNetworkId, prepareId: string): Promise<EvmPayment> {
     const row = await this.stored(accountId, network, prepareId);
     if (row.live && row.overdue) {
-      throw walletError(503, 'ChainSyncStale');
+      throw WalletErrors.evmChainSyncStale();
     }
     return this.answer(network, row);
   }
@@ -302,7 +302,7 @@ export class EvmPayments {
   private submitted(network: EvmNetworkId, row: EvmPaymentRow): EvmSubmitResult {
     const state = stateOf(row);
     if (state === 'rejected') {
-      throw walletError(422, 'BroadcastRejected');
+      throw WalletErrors.evmBroadcastRejected();
     }
     return { httpStatus: state === 'queued' ? 202 : 200, body: this.answer(network, row) };
   }
@@ -327,7 +327,7 @@ export class EvmPayments {
       throw walletError(409, 'AddressNotRegistered');
     }
     if (headAgeSeconds === null || headAgeSeconds > STALE_SECONDS) {
-      throw walletError(503, 'ChainSyncStale');
+      throw WalletErrors.evmChainSyncStale();
     }
     if (feeAgeSeconds === null || feeAgeSeconds > STALE_SECONDS) {
       throw walletError(503, 'FeeEstimatesStale');
@@ -357,6 +357,8 @@ const targetOf = (network: EvmNetworkId, { id, signingHash }: EvmPaymentRow): Ev
 function assertPossible({ versions, status }: EvmPaymentRow, kind: 'speedUp' | 'cancel'): void {
   const answer = possibleOf(versions, status === 'rejected')[kind];
   if (answer.possible === false) {
-    throw walletError(409, answer.reason);
+    throw answer.reason === 'PaymentNotBroadcast'
+      ? WalletErrors.evmPaymentNotBroadcast()
+      : walletError(409, answer.reason);
   }
 }

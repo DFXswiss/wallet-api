@@ -90,11 +90,12 @@ import type { WalletFamily } from './wallet-families';
 //   signal `POST /v1/wallet/session/activity` belongs to no switch.
 // - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
 //   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
-//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"), and for a
-//   Spark send `POST /v1/wallet/spark/send/:id/confirm/begin` and the field `confirmation` that
-//   `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs anything (README.md, "Spark
-//   sends"); while off, both begin routes answer 403 `WalletFeatureDisabled`, submit and the Spark confirmation ignore
-//   `confirmation` and the Spark send works, exactly as before the feature.
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); the same for
+//   an EVM payment, `POST /v1/wallet/evm/:network/prepare/:prepareId/confirm/begin` and the field `confirmation` of
+//   `POST /v1/wallet/evm/:network/submit`; and for a Spark send `POST /v1/wallet/spark/send/:id/confirm/begin` and the
+//   field `confirmation` that `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs anything
+//   (README.md, "Spark sends"); while off, the begin routes answer 403 `WalletFeatureDisabled`, every submit and the
+//   Spark confirmation ignore `confirmation`, and payments and the Spark send work as without the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
