@@ -38,10 +38,21 @@ describe('the Waystone test network apart from everything with real value', () =
     expect(others.filter(({ text }) => /\bwaystone_[a-z]/.test(text)).map(({ path }) => path)).toEqual([]);
   });
 
-  it('reads and writes no table of another network: besides its own only the account', () => {
-    const tables = new Set(files.filter(({ path }) => isOwn(path)).flatMap(({ text }) => tablesOf(text)));
+  it('reads and writes no table of another network: besides its own only the account and the state of its scan', () => {
+    const own = files.filter(({ path }) => isOwn(path));
+    const tables = new Set(own.flatMap(({ text }) => tablesOf(text)));
     expect(tables).toContain('waystone_payment');
-    expect([...tables].filter((table) => !table.startsWith('waystone_'))).toEqual(['wallet_account']);
+    // `sync_job_state` holds when the jobs of the sync service ran, no coin and no amount of any network.
+    expect([...tables].filter((table) => !table.startsWith('waystone_')).sort()).toEqual([
+      'sync_job_state',
+      'wallet_account',
+    ]);
+    // Each statement on it, one where it is written and one where it is read, names the one row of the Waystone scan.
+    const statements = own.flatMap(({ text }) => [
+      ...text.matchAll(/`[^`]*\b(?:FROM|JOIN|INTO|UPDATE)\s+"sync_job_state"[^`]*`,\s*\[(\w+)/g),
+    ]);
+    expect(own.flatMap(({ text }) => tablesOf(text)).filter((table) => table === 'sync_job_state')).toHaveLength(2);
+    expect(statements.map((match) => match[1])).toEqual(['WAYSTONE_UTXO_STATE', 'WAYSTONE_UTXO_STATE']);
   });
 
   it('is a test network of no family, served by no address chain and no Bitcoin blockchain', () => {
