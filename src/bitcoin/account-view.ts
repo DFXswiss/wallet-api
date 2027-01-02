@@ -28,7 +28,7 @@ export type UtxoView = {
 /** An unspent output as the history looks at it: whether a transaction still has one of the wallet. */
 export type HistoryCoin = Pick<UtxoView, 'txid' | 'vout' | 'confirmed'>;
 
-export type HistoryDirection= 'incoming' | 'outgoing' | 'self';
+export type HistoryDirection = 'incoming' | 'outgoing' | 'self';
 
 export type HistoryView = {
   txid: string;

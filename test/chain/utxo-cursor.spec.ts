@@ -6,7 +6,11 @@ const cursor = (place: unknown) => Buffer.from(JSON.stringify(place)).toString('
 describe('the cursor of the unspent outputs', () => {
   it('names the place it was made of', () => {
     expect(decodeUtxoCursor(encodeUtxoCursor(PLACE))).toEqual(PLACE);
-    expect(decodeUtxoCursor(encodeUtxoCursor({ ...PLACE, value: 0, vout: 0 }))).toEqual({ ...PLACE, value: 0, vout: 0 });
+    expect(decodeUtxoCursor(encodeUtxoCursor({ ...PLACE, value: 0, vout: 0 }))).toEqual({
+      ...PLACE,
+      value: 0,
+      vout: 0,
+    });
   });
 
   const { value: v, txid: t, vout: o } = PLACE;

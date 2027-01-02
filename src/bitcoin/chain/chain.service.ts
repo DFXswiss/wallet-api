@@ -111,9 +111,7 @@ export class ChainService {
     },
     alongside?: (db: Queryable, wallet: WalletSelector, view: ChainAccountView, reads: WalletReads) => Promise<T>,
     now: number = Date.now(),
-  ): Promise<
-    ChainAccountView & { utxosNextCursor: string | null; alongside: T | undefined; receive?: ReceiveState }
-  > {
+  ): Promise<ChainAccountView & { utxosNextCursor: string | null; alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
     const historyLimit = request.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {

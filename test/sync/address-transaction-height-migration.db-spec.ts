@@ -60,7 +60,10 @@ describe('the migration AddressTransactionHeight1799580180000', () => {
           `SELECT "blockchain" || ' ' || "address" || ' ' || "txid" AS "row", "block_height" AS "height",
              "block_time" AS "time" FROM "btc_address_transaction"`,
         )
-      ).map(({ row, height, time }: { row: string; height: number | null; time: Date | null }) => [row, [height, time]]),
+      ).map(({ row, height, time }: { row: string; height: number | null; time: Date | null }) => [
+        row,
+        [height, time],
+      ]),
     );
   const triggers = async (): Promise<number> =>
     (
@@ -89,7 +92,12 @@ describe('the migration AddressTransactionHeight1799580180000', () => {
       );
       await runner.commitTransaction();
     };
-    for (const block of [[7, TIME], [7, null], [8, TIME], [null, null]] as Block[]) {
+    for (const block of [
+      [7, TIME],
+      [7, null],
+      [8, TIME],
+      [null, null],
+    ] as Block[]) {
       await write(...block);
       expect(await rows()).toEqual({ ...other, 'Bitcoin a t1': block, 'Bitcoin b t1': block });
     }

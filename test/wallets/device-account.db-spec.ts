@@ -2420,7 +2420,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       /** Every page of the request, with `between` after each one but the last. */
       const pages = async (request: Page, between: (page: number) => Promise<void> = async () => undefined) => {
         const found: Coin[][] = [];
-        for (let utxoCursor: string | undefined; ; ) {
+        for (let utxoCursor: string | undefined; ;) {
           const view = await chain().account(ACCOUNT, REGTEST, { ...request, utxoCursor });
           found.push(view.utxos.map(({ txid, vout, value }) => ({ txid, vout, value })));
           if (view.utxosNextCursor === null) {
