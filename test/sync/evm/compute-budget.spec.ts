@@ -37,7 +37,9 @@ describe('the compute budget of the EVM provider', () => {
     const { budget } = budgetAt();
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.5), 'history');
     await expect(budget.take('Polygon', cost(1), 'history')).rejects.toThrow('used up');
-    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.35), 'accounts');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.25), 'index');
+    await expect(budget.take('Polygon', cost(1), 'index')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'accounts');
     await expect(budget.take('Polygon', cost(1), 'accounts')).rejects.toThrow('used up');
     await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'head');
     await expect(budget.take('Polygon', cost(1), 'head')).rejects.toThrow('used up');

@@ -36,9 +36,10 @@ they are today. These paths are defects against the rule, to be repaired and nev
 - the status of an outgoing Bitcoin payment, which follows a change of the chain only with the next run of the
   broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
-- the history row of an internal EVM transfer (coins a contract moves inside a call), which has no automatic path yet: it
-  comes only with the user's request, while the balance follows its block. How it arrives by itself is an open decision
-  in DFXswiss/wallet-api#457 ([evm-foundation.md](evm-foundation.md), section 7);
+- the history row of an internal EVM transfer (coins a contract moves inside a call), whose source sends no
+  event to this service: the provider's index is asked for it again with later blocks, after a pause of 2 s to 2 min,
+  while the balance follows its block. Whether that stands is an open decision in DFXswiss/wallet-api#457
+  ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed (`.addresses`, `.keys`,
   `.gaps` and `.releases` log it: `src/sync/woken-job.ts`).
 
@@ -2045,15 +2046,15 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   until the next head. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
-  until it answers.
+- `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
+  to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
   history of the address is not complete until it is found; while the wallet is open the index is asked again after a
   growing pause of at most 5 min. Shortly after a payment that is normal; for hours it is a gap of the index.
 - `evm nonce not searched`: the provider did not answer the nonce at an older block, or lacks that block, so the
   transaction the index lacks could not be searched. If it comes every time, the provider keeps no state of old blocks.
 
-Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
+Four more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min. Before that it reads each new block once with its transactions
@@ -2062,8 +2063,13 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
-  asks the provider's index only for a user who opened or reloaded the wallet, at the end of an old history, which wakes
-  it, and while the index lacks a payment.
+  never waits for the provider's index.
+- `evm.<network>.index` asks that index for what a stored comparison of `addresses` left open, and stores what it finds by
+  itself, so a slow index holds up no balance: at the end of an old history, at once when the user opens or reloads the
+  wallet, while the index lacks a payment, and while the blocks do not explain the native balance: with the first head
+  after 2 s, once the difference is a minute old with the first head after 2 min. On Arbitrum and Optimism, where the
+  index names no internal transfer, that is only when the difference is 10 min old. Its requests have a smaller share of
+  the budget than the balances.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
@@ -2115,8 +2121,7 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
   do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
   therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
-  also sends `NOTIFY deuro_frankencoin_reload` with the time alone; only a wallet-sync from before that migration, which
-  may run beside it during a rollout, listens to it. A notification that arrives while
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone, for a rollout (below). A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
@@ -2130,7 +2135,19 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
 than the stored one, leaves them pending for the next run. The next stored head, a further request, a new connection of
-the listener or the interval starts it, whichever comes first.
+the listener or the interval starts it, whichever comes first. A run that cannot read the pending reloads stores the
+state all the same and fails only then.
+
+The sync service runs no migrations, so during a rollout it can start before wallet-api has run
+`1799577000000-DeuroFrankencoinReloadId`. Until then the time alone names a request, and the job also listens to
+`deuro_frankencoin_reload`, the only channel that schema sends on; the statements read the ID from the row as a whole
+(`RELOAD_KEY`), so they work with and without the column. No restart is needed: the first notification that carries an ID
+ends the use of the other channel. A run that is in flight while the migration commits ends none of the requests it found
+by their times, and the run of the next stored head ends them. The job keeps each time it heard there until the request
+with exactly that time ends, also when the migration has given it an ID meanwhile. So the change of its name is no
+`evm reload event missed`, and an earlier request whose own notification was lost is still reported. The time alone names a request less well, as said above:
+before the migration, a run can end the request of an account that asked after it began, at a time another account has
+just freed.
 
 The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of

@@ -62,8 +62,9 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address or for
 the contract state of the feature `dEUROFrankencoin`, while the family `evm` is on. The exception there is the history
-row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
-user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
+row of an internal transfer (coins a contract moves inside a call): its source sends no event to this service, so the
+sync service asks for it again with later blocks, after a pause of 2 s to 2 min; whether that stands is an open decision
+in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
 no notification, and only two kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its

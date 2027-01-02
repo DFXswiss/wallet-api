@@ -1,6 +1,7 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
 import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
@@ -26,6 +27,7 @@ import { EvmAccess, readEvmSyncConfig } from './evm-config';
 import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
+import { EvmIndexJob } from './evm-index.job';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient, EvmRpcOptions } from './evm-rpc-client';
 import type { EvmSocketFactory } from './evm-socket';
@@ -131,8 +133,14 @@ export function evmModule(
         gapProvider: providerFor('accounts'),
         onRead: readAddresses,
       });
+      const index: EvmIndexJob = new EvmIndexJob({
+        ...accounts('index'),
+        onOpened: () => trigger(index.name),
+        onHistory: () => trigger(history.name),
+      });
       const addresses: EvmAddressesJob = new EvmAddressesJob({
         ...accounts('accounts'),
+        index,
         onHistory: () => trigger(history.name),
         // Not an interval: one wake-up at the moment the look at the index of an address is due.
         onHeld: wakeIn(readAddresses),
@@ -185,6 +193,10 @@ export function evmModule(
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
+        // Looks the budget or a node stopped go on with it.
+        if (index.isOpen()) {
+          trigger(index.name);
+        }
         // A run that waits for its turn takes the head along.
         if (contractState?.headStored(height)) {
           trigger(contractState.name);
@@ -222,10 +234,16 @@ export function evmModule(
             trigger(contractState.name);
           }
         });
+        // All that a database sends in which wallet-api has not run the migration of the channel above yet.
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (time) => {
+          if (time !== undefined && contractState.reloadRequestedAt(time)) {
+            trigger(contractState.name);
+          }
+        });
         listener.onListening = (time) => contractState.listening(time);
       }
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
-      const jobs: SyncJob[] = [head, changes, addresses, history, ...frankencoin];
+      const jobs: SyncJob[] = [head, changes, addresses, index, history, ...frankencoin];
       return { guard, confirm, heads, contractState, jobs };
     });
     return {

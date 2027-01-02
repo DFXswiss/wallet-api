@@ -126,9 +126,9 @@ export class DeuroFrankencoinAccountsStore {
   /** The pending ones of these reloads, each with the address of the account that asked, null while it has none. */
   reloads(keys: readonly string[]): Promise<{ key: string; address: Hex | null }[]> {
     return this.db.query(
-      `SELECT ${RELOAD_KEY} AS "key", a."address" FROM "deuro_frankencoin_reload" r
-       LEFT JOIN "evm_account_address" a ON a."wallet_account_id" = r."wallet_account_id"
-       WHERE r."done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+      `SELECT ${RELOAD_KEY} AS "key", a."address" FROM "deuro_frankencoin_reload"
+       LEFT JOIN "evm_account_address" a USING ("wallet_account_id")
+       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
       [keys],
     );
   }
@@ -143,21 +143,22 @@ export class DeuroFrankencoinAccountsStore {
    */
   completeReloads(keys: readonly string[]): Promise<string[]> {
     return this.db.transaction(async (tx) => {
-      const isAsked = `r."done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`;
+      const isAsked = `"done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`;
+      const isOfAccount = 'a."wallet_account_id" = "deuro_frankencoin_reload"."wallet_account_id"';
       await tx.query(
-        `SELECT 1 FROM "deuro_frankencoin_reload" r WHERE ${isAsked}
-         ORDER BY r."wallet_account_id" FOR NO KEY UPDATE`,
+        `SELECT 1 FROM "deuro_frankencoin_reload" WHERE ${isAsked}
+         ORDER BY "wallet_account_id" FOR NO KEY UPDATE`,
         [keys],
       );
       const rows = await tx.query<{ key: string }>(
-        `UPDATE "deuro_frankencoin_reload" r SET "done_at" = statement_timestamp()
+        `UPDATE "deuro_frankencoin_reload" SET "done_at" = statement_timestamp()
          WHERE ${isAsked} AND (NOT EXISTS (
-           SELECT 1 FROM "evm_account_address" a WHERE a."wallet_account_id" = r."wallet_account_id"
+           SELECT 1 FROM "evm_account_address" a WHERE ${isOfAccount}
          ) OR EXISTS (
            SELECT 1 FROM "evm_account_address" a
            JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
            JOIN "evm_block" b ON b."network_id" = 'Ethereum' AND b."height" = s."height" AND b."hash" = s."block_hash"
-           WHERE a."wallet_account_id" = r."wallet_account_id"
+           WHERE ${isOfAccount}
              AND statement_timestamp() - s."block_time" <= make_interval(secs => $2)
          ))
          RETURNING ${RELOAD_KEY} AS "key"`,
