@@ -2692,7 +2692,8 @@ the whole suites.
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
   migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
-  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments`, `1799580120000-EvmSend` and
+  `1799580180000-EvmChainNonceIndex`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and

@@ -305,7 +305,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   (`evm fees not stored`). On BinanceSmartChain the price names no block, so there only the head itself is compared.
 - **`evm_account_address`**, key `wallet_account_id`, indexes `address` and `asked_at`: `address`, `last_requested_at`
   (the wallet was open), `asked_at` (the user opened or reloaded it, with each reload). Written by wallet-api, read by the sync service.
-- **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
+- **`evm_address`**, key (`network_id`, `address`), indexes (`network_id`, `due_at`) and, for the roll-back of a reorg,
+  (`network_id`, `chain_nonce_height`): `nonce`, `synced_height`,
   `synced_at`, `due_at`, `nonce_height` (up to where everything that used a nonce is known, section 7;
   while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `chain_nonce` and `chain_nonce_height` (the nonce the chain
   counted at the newest read and its block, whatever used the ones before: for the payments, section 9; written with each snapshot and by `follow`, and null after a reorg that took its block), `explained_height` (up to where
@@ -356,7 +357,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
   and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
   valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
-  at once (`rollBackPayments`). `sends` counts how
+  at once (`rollBackPayments`), 2,000 rows a statement. `follow` takes due payments only while the head of its run is
+  still on the chain, so a run from before a reorg never uses up the look the reorg made due. `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
