@@ -156,7 +156,8 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
     } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
   if (network === 'Ethereum') {
-    // They are gone already when the reorg was recorded (`recordReorg`).
+    // They are gone since the record of the reorg (`recordReorg`), but for one a wallet-sync of before wrote since then: it
+    // holds no checkpoint while there is none. The open apps are told of that one as well.
     await removeContractStates(tx, forkHeight);
   }
 }

@@ -1961,7 +1961,8 @@ the balances and the redemption in one call.
 - `state`: the block, its time (`readAt`) and its age. `stale` is true once it is older than 60 seconds, the bound of the
   quote; the values are still answered. That is normal for a wallet that was not open and ends once it is read again.
   `state`, `savings` and `shares` are null together while nothing is known: before the address was read, after a reorg took
-  the block back, and for what was stored without the balances (before the migration
+  the block back, after a stop of the sync service so long that it cannot prove the block to be still on the chain (more
+  than 400 blocks, docs/evm-foundation.md, section 8), and for what was stored without the balances (before the migration
   `1799579400000-DeuroFrankencoinShares`, or by a wallet-sync of before during a rollout). The sync service reads each such
   address again by itself.
 
@@ -6148,7 +6149,7 @@ data: {"kinds":["chain","portfolio"]}
   state"). They also get it when the account's EVM address was registered, and when what the contracts hold of that address
   changed: an allowance (which no route answers), the FPS or WFPS, whether or since when FPS can be redeemed, or its
   savings, and when that state was read for the first time, is known again, or is fresh again after more than 60 seconds. A
-  reorg that took such a state back tells every open stream. While the feature `dEUROFrankencoin`, the network `Ethereum`
+  reorg that took such a state or that of the contracts back tells every open stream. While the feature `dEUROFrankencoin`, the network `Ethereum`
   or the family `evm` is off in this service, no stream gets the kind, whatever the sync service stores.
 - The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
   address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and

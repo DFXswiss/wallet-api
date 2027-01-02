@@ -1,9 +1,9 @@
 import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import type { SyncDatabase } from '../database';
+import { EvmAccountStore } from './evm-account-store';
 import { lockHead } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
-import { EvmCheckpoint, EvmStore } from './evm-store';
 
 export type FrankencoinState = { equity: bigint; totalSupply: bigint; price: bigint };
 
@@ -20,17 +20,24 @@ export type SavingsState = {
 
 /** The state of the contracts at one block. */
 export type ContractState = {
-  block: Pick<EvmBlock, 'height' | 'time'>;
+  block: EvmBlock;
   frankencoin: FrankencoinState;
   savings: readonly SavingsState[];
 };
 
-/** Every column of the row but its key takes the new value, unless the row holds a newer block. */
+/** The block of the state that is stored. */
+export type StoredBlock = Pick<EvmBlock, 'height' | 'time'>;
+
+/**
+ * Every column of the row but its key takes the new value, unless the row holds a newer block. One above every block the
+ * head job knows is not such a block: a wallet-sync of before wrote it from whatever node answered, and it gives way.
+ */
 const upsert = (table: string, key: string, columns: readonly string[]): string =>
   `INSERT INTO "${table}" (${[key, ...columns].map((column) => `"${column}"`).join(', ')})
    VALUES (${[key, ...columns].map((_, index) => `$${index + 1}`).join(', ')})
    ON CONFLICT ("${key}") DO UPDATE SET ${columns.map((column) => `"${column}" = EXCLUDED."${column}"`).join(', ')}
-   WHERE "${table}"."height" <= EXCLUDED."height"`;
+   WHERE "${table}"."height" <= EXCLUDED."height"
+     OR "${table}"."height" > (SELECT max("height") FROM "evm_block" WHERE "network_id" = 'Ethereum')`;
 
 const SAVE_FRANKENCOIN = upsert('frankencoin_state', 'id', ['equity', 'total_supply', 'price', 'height', 'block_time']);
 const SAVE_SAVINGS = upsert('deuro_savings_state', 'version', [
@@ -72,25 +79,22 @@ export class DeuroFrankencoinStore {
     return rows.map(({ key }) => key);
   }
 
-  /** The newest block the head job knows; null before the first one. */
-  newestCheckpoint(): Promise<EvmCheckpoint | null> {
-    return new EvmStore(this.db).newestCheckpoint('Ethereum');
+  /** The stored head, whose state is read by its hash; null before the first one. */
+  head(): Promise<EvmBlock | null> {
+    return new EvmAccountStore(this.db).head('Ethereum');
   }
 
   /**
    * Stores one state in one transaction, so its rows always belong together; an older block changes nothing. Answers the
    * block of the state that is stored afterwards. The triggers of the tables tell the open apps what changed.
    *
-   * `since` is the newest checkpoint of before the read. Once a reorg took it away the state may be of a replaced block:
-   * nothing is stored then, and the answer is null.
+   * The transaction holds the checkpoint of the block the state was read at. Once a reorg took it away nothing is stored,
+   * and the answer is null.
    */
-  async save(
-    { block, frankencoin, savings }: ContractState,
-    since: EvmCheckpoint | null = null,
-  ): Promise<ContractState['block'] | null> {
+  async save({ block, frankencoin, savings }: ContractState): Promise<StoredBlock | null> {
     const at = [block.height, block.time];
     return this.db.transaction(async (tx) => {
-      if (since !== null && !(await lockHead(tx, 'Ethereum', since))) {
+      if (!(await lockHead(tx, 'Ethereum', block))) {
         return null;
       }
       const { equity, totalSupply, price } = frankencoin;

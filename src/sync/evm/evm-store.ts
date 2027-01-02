@@ -2,7 +2,7 @@ import { REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
-import { finishReorgs, recordReorg, unfinishedReorg } from './deuro-frankencoin-reorgs';
+import { REPLACED_HASH, finishReorgs, recordReorg, unfinishedReorg } from './deuro-frankencoin-reorgs';
 import { rollBackAccounts } from './evm-ledger-store';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
@@ -76,7 +76,8 @@ export class EvmStore {
    *
    * A reorg of Ethereum is recorded in a short transaction before that (`recordReorg`), so what it took back of
    * `dEUROFrankencoin` is not answered while the account data of all addresses is taken back. When the process ends in
-   * between, the checkpoints are gone and the next head finds no reorg: the record says that the rest is still to do.
+   * between, the checkpoint it left above the fork lets the next head find the same reorg, and the record says how deep it
+   * went. Both are done with this transaction.
    */
   async saveHead(
     network: EvmNetworkId,
@@ -94,9 +95,14 @@ export class EvmStore {
           change.forkHeight,
         ]);
       }
-      const unfinished = network === 'Ethereum' ? await unfinishedReorg(tx) : null;
-      // A recorded one includes the one of this head.
-      const forkHeight = unfinished ?? change.forkHeight;
+      let forkHeight = change.forkHeight;
+      let unfinished: number | null = null;
+      if (network === 'Ethereum') {
+        await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "hash" = $1`, [REPLACED_HASH]);
+        unfinished = await unfinishedReorg(tx);
+        // A recorded one includes the one of this head.
+        forkHeight = unfinished ?? forkHeight;
+      }
       if (forkHeight !== null) {
         await rollBackAccounts(tx, network, forkHeight);
       }

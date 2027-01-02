@@ -14,7 +14,7 @@ import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroF
 import { DeuroFrankencoinShares1799579400000 } from '../../../src/migrations/1799579400000-DeuroFrankencoinShares';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { AccountState, DeuroFrankencoinAccountsStore } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
-import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { recordReorg } from '../../../src/sync/evm/deuro-frankencoin-reorgs';
 import type { EvmBlock, EvmHead, EvmProvider } from '../../../src/sync/evm/evm-provider';
@@ -235,9 +235,23 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     return stream;
   }
 
+  /** Stores the state of the contracts at a block that is on the chain for this write alone, unless it was before. */
+  async function saveContracts(height: number, state: Omit<ContractState, 'block'>): Promise<void> {
+    const added = await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
+       ON CONFLICT DO NOTHING RETURNING 1`,
+      [height, `0x${String(height).padStart(64, 'e')}`],
+    );
+    const where = `"network_id" = 'Ethereum' AND "height" = $1`;
+    const [{ hash }] = await owner.query(`SELECT "hash" FROM "evm_block" WHERE ${where}`, [height]);
+    expect(await store.save({ ...state, block: { height, hash, time: new Date() } })).toMatchObject({ height });
+    if (added.length > 0) {
+      await owner.query(`DELETE FROM "evm_block" WHERE ${where}`, [height]);
+    }
+  }
+
   const saveRates = (currentRatePpm: bigint, height = 1) =>
-    store.save({
-      block: { height, time: new Date() },
+    saveContracts(height, {
       frankencoin: { equity: 3_000n * 10n ** 18n, totalSupply: 10n ** 18n, price: 9_000n * 10n ** 18n },
       savings: (['v2', 'v3'] as const).map((version) => ({
         version,
@@ -567,6 +581,8 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
       const migration = new DeuroFrankencoinShares1799579400000();
       const address = await newAddress();
       const runner = owner.createQueryRunner();
+      // The reorgs of the other tests are recorded alone, and the migration goes only once each is finished.
+      await owner.query(`UPDATE "deuro_frankencoin_reorg" SET "is_done" = true`);
       try {
         await migration.down(runner);
         await stepsOf(address).ask(101);
@@ -614,6 +630,53 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
         expect(await answerOf(session)).toMatchObject({ savings: SAVED, shares: ALL, state: at(1101) });
       }
       await owner.query(`DELETE FROM "evm_chain_head" WHERE "network_id" = 'Ethereum'`);
+    });
+
+    /**
+     * A wallet-sync of before stores the rates of the replaced block once more between both parts of a reorg. The second
+     * part removes them, and no read of the contracts follows, as while the provider does not answer.
+     */
+    it('has no rates after a reorg whose second part removed the last ones, and the app hears that too', async () => {
+      const [{ session }, other] = accounts;
+      await newAddress();
+      await checkpoint(1200);
+      await checkpoint(1201);
+      await saveRates(50_000n, 1201);
+      const head: EvmBlock = { height: 1201, hash: `0x${'c2'.repeat(32)}`, time: new Date() };
+      const stream = await openStream(session);
+      const heard = (count: number) =>
+        stream.until(
+          (text) =>
+            changes(text).filter(({ data }) => JSON.stringify(data).includes('deuroFrankencoin')).length >= count,
+        );
+      const ratesAre = async (expected: object) => {
+        for (const account of [session, other.session]) {
+          expect(await call('GET', `${BASE}/savings/rates`, account)).toMatchObject(expected);
+        }
+      };
+      const none = { status: 503, body: { code: 'ContractStateNotSynced' } };
+      let parts = 0;
+      const between: SyncDatabase = Object.assign(Object.create(db), {
+        transaction: async <T>(work: (tx: Queryable) => Promise<T>) => {
+          if ((parts += 1) === 2) {
+            await heard(1);
+            await ratesAre(none);
+            await saveRates(60_000n, 1201);
+            await heard(2);
+            await ratesAre({ status: 200, body: { rates: [{ ratePpm: 60_000 }, { ratePpm: 60_000 }] } });
+          }
+          return db.transaction(work);
+        },
+      });
+      try {
+        await new EvmStore(between).saveHead('Ethereum', 1n, head, { forkHeight: 1200, anchor: null });
+        await heard(3);
+        await ratesAre(none);
+      } finally {
+        stream.close();
+        await owner.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" >= 1200`);
+        await owner.query(`DELETE FROM "evm_chain_head" WHERE "network_id" = 'Ethereum'`);
+      }
     });
 
     /**
@@ -824,8 +887,7 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
 
   it('a prf and a password account get the same quote and the same rates', async () => {
     const savings = { currentRatePpm: 70_000n, nextRatePpm: 70_000n, nextChange: 1_700_000_000n, currentTicks: 1n };
-    await store.save({
-      block: { height: 26_744_281, time: new Date() },
+    await saveContracts(26_744_281, {
       frankencoin: {
         equity: 3749470758246899516121859n,
         totalSupply: 8495386643587633223381n,

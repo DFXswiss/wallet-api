@@ -699,10 +699,15 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   its parent, so the next block costs no request, and of the blocks between each one read by its height must be the one
   the block above it names (`src/sync/evm/evm-head-chain.ts`). A node that is behind still answers a height with the
   block a reorg replaced; such an answer proves nothing and is asked for again after 0.1, 0.25 and 0.5 s, and the head is
-  not stored when that does not help. Farther than 40 blocks below the head (`MAX_READ_BLOCKS`, 8 minutes on Ethereum)
-  the answer for the height alone counts.
-  With another hash it walks the checkpoints down to the last one that still holds; while the nodes do not agree on the
-  blocks between, one that is not confirmed yet counts as gone. Then, in one transaction, removes the transfers above it, takes their transactions out of
+  not stored when that does not help. At most 40 blocks are asked for at once (`MAX_READ_BLOCKS`), and the chain is
+  proven for 400 blocks on Ethereum (80 minutes, `PROVEN_BLOCKS`, at most 8,000 CU after a stop) and for 40 on the others.
+  Farther down the others take the answer for the height alone. On Ethereum one answer is not enough there, because a closed
+  wallet of `dEUROFrankencoin` is not read again by itself: the last checkpoint counts as gone, and what was read at it is
+  not known until it is read again. The account data of the network goes back with it as after a reorg: a transfer of the
+  last minutes before the stop is missing from the history until the history job has read it again.
+  With another hash it walks the checkpoints down to the last one that still holds. Where nothing proves one, because it is
+  too far down or the nodes do not agree on the blocks between, it holds only when it was of confirmed depth below the last
+  stored block, or is the oldest one, and the answer for its height agrees. Then, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
@@ -710,7 +715,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state of
   `dEUROFrankencoin`, per address and of its contracts, is taken back before that in a short transaction of its own, which
-  removes the checkpoints and records the reorg (docs/sync-service.md, "EVM networks"). A trigger holds that checkpoint for its writes
+  removes the checkpoints, leaves one that no block matches above the last valid block, so a stop in between is caught up
+  by the next head, and records the reorg (docs/sync-service.md, "EVM networks"). A trigger holds that checkpoint for its writes
   as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.

@@ -410,7 +410,7 @@ describe('the jobs of the state per address', () => {
         }
         // The round takes what the cap leaves it, and no state is ever older than three heads.
         expect(late).toBeGreaterThanOrEqual(5 * changes);
-        expect(counts.open).toBeGreaterThanOrEqual(3 * 240);
+        expect(counts.open).toBeGreaterThanOrEqual(3 * 230);
         expect(counts.open + counts.changed + 15 * 3).toBeLessThanOrEqual(3 * 320);
         expect(Math.max(...oldest)).toBeLessThanOrEqual(3);
       },
@@ -802,6 +802,20 @@ describe('the jobs of the state per address', () => {
       expect(reads().at(-1)).toEqual([open.at(-1)]);
     });
 
+    it('fills each read but the last, however few of the named wallets are open', async () => {
+      const all = addressesOf(1_000);
+      // Every third one is open: 334 addresses, 53 or 54 of each page of 160.
+      open = all.filter((_, index) => index % 3 === 0);
+      changes(...all);
+      await job.run();
+      expect(reads().map(({ length }) => length)).toEqual([...Array(8).fill(ADDRESSES_PER_READ), 14]);
+      expect([...stored.keys()].sort()).toEqual(open);
+      // Nothing waits any more.
+      nextHead();
+      await job.run();
+      expect(reads()).toHaveLength(9);
+    });
+
     it('asks again for the events of a block that were not answered, and keeps those of the others', async () => {
       open = [A, B];
       named.set(blockAt(99).hash, [A]);
@@ -938,7 +952,7 @@ describe('the jobs of the state per address', () => {
     it('count the question whether the block is still on the chain, and end the run where there is no room for it', async () => {
       open = [A];
       behindEvery = 1;
-      for (let read = 1; read < 280; read += 1) {
+      for (let read = 1; read < 275; read += 1) {
         cap.take('open');
       }
       await new DeuroFrankencoinAccountsJob(forUse('open')).run();
@@ -957,8 +971,58 @@ describe('the jobs of the state per address', () => {
           break;
         }
       }
-      expect(left).toBe(280 - 2 * attempts);
+      expect(left).toBe(275 - 2 * attempts);
     });
+
+    it.each([
+      ['evenly', [200, 200, 200, 200, 200]],
+      ['unevenly', [201, 201, 201, 201, 196]],
+      ['one in each block but one', [1, 1, 1, 1, 996]],
+    ])(
+      'read 1,000 wallets that change within five blocks, spread %s, each with its block, while the round and the reloads take all they may',
+      async (_case, sizes) => {
+        const changedOnes = addressesOf(1_000);
+        open = [...changedOnes, ...Array.from({ length: 6_000 }, (_, index) => addressOf(10_000 + index))];
+        // Two of three addresses the events name belong to no open wallet.
+        const nobody = (index: number) => addressOf(30_000 + index);
+        eventAddresses.mockImplementation(async (_contracts, hash) => {
+          cap.take('changed', 60);
+          return named.get(hash) ?? [];
+        });
+        const own = forUse('changed');
+        Object.assign(own.provider, { eventAddresses });
+        const changedJob = new DeuroFrankencoinChangedAccountsJob(own);
+        // The run of the start reads the events of five blocks at once; the minute after it is judged.
+        await changedJob.run();
+        now = 60_000;
+        sent = [];
+        const takeAll = (use: AccountReadUse) => {
+          for (;;) {
+            try {
+              cap.take(use);
+            } catch {
+              return;
+            }
+          }
+        };
+        let from = 0;
+        for (const size of sizes) {
+          nextHead();
+          const addresses = changedOnes.slice(from, (from += size));
+          named.set(
+            head.hash,
+            addresses.flatMap((address, index) => [nobody(2 * index), address, nobody(2 * index + 1)]),
+          );
+          takeAll('open');
+          takeAll('reload');
+          await changedJob.run();
+          expect(addresses.filter((address) => stored.get(address)?.height !== head.height)).toEqual([]);
+          now += 11_000;
+        }
+        expect(sent.length).toBeLessThanOrEqual(29);
+        expect(metrics.render()).not.toContain('wallet_sync_evm_budget_stops_total');
+      },
+    );
 
     it('read every closed wallet in the end, however many are open and ask for reloads', async () => {
       open = addressesOf(6_000);

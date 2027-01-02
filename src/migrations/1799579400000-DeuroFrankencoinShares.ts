@@ -36,6 +36,8 @@ import { ACCOUNT_STATE_FUNCTION } from './1799561200000-DeuroFrankencoinAccount'
  * triggers see the writes of either version, and a wallet-api of before, which has no route that answers this state,
  * ignores a payload with an address. No column has a default that rewrites a row. It locks the state first and
  * `evm_account_address` last: no transaction holds a lock that stops one of them and waits for the other.
+ *
+ * It goes only while no reorg is unfinished (`REFUSE_UNFINISHED`).
  */
 export const REORG_TABLE = 'deuro_frankencoin_reorg';
 export const STATE_COLUMNS = ['fps_balance', 'wfps_balance', 'balances_hash', 'reorgs'] as const;
@@ -92,6 +94,20 @@ export const STATE_TRIGGERS: readonly { name: string; table: string; sql: string
   },
 ];
 
+/**
+ * Takes every lock of `down` at once, in the order of the statements that read these tables together, and then refuses
+ * while a reorg is recorded whose account data was not taken back: its record alone says how deep it went. One that is
+ * being recorded ends first, and one that comes later finds no table.
+ */
+const REFUSE_UNFINISHED = `DO $$
+  BEGIN
+    LOCK TABLE "evm_account_address", "deuro_frankencoin_account", "${REORG_TABLE}" IN ACCESS EXCLUSIVE MODE;
+    IF EXISTS (SELECT 1 FROM "${REORG_TABLE}" WHERE NOT "is_done") THEN
+      RAISE EXCEPTION 'A reorg of Ethereum is unfinished: wallet-sync ends it with its next head, then this can go';
+    END IF;
+  END
+  $$`;
+
 export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
   name = 'DeuroFrankencoinShares1799579400000';
 
@@ -130,6 +146,7 @@ export class DeuroFrankencoinShares1799579400000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(REFUSE_UNFINISHED);
     for (const { name, table } of STATE_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${name}" ON "${table}"`);
     }

@@ -3,6 +3,7 @@ import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
+import { MAX_READ_BLOCKS } from './evm-blocks';
 import { EvmHeadChain } from './evm-head-chain';
 import type { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmHead, EvmProvider } from './evm-provider';
@@ -19,6 +20,12 @@ export const ASK_AGAIN_MS = 1_000;
 const PRUNE_MS = 15_000;
 /** A head that was not confirmed for this long is stale (`prepare` refuses then), so the job says so. */
 const STALE_MS = 60_000;
+/**
+ * How far below a head of Ethereum its chain is proven block by block, 80 minutes: what the contracts hold of an address
+ * is kept only on a proven chain. The requests, 20 compute units each, are at most 8,000 after a stop, and none while the
+ * service runs. On the other networks the chain is proven for `MAX_READ_BLOCKS`.
+ */
+const PROVEN_BLOCKS = 400;
 /** Size of the unsigned transaction and gas of a plain transfer of the native coin, for its L1 data fee. */
 const TRANSFER_BYTES = 120;
 const TRANSFER_GAS = 21_000n;
@@ -220,28 +227,39 @@ export class EvmHeadJob implements SyncJob {
         throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
       }
     } else {
-      const chain = new EvmHeadChain(provider, head);
-      let known = await chain.hashAt(last.height);
-      // A told block has its parents below it: a node without them, or with replaced ones, is only a moment behind.
-      for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
+      const isEthereum = network.id === 'Ethereum';
+      const chain = new EvmHeadChain(provider, head, isEthereum ? PROVEN_BLOCKS : MAX_READ_BLOCKS);
+      const isProvable = chain.reaches(last.height);
+      if (isEthereum && !isProvable) {
+        // After a long stop nothing proves that the last checkpoint is of this chain, and one answer for its height does
+        // not either. So it counts as gone, and what was read at it is read again.
+        forkHeight = await this.lastValidHeight(chain);
+        log.warn('evm checkpoint not proven', { network: network.id, from: last.height, fork: forkHeight });
+      } else {
+        const ask = async () =>
+          isProvable ? chain.hashAt(last.height) : ((await provider.block(last.height))?.hash ?? null);
+        let known = await ask();
+        // A told block has its parents below it: a node without them, or with replaced ones, is only a moment behind.
+        for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
+          if (known === null) {
+            await (this.deps.wait ?? pause)(ms);
+            known = await ask();
+          }
+        }
         if (known === null) {
-          await (this.deps.wait ?? pause)(ms);
-          known = await chain.hashAt(last.height);
+          // Another node of the provider that is behind. Nothing it says is newer than what is stored. A told block below
+          // the stored one is only late and no loss; above it, news were dropped.
+          if (isTold && head.height > last.height) {
+            log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
+          }
+          await this.requireRecentHead();
+          return false;
         }
-      }
-      if (known === null) {
-        // Another node of the provider that is behind. Nothing it says is newer than what is stored. A told block below
-        // the stored one is only late and no loss; above it, news were dropped.
-        if (isTold && head.height > last.height) {
-          log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
+        if (known !== last.hash) {
+          forkHeight = await this.lastValidHeight(chain);
+          metrics.inc('wallet_sync_evm_reorgs_total', 'Reorgs found on an EVM network.', { network: network.id });
+          log.warn('evm reorg', { network: network.id, from: last.height, fork: forkHeight });
         }
-        await this.requireRecentHead();
-        return false;
-      }
-      if (known !== last.hash) {
-        forkHeight = await this.lastValidHeight(head, chain);
-        metrics.inc('wallet_sync_evm_reorgs_total', 'Reorgs found on an EVM network.', { network: network.id });
-        log.warn('evm reorg', { network: network.id, from: last.height, fork: forkHeight });
       }
     }
     await store.saveHead(network.id, chainId, head, { forkHeight, anchor, checkedAt });
@@ -262,15 +280,18 @@ export class EvmHeadJob implements SyncJob {
    * steps of doubling length and a binary search find it with few requests. When none holds, the job fails and changes
    * nothing: that is another chain, not a reorg.
    *
-   * Where the nodes of the provider do not agree on the blocks below the head, a checkpoint that is not confirmed yet
-   * counts as gone: it is read once more than needed, but nothing of a replaced block stays.
+   * Where the chain of the head proves nothing of a checkpoint, because it is too far below or the nodes of the provider
+   * do not agree on the blocks between, the checkpoint holds only when it was of confirmed depth below the last stored
+   * block and the provider still answers it: more is read again than needed, but nothing of a replaced block stays. The
+   * oldest one was of that depth when it was stored.
    */
-  private async lastValidHeight(head: EvmHead, chain: EvmHeadChain): Promise<number> {
+  private async lastValidHeight(chain: EvmHeadChain): Promise<number> {
     const { network, provider, store } = this.deps;
     const checkpoints = await store.checkpoints(network.id);
+    const confirmed = Math.max(checkpoints[0].height - network.confirmations, checkpoints.at(-1).height);
     const holds = async ({ height, hash }: EvmCheckpoint) => {
       const known = await chain.hashAt(height);
-      if (known !== null || head.height - height < network.confirmations) {
+      if (known !== null || height > confirmed) {
         return known === hash;
       }
       return (await provider.block(height))?.hash === hash;

@@ -23,10 +23,11 @@ export const ACCOUNT_READS_PER_MINUTE = 400;
 export const CLOSED_READS_RESERVED = 40;
 /**
  * How much may be taken, by these uses together and by the closed wallets beyond their reserve, until a use gets no more.
- * So the last 40 are for what changed alone: the events of five blocks (15) and 1,000 addresses a minute, whatever the
- * round and the reloads took. The 40 before are for the reloads and for what changed.
+ * So the last 45 are for what changed alone, whatever the round and the reloads took: 15 for the events of five heads, and
+ * 30 reads. A run fills each of its reads but the last, so 1,000 addresses, spread over five heads in any way, need at
+ * most 29 of them. The 40 before are for the reloads and for what changed.
  */
-const READS_UP_TO = { changed: ACCOUNT_READS_PER_MINUTE - CLOSED_READS_RESERVED, reload: 320, open: 280 } as const;
+const READS_UP_TO = { changed: ACCOUNT_READS_PER_MINUTE - CLOSED_READS_RESERVED, reload: 315, open: 275 } as const;
 /** Beyond their reserve the closed wallets read only while less than this is taken in all. */
 const CLOSED_READS = 200;
 

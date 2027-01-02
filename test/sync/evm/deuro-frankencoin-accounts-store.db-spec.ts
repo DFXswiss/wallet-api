@@ -48,8 +48,9 @@ import {
   DeuroFrankencoinReloadsJob,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
-import { recordReorg } from '../../../src/sync/evm/deuro-frankencoin-reorgs';
+import { REPLACED_HASH, recordReorg } from '../../../src/sync/evm/deuro-frankencoin-reorgs';
 import { EvmBlocks } from '../../../src/sync/evm/evm-blocks';
+import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { lockHead } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
@@ -175,6 +176,35 @@ describe('the state per address of dEUROFrankencoin', () => {
       [address, nativeAsset('Ethereum'), height],
     );
   }
+
+  /** The head job of Ethereum with a provider whose newest block is of this height and whose blocks have these hashes. */
+  const headJob = (newest: number, hash: (height: number) => Hex) =>
+    new EvmHeadJob({
+      network: EVM_NETWORKS.Ethereum,
+      chainId: 1n,
+      provider: {
+        block: async (at: 'latest' | number) => {
+          const height = at === 'latest' ? newest : at;
+          return { ...blockAt(height), hash: hash(height), parentHash: hash(height - 1) };
+        },
+        fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: newest }),
+        l1DataFee: async () => 0n,
+      } as unknown as EvmProvider,
+      store: new EvmStore(db),
+      confirmChain: async () => undefined,
+      metrics: new SyncMetrics(),
+      log: new MemoryLogger(),
+    });
+
+  /** The database of a process that ends after this many more transactions. */
+  const endingAfter = (count: number): SyncDatabase => {
+    let left = count;
+    return Object.assign(Object.create(db), {
+      transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
+        (left -= 1) >= 0 ? db.transaction(work) : Promise.reject(new Error('the process ended')),
+    });
+  };
+
   /** Waits until a statement waits for a lock another transaction holds. */
   const waits = () =>
     pollUntil(async () => {
@@ -415,15 +445,8 @@ describe('the state per address of dEUROFrankencoin', () => {
         `INSERT INTO "evm_address" ("network_id", "address", "synced_height") VALUES ('Ethereum', $1, 105)`,
         [A],
       );
-      let transactions = 0;
-      const ending: SyncDatabase = Object.assign(Object.create(db), {
-        transaction: <T>(work: (tx: Queryable) => Promise<T>) => {
-          transactions += 1;
-          return transactions === 1 ? db.transaction(work) : Promise.reject(new Error('the process ended'));
-        },
-      });
       const head = { ...blockAt(103), hash: hashOf(7) };
-      const reorg = new EvmStore(ending).saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
+      const reorg = new EvmStore(endingAfter(1)).saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
       await expect(reorg).rejects.toThrow('the process ended');
       const rest = async () => [
         (await source.query(`SELECT "synced_height" AS "at" FROM "evm_address"`))[0].at,
@@ -431,12 +454,36 @@ describe('the state per address of dEUROFrankencoin', () => {
       ];
       expect(await known()).toEqual([]);
       expect(await rest()).toEqual(['105', [{ number: '1', height: '100', is_done: false }]]);
-      // The newest checkpoint is that of 100, so the next head is no reorg for the head job.
-      expect(await chain.newestCheckpoint('Ethereum')).toEqual({ height: 100, hash: hashOf(100) });
+      // No block has the hash of the checkpoint above the fork, so the head job finds the reorg again.
+      expect(await chain.newestCheckpoint('Ethereum')).toEqual({ height: 101, hash: REPLACED_HASH });
+      // A head of another process that had looked before is enough for the rest as well.
       await chain.saveHead('Ethereum', 1n, head, { forkHeight: null, anchor: null });
       expect(await rest()).toEqual(['100', [{ number: '1', height: '100', is_done: true }]]);
+      expect(await chain.checkpoints('Ethereum')).toEqual([
+        { height: 103, hash: head.hash },
+        { height: 100, hash: hashOf(100) },
+      ]);
       expect(await store.save(head, [stateOf(A, head)])).toEqual([A]);
       expect(await known()).toEqual([A]);
+    });
+
+    it('and is not known after a stop too long to prove the chain below the new head, whatever a node answers', async () => {
+      const chain = new EvmStore(db);
+      await account(A, 'prf', 1_000_000);
+      for (const height of [90, 105]) {
+        await chain.saveHead('Ethereum', 1n, blockAt(height), { forkHeight: null, anchor: null });
+      }
+      await save(A, blockAt(105));
+      expect(await known()).toEqual([A]);
+      // The blocks above 90 were replaced meanwhile, and the node asked for 105 is still on the replaced chain.
+      const now = (height: number) => (height > 90 && height !== 105 ? hashOf(1_000_000 + height) : hashOf(height));
+      await headJob(506, now).run();
+      expect(await chain.checkpoints('Ethereum')).toEqual([
+        { height: 506, hash: now(506) },
+        { height: 90, hash: hashOf(90) },
+      ]);
+      expect(await known()).toEqual([]);
+      expect(await store.closedAddresses('', 10)).toEqual({ addresses: [A], next: '' });
     });
 
     it('by the sync service, and only read by wallet-api', async () => {
@@ -645,6 +692,17 @@ describe('the state per address of dEUROFrankencoin', () => {
       await checkpoint(next);
       const batch = Array.from({ length: ADDRESSES_PER_READ }, (_, index) => stateOf(addressOf(index + 1), next));
       await timed('save', () => store.save(next, batch));
+      const rates = (['v2', 'v3'] as const).map((version) => ({
+        version,
+        currentRatePpm: 1n,
+        nextRatePpm: 1n,
+        nextChange: 1n,
+        applyChangeFails: false,
+        currentTicks: 1n,
+        deuroEquity: 1n,
+      }));
+      const contracts = { block: next, frankencoin: { equity: 1n, totalSupply: 1n, price: 1n }, savings: rates };
+      expect(await timed('save of the contracts', () => new DeuroFrankencoinStore(db).save(contracts))).not.toBeNull();
       await timed('registration', () => account(addressOf(count)));
       const first = (await source.query('SELECT "wallet_account_id" AS "id" FROM "evm_account_address" LIMIT 1'))[0].id;
       await timed('GET account', () => new AccountStateStore(source).account(first));
@@ -670,8 +728,12 @@ describe('the state per address of dEUROFrankencoin', () => {
       await timed('closedAddresses after 5,000', () => store.closedAddresses('', 40));
       const migration = new DeuroFrankencoinShares1799579400000();
       const runner = source.createQueryRunner();
+      // The next head ends the reorg that was only recorded.
+      await new EvmStore(db).saveHead('Ethereum', 1n, blockAt(50), { forkHeight: null, anchor: null });
       try {
-        await migration.down(runner);
+        await runner.startTransaction();
+        await timed('migration back', () => migration.down(runner));
+        await runner.commitTransaction();
         await runner.startTransaction();
         await timed('migration', () => migration.up(runner));
         await runner.commitTransaction();
@@ -1180,6 +1242,155 @@ describe('the state per address of dEUROFrankencoin', () => {
       expect(await store.closedAddresses('', 10)).toEqual({ addresses: [A], next: '' });
       expect(await store.save(head, [stateOf(A, head)])).toEqual([A]);
       expect(await known()).toEqual([A]);
+    });
+
+    /**
+     * A reorg begins before the migration and waits for a write that holds the replaced block. Meanwhile the migration
+     * commits, and that write stores a state with balances: the record of the reorg has to take it back.
+     */
+    it('takes a state back that is stored with balances while a reorg of before it waits', async () => {
+      const chain = new EvmStore(db);
+      await account(A, 'prf', 1_000_000);
+      const [orphan, head] = [blockAt(105), { ...blockAt(103), hash: hashOf(7) }];
+      let reorganised: Promise<void>;
+      let commit: () => void;
+      let writing: Promise<void>;
+      await before(async () => {
+        for (const block of [blockAt(100), orphan]) {
+          await chain.saveHead('Ethereum', 1n, block, { forkHeight: null, anchor: null });
+        }
+        const mayWrite = new Promise<void>((resolve) => (commit = resolve));
+        await new Promise<void>((resolve) => {
+          writing = db.transaction(async (tx) => {
+            expect(await lockHead(tx, 'Ethereum', orphan)).toBe(true);
+            resolve();
+            await mayWrite;
+            const inside = { query: tx.query, transaction: <T>(work: (own: Queryable) => Promise<T>) => work(tx) };
+            expect(await new DeuroFrankencoinAccountsStore(inside).save(orphan, [stateOf(A, orphan)])).toEqual([A]);
+          });
+        });
+        reorganised = chain.saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
+        await waits();
+      });
+      // The migration has committed, and the reorg still waits.
+      commit();
+      await Promise.all([writing, reorganised]);
+      expect(await accounts()).toMatchObject([{ address: A, height: '105', balances_hash: orphan.hash }]);
+      expect(await source.query(`SELECT "height", "is_done" FROM "${REORG_TABLE}"`)).toEqual([
+        { height: '100', is_done: true },
+      ]);
+      expect(await known()).toEqual([]);
+      expect(await store.closedAddresses('', 10)).toEqual({ addresses: [A], next: '' });
+    });
+
+    it.each([
+      ['never ran', false],
+      ['commits right after the look for it', true],
+    ])(
+      'leaves a reorg to the next head when the process ended after its first part and the migration %s',
+      async (_case, runs) => {
+        const chain = new EvmStore(db);
+        await account(A, 'prf', 1_000_000);
+        for (const height of [80, 100, 105]) {
+          await chain.saveHead('Ethereum', 1n, blockAt(height), { forkHeight: null, anchor: null });
+        }
+        await source.query(
+          `INSERT INTO "evm_address" ("network_id", "address", "synced_height") VALUES ('Ethereum', $1, 105)`,
+          [A],
+        );
+        const migration = new DeuroFrankencoinShares1799579400000();
+        const runner = source.createQueryRunner();
+        const inTransaction = async (work: () => Promise<void>) => {
+          await runner.startTransaction();
+          await work();
+          await runner.commitTransaction();
+        };
+        const other = (height: number) => (height > 100 ? hashOf(1_000_000 + height) : hashOf(height));
+        let hasRun = true;
+        try {
+          await inTransaction(() => migration.down(runner));
+          hasRun = false;
+          const ending = endingAfter(1);
+          const own: SyncDatabase = Object.assign(Object.create(db), {
+            transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
+              ending.transaction((tx) =>
+                work({
+                  query: async <R>(sql: string, params?: readonly unknown[]) => {
+                    const rows = await tx.query<R>(sql, params);
+                    if (runs && !hasRun && sql.includes('pg_class')) {
+                      await inTransaction(() => migration.up(runner));
+                      hasRun = true;
+                    }
+                    return rows;
+                  },
+                }),
+              ),
+          });
+          const head = { ...blockAt(106), hash: other(106) };
+          const reorg = new EvmStore(own).saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
+          await expect(reorg).rejects.toThrow('the process ended');
+          expect(hasRun).toBe(runs);
+          // No write at the replaced block comes after it, and nothing but the checkpoint tells of the reorg.
+          expect(await store.save(blockAt(105), [stateOf(A, blockAt(105))])).toBeNull();
+          await headJob(107, other).run();
+          expect(await chain.checkpoints('Ethereum')).toEqual([
+            { height: 107, hash: other(107) },
+            { height: 100, hash: hashOf(100) },
+            { height: 80, hash: hashOf(80) },
+          ]);
+          expect(await source.query(`SELECT "synced_height" AS "at" FROM "evm_address"`)).toEqual([{ at: '100' }]);
+        } finally {
+          if (!hasRun) {
+            await inTransaction(() => migration.up(runner));
+          }
+          await runner.release();
+        }
+      },
+    );
+
+    it('stays while a reorg is unfinished or is being recorded, and goes once the next head has ended it', async () => {
+      const chain = new EvmStore(db);
+      const migration = new DeuroFrankencoinShares1799579400000();
+      for (const height of [100, 105]) {
+        await chain.saveHead('Ethereum', 1n, blockAt(height), { forkHeight: null, anchor: null });
+      }
+      await source.query(
+        `INSERT INTO "evm_address" ("network_id", "address", "synced_height") VALUES ('Ethereum', $1, 105)`,
+        [A],
+      );
+      const runner = source.createQueryRunner();
+      const back = async () => {
+        await runner.startTransaction();
+        try {
+          await migration.down(runner);
+          await runner.commitTransaction();
+        } catch (error) {
+          await runner.rollbackTransaction();
+          throw error;
+        }
+      };
+      try {
+        // It begins while the record is not committed, and waits for it.
+        let refused: Promise<void>;
+        await db.transaction(async (tx) => {
+          await recordReorg({ transaction: (work) => work(tx) }, 100);
+          refused = expect(back()).rejects.toThrow('A reorg of Ethereum is unfinished');
+          await waits();
+        });
+        await refused;
+        await expect(back()).rejects.toThrow('A reorg of Ethereum is unfinished');
+        // Nothing of it is gone, and the next head does what the record asks for.
+        const head = { ...blockAt(103), hash: hashOf(7) };
+        await chain.saveHead('Ethereum', 1n, head, { forkHeight: null, anchor: null });
+        expect(await source.query(`SELECT "synced_height" AS "at" FROM "evm_address"`)).toEqual([{ at: '100' }]);
+        await back();
+        expect(await source.query(`SELECT to_regclass('${REORG_TABLE}') AS "table"`)).toEqual([{ table: null }]);
+        await runner.startTransaction();
+        await migration.up(runner);
+        await runner.commitTransaction();
+      } finally {
+        await runner.release();
+      }
     });
 
     it('waits for the write of a state and the registration that are open, and for nothing else', async () => {

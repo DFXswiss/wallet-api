@@ -1,21 +1,44 @@
+import type { Hex } from '../../evm/evm-hex';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { Queryable, SyncDatabase } from '../database';
+
+/**
+ * The hash of the checkpoint that stands for the first block above a recorded reorg until its account data is taken back:
+ * no block has it. So the next head finds that reorg again by itself, whatever ended the process in between, and also in a
+ * wallet-sync or with a database that knows no record of it.
+ */
+export const REPLACED_HASH: Hex = `0x${'0'.repeat(64)}`;
 
 /**
  * Whether the migration `1799579400000-DeuroFrankencoinShares` has run: the balances in the state per address and the
  * table of the reorgs come with it. Asked each time, so a running sync service goes on when it runs and when it is taken
  * back. A state that was stored without the balances just before it runs is not known after it and is read again.
+ *
+ * Asked of the catalog as a table, so the answer is of the snapshot of this statement: after a wait for another
+ * transaction it includes what committed meanwhile. A lookup by name can still answer from before the wait.
  */
 export async function hasShares(db: Queryable): Promise<boolean> {
   const [row] = await db.query<{ exists: boolean }>(
-    `SELECT to_regclass('"deuro_frankencoin_reorg"') IS NOT NULL AS "exists"`,
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_class c JOIN pg_namespace n ON n."oid" = c."relnamespace"
+       WHERE c."relname" = 'deuro_frankencoin_reorg' AND n."nspname" = current_schema()
+     ) AS "exists"`,
   );
   return row?.exists === true;
 }
 
-/** Removes the state of the contracts above this block: until it is read again there is none. */
+/**
+ * Removes the state of the contracts above this block: until it is read again there is none. Every open app is told when
+ * that took something away. Nobody is told twice: of the same notification in one transaction the database sends one.
+ */
 export async function removeContractStates(tx: Queryable, forkHeight: number): Promise<void> {
+  let removed = 0;
   for (const table of ['frankencoin_state', 'deuro_savings_state']) {
-    await tx.query(`DELETE FROM "${table}" WHERE "height" > $1`, [forkHeight]);
+    const rows = await tx.query(`DELETE FROM "${table}" WHERE "height" > $1 RETURNING 1`, [forkHeight]);
+    removed += rows.length;
+  }
+  if (removed > 0) {
+    await tx.query(`SELECT pg_notify($1, '*:deuroFrankencoin')`, [LIVE_EVENTS_CHANNEL]);
   }
 }
 
@@ -26,22 +49,29 @@ export async function removeContractStates(tx: Queryable, forkHeight: number): P
  * for 100,000 of them as for one: each row says of itself whether it is known (`stateIsKnown`).
  *
  * The checkpoints go first. That waits for the writes that hold one, whose rows are then taken back with the others, and
- * no later write is of a removed block. The record stays open until the account data is taken back as well
- * (`unfinishedReorg`), so a process that ends in between leaves nothing behind that the next head does not catch up with.
+ * no later write is of a removed block. Only after that wait it asks whether the migration has run: either the write of a
+ * row with balances committed before, and the migration with it, so the record takes it back; or there is no such write.
+ *
+ * The record stays open until the account data is taken back as well (`unfinishedReorg`), and the checkpoint above the
+ * fork has a hash that no block has (`REPLACED_HASH`). So a process that ends in between leaves nothing behind that the
+ * next head does not catch up with, whichever version stores it and whether the migration runs or is taken back meanwhile.
  */
 export async function recordReorg(db: Pick<SyncDatabase, 'transaction'>, forkHeight: number): Promise<void> {
   await db.transaction(async (tx) => {
-    if (!(await hasShares(tx))) {
-      // Then nobody answers these states yet, and the transaction that stores the head does everything.
-      return;
-    }
     await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = 'Ethereum' AND "height" > $1`, [forkHeight]);
-    await tx.query(`UPDATE "deuro_frankencoin_reorg" SET "height" = $1 WHERE "height" > $1`, [forkHeight]);
     await tx.query(
-      `INSERT INTO "deuro_frankencoin_reorg" ("number", "height")
-       SELECT coalesce(max("number"), 0) + 1, $1 FROM "deuro_frankencoin_reorg"`,
-      [forkHeight],
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', $1, $2)
+       ON CONFLICT ("network_id", "height") DO UPDATE SET "hash" = EXCLUDED."hash"`,
+      [forkHeight + 1, REPLACED_HASH],
     );
+    if (await hasShares(tx)) {
+      await tx.query(`UPDATE "deuro_frankencoin_reorg" SET "height" = $1 WHERE "height" > $1`, [forkHeight]);
+      await tx.query(
+        `INSERT INTO "deuro_frankencoin_reorg" ("number", "height")
+         SELECT coalesce(max("number"), 0) + 1, $1 FROM "deuro_frankencoin_reorg"`,
+        [forkHeight],
+      );
+    }
     await removeContractStates(tx, forkHeight);
   });
 }

@@ -2145,7 +2145,9 @@ Per switched-on network the service holds one WebSocket to the provider, over wh
 starts the job `evm.<network>.head` at once, at most twice a second: it compares the last checkpoint with the chain the
 block itself names by its parents (docs/evm-foundation.md, section 8),
 stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint that is
-still on the chain is the end of it, and those above it go. A node that answers an older block than the stored one
+still on the chain is the end of it, and those above it go. On Ethereum the same happens, logged as
+`evm checkpoint not proven`, after a stop of more than 400 blocks: the chain below the new head is proven no farther down.
+A node that answers an older block than the stored one
 changes nothing; the run fails once the stored head is more than 60 s old.
 
 A connection that breaks opens again by itself after 0.25 s to 2 s, and the job runs at once. The job also runs every
@@ -2252,7 +2254,7 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   that it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
 
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
-meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
+meanwhile waits for the next run, because its last request counts. A failed run, and one at an older block
 than the stored one, leaves them pending for the next run. The next stored head, a further request, a new connection of
 the listener or the interval starts it, whichever comes first. A run that cannot read the pending reloads stores the
 state all the same and fails only then.
@@ -2270,13 +2272,18 @@ just freed.
 
 The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
-Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
+Multicall3 reads them all at the stored head, by its hash, whose height and time every row holds, so they belong together
+and are of the chain the head job knows, whichever node answers. A node that does not have the block is asked again after
+0.1, 0.25 and 0.5 s, each time at the head that is stored then; after that the run fails and the next head starts another
+one. Before the first head nothing is read. The call also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
 written in one transaction. A value that is missing or out of its range, and a `price()` that does not follow from the
 reserve, fail the run and store nothing; an older block than the stored one changes nothing. A reorg removes the rows above
 the last valid block in the short transaction that records it (below), so the state of a shorter chain is taken at once; until
-then wallet-api answers as before the first read. A run notes the newest checkpoint before it reads and stores nothing
-once that one is gone, so a read from before the reorg does not come back. A run also fails while the
+then wallet-api answers as before the first read. The write holds the checkpoint of the block that was read, and nothing
+is stored once that one is gone, so a read from before the reorg does not come back. A wallet-sync of before, beside it
+during a rollout, checks less: what it stored above every known checkpoint gives way to the next run of this one, and what
+the second transaction of a reorg still finds of it is removed with `*:deuroFrankencoin`. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
 kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
@@ -2295,7 +2302,8 @@ two are never combined.
 - **What a block changed** is read with that block, whatever the round is at. `…-accounts-changed` runs after each stored
   head and asks for the events of FPS, WFPS and the two savings contracts in the new block, by its hash, so a node without
   that block never answers that nothing happened. Every address an event names is looked up, and those of open wallets
-  not known at the head are read at once. After a start, a gap or a reorg it asks for the newest 5 blocks
+  not known at the head are read at once. The run collects them over all it looked up, so every read but its last one is
+  full. After a start, a gap or a reorg it asks for the newest 5 blocks
   (`CHANGED_BLOCKS`); what is older the round has read since. What a run had no budget for comes first in the next one.
 - The round of the open wallets and the closed ones run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
   wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
@@ -2319,11 +2327,15 @@ two are never combined.
   for the balances, however many wallets are open. Every request of the four jobs counts, also the question whether the
   block is still on the chain, the events of a block (60 units) as three, and it counts at the moment it is sent, after any wait for the shared budget. 40 of them,
   1,600 addresses a minute, are for the closed wallets alone, so these are read in the end whatever the others ask for.
-  Of the other 360, the round of the open wallets may go on while fewer than 280 are taken, the reloads while fewer than
-  320 are, and what a block changed until all are. So 40 are always left for that: 15 for the events of five blocks and 25
-  reads, 1,000 changed wallets a minute, each read with its block. Beyond their own 40 the closed ones read only while
+  Of the other 360, the round of the open wallets may go on while fewer than 275 are taken, the reloads while fewer than
+  315 are, and what a block changed until all are. So 45 are always left for that: 15 for the events of five heads and 30
+  reads. 1,000 changed wallets need at most 29 of them, however unevenly the five blocks change them, so each is read with
+  its block. That holds while a minute has at most five heads and the provider answers each request the first time. With
+  more heads or wallets, with requests that are asked again, and right after a start, a gap or a reorg, when the events of
+  five blocks are asked for at once, a wallet can wait for the next run, where it comes first. Beyond their own 40 the
+  closed ones read only while
   fewer than 200 are taken. Beyond the cap a run ends as one without budget, and the next one
-  goes on where it ended. Of 4,000 open wallets and five heads a minute the round reads 9,600 to 11,200 a
+  goes on where it ended. Of 4,000 open wallets and five heads a minute the round reads 9,200 to 11,000 a
   minute, each of them at least twice: one that no block changed is at most three heads behind, and the block and the age
   that are answered with it say so.
 - A write holds the checkpoint of its block, as every write of account data does, so nothing is stored at a block that a
@@ -2336,8 +2348,16 @@ two are never combined.
   ended below its block. One expression decides that, for the answer of wallet-api and for what is read again
   (`stateIsKnown`, `src/deuro-frankencoin/known-state.ts`). A state that is not known is read again, also that of a closed
   wallet, and replaced also when the new chain is shorter. The transaction after it takes the account data of the network
-  back and stores the new head (`docs/evm-foundation.md`, section 8). When the process ends between the two, the record is
-  still open (`is_done`), and the next head does the rest.
+  back and stores the new head (`docs/evm-foundation.md`, section 8). When the process ends between the two, the next head
+  does the rest. The first transaction leaves a checkpoint right above the last valid block whose hash, all zeros, no block
+  has (`REPLACED_HASH`): so the head job finds the reorg again by itself, also one of a wallet-sync of before and also
+  without the table. The record is still open (`is_done`) and says how deep it went. The second transaction removes that
+  checkpoint and closes the record.
+- **The migration beside a reorg.** The first transaction removes the checkpoints, which waits for every write that holds
+  one, and only then asks whether `1799579400000-DeuroFrankencoinShares` has run. A write with balances that was let
+  through first had committed after the migration, so the reorg is recorded and takes it back; any later one finds no
+  checkpoint. The migration is taken back only while no reorg is open: its `down` waits for one that is being recorded and
+  then refuses, until the next head has closed it.
   An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.

@@ -248,14 +248,24 @@ export class DeuroFrankencoinChangedAccountsJob extends AccountStatesJob<Account
         return;
       }
       await this.noteEvents(head);
-      while (this.waiting.size > 0) {
-        const next = [...first(this.waiting, ADDRESSES_AT_ONCE)];
-        const { due } = await this.deps.states.openDue(head, next);
-        const isDue = new Set(due);
-        next.filter((address) => !isDue.has(address)).forEach((address) => this.waiting.delete(address));
-        await this.read(head, due, ({ asked }) => asked.forEach((address) => this.waiting.delete(address)));
+      const all = [...this.waiting];
+      // What is due of each page waits for that of the next one, so every read of the run but its last one is full.
+      const due: Hex[] = [];
+      for (let at = 0; at < all.length; at += ADDRESSES_AT_ONCE) {
+        const page = all.slice(at, at + ADDRESSES_AT_ONCE);
+        const found = new Set((await this.deps.states.openDue(head, page)).due);
+        page.filter((address) => !found.has(address)).forEach((address) => this.waiting.delete(address));
+        due.push(...found);
+        if (due.length >= ADDRESSES_AT_ONCE) {
+          await this.readChanged(head, due.splice(0, ADDRESSES_AT_ONCE));
+        }
       }
+      await this.readChanged(head, due);
     });
+  }
+
+  private readChanged(head: EvmBlock, addresses: readonly Hex[]): Promise<void> {
+    return this.read(head, addresses, ({ asked }) => asked.forEach((address) => this.waiting.delete(address)));
   }
 
   private async noteEvents(head: EvmBlock): Promise<void> {

@@ -1023,6 +1023,112 @@ describe('the head job of an EVM network', () => {
     expect(store.head).toBe(head);
   });
 
+  describe('on Ethereum, whose chain is proven for 400 blocks', () => {
+    const ETHEREUM = EVM_NETWORKS.Ethereum;
+    const ethereum = () => simulator.chain('Ethereum');
+    const hashOf = (height: number) => ethereum().block(height).hash;
+    let own: MemoryStore;
+    let source: EvmProvider;
+    /** The heights the provider was asked for, and the blocks a node on a replaced chain still answers for theirs. */
+    let asked: number[];
+    let replaced: Map<number, EvmHead>;
+
+    /** The last stored head is `gap` blocks below the newest one, with a checkpoint at each of these depths below it. */
+    async function stopped(gap: number, depths: readonly number[]): Promise<number> {
+      ethereum().mine(20);
+      const last = ethereum().height();
+      for (const depth of [0, ...depths]) {
+        own.blocks.set(last - depth, hashOf(last - depth));
+      }
+      own.head = { ...(await source.block(last)), syncedAt: new Date() };
+      ethereum().mine(gap);
+      return last;
+    }
+    const run = () =>
+      new EvmHeadJob({
+        network: ETHEREUM,
+        chainId: NETWORK.simulatedChainId,
+        provider: Object.assign(Object.create(source), {
+          block: async (at: 'latest' | number) => {
+            if (at !== 'latest') {
+              asked.push(at);
+            }
+            return replaced.get(at as number) ?? source.block(at);
+          },
+        }),
+        store: Object.assign(Object.create(own), { pruneCheckpoints: async () => undefined }) as EvmStore,
+        confirmChain: async () => undefined,
+        metrics,
+        log,
+        now: () => Date.now(),
+      }).run();
+
+    beforeEach(async () => {
+      const started = await startSimulator();
+      await simulator.close();
+      simulator = started.simulator;
+      source = started.provider('Ethereum');
+      own = new MemoryStore(() => Date.now());
+      [asked, replaced] = [[], new Map()];
+    });
+
+    it.each([41, 100, 400])('keeps what is stored after %i blocks, each proven by the one above it', async (gap) => {
+      const last = await stopped(gap, [15]);
+      await run();
+      expect(own.changes).toEqual([{ forkHeight: null, anchor: null }]);
+      // The head names its own parent, so that one costs no request.
+      expect(asked).toEqual(Array.from({ length: gap - 1 }, (_, below) => last + gap - 1 - below));
+    });
+
+    it.each([41, 400])('finds a reorg below %i blocks although a node still answers the replaced one', async (gap) => {
+      ethereum().mine(20);
+      const last = ethereum().height();
+      const old = await source.block(last);
+      for (const depth of [0, 3, 15]) {
+        own.blocks.set(last - depth, hashOf(last - depth));
+      }
+      own.head = { ...old, syncedAt: new Date() };
+      ethereum().reorg(1);
+      ethereum().mine(gap);
+      replaced.set(last, old);
+      expect((await source.block(last)).hash).not.toBe(old.hash);
+      await run();
+      // That node proves nothing below it either, so the end is the newest checkpoint of confirmed depth.
+      expect(own.changes).toEqual([{ forkHeight: last - 15, anchor: null }]);
+      expect(log.messages('warn')).toEqual(['evm reorg']);
+    });
+
+    it('stores no head while a node does not answer the blocks between', async () => {
+      const last = await stopped(100, [15]);
+      replaced.set(last + 30, { ...(await source.block(last + 30)), hash: `0x${'ab'.repeat(32)}` });
+      await run();
+      expect(own.changes).toEqual([]);
+      replaced.clear();
+      await run();
+      expect(own.changes).toEqual([{ forkHeight: null, anchor: null }]);
+    });
+
+    it.each<[string, number[], number]>([
+      ['of confirmed depth', [3, 12, 15], 12],
+      ['that is the oldest one', [3], 3],
+    ])('goes back to the newest checkpoint %s after more than 400 blocks', async (_case, depths, depth) => {
+      const last = await stopped(401, depths);
+      // The answer for the height agrees with the last checkpoint, and proves nothing.
+      expect((await source.block(last)).hash).toBe(own.blocks.get(last));
+      await run();
+      expect(own.changes).toEqual([{ forkHeight: last - depth, anchor: null }]);
+      expect(log.entries).toEqual([
+        {
+          level: 'warn',
+          message: 'evm checkpoint not proven',
+          fields: { network: 'Ethereum', from: last, fork: last - depth },
+        },
+      ]);
+      expect(metrics.render()).not.toContain('wallet_sync_evm_reorgs_total');
+      expect(asked.length).toBeLessThan(10);
+    });
+  });
+
   it('prunes the checkpoints at most every 15 s', async () => {
     for (const [step, pruned] of [
       [0, 1],
