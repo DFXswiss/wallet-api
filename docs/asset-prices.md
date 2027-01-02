@@ -82,6 +82,21 @@ networks"). The job `price-contracts` derives the price from that row, without a
   when its answer was true, which is the age a reader wants to know. The time of the read is not stored, and would make
   the answer of a node that hangs behind look fresh. So the price goes `stale` after 15 minutes and `outdated` after 24
   hours when either is no longer read.
+- The answer in ZCHF and the prices derived from it are stored in one transaction, under one database lock
+  (`ContractPriceStore.accept`), and only while the contract state and the market prices are still the ones the
+  derivation read. Two derivations can run at once, the job and a reload or two instances of the sync service, and the
+  one that read earlier may end last. Its prices are of a state that is stored no more, and they can have the same source
+  time as the newer ones, that of the market price, so the source time alone would not keep them out. It stores nothing;
+  the event of what replaced its inputs starts the run that derives from them. Nor is anything stored once the stored
+  state is of an earlier block than the answer in `price_contract_quote`.
+- The two are accepted or refused together. `frankencoin_state` holds the state of the current block, so an answer with
+  the block time of the stored one and another price is a block that took the place of another: it replaces the stored
+  answer, and the derived prices with it, in either direction. `price_contract_quote` has no block number; the stored
+  state decides which block counts. The same answer again changes nothing there and only renews the derived prices.
+- The price route reads the listing, the prices and the answer of the contract in one statement
+  (`PriceStore.current`), the history its points and the current price in one read snapshot, and the watch of the live
+  events its three statements in one as well. So no answer shows the prices of one answer of the contract beside
+  another one, whenever the sync service commits.
 - The history begins with the first derived price, in every period: no source has an earlier one. After a stop it goes on
   with the next price, and the gap stays.
 - WFPS wraps FPS one to one, which its contract guarantees in both directions (README.md, "Exchange of ZCHF, FPS and
@@ -110,6 +125,7 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
 | `price-quotes-assets`    | after each answer for `price-quotes` | the other assets | no           |
 | `price-history-assets`   | every 10 min                         | the other assets | no           |
 | `price-contracts`        | after each input is stored           | FPS and WFPS     | no           |
+| `price-reload`           | after each request of a user         | every asset      | no           |
 
 - `price-quotes` sends one `simple/price` request with the ids of every market source and the three currencies, and
   stores the price of Bitcoin. It fails without a price of Bitcoin, of which a `null` in any currency counts as
@@ -124,13 +140,31 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
   the request budget below.
 - `price-contracts` derives the price of FPS ("Contract") as soon as a new contract state or new market prices are
   stored. Every 10 minutes it also runs as the safety net. It exists where the market prices have a real source.
+- `price-reload` compares what a user asked to reload with the source ("Reload"). Every 60 s it also runs as the safety
+  net, which reads the database and asks the source only for a request it finds.
 - **Missed events.** Each start of a job by another one names the input it is for: the time of the block, the sync time of
   the market prices, or the number of the answer. A run that finds a new input without the start of exactly that one
   stores it and logs the defect, whatever started the run: `contract price event missed` with the event, `state` or
   `prices`, also when it then fails to write, and `price answer event missed` for `price-quotes-assets`. An input that a
   newer one replaced before any run found it left nothing behind and is not logged. What the first run after a start finds
   is caught up and not logged. While two instances of the sync service overlap in a rollout, one also logs what the other
-  one stored.
+  one stored. `price-reload` logs `price reload event missed` for a request it ends although no notification named it; a
+  request from before the listener connected is caught up and not logged.
+
+**Before the migrations.** The sync service runs no migration and can start before wallet-api has run
+`1799535000000-AssetPrice` and `1799561500000-AssetReload`. It asks the catalog for a column of each (`PriceSchema`:
+`price_point.simulated`, `asset_reload.request_id`), with every run until they are there and never after that. Until
+then:
+
+- `price-quotes` and `price-history-<period>` keep the prices of Bitcoin as the build before did: the request names
+  Bitcoin alone, and no statement names a table or column the migrations add (a point is written without its mark).
+- `price-quotes-assets`, `price-history-assets`, `price-contracts`, `price-reload` and `price-simulated-marks` read and
+  write nothing. Each logs once `price job waits for the migration of the asset prices` and ends its runs as `partial`,
+  which is no success in `sync_job_state`. None of them is part of `/health`.
+- The first run after the migrations does its work: no restart is needed.
+- The reload of the current prices ("Reload of the current prices") has a migration of its own,
+  `1799561700000-AssetPriceReload`. Until the catalog has its table (`PriceSchema.accountReloads`:
+  `asset_price_reload.done_at`), `price-quotes` reads and ends no request of it and stores the price of Bitcoin as before.
 
 Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
@@ -157,6 +191,21 @@ that of Bitcoin included. So is one whose time lies before the first block of Bi
 hour ahead of the clock; a time less far ahead is taken as now. The time of the request never stands in for a missing
 one: it would make an old price look current, and `stale` and `outdated` below would never show.
 
+"Now" is the time the answer was read at, which the job notes when the source answers and hands to the writer with every
+price of that answer (`AssetQuotes.readAt`): `price-quotes` for Bitcoin, the same time for the other assets that
+`price-quotes-assets` stores later, and `price-reload` for every asset of the one answer its run shares. A source time
+ahead of the read time is stored as the read time. So the time a price is stored for follows from the answer and its
+read alone: it is the same whenever and however often the answer is written, and in whatever order two answers are
+written the one with the newer time is the current price. An asset that waited for its turn does not replace a price
+read after it whose source time is newer than that read, and an answer written again leaves no second tick in
+`price_tick`. The read time is also the `synced_at` of the rows, and a later write of an earlier read does not move it
+back. A read time ahead of the database's clock counts as that clock's now.
+
+- Two reads of the same answer that is still ahead of the clock have two read times, so the later one is the newer
+  price, with the same value. That is one more tick per read while the source names such a time.
+- The read time is the clock of the sync service, at most the clock of the database. A sync service whose clock is
+  behind stores its prices as that much older, and they turn `stale` that much earlier.
+
 A point of a history is malformed without a positive finite price, or with a time out of the same range, for example one
 in seconds instead of milliseconds. Its place would be 1970, and `all` would keep it for good.
 
@@ -177,13 +226,15 @@ account due.
 
 ### Request budget
 
-The number of requests depends on the list of assets, never on customers or on calls of a route.
+The number of requests depends on the list of assets, never on customers or on calls of a route, except for the reloads,
+which have a fixed limit of their own for all customers together.
 
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
-- Reloads ("Reload") start further requests for the current prices, at least 15 s after the one before: at most 4 a
-  minute and 5,760 a day, reached only while accounts ask for reloads all day. While the provider answers, the cache of
-  the proxy still passes on at most 1,440 a day, so a reload costs the provider nothing more.
+- Reloads of the current prices ("Reload of the current prices") start further requests for them, at least 15 s after
+  the one before: at most 4 a minute and 5,760 a day, reached only while accounts ask for such reloads all day. While
+  the provider answers, the cache of the proxy still passes on at most 1,440 a day, so such a reload costs the provider
+  nothing more.
 - History of the assets other than Bitcoin, failed requests included (`history-budget.ts`): together at most 10 in any
   minute and 360 in a UTC day, whatever they are for. `price_request_day` counts them under one database lock, so a
   restart starts neither limit again, and two instances of the sync service share them.
@@ -200,14 +251,19 @@ The number of requests depends on the list of assets, never on customers or on c
   and at a start, and ask for each of its 15 series at most once per run, only while it has a hole: at most 2,160 requests
   a day, reached only while the source fails or lacks points all day.
 - The bound of the history is therefore 2,520 requests on any day, the first ones included.
+- Reloads of all accounts together, failed requests included: at most 240 in a UTC day on top, of which at most 120 for
+  the current prices. They are counted in `price_request_day` under the same lock (`count` has all, `reloads` theirs) and
+  take nothing of the 360. They do not wait for the limit of a minute, but count for it, so a history request of the job
+  waits instead. One reload costs at most two requests, and the same thing is not asked again within 60 s, the cache of
+  the proxy: a reload within that pause ends as `failed` with `limit` ("Reload").
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
-| Case                                                                        | Current prices | History | A day | In 30 days |
-| --------------------------------------------------------------------------- | -------------- | ------- | ----- | ---------- |
-| the provider answers, the cache is filled, with or without reloads          | 1,440          | 2,520   | 3,960 | 118,800    |
-| the provider fails, the cache stays unfilled, no reloads                    | 2,880          | 2,520   | 5,400 | 162,000    |
-| the provider fails, the cache stays unfilled, reloads are asked for all day | 5,760          | 2,520   | 8,280 | 248,400    |
+| Case                                                                                              | Current prices | History | Reloads | A day | In 30 days |
+| ------------------------------------------------------------------------------------------------- | -------------- | ------- | ------- | ----- | ---------- |
+| the provider answers, the cache is filled, with or without reloads of the current prices          | 1,440          | 2,520   | 240     | 4,200 | 126,000    |
+| the provider fails, the cache stays unfilled, no reloads of the current prices                    | 2,880          | 2,520   | 240     | 5,640 | 169,200    |
+| the provider fails, the cache stays unfilled, reloads of the current prices are asked for all day | 5,760          | 2,520   | 240     | 8,520 | 255,600    |
 
 `test/sync/prices.spec.ts` computes the bounds of the first two rows from the constants of the code, and runs the history
 job for days with a source that always fails: no day has more than 360 requests. `test/sync/price-reloads.spec.ts` holds
@@ -216,8 +272,8 @@ the 5,760 of the third row to the constant of the gap.
 Each request costs one credit of the provider, whatever the number of coins it names. The key of DFX is on the Analyst
 plan with 500,000 credits a month for the whole account, which this service shares with the DFX API. On 2026-12-31 the
 account had used 506,457 of them, about 20,900 a day, of which this service caused about 1,430: the plan has no room to
-spare. The assets other than Bitcoin add to that only their history, as the request for the current prices was there
-before them:
+spare. The reloads add at most 30 × 240 = 7,200 in 30 days. The assets other than Bitcoin add to that only their history,
+as the request for the current prices was there before them:
 
 |                   | Expected                                    | At most           |
 | ----------------- | ------------------------------------------- | ----------------- |
@@ -303,6 +359,10 @@ that brings everything missed in between.
     `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
     compares with the state told before. When the first read after the start fails, or prices are stored during it, the
     process cannot know what the apps have read, and names every asset once.
+  - The stream sends `ready` without waiting for the first read of the watch, so an app may read an answer before the
+    watch knows any. The first read therefore compares with the start of the watch, not with itself: an answer that
+    time alone changed between the start and that read, for example a price an app read as `known` that crossed its
+    limit meanwhile, is named in an event then.
   - Its reads would also repair a notification that was lost. Every read, whatever started it, compares the rows of each
     asset with the read before. When those of an asset differ and no notification named that asset, nor does within a
     second, it logs `asset price event missed` with the assets, at most ten by name. Neither a notification of another
@@ -366,18 +426,21 @@ The account is over its monthly credits already ("Request budget"), so the push 
 not built here. Point 7 applies to this path: before a merge it asks for the source, the evidence and the fastest way that
 remains, as this section states them, and for a decision on the gap.
 
-## Reload
+## Reload of the current prices
 
 Point 4 of the hard rule: a reload in the app starts a fresh comparison with the source, and the app shows that it runs
 until its result has arrived. The routes are `POST` and `GET /v1/wallet/prices/reload` (README.md, "Reload of the
-prices"); they work like the reload of the contract state, with a table, a channel and a budget of their own.
+current prices"); they work like the reload of the contract state, with a table, a channel and a budget of their own.
+It is the reload of the current prices of all assets at once, beside the reload of the price and the history of one
+asset ("Routes", "Reload"), which has its own routes, table, job and limits.
 
 - **Request.** `POST` writes the row of the account in `asset_price_reload` (migration
   `1799561700000-AssetPriceReload`) and sends `NOTIFY asset_price_reload` with the time of the request
   (`PRICE_RELOAD_KEY`), in one statement. It answers 202 at once and reaches no source. The database accepts 4 requests
   of an account in 60 seconds (`PRICE_RELOADS_PER_MINUTE`) and refuses the next one, which the route answers with 429
   `PriceReloadRateLimited`.
-- **Comparison.** The sync service listens on that channel with a connection of its own. A notification that names a
+- **Comparison.** The sync service listens on that channel with the `LISTEN` connection of its prices part, which also
+  hears the reloads of an asset. A notification that names a
   request starts `price-quotes` at once, or right after its current run. The run reads the pending requests before it
   asks the source, within the second it also gives the list of the assets (`SOURCES_TIMEOUT_MS`): a database that does
   not answer never keeps the price of Bitcoin from being asked for. It is the same single request as every 30 s, for
@@ -385,7 +448,8 @@ prices"); they work like the reload of the contract state, with a table, a chann
 - **Gap.** While reloads are asked for, a request for the current prices begins at least 15 s after the one before
   (`RELOAD_GAP_MS`); the run waits for the rest of that time and then takes every request made meanwhile along. So all
   accounts together cause at most 4 requests a minute ("Request budget"). The 15 s weigh a reload that is answered
-  soon against what a provider that fails could be asked all day.
+  soon against what a provider that fails could be asked all day. Only a run a notification started waits: the run of
+  the interval comes 30 s after the one before it.
 - **End.** The requests a run found are ended (`done_at`) once the price of Bitcoin of its answer is stored and
   `price-quotes-assets` has stored the prices of the other assets of the same answer, also when no price changed. A run
   whose answer is malformed, whose prices the database refuses, or that asked for Bitcoin alone because the list of the
@@ -419,8 +483,8 @@ Every answer has a `state`, and `reason` says why a price is not known:
 ## Routes
 
 `:asset` is the asset key. A key that is not listed answers 404 `AssetNotFound`. The routes stand under `assets/` because
-paths are matched without regard to case: `prices/BTC/history` is already the Bitcoin route. They need no session; the
-answer is the same for every caller, whichever way an account signs in. Prices are numbers, times are ISO 8601, the times
+paths are matched without regard to case: `prices/BTC/history` is already the Bitcoin route. The price and the history need
+no session; the answer is the same for every caller, whichever way an account signs in. Prices are numbers, times are ISO 8601, the times
 of chart points Unix seconds.
 
 ### GET /v1/wallet/assets/:asset/price
@@ -493,6 +557,104 @@ with `Cache-Control: no-cache`, an error with `no-store`.
   never confirms an answer whose state has changed.
 - Errors: 400 `CurrencyInvalid` and 400 `PeriodInvalid`, checked before the asset, and 404 `AssetNotFound`.
 
+### Reload
+
+`POST /v1/wallet/assets/:asset/price/reload?currency=&period=` asks for a fresh comparison of the current price and of
+the history of that currency and period with their source, and answers 202 at once. It has no body.
+`GET /v1/wallet/assets/:asset/price/reload` answers 200 with the progress of the newest reload of this asset by the
+account. Unlike the prices, both need a session, because the request, its progress and its limit belong to the account.
+Both give the same answer, with `Cache-Control: no-store`:
+
+```json
+{
+  "asset": "ETH",
+  "currency": "chf",
+  "period": "1w",
+  "state": "running",
+  "reason": null,
+  "requestedAt": "2027-01-01T06:10:00.000Z",
+  "doneAt": null
+}
+```
+
+`state` is one of:
+
+- `none`: the account never asked for it. Everything else but `asset` is null.
+- `running`: the comparison has not ended.
+- `unchanged`: it ended, and the source had nothing new.
+- `changed`: it ended, and a current price or a point of the history is new. The event `assets` names the asset as for
+  every other new price.
+- `failed`: it ended without a whole comparison. Prices stored before stay. `reason` is then one of:
+  - `no_source`: nobody can be asked for a price of the asset: it has no source, or the environment has none.
+  - `not_synced`: the price comes from a contract whose state was never stored.
+  - `source_failed`: the source did not answer, or not with a valid answer, or the stored state of the contract is older
+    than 15 minutes.
+  - `no_price`: the source has no price of the asset in this currency, or no history of it.
+  - `limit`: the source was not asked, so nothing was compared. Either the same thing was compared less than 60 s ago,
+    the time the proxy answers from its cache ("What is compared"), or the requests to the source for reloads are used
+    up until 00:00 UTC ("Request budget"). A reload never ends as `unchanged` from an answer that was read before.
+  - `not_stored`: the answer could not be stored.
+
+Errors: 401 `SessionRequired` and `SessionInvalid`, 400 `CurrencyInvalid` and `PeriodInvalid`, 404 `AssetNotFound`, 429
+`AssetReloadRateLimited`, and for the `POST` 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body).
+
+**Password accounts.** Both routes need a session and no key, so a password account (e-mail login) asks for a reload and
+follows it exactly as a PRF account does.
+
+**Live event.** With every accepted request and with its end the streams of the account, and of no other, get
+`changed` with the kind `assetReload` (README.md, "Live events"). It names no asset and no state: the app reads the
+progress again. After `ready` it reads it too, so a lost connection loses nothing.
+
+**Limits.** An account may ask 10 times in 60 seconds and 100 times in 24 hours, over all its assets. A request for the
+currency and period its running reload was asked for joins it: it changes nothing and counts for no limit. Another currency
+or period takes its place, and the end of the former is not told. The trigger of the table decides all this under an
+advisory lock of the account, for every instance of wallet-api together.
+
+**Name of a request.** The trigger gives every accepted request a random ID (`request_id`) that no other request ever
+has, and the job finds and ends a request by it. The time alone cannot name one: the time a row had before its account
+asked again is free, and where the clock of the database stands or repeats another request gets it. A run that read the
+first one would then end the other with its result.
+
+**Locks.** No request waits for another account. The trigger also gives each request a time of its own, by which the
+job orders them and judges a missed notification: it reserves a microsecond with a lock it only tries and takes the next
+one when that is not free, as the reload of the contract state does. The lock of the account can be held only by another request of the same account, for the
+moment of its statement, and its row only by the end of its reload. The request waits at most 200 ms for each
+(`lock_timeout`); then it answers 503 `AssetReloadBusy`, and nothing is written. Two such waits stay within the 500 ms of
+the endpoint (docs/response-time-rule.md). One request of an account is with the database at a time per instance: a
+further one answers the same 503 at once, so an account whose row is locked holds one connection of the pool and not all
+of them.
+
+**What is compared.** The route writes a row of `asset_reload` and nothing else (migration
+`1799561500000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<request_id>:<time of the request>'`, which
+starts the job `price-reload`:
+
+- A market price: one request for the current prices, the same `price-quotes` sends, and one for the history of the
+  series. The reloads of one run share the request for the current prices.
+- The pause: each of the two is sent at most once within 60 s, because the proxy would answer from its cache whatever the
+  source says now. A reload that falls into the pause is not compared for that part: it stores nothing and ends as
+  `failed` with the reason `limit`, as one does that the budget of the day has no request left for. No answer read before
+  stands in for the request, neither that of an earlier reload nor that of `price-quotes`. So `unchanged` always says
+  that the source was asked for this reload and had nothing new, and a reload never renews the time by which a route
+  judges a price as fresh without an answer of the source. After a failed request the next reload asks again at once.
+- FPS and WFPS: the market price of ZCHF is compared like that, and their price derived anew from the stored contract
+  state, which the EVM jobs keep with every block ("Contract": a derivation stores only while what it read is still
+  stored; the reload then reads and derives again, up to three times, and else ends as `not_stored`). No source has a
+  history of them.
+- On the simulator the same runs without a limit of the day; the pause holds there too.
+
+Reloads of the same series share one comparison, and three series are compared at a time. A request ends only when its
+comparison is stored. One that a restart or a database error cuts off stays pending and is compared again, by the next
+start, connect or run of the safety net.
+
+**Rollout.** The migration adds a table and a column with a default, and changes nothing the former builds write or read.
+The former sync service does not know the table: a request made during the overlap waits until the new one connects. The
+former wallet-api ignores the kind `assetReload`, whose notification names no other.
+
+**Another part of an asset.** The column `part` of `asset_reload` says what is compared. Today it is `price` alone. The
+balances behind the position of an asset can use the same table, limits, channel and live event: a migration allows
+another value in the check `asset_reload_part`, a route beside the position writes it, and a job takes the notifications
+with its prefix. The job `price-reload` ignores other parts.
+
 ### Bitcoin routes
 
 `GET /v1/wallet/prices`, `GET /v1/wallet/prices/btc/history` and `GET /v1/wallet/prices/btc/value` read the same rows as
@@ -502,7 +664,8 @@ the routes above, with limits of their own that do not look at the source time; 
 
 Each route has the default maximum of 500 ms for the request and for every statement, and a row in
 [response-times.csv](response-times.csv). Statements are bounded by the primary keys: a price reads its source, at most 3
-prices and at most one contract answer, a chart its source, one series and the 3 current prices. The sync service finds
+prices and at most one contract answer, a chart its source, one series and the 3 current prices. A reload reads the source
+and the few rows of its account; its lock is held only for the one statement that writes the request. The sync service finds
 the newest point of each series by one index lookup, never by a scan of `price_point`.
 
 ## Adding an asset

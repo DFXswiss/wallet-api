@@ -18,6 +18,8 @@ const BASE_PRICE: Readonly<Record<PriceCurrency, number>> = Object.freeze({ chf:
 /** A coin as the simulator knows it. */
 type SimulatedCoin = { marketId: string; simulatedUsd: number };
 const BITCOIN: SimulatedCoin = { marketId: BITCOIN_MARKET_ID, simulatedUsd: BASE_PRICE.usd };
+/** Bitcoin alone: the coins of the simulator while `price_source` is not there yet (`PriceSchema`). */
+export const SIMULATED_BITCOIN_ONLY: readonly SimulatedCoin[] = [BITCOIN];
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;

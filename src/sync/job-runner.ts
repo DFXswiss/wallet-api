@@ -4,9 +4,9 @@ import { SyncMetrics } from './metrics';
 
 /**
  * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
- * although they were due, for a job that has a budget. `partial` is a run that did only a part of the job's work,
- * between two whole ones: it is no success of the job, so the last success, the last error and the health stay those of
- * the last whole run.
+ * although they were due, for a job that has a budget. `partial` is a run that did only a part of the job's work, between
+ * two whole ones: it is no success of the job, so the last success, the last error and the health stay those of the last
+ * whole run.
  */
 export type JobResult = { lagSeconds?: number; leftOut?: number; partial?: boolean } | void;
 

@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../../src/live-events/live-events.listener';
+import { AssetStateStore } from '../../../src/prices/asset-states';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { HealthServer } from '../../../src/sync/health-server';
 import { JobRunner } from '../../../src/sync/job-runner';
@@ -42,7 +43,6 @@ import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
-import { AssetStateStore } from '../../../src/prices/asset-states';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { NODE_STATE_MAX_AGE_SECONDS, WaystoneLiveService } from '../../../src/waystone/live/live.service';

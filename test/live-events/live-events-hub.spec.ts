@@ -78,7 +78,23 @@ describe('the channel payload', () => {
     }
   });
 
-  it.each(['history', 'fiat', 'portfolio', 'contacts', 'balanceReload'])(
+  it('tells only the account that asked of its reload of an asset', async () => {
+    jest.useFakeTimers();
+    try {
+      const hub = hubWith();
+      const [a, b] = [sink(), sink()];
+      hub.add(A, a);
+      hub.add(B, b);
+      hub.notify(`${A}:assetReload`);
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      expect(a.changed.mock.calls).toEqual([[['assetReload']]]);
+      expect(b.changed).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['history', 'fiat', 'portfolio', 'contacts', 'assetReload', 'balanceReload'])(
     'takes %s for one account only, never for all',
     (kind) => {
       expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });

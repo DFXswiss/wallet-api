@@ -3,8 +3,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
 import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /**
- * The reload of the prices (docs/asset-prices.md, "Reload"): one row per account that asked for a fresh comparison of
- * the current prices with their source. It works like the reload of the contract state
+ * The reload of the current prices (docs/asset-prices.md, "Reload of the current prices"): one row per account that
+ * asked for a fresh comparison of the current prices with their source. It works like the reload of the contract state
  * (`1799555000000-DeuroFrankencoinReload`), with a table, a channel and a budget of its own.
  *
  * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it and sends `NOTIFY

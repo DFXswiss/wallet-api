@@ -4,7 +4,8 @@ import type { SyncLogger } from '../logger';
 
 /**
  * The least time from the start of one request for the current prices to the start of the next one a reload asks for:
- * all accounts together start at most four requests a minute, whatever they ask for (docs/asset-prices.md, "Reload").
+ * all accounts together start at most four requests a minute, whatever they ask for (docs/asset-prices.md, "Reload of
+ * the current prices").
  */
 export const RELOAD_GAP_MS = 15_000;
 
@@ -42,8 +43,8 @@ export class PriceReloadSyncStore {
 }
 
 /**
- * The reloads of the prices between the notification of wallet-api and the quote job (docs/asset-prices.md, "Reload").
- * A notification names a request and starts a run; the run reads the pending requests before it asks the source and
+ * The reloads of the current prices between the notification of wallet-api and the quote job (docs/asset-prices.md,
+ * "Reload of the current prices"). They are no reload of one asset, which `price-reload.ts` compares. A notification names a request and starts a run; the run reads the pending requests before it asks the source and
  * ends them once the prices of its answer are stored. The interval of the job is the safety net: a run that ends a
  * request no notification named, although the listener would have heard it, logs that the event was missed.
  */
@@ -76,6 +77,11 @@ export class PriceReloads {
       // What is forgotten cannot be judged any more, nor can an older request.
       this.judgedAfter = Math.max(this.judgedAfter, Number(oldest));
     }
+  }
+
+  /** Whether a notification named a request that no run ended or found over: only then a run can have started early. */
+  get isAnnounced(): boolean {
+    return this.announced.size > 0;
   }
 
   /** The reloads to end. Forgets the requests that are over, or that a later one of the account replaced. */

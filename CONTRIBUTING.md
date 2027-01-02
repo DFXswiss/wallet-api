@@ -74,9 +74,7 @@ reload of the contract state of `dEUROFrankencoin` with what its contracts hold 
 for one account and once a second for all, and nothing else of the account. The reload of the balances on the chains
 ([README.md](README.md#reload-of-the-balances)) reads the Bitcoin and EVM addresses of the account again,
 and its Spark wallet while a device has a live session, at most four times a minute for one account; not its fiat
-balances. The reload of the current market prices
-([README.md](README.md#reload-of-the-prices)) asks the price source anew, at most four times a minute for
-one account and for all together. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+balances. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
@@ -285,8 +283,8 @@ locally:
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick`,
-  `1799460000000-PriceQuoteSimulated` and `1799535000000-AssetPrice`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick` and
+  `1799460000000-PriceQuoteSimulated`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
@@ -1722,8 +1720,6 @@ Interpretation (the owner may correct it):
   Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"); Production never runs it.
   Its current prices are stored as simulated (`price_quote.simulated`). New code that reads a current price to compute or
   to answer a rate for an amount of a mainnet asset refuses a simulated one with 503 `PricesNotSynced`.
-  `GET /v1/wallet/assets/:asset/price`, which computes no amount, withholds the simulated current price of a real asset
-  as `null` with the reason `simulated`, so code that reads it through `AssetPriceService` gets no price to compute with.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):

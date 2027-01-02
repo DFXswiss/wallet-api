@@ -150,6 +150,7 @@ describe('the price simulator', () => {
         asset: 'btc',
         quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
         sourceTime: new Date(NOW - 25_000),
+        readAt: new Date(NOW),
       },
     ]);
     asked.mockClear();

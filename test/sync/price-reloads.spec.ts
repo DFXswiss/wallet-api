@@ -6,13 +6,13 @@ import { UNLIMITED } from '../../src/sync/prices/history-budget';
 import { HttpJsonClient } from '../../src/sync/prices/http-json';
 import { readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { ANNOUNCED_MAX, PriceReloadSyncStore, PriceReloads, RELOAD_GAP_MS } from '../../src/sync/prices/price-reloads';
+import { PriceSchema } from '../../src/sync/prices/price-schema';
 import { AssetQuotes, PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
 import {
   ASSET_QUOTE_JOB,
   QUOTE_JOB,
   SOURCES_TIMEOUT_MS,
   priceJobs,
-  pricesModule,
   pricesModuleWith,
 } from '../../src/sync/prices/prices.module';
 import type { SyncContext } from '../../src/sync/sync-app';
@@ -99,6 +99,15 @@ describe('the price reloads between the notification and the quote job', () => {
     store.complete.mockResolvedValueOnce(['20']);
     await reloads.complete(['20']);
     expect(log.entries).toEqual(missed(1));
+  });
+
+  it('knows whether a notification named a request that no run has looked for', async () => {
+    const { reloads } = tracker([]);
+    expect(reloads.isAnnounced).toBe(false);
+    reloads.requested('20');
+    expect(reloads.isAnnounced).toBe(true);
+    await reloads.pending();
+    expect(reloads.isAnnounced).toBe(false);
   });
 
   it('asks the database for nothing when no reload is to end', async () => {
@@ -313,7 +322,11 @@ describe('the prices module and the reloads', () => {
   function context(environment: string, env: Record<string, string | undefined> = ENV) {
     const log = new MemoryLogger();
     const pending: string[] = [];
+    const schema = { migrated: true };
     const query = jest.fn(async (sql: string, _params?: readonly unknown[]) => {
+      if (sql.includes('pg_attribute')) {
+        return { rows: schema.migrated ? [{}] : [] };
+      }
       if (sql.includes('UPDATE "asset_price_reload"')) {
         return { rows: pending.splice(0).map((key) => ({ key })) };
       }
@@ -334,8 +347,9 @@ describe('the prices module and the reloads', () => {
       clients.push(new FakeListenClient());
       return clients[clients.length - 1];
     };
-    return { value, log, query, trigger, pending, clients, urls, listenClient };
+    return { value, log, query, trigger, pending, schema, clients, urls, listenClient };
   }
+  const quoteStarts = (trigger: jest.Mock) => trigger.mock.calls.filter(([job]) => job === QUOTE_JOB);
   const settle = async () => {
     for (let turn = 0; turn < 50; turn += 1) {
       await Promise.resolve();
@@ -349,16 +363,16 @@ describe('the prices module and the reloads', () => {
     'listens for reloads with %s and starts the quote job for each one it is told of',
     async (_case, environment, env) => {
       const { value, trigger, clients, urls, listenClient } = context(environment, env);
-      const module = await pricesModuleWith({ listenClient })(value);
+      const module = await pricesModuleWith(listenClient)(value);
       await module.start!();
       await settle();
+      // The one connection of the module, which also hears the reloads of an asset.
       expect(urls).toEqual(['postgres://sync@db/wallet']);
-      expect(clients[0].queries[0]).toBe(`LISTEN "${ASSET_PRICE_RELOAD_CHANNEL}"`);
+      expect(clients[0].queries).toContain(`LISTEN "${ASSET_PRICE_RELOAD_CHANNEL}"`);
       // The connect itself names no request: the interval finds what was asked before.
-      expect(trigger).not.toHaveBeenCalled();
+      expect(quoteStarts(trigger)).toEqual([]);
       clients[0].emit('notification', { channel: ASSET_PRICE_RELOAD_CHANNEL, payload: '1700000000000001' });
-      expect(trigger).toHaveBeenCalledTimes(1);
-      expect(trigger).toHaveBeenCalledWith(QUOTE_JOB);
+      expect(quoteStarts(trigger)).toEqual([[QUOTE_JOB]]);
       await module.stop!();
       expect(clients[0].ended).toBe(true);
     },
@@ -372,11 +386,11 @@ describe('the prices module and the reloads', () => {
     jest.useFakeTimers({ now: NOW });
     try {
       const { value, log, query, pending, listenClient } = context('prd');
-      const module = await pricesModuleWith({ listenClient })(value);
+      const module = await pricesModuleWith(listenClient)(value);
       // The listener heard everything from the time 10 on.
       const client = new FakeListenClient();
       client.time = '10';
-      const heard = await pricesModuleWith({ listenClient: () => client })(value);
+      const heard = await pricesModuleWith(() => client)(value);
       await heard.start!();
       await settle();
       pending.push('20', '30');
@@ -405,25 +419,81 @@ describe('the prices module and the reloads', () => {
     jest.spyOn(PriceWriter.prototype, 'sources').mockResolvedValue([BTC]);
     jest.useFakeTimers({ now: NOW });
     try {
-      const { value, listenClient } = context('prd');
-      const { jobs, stopping } = await pricesModuleWith({ listenClient })(value);
+      const { value, clients, listenClient } = context('prd');
+      const { jobs, start, stopping, stop } = await pricesModuleWith(listenClient)(value);
+      await start!();
+      await settle();
       await jobs[0].run();
+      // A run that no notification started keeps no gap: it is that of the interval.
+      await jobs[0].run();
+      clients[0].emit('notification', { channel: ASSET_PRICE_RELOAD_CHANNEL, payload: '20' });
       let ended = false;
-      const second = jobs[0].run().then(() => (ended = true));
+      const third = jobs[0].run().then(() => (ended = true));
       await jest.advanceTimersByTimeAsync(RELOAD_GAP_MS - 1000);
       expect(ended).toBe(false);
       stopping!();
       await jest.advanceTimersByTimeAsync(0);
-      await second;
+      await third;
       expect(ended).toBe(true);
+      await stop!();
     } finally {
       jest.useRealTimers();
       jest.restoreAllMocks();
     }
   });
 
-  it('is the module the sync service builds, with the connection of pg', () => {
-    const { value } = context('loc', {});
-    expect(pricesModule(value)).toEqual({ jobs: [] });
+  it('reads no request before the migration of the reload has run, and needs no restart after it', async () => {
+    jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin: every(88_000) });
+    jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(new Date(NOW));
+    jest.spyOn(PriceWriter.prototype, 'sources').mockResolvedValue([BTC]);
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const { value, log, query, pending, schema, listenClient } = context('prd');
+      const reads = () => query.mock.calls.filter(([sql]) => sql.includes('"asset_price_reload"'));
+      schema.migrated = false;
+      const { jobs } = await pricesModuleWith(listenClient)(value);
+      pending.push('20');
+      // The sync service started before wallet-api ran the migration: the price of Bitcoin is stored as before it.
+      await expect(jobs[0].run()).resolves.toEqual({ lagSeconds: 0 });
+      expect(reads()).toEqual([]);
+      expect(pending).toEqual(['20']);
+      expect(log.messages('warn')).toEqual([]);
+      schema.migrated = true;
+      await jest.advanceTimersByTimeAsync(RELOAD_GAP_MS);
+      await jobs[0].run();
+      expect(reads()).toHaveLength(2);
+      expect(pending).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('hears no reload of the current prices where no quote job runs', async () => {
+    const { value, trigger, clients, listenClient } = context('loc', {});
+    const module = await pricesModuleWith(listenClient)(value);
+    expect(module.jobs.map((job) => job.name)).not.toContain(QUOTE_JOB);
+    await module.start!();
+    await settle();
+    expect(clients[0].queries).not.toContain(`LISTEN "${ASSET_PRICE_RELOAD_CHANNEL}"`);
+    expect(quoteStarts(trigger)).toEqual([]);
+    // No run pauses there: the stop of the service ends none.
+    module.stopping!();
+    await module.stop!();
+  });
+});
+
+describe('the schema of the reload of the current prices', () => {
+  it('asks the catalog until the table is there, then keeps the yes', async () => {
+    let isThere = false;
+    const db = new RecordingDb(() => (isThere ? [{}] : []));
+    const schema = new PriceSchema(db);
+    await expect(schema.accountReloads()).resolves.toBe(false);
+    isThere = true;
+    await expect(schema.accountReloads()).resolves.toBe(true);
+    await expect(schema.accountReloads()).resolves.toBe(true);
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[0].sql).toContain('pg_attribute');
+    expect(db.calls[0].params).toEqual(['asset_price_reload', 'done_at']);
   });
 });

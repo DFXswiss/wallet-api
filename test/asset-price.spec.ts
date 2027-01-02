@@ -35,9 +35,10 @@ describe('the current price of an asset', () => {
       simulated: false,
       testValue: false,
     });
-    expect(store.source).toHaveBeenCalledWith('ETH');
-    expect(store.quotes).toHaveBeenCalledWith('ETH');
-    expect(store.contractQuote).not.toHaveBeenCalled();
+    // One read of the store has everything the answer shows; no second one can see another state.
+    expect(store.current.mock.calls).toEqual([['ETH']]);
+    expect(store.source).not.toHaveBeenCalled();
+    expect(store.quotes).not.toHaveBeenCalled();
   });
 
   it('answers a missing currency as null and is known until its source time is an hour old', async () => {
@@ -98,7 +99,7 @@ describe('the current price of an asset', () => {
       simulated: true,
       testValue: true,
     });
-    expect(test.quotes).toHaveBeenCalledWith('btc');
+    expect(test.current).toHaveBeenCalledWith('test:BTC');
     // A real price beside simulated ones is answered alone.
     const mixed = assetStore({}, { quotes: [...quotes, quote('usd', 2)] });
     expect(await service(mixed).current('ETH', NOW)).toMatchObject({ chf: null, usd: 2, simulated: false });
@@ -153,7 +154,7 @@ describe('the current price of an asset', () => {
     for (const asset of ['', 'a b', '../BTC', 'BTC\u0000', 'A'.repeat(17), 'test:']) {
       await expect(walletCodeAsync(() => service(store).current(asset))).resolves.toMatchObject({ status: 404 });
     }
-    expect(store.source).not.toHaveBeenCalled();
+    expect(store.current).not.toHaveBeenCalled();
   });
 });
 
@@ -328,15 +329,37 @@ describe('PriceStore, per asset', () => {
     await expect(store([]).store.source('XYZ')).resolves.toBeNull();
   });
 
-  it('reads the newest answer of a contract as an exact decimal, or null', async () => {
-    const { query, store: prices } = store([{ price: '1311.09', source_time: ago(0).toISOString(), simulated: false }]);
-    await expect(prices.contractQuote('FPS')).resolves.toEqual({
-      price: '1311.09',
-      sourceTime: ago(0),
-      simulated: false,
+  it('reads the listing, the prices and the exact answer of the contract of an asset in one statement', async () => {
+    const listing = { price_asset: 'FPS', source: 'contract', quote_asset: 'ZCHF', test_value: false };
+    const times = { sourceMs: String(NOW - 20_000), syncedMs: NOW - 10_000 };
+    const { query, store: prices } = store([
+      {
+        ...listing,
+        quotes: [{ currency: 'chf', price: 1312.4, ...times, simulated: false }],
+        contract: { price: '1311.09', sourceMs: NOW, simulated: false },
+      },
+    ]);
+    await expect(prices.current('WFPS')).resolves.toEqual({
+      listed: { priceAsset: 'FPS', source: 'contract', quoteAsset: 'ZCHF', testValue: false },
+      quotes: [{ currency: 'chf', price: 1312.4, sourceTime: ago(20_000), syncedAt: ago(10_000), simulated: false }],
+      contract: { price: '1311.09', sourceTime: ago(0), simulated: false },
     });
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_contract_quote"'), ['FPS']);
-    await expect(store([]).store.contractQuote('FPS')).resolves.toBeNull();
+    expect(query).toHaveBeenCalledTimes(1);
+    const [[sql, params]] = query.mock.calls as unknown as [[string, unknown[]]];
+    expect(params).toEqual(['WFPS']);
+    for (const table of ['price_source', 'price_quote', 'price_contract_quote']) {
+      expect(sql).toContain(`FROM "${table}"`);
+    }
+    // Without a contract, and an asset that is not listed.
+    const market = store([{ ...listing, source: 'market', quote_asset: null, quotes: [], contract: null }]);
+    await expect(market.store.current('ETH')).resolves.toMatchObject({ quotes: [], contract: null });
+    await expect(store([]).store.current('XYZ')).resolves.toBeNull();
+  });
+
+  it('reads through a query runner as it is: the snapshot is that of whoever opened it', async () => {
+    const { query, store: prices } = store([]);
+    await expect(prices.snapshot((inner) => inner.quotes('ETH'))).resolves.toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it.each([

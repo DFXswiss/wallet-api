@@ -24,7 +24,7 @@ its node (section "Events of the Waystone jobs"), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
 signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
-requested, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+requested, the reload of an asset's price, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -115,9 +115,13 @@ skips the write of an account that has used its budget. Any other request gets a
 for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and an ID that no other request ever gets
 (`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`). A reload of the
 balances is a request row of the same form, without that ID, in a table of its own (`balance_reload`, migration
-`1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles. A reload of the prices
-is a request row of the same form, without that ID, in a table of its own (`asset_price_reload`, migration
-`1799561700000-AssetPriceReload`, `test/price-reload.db-spec.ts`), with the same rights of both roles.
+`1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
+The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
+`test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
+`reason`, and the trigger the rest, also the `request_id` that names a request to the job. A reload of the current
+prices is a request row of the form of the reload of the balances, without that ID, in a table of its own
+(`asset_price_reload`, migration `1799561700000-AssetPriceReload`, `test/price-reload.db-spec.ts`), with the same rights
+of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -167,6 +171,7 @@ same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live e
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
 `price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
+An accepted reload of an asset and its end do so for the account that asked (migration `1799561500000-AssetReload`).
 The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every
@@ -302,7 +307,7 @@ WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin
 ```
 
 Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
-it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+it then has no price job but `price-reload`, which ends each reload as failed, and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
 stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
@@ -314,9 +319,10 @@ series of every asset; where another asset differs from Bitcoin, asset-prices.md
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
 defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
-hard rule"). A reload an account asked for starts `price-quotes` before its interval: the service listens for
-`NOTIFY asset_price_reload` on a connection of its own, lets such requests begin at least 15 s apart, and ends the
-reloads a run found once the prices of its answer are stored (asset-prices.md, "Reload").
+hard rule"). A reload of the current prices an account asked for starts `price-quotes` before its interval: the service
+listens for `NOTIFY asset_price_reload` on the `LISTEN` connection of its prices part, lets such requests begin at least
+15 s apart, and ends the reloads a run found once the prices of its answer are stored (asset-prices.md, "Reload of the
+current prices").
 
 | Job                     | Interval             | Writes                                                                                                         |
 | ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -325,19 +331,26 @@ reloads a run found once the prices of its answer are stored (asset-prices.md, "
 | `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
 | `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
 | `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF (asset-prices.md, "Contract")   |
+| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s     |
 | `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
 `last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
 a price without it is malformed, and so is one with a time before 2009 or more than an hour ahead. Any other source time
-ahead of the database's clock is taken as its now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
+ahead of the time its answer was read at is taken as that time, whenever the price is written, so no price is stored for
+a time it was not yet known at (asset-prices.md, "Sync jobs"). With the proxy's 60 s cache that is about one row a minute
 per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 
 `price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
-only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`.
+only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`,
+which is the time the answer was read at and never moves back.
+
+The service can start before the migrations of the asset prices have run. The jobs of Bitcoin then write as before
+them, and every other job of this table waits without a read or a write and ends its runs as `partial`, until the
+catalog shows the migrations (asset-prices.md, "Sync jobs", "Before the migrations").
 A series point at a source time it already holds keeps its price, so a current price fetched again for a source time
 already stored changes none of them.
 
@@ -2474,8 +2487,8 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 
 - `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `partial` for a run that
   did only a part of its job's work and is no success of it), `wallet_sync_job_duration_seconds`,
-  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and
-  for `price-history-assets` `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
+  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for `price-history-assets`
+  `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection

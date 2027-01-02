@@ -1,21 +1,30 @@
+import { ASSET_RELOAD_CHANNEL } from '../../migrations/1799561500000-AssetReload';
 import { ASSET_PRICE_RELOAD_CHANNEL } from '../../migrations/1799561700000-AssetPriceReload';
 import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import type { SyncModuleFactory } from '../sync-app';
+import type { SyncModule, SyncModuleFactory } from '../sync-app';
 import { CONTRACT_PRICE_JOB, ContractPriceStore, MARKET_PRICES_EVENT, contractPriceJob } from './contract-prices';
-import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
-import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
-  BITCOIN_MARKET_ID,
-  PriceSyncConfig,
-  historyUrl,
-  quoteUrlOf,
-  readPriceSyncConfig,
-  servesEveryCoin,
-} from './price-config';
-import { parseMarketChart, parseSimplePrice } from './price-parsers';
+  BudgetAnswer,
+  RequestBudget,
+  UNLIMITED,
+  UNLIMITED_RELOADS,
+  historyBudget,
+  reloadBudget,
+} from './history-budget';
+import { CoinNotFoundError, HttpJsonClient } from './http-json';
+import { askChart, askQuotes } from './market-source';
+import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
+import { parseSimplePrice } from './price-parsers';
+import {
+  PRICE_RELOAD_JOB,
+  PRICE_RELOAD_PREFIX,
+  PriceReloadDependencies,
+  PriceReloadJob,
+  PriceReloadStore,
+} from './price-reload';
 import { PriceReloadSyncStore, PriceReloads, RELOAD_GAP_MS } from './price-reloads';
 import {
   HOLE_STEPS,
@@ -26,8 +35,10 @@ import {
   missingPoints,
   seriesHoles,
 } from './price-series';
+import { PriceSchema, afterMigration } from './price-schema';
 import {
   PriceSimulator,
+  SIMULATED_BITCOIN_ONLY,
   SIMULATED_PRICE_CONFIG,
   SIMULATED_PRICE_ENVIRONMENTS,
   simulatedPrice,
@@ -59,18 +70,7 @@ export const UNFILLED_RETRY_MS = 24 * 60 * 60 * 1000;
 export const FAILED_RETRY_MS = 60 * 60 * 1000;
 export const FAILED_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
 
-/** The value of `{days}` per period, asked when a series has a hole. */
-export const HISTORY_DAYS: Readonly<Record<PricePeriod, string>> = Object.freeze({
-  '1d': '1',
-  '1w': '7',
-  '1m': '30',
-  '1y': '365',
-  all: 'max',
-});
-
-/** Largest answers read. CoinGecko `days=max` (prices, market caps, volumes) stays well below 4 MiB. */
-export const QUOTE_MAX_BYTES = 64 * 1024;
-export const HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+export { HISTORY_DAYS, HISTORY_MAX_BYTES, QUOTE_MAX_BYTES } from './market-source';
 
 /** The jobs of Bitcoin; the first one also asks for the prices of the other assets, in the same request. */
 export const QUOTE_JOB = 'price-quotes';
@@ -93,12 +93,19 @@ export type PriceJobTools = {
   retry(job: string, afterMs: number, event?: JobEvent): void;
   /** Prices of the other assets were stored with this sync time: what is derived from them follows. */
   stored?(syncedAt: Date): void;
+  /** The source answered the request for the current prices. */
+  answered?(body: unknown): void;
   /** Whether the service is stopping: the history of the other assets then ends its run. */
   stopping?(): boolean;
   /**
-   * The reloads accounts asked for (docs/asset-prices.md, "Reload"): read before the source is asked and ended once the
-   * prices of its answer are stored. With them a request for the current prices begins at least `RELOAD_GAP_MS` after
-   * the one before it.
+   * Whether the migrations of the asset prices have run (`PriceSchema.reloads`); absent where they always have. Until
+   * then the jobs of Bitcoin work as before them, and those of the other assets wait (`afterMigration`).
+   */
+  migrated?(): Promise<boolean>;
+  /**
+   * The reloads of the current prices accounts asked for (docs/asset-prices.md, "Reload of the current prices"): read
+   * before the source is asked and ended once the prices of its answer are stored. With them a request for the current
+   * prices begins at least `RELOAD_GAP_MS` after the one before it.
    */
   reloads?: Pick<PriceReloads, 'pending' | 'complete' | 'pause'>;
   now?: () => number;
@@ -116,10 +123,10 @@ type AssetJobContext = {
 };
 
 /**
- * An answer of the quote job, for the prices of the assets but Bitcoin in it, and the reloads that end once these prices
- * are stored.
+ * An answer of the quote job, for the prices of the assets but Bitcoin in it, when it was read, and the reloads of the
+ * current prices that end once these prices are stored.
  */
-type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; reloads: readonly string[] };
+type QuoteAnswer = { body: unknown; assets: readonly PriceSource[]; readAt: Date; reloads: readonly string[] };
 
 /** The event of an answer, told by its number. */
 export const QUOTE_ANSWER_EVENT = 'answer';
@@ -145,8 +152,13 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
  */
 export function priceJobs(config: PriceSyncConfig, client: Client, writer: Writer, tools: PriceJobTools): SyncJob[] {
   const now = tools.now ?? Date.now;
+  const migrated = tools.migrated ?? (async () => true);
+  // Before the migration there is no list of the assets: Bitcoin is asked for alone, as before it.
   const assets = async () =>
-    servesEveryCoin(config) ? (await writer.sources()).filter((source) => source.asset !== PRICE_ASSET) : [];
+    servesEveryCoin(config) && (await migrated())
+      ? (await writer.sources()).filter((source) => source.asset !== PRICE_ASSET)
+      : [];
+  const waiting = (job: SyncJob) => (tools.migrated ? afterMigration(job, migrated, tools.log) : job);
   const context: AssetJobContext = { config, client, writer, tools, now, assets };
   const assetQuotes = assetQuoteJob(context);
   const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS, 'list of the assets');
@@ -181,27 +193,31 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           return [];
         }),
       ]);
-      const url = quoteUrlOf(config.quoteUrl, [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)]);
+      const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
       askedAt = now();
-      const body = await client.getJson(url, config.access, QUOTE_MAX_BYTES);
+      const body = await askQuotes({ config, client }, marketIds);
+      // The read time of every price of the answer, also of those the job of the other assets stores later.
+      const readAt = new Date(now());
+      tools.answered?.(body);
       // A run that compared only Bitcoin because the list could not be read ends no reload.
       let ended: readonly string[] = [];
       try {
-        const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, now());
+        const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, readAt.getTime());
         if (!parsed) {
           throw new Error('malformed price answer');
         }
-        // The writer takes a source time ahead of the database's clock as its now.
-        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: parsed.quotes, sourceTime: parsed.sourceTime }]);
+        const { quotes: prices, sourceTime } = parsed;
+        // The writer takes a source time ahead of the read time as that time.
+        await writer.saveQuotes([{ asset: PRICE_ASSET, quotes: prices, sourceTime, readAt }]);
         ended = isListed ? pending : [];
         if (others.length === 0) {
           // No other asset: the comparison is complete with the price of Bitcoin.
           await reloads?.complete(ended);
         }
-        return { lagSeconds: lag(now(), Math.min(parsed.sourceTime.getTime(), now()) / 1000) };
+        return { lagSeconds: lag(now(), Math.min(sourceTime.getTime(), readAt.getTime()) / 1000) };
       } finally {
         // Not awaited, and also without a price of Bitcoin; the reloads go along only with one.
-        assetQuotes.take({ body, assets: others, reloads: ended });
+        assetQuotes.take({ body, assets: others, readAt, reloads: ended });
       }
     },
   };
@@ -226,9 +242,9 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           const holes = seriesHoles(points, period, nowSeconds);
           const known = unfillable.get(`${currency}/${period}`);
           if (holes.some((hole) => isAskedEveryRun(hole) || !known?.has(hole))) {
-            const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
-            const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES)).points;
-            const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
+            const bitcoin = { asset: PRICE_ASSET, marketId: BITCOIN_MARKET_ID };
+            const chart = await askChart({ config, client }, bitcoin, currency, period, tools.log, now);
+            const added = missingPoints(points, chart.points, PERIOD_STEP_SECONDS[period], nowSeconds);
             await writer.addPoints(PRICE_ASSET, currency, period, added, PERIOD_STEP_SECONDS[period]);
             if (from !== null && added.length > 0) {
               // A point kept from before a stop is no longer the newest once the period is filled.
@@ -252,7 +268,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       return stalest < Infinity ? { lagSeconds: lag(now(), stalest) } : {};
     },
   }));
-  return [quotes, ...history, assetQuotes.job, assetHistoryJob(context)];
+  return [quotes, ...history, waiting(assetQuotes.job), waiting(assetHistoryJob(context))];
 }
 
 /**
@@ -283,7 +299,7 @@ function withinTime<T>(read: () => Promise<T>, ms: number, what: string): () => 
  * could store none of the prices it got fails. An answer whose own start never came was left to the interval, the safety
  * net, or to the start of another one: the run that stores it logs that the event was missed.
  */
-function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
+function assetQuoteJob({ writer, tools }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
   let waiting: (QuoteAnswer & { id: number }) | null = null;
   let taken = 0;
   // The answers the job was started for, but those before the last one it took up.
@@ -347,18 +363,19 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (!waiting) {
         return;
       }
-      const { id, body, assets, reloads } = waiting;
+      const { id, body, assets, readAt, reloads } = waiting;
       waiting = null;
       const troubles = new Map<string, string>();
       const prices: AssetQuotes[] = [];
       for (const { asset, marketId } of assets) {
         try {
-          const parsed = parseSimplePrice(body, marketId, true, now());
+          // Judged and stored by the time the answer was read, not by the time this run got to it.
+          const parsed = parseSimplePrice(body, marketId, true, readAt.getTime());
           if (!parsed) {
             troubles.set(asset, 'the price source has no price');
             continue;
           }
-          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime });
+          prices.push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime, readAt });
           if (parsed.missing.length > 0) {
             troubles.set(asset, `the price source has no price in ${parsed.missing.join(', ')}`);
           }
@@ -434,12 +451,7 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
       return;
     }
     try {
-      const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period], marketId));
-      const chart = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES), true, now());
-      if (chart.leftOut > 0) {
-        const fields = { asset, currency, period, leftOut: chart.leftOut };
-        tools.log.warn('malformed points of a price history left out', fields);
-      }
+      const chart = await askChart({ config, client }, { asset, marketId }, currency, period, tools.log, now);
       const added = missingPoints(points, chart.points, step, nowSeconds);
       await writer.addPoints(asset, currency, period, added, step);
       if (from !== null && added.length > 0) {
@@ -532,17 +544,15 @@ function simulatedMarksJob(writer: Pick<PriceWriter, 'markSimulated'>): SyncJob 
 
 /**
  * The prices part of the sync service. A configured price source is always the one asked. Without one, `dev` and `stg`
- * run the same jobs on the price simulator, whose prices are stored as simulated; `prd` and `loc` have no jobs and warn:
- * the price routes answer that no price is known while none is stored, and stored prices go stale.
+ * run the same jobs on the price simulator, whose prices are stored as simulated; `prd` and `loc` have only the job of
+ * the reloads, which ends each as failed, and warn: the price routes answer that no price is known while none is stored,
+ * and stored prices go stale.
+ *
+ * The reloads are asked for by wallet-api: a `LISTEN` connection of this module starts their job with each request.
  */
-export function pricesModuleWith(options: { listenClient?: ListenClientFactory } = {}): SyncModuleFactory {
+export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModuleFactory {
   return ({ env, config, db, log, metrics, trigger }) => {
     const prices = readPriceSyncConfig(env);
-    const simulates = !prices && SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment);
-    if (!prices && !simulates) {
-      log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-      return { jobs: [] };
-    }
     const retry = (job: string, afterMs: number, event?: JobEvent) => {
       if (afterMs > 0) {
         setTimeout(() => trigger(job, event), afterMs).unref();
@@ -551,44 +561,115 @@ export function pricesModuleWith(options: { listenClient?: ListenClientFactory }
         trigger(job, event);
       }
     };
-    // A reload wallet-api was asked for starts the quote job; its interval finds what no notification named.
-    const reloads = new PriceReloads(new PriceReloadSyncStore(db), log, QUOTE_JOB);
-    const { listenClient } = options;
-    const listener = new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient);
-    listener.on(ASSET_PRICE_RELOAD_CHANNEL, (key) => {
-      // Without a name the listener has just connected: nothing is known to be asked for.
-      if (key !== undefined) {
-        reloads.requested(key);
-        trigger(QUOTE_JOB);
-      }
-    });
-    listener.onListening = (time) => reloads.listening(time);
     let isStopping = false;
-    const tools = { log, retry, reloads, stopping: () => isStopping };
-    const rest = {
-      start: async () => listener.start(),
-      stopping: () => {
-        isStopping = true;
-        reloads.stop();
+    // The sync service runs no migrations and can start before wallet-api has run those of the asset prices.
+    const schema = new PriceSchema(db);
+    const migrated = () => schema.reloads();
+    const tools = { log, retry, stopping: () => isStopping, migrated };
+    const reloadJob = (source: PriceReloadDependencies['source'], stored?: PriceJobTools['stored']) =>
+      new PriceReloadJob({ reloads: new PriceReloadStore(db), source, log, stored, stopping: tools.stopping });
+    // A reload of the current prices an account asked for starts the quote job, whose interval finds what no
+    // notification named. Until `1799561700000-AssetPriceReload` has run there is no request to read.
+    const accountReloads = new PriceReloads(new PriceReloadSyncStore(db), log, QUOTE_JOB);
+    const reloads: PriceJobTools['reloads'] = {
+      pending: async () => ((await schema.accountReloads()) ? accountReloads.pending() : []),
+      complete: (keys) => accountReloads.complete(keys),
+      // Only a notification starts a run before its interval: a run without one keeps no gap.
+      pause: async (ms) => {
+        if (accountReloads.isAnnounced) {
+          await accountReloads.pause(ms);
+        }
       },
-      stop: () => listener.stop(),
+    };
+    /** `quotes` is whether the quote job is among `jobs`: only then a reload of the current prices is heard and ended. */
+    const moduleOf = (jobs: readonly SyncJob[], reload: PriceReloadJob, quotes: boolean): SyncModule => {
+      const listener = reloadListener(
+        new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient),
+        reload,
+        () => trigger(PRICE_RELOAD_JOB),
+      );
+      if (quotes) {
+        accountReloadListener(listener, reload, accountReloads, () => trigger(QUOTE_JOB));
+      }
+      return {
+        jobs: [...jobs, afterMigration(reload, migrated, log)],
+        start: async () => listener.start(),
+        stopping: () => {
+          isStopping = true;
+          accountReloads.stop();
+        },
+        stop: () => listener.stop(),
+      };
+    };
+    // Only `prd` reads the real chain; every other environment has the EVM simulator (`readEvmSyncConfig`).
+    const isChainSimulated = config.environment !== 'prd';
+    const contracts = {
+      store: new ContractPriceStore(db, isChainSimulated),
+      writer: new PriceWriter(db, isChainSimulated, schema),
     };
     if (prices) {
-      const writer = new PriceWriter(db);
+      const writer = new PriceWriter(db, false, schema);
+      const client = new HttpJsonClient();
       const stored = (syncedAt: Date) =>
         trigger(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
-      const jobs = priceJobs(prices, new HttpJsonClient(), writer, { ...tools, stored, budget: historyBudget(writer) });
-      // Only `prd` reads the real chain; every other environment has the EVM simulator (`readEvmSyncConfig`).
-      const simulated = config.environment !== 'prd';
-      const contracts = contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated), log);
-      return { jobs: [...jobs, contracts], ...rest };
+      const reload = reloadJob({ config: prices, client, writer, budget: reloadBudget(writer), contracts }, stored);
+      const budget = historyBudget(writer);
+      const jobs = priceJobs(prices, client, writer, { ...tools, stored, budget, reloads });
+      const derived = afterMigration(contractPriceJob(contracts.store, contracts.writer, log), migrated, log);
+      return moduleOf([...jobs, derived], reload, true);
     }
-    log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-    const writer = new PriceWriter(db, true);
-    const simulator = new PriceSimulator(() => writer.sources());
-    const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, { ...tools, budget: UNLIMITED });
-    return { jobs: [...jobs, simulatedMarksJob(writer)], ...rest };
+    if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
+      log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
+      const writer = new PriceWriter(db, true, schema);
+      // Until `price_source` is there the simulator knows Bitcoin alone, the one coin that is asked for then.
+      const coins = async () => ((await migrated()) ? writer.sources() : SIMULATED_BITCOIN_ONLY);
+      const source = { config: SIMULATED_PRICE_CONFIG, client: new PriceSimulator(coins) };
+      const jobs = priceJobs(source.config, source.client, writer, { ...tools, budget: UNLIMITED, reloads });
+      const reload = reloadJob({ ...source, writer, budget: UNLIMITED_RELOADS, contracts });
+      return moduleOf([...jobs, afterMigration(simulatedMarksJob(writer), migrated, log)], reload, true);
+    }
+    log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
+    return moduleOf([], reloadJob(null), false);
   };
 }
 
+/**
+ * Lets the notifications of the requests for a reload of the current prices start the quote job, and name them to
+ * `reloads`. The listener tells both kinds of reload the time from which on it hears every request.
+ */
+function accountReloadListener(
+  listener: DatabaseListener,
+  reload: PriceReloadJob,
+  reloads: PriceReloads,
+  start: () => void,
+): void {
+  listener.on(ASSET_PRICE_RELOAD_CHANNEL, (key) => {
+    // Without a name the listener has just connected: nothing is known to be asked for.
+    if (key !== undefined) {
+      reloads.requested(key);
+      start();
+    }
+  });
+  listener.onListening = (time) => {
+    reload.listening(time);
+    reloads.listening(time);
+  };
+}
+
+/** Lets the notifications of the requests for a reload start the job `reload`, and name them to it. */
+function reloadListener(listener: DatabaseListener, reload: PriceReloadJob, start: () => void): DatabaseListener {
+  listener.on(ASSET_RELOAD_CHANNEL, (payload) => {
+    if (payload?.startsWith(PRICE_RELOAD_PREFIX)) {
+      reload.requested(payload.slice(PRICE_RELOAD_PREFIX.length));
+      start();
+    } else if (!payload) {
+      // The listener just connected: any request may have come before. Another part is not for this job.
+      start();
+    }
+  });
+  listener.onListening = (time) => reload.listening(time);
+  return listener;
+}
+
+/** The prices part of the deployed sync service. */
 export const pricesModule: SyncModuleFactory = pricesModuleWith();

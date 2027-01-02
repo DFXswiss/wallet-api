@@ -54,10 +54,16 @@ describe('a start that never reaches a job of the prices', () => {
       return [{ height: String(rows.block!.height), block_time: rows.block!.time }];
     } else if (sql.includes('INSERT INTO "price_quote"')) {
       if (isZchf(params)) {
-        rows.zchfSynced = now;
+        // The sync time of a market price is the time its answer was read at.
+        rows.zchfSynced = (params[5] as Date[])[0].getTime();
       } else if ((params[0] as string[]).includes('FPS')) {
         rows.derived += 1;
       }
+    } else if (sql.includes('INSERT INTO "price_contract_quote"')) {
+      return [{ same: true }];
+    } else if (sql.includes('pg_attribute')) {
+      // The migrations of the asset prices have run.
+      return [{}];
     } else if (sql.includes('FROM "frankencoin_state"')) {
       if (!rows.block) {
         return [];

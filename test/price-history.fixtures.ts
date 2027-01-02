@@ -30,11 +30,19 @@ export function assetStore(
   rows: { quotes?: PriceQuoteRow[]; series?: PriceSeriesRows; contract?: ContractQuoteRow } = {},
 ) {
   const listed = { priceAsset: 'ETH', source: 'market', quoteAsset: null, testValue: false, ...source };
-  return {
+  const priced = listed.priceAsset !== null;
+  const store = {
     ...priceStore(rows.series ?? null, rows.quotes),
     source: jest.fn(async () => (source === null ? null : listed)),
-    contractQuote: jest.fn(async () => rows.contract ?? null),
+    // What one statement reads for the price route: an asset without a price source has no rows.
+    current: jest.fn(async () =>
+      source === null
+        ? null
+        : { listed, quotes: priced ? (rows.quotes ?? []) : [], contract: priced ? (rows.contract ?? null) : null },
+    ),
   };
+  // The stub is one state already: a snapshot reads through it.
+  return { ...store, snapshot: jest.fn(<T>(read: (inner: typeof store) => Promise<T>): Promise<T> => read(store)) };
 }
 
 export function historyService(store: ReturnType<typeof priceStore>): PriceHistoryService {

@@ -50,6 +50,8 @@ export const SYNCED_ASSETS_MAX = 100;
  *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
  *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
+ * - `assetReload`: a reload of an asset by the account was accepted or has ended, which the route of the reload tells
+ *   (the migration `1799561500000-AssetReload`). Its notifications name no other kind either;
  * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
  *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). Its notifications name no other
  *   kind either. A changed balance itself is the kind `chain` or `portfolio`;
@@ -66,6 +68,7 @@ export const LIVE_EVENT_KINDS = [
   'swapAssets',
   'evmHead',
   'contacts',
+  'assetReload',
   'balanceReload',
   'priceReload',
 ] as const;

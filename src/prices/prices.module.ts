@@ -4,6 +4,9 @@ import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { AssetPriceController } from './asset-price.controller';
 import { AssetPriceService } from './asset-price.service';
+import { AssetReloadController } from './asset-reload.controller';
+import { AssetReloadService } from './asset-reload.service';
+import { AssetReloadStore } from './asset-reload.store';
 import { AssetStateStore } from './asset-states';
 import { PriceHistoryController } from './price-history.controller';
 import { PriceHistoryService } from './price-history.service';
@@ -22,15 +25,18 @@ import { PricesService } from './prices.service';
     PriceHistoryController,
     PriceValueController,
     AssetPriceController,
+    AssetReloadController,
     PriceReloadController,
   ],
   providers: [
     PriceStore,
-    PriceReloadStore,
     PricesService,
     PriceHistoryService,
     PriceValueService,
     AssetPriceService,
+    AssetReloadService,
+    AssetReloadStore,
+    PriceReloadStore,
     AssetStateStore,
     WalletFeatureGuard,
   ],

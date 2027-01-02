@@ -78,6 +78,7 @@ import { EvmLiveHeads1799557300000 } from '../migrations/1799557300000-EvmLiveHe
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { WaystoneAddressScan1799561400000 } from '../migrations/1799561400000-WaystoneAddressScan';
+import { AssetReload1799561500000 } from '../migrations/1799561500000-AssetReload';
 import { BalanceReload1799561600000 } from '../migrations/1799561600000-BalanceReload';
 import { AssetPriceReload1799561700000 } from '../migrations/1799561700000-AssetPriceReload';
 import { WaystoneRulesVersion1799561961000 } from '../migrations/1799561961000-WaystoneRulesVersion';
@@ -178,6 +179,7 @@ export const WALLET_MIGRATIONS = [
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
   WaystoneAddressScan1799561400000,
+  AssetReload1799561500000,
   BalanceReload1799561600000,
   AssetPriceReload1799561700000,
   WaystoneRulesVersion1799561961000,

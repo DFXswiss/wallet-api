@@ -455,10 +455,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
-        // Only the listeners of LNURL, OpenCryptoPay and the balance reload took the default listen client, on the
-        // database of the sync service, and all ended.
-        expect(listenClient.mock.calls).toEqual(Array(3).fill([BASE_ENV.SYNC_DATABASE_URL]));
-        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true]);
+        // Only the listeners of LNURL, OpenCryptoPay, the prices and the balance reload took the default listen client,
+        // on the database of the sync service, and all ended.
+        expect(listenClient.mock.calls).toEqual(Array(4).fill([BASE_ENV.SYNC_DATABASE_URL]));
+        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true, true]);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {

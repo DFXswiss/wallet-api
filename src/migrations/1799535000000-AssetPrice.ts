@@ -167,6 +167,9 @@ const updatedFunction = (name: string, key: readonly string[], shown: readonly s
  * so on every environment with a price source, and simulated where that is. The rows of the assets `eur` and `chf`,
  * which are derived from Bitcoin, are never marked.
  *
+ * `price_point.simulated` is the last column added here: the sync service, which can start before this migration has
+ * run, takes it as the sign that all of it has (`PriceSchema`).
+ *
  * The triggers `asset_event_*` on `price_quote`, `price_point` and `price_contract_quote` send a notification on the
  * channel of the live events in the transaction that stores a price, one per asset and change; Postgres folds equal ones
  * of a transaction into one. Triggers, as in `1799210000000-LiveAccountEvents`, so no writer can forget one. They run with the rights of the writer.

@@ -35,8 +35,8 @@ const progressOf = (reload: PriceReload | null): PriceReloadDto => ({
   doneAt: reload?.doneAt?.toISOString() ?? null,
 });
 
-// The reload of the prices (docs/asset-prices.md, "Reload"): an app whose user reloads asks the sync service for a fresh
-// comparison of the current prices with their source, and follows it. The route itself reaches no source: it writes the
+// The reload of the current prices (docs/asset-prices.md, "Reload of the current prices"): an app whose user reloads asks
+// the sync service for a fresh comparison of the current prices with their source, and follows it. The route itself reaches no source: it writes the
 // request row of the account and wakes the sync service. It needs a session, unlike the price routes, because the budget
 // belongs to an account. A base feature like them: it has no switch.
 @ApiTags('prices')

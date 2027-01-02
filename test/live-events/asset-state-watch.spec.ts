@@ -185,6 +185,36 @@ describe('the watch of the prices that grow old', () => {
     early.watch.stop();
   });
 
+  it('tells of a price that an app read as known and that crossed its limit before the first states were read', async () => {
+    const { told, read, watch } = setup([priced('ETH', NOW - 50_000), priced('UNI', NOW)]);
+    let answer!: () => void;
+    read.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (answer = resolve));
+      return [priced('ETH', NOW - 50_000), priced('UNI', NOW)];
+    });
+    // The stream sends `ready` with the start; the app reads ETH as `known`, 10 s before its limit.
+    watch.start();
+    await jest.advanceTimersByTimeAsync(15_000);
+    expect(told).toEqual([]);
+    // The first read ends only now: the limit passed while it was under way, and no write announces that.
+    answer();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told).toEqual([[15_000, ['ETH'], []]]);
+    // Once, and the price that was known at both times is told at its own instant.
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(told.slice(1)).toEqual([[LIMIT, ['UNI'], []]]);
+    watch.stop();
+  });
+
+  it('tells nothing with its first states when no answer changed since the start', async () => {
+    const { told, watch } = setup([priced('ETH', NOW - 2 * MINUTE), priced('UNI', NOW)]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(1000);
+    // ETH was stale at the start already: an app read it so.
+    expect(told).toEqual([]);
+    watch.stop();
+  });
+
   it('reads again soon after a failure and loses nothing of the time in between', async () => {
     const { told, read, log, watch } = setup([priced('ETH', NOW)]);
     watch.start();

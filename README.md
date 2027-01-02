@@ -2098,7 +2098,17 @@ history of it is stored, or its `state` changes with time. Errors: 404 `AssetNot
 `CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
 [docs/asset-prices.md](docs/asset-prices.md).
 
-### Reload of the prices
+With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
+their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
+`changed` or `failed` with a `reason`; a reload within 60 seconds of the last comparison of the same thing is not compared
+and ends as `failed` with `limit`. The live event `changed` with the kind `assetReload` tells the account when to read
+it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`. No request waits for another
+account; one whose own account is locked for more than 200 ms, or that comes while another request of the account is
+still with the database, answers 503 `AssetReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body), and nothing
+changes. Both routes need no key: a password account (e-mail login) gets the
+reload exactly as a PRF account does ([docs/asset-prices.md](docs/asset-prices.md#reload)).
+
+### Reload of the current prices
 
 `POST /v1/wallet/prices/reload` (session, no body, no feature switch) starts a fresh comparison of the current prices
 with their source, for an app whose user reloads. It answers 202 at once, and `GET` of the same path answers 200 with
@@ -2126,7 +2136,8 @@ Both need a session (401 otherwise). The `POST` answers 429 `PriceReloadRateLimi
 account within 60 seconds. The database counts them in the row of the account (`accepted_at`, which neither service
 may write), so the budget holds for all instances together and over a restart; a refused request changes nothing,
 wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`. What a reload
-compares and what it costs the source: [docs/asset-prices.md](docs/asset-prices.md), "Reload".
+compares and what it costs the source: [docs/asset-prices.md](docs/asset-prices.md), "Reload of the current prices".
+Both routes need no key either: a password account gets this reload exactly as a PRF account does.
 
 Passkey relying party settings are strict:
 
@@ -6164,11 +6175,14 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `assetReload` belongs to one account: a reload of an asset was accepted for it, or has ended. The app reads the
+  progress of the reload it shows (section "Prices of the assets"); it also does so after `ready`. What the reload found
+  new comes as `assets`.
 - The kind `balanceReload` belongs to one account: a reload of its balances was accepted, or has ended; the progress tells
   which (section "Reload of the balances"). An app that shows the reload as running reads the progress again; any other
   ignores it.
 - The kind `priceReload` belongs to one account: a reload of the prices was accepted for it, or that reload has ended;
-  the progress tells which (section "Reload of the prices"). An app that shows the reload as running reads the progress
+  the progress tells which (section "Reload of the current prices"). An app that shows the reload as running reads the progress
   again; any other ignores it.
 - Spark (feature `spark`) sends no notification to the streams yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
@@ -6223,7 +6237,8 @@ for a change"): its payloads name a send or a session, which no stream gets, and
 The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
 `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
 `asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
-last told. While a stream is open, each
+last told. Those of the migration `1799561500000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
+that asked. While a stream is open, each
 process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
 ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 
