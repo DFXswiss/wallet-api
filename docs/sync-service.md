@@ -2331,6 +2331,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      Every output is looked up in its block before it is stored; what one run proved lasts, so a proof that is too long
      for one run goes on in the next full one. Only what changed is written, in batches of 1000: outputs that are gone or
      moved to another block are removed, new ones inserted; a scan without news writes nothing and sends no event.
+     The stored ones are read for that in parts of 10000 (`UTXO_READ_BATCH`, a cursor of the transaction), so an address
+     that fits again after a time takes no more memory, however many outputs it had kept while it was left out (below).
      Then the node is recorded as `ok` with the height `scantxoutset` answered with these outputs, in the same
      transaction: the chain may have changed since the run started, also to a shorter one, and a coinbase output is
      mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
@@ -2340,7 +2342,7 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
      below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
      others counts. A run keeps at most 400000 outputs over all calls of one scan (`SCAN_OUTPUTS`), because it holds
-     them until it stores them (about 210 MiB at that number, measured without the answer being parsed): after each
+     them until it stores them (about 185 MiB at that number, measured without the answer being parsed): after each
      answer that takes it above that, the addresses with the most outputs so far are left out in the same way, until the
      rest fits. So besides them it holds one answer at most. How the scan ended is written in the same transaction to the row
      `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
@@ -2452,7 +2454,11 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   come while the outputs were looked up in their blocks or the grant before was written. When the tip is another one, or
   the node does not say it in time, the grants signed by then stay and the rest waits for the next run. The run holds
   what it confirmed meanwhile, so all these looks of a run together take at most 0.25 s (`TIP_CHECK_MS`): once that is
-  used up it signs nothing more, and the next run, which follows at once, goes on with the rest. Too little:
+  used up it signs nothing more, and the next run, which follows at once, goes on with the rest. An answer that comes
+  after that time counts as none. When a run signs nothing because a new block came before its first signature, the next
+  one follows at once; after three such runs in a row (`STALLED_TRIES`; one whose first look had no answer counts as
+  well) full runs fail after their commit with `a new block came each time before a grant was signed: grants stay pending`,
+  until a look finds the tip unchanged or no grant waits any more. Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
 - **A reserve with too many outputs.** Anyone can pay to the reserve address. Above 16 MiB, about 40000 outputs, its scan
   does not fit one answer, and one address cannot be asked for in parts. The job then signs from what its own rows tell:
@@ -2493,11 +2499,12 @@ The once-only grant of 10000 sats to the stable live address of every account (R
     The hash alone decides, so no block is read for it. This is the look of "Signing", in the same 0.25 s of the run.
     When the first look has no answer by then, or any look a refusal, the run signs nothing more either, logs
     `waystone grant tip not checked: grants stay pending` with the reason, commits the rest, and the next run comes after
-    the pause of a retry. After three such looks in a row full runs fail after their commit with
+    the pause of a retry. After three runs in a row that signed nothing because of the tip, the last one for this reason,
+    full runs fail after their commit with
     `the tip of the node was not checked before the grants were signed: grants stay pending` and the reason, until a look
-    is answered or no grant waits any more. An answer that contradicts the run (the same block at another height) ends it like any other
+    finds the tip unchanged or no grant waits any more. An answer that contradicts the run (the same block at another height) ends it like any other
     contradiction: it is rolled back and the node is unavailable.
-  - What shows that grants wait for the node: these two failures are the `last_error` of `waystone.shared`, and `/health`
+  - What shows that grants wait for the node: these failures, also that of new blocks ("Signing"), are the `last_error` of `waystone.shared`, and `/health`
     becomes `degraded`. They undo nothing: the node stays available, and payments, blocks and balances go on.
   - Memory: 200000 kept spends are about 30 MB, on top of the block being read ("Limits" above; calculated, not
     measured). The memory limit of the sync container is set outside this repository and must leave room for it.

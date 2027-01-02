@@ -27,7 +27,9 @@ import {
   GRANTS_PER_HOUR,
   GRANT_BLOCKS_NOT_READ,
   GRANT_SIGN_BATCH,
+  GRANT_TIP_MOVES,
   GRANT_TIP_NOT_CHECKED,
+  LOOK_LATE,
   READ_BLOCK_MS,
   READ_OVERTAKEN,
   RESERVE_NOT_READ,
@@ -748,16 +750,83 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     });
 
     it('have one time together: once it is used up the run signs nothing more, and the next one goes on', async () => {
-      const slow = () => void (time += 15_000);
-      looks = { 1: slow, 2: slow };
+      const slow = () => void (time += 10_000);
+      looks = { 1: slow, 2: slow, 3: slow };
       await looking();
-      // The last call is for the height of the run, which has no live address to scan: it gets what is left of the run.
-      expect(limits).toEqual([NODE_TIMEOUT_MS, LOOK_MS, LOOK_MS - 15_000, WAYSTONE_RUN_LIMIT_MS - 30_000]);
+      // The third answer came a millisecond too late. The last call is for the height of the run, which has no live
+      // address to scan: it gets what is left of the run.
+      expect(limits).toEqual([
+        NODE_TIMEOUT_MS,
+        LOOK_MS,
+        LOOK_MS - 10_000,
+        LOOK_MS - 20_000,
+        WAYSTONE_RUN_LIMIT_MS - 30_000,
+      ]);
       expect(await statuses()).toEqual(['queued', 'queued', 'pending']);
       expect(log.messages('warn')).toEqual([]);
       await knowTxids();
       looks = {};
       await looking();
+      expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+    });
+
+    it('sign nothing after an answer to the first one that came too late', async () => {
+      looks = { 1: () => void (time += LOOK_MS) };
+      expect(await looking()).toEqual({ partial: false });
+      expect(await statuses()).toEqual(['pending', 'pending', 'pending']);
+      expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+        expect.objectContaining({ message: NOT_CHECKED, fields: { reason: LOOK_LATE } }),
+      ]);
+      expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+      // In time by one millisecond.
+      looks = { 1: () => void (time += LOOK_MS - 1) };
+      await looking();
+      expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+    });
+
+    it('fail the full runs once a new block kept each of the last ones from signing anything', async () => {
+      const block = () => void node.mineTxids([]);
+      const before = { looks: { 1: block } };
+      const afterOne = { looks: { 2: block } };
+      const go = (of: { looks: typeof looks }) => {
+        ({ looks } = of);
+        return looking();
+      };
+      for (let runs = 1; runs < STALLED_TRIES; runs++) {
+        expect(await go(before)).toEqual({ partial: false });
+      }
+      expect(await statuses()).toEqual(['pending', 'pending', 'pending']);
+      // This run signs one grant before its block comes, so the next ones count anew.
+      expect(await go(afterOne)).toEqual({ partial: false });
+      expect(await statuses()).toEqual(['queued', 'pending', 'pending']);
+      await knowTxids();
+      for (let runs = 1; runs < STALLED_TRIES; runs++) {
+        expect(await go(before)).toEqual({ partial: false });
+      }
+      await expect(go(before)).rejects.toThrow(GRANT_TIP_MOVES);
+      expect(await statuses()).toEqual([expect.stringMatching(/^(queued|submitted)$/), 'pending', 'pending']);
+      // Committed all the same, and the node stays available.
+      expect(await owner.query(`SELECT "status", "height" FROM "waystone_node_state"`)).toEqual([
+        { status: 'ok', height: node.height },
+      ]);
+      expect(await go({ looks: {} })).toEqual({ partial: false });
+      expect((await statuses()).slice(1)).toEqual(['queued', 'queued']);
+    });
+
+    it('fail the full runs as well when the block comes during the scan of the reserve each time', async () => {
+      looks = {};
+      const { scantxoutset } = node.handlers;
+      node.handlers.scantxoutset = (params) => {
+        node.mineTxids([]);
+        return scantxoutset(params);
+      };
+      for (let runs = 1; runs < STALLED_TRIES; runs++) {
+        expect(await looking()).toEqual({ partial: false });
+      }
+      await expect(looking()).rejects.toThrow(GRANT_TIP_MOVES);
+      expect(await statuses()).toEqual(['pending', 'pending', 'pending']);
+      node.handlers.scantxoutset = scantxoutset;
+      expect(await looking()).toEqual({ partial: false });
       expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
     });
 
