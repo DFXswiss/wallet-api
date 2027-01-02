@@ -689,16 +689,105 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     });
   });
 
-  it('signs no further grant of a run once a block came while it wrote the one before', async () => {
-    const second = '00000000-0000-4000-8000-00000000d002';
-    await addGrant();
-    await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
+  /** The reserve has three outputs, the largest first, in a block that keeps its transactions when one is spent. */
+  const threeOutputs = () => {
     // One block has one coinbase transaction.
     node.unspents = [50, 40, 30].map((amount, n) => reserveOutput(`${n}a`.repeat(32), amount, 1, n === 0));
-    // That block keeps its transactions when an output of it is spent.
     const { getblock } = node.handlers;
     const paid = getblock([node.blockHash(1), 2]);
     node.handlers.getblock = (params) => (params[0] === node.blockHash(1) ? paid : getblock(params));
+  };
+  const second = '00000000-0000-4000-8000-00000000d002';
+  const third = '00000000-0000-4000-8000-00000000d003';
+
+  it('signs not even the first grant from a scan once a block came after that scan', async () => {
+    await addGrant();
+    threeOutputs();
+    const { scantxoutset } = node.handlers;
+    node.handlers.scantxoutset = (params) => {
+      node.handlers.scantxoutset = scantxoutset;
+      const answered = scantxoutset(params);
+      spendOutside('consolidation', node.unspents.slice(0, 1));
+      return answered;
+    };
+    await run();
+    expect(await grant()).toMatchObject({ status: 'pending', txid: null });
+    await run();
+    expect(await grant()).toMatchObject({ status: 'queued' });
+    expect(await inputs()).toEqual([expect.objectContaining({ txid: '1a'.repeat(32) })]);
+  });
+
+  describe('the looks at the tip before the grants of one run', () => {
+    const NOT_CHECKED = 'waystone grant tip not checked: grants stay pending';
+    let time: number;
+    /** The calls for the tip of the run: its start, then the looks; and the time each of them got. */
+    let limits: number[];
+    /** What happens at a look, by its number in the run. */
+    let looks: Record<number, () => Promise<never> | void>;
+    let looking: () => Promise<unknown>;
+    const statuses = async () => [(await grant()).status, (await grant(second)).status, (await grant(third)).status];
+
+    beforeEach(async () => {
+      await addGrant();
+      await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
+      await addGrant(third, '00000000-0000-4000-8000-0000000000d3');
+      threeOutputs();
+      time = 0;
+      const post: PostJson = async (...args) => {
+        if (args[2].includes('getblockchaininfo')) {
+          limits.push(args[3]);
+          await looks[limits.length - 1]?.();
+        }
+        return postJson(...args);
+      };
+      const shared = job(RESERVE, { clock: () => time }, undefined, post);
+      looking = () => {
+        limits = [];
+        return shared.run();
+      };
+    });
+
+    it('have one time together: once it is used up the run signs nothing more, and the next one goes on', async () => {
+      const slow = () => void (time += 15_000);
+      looks = { 1: slow, 2: slow };
+      await looking();
+      // The last call is for the height of the run, which has no live address to scan: it gets what is left of the run.
+      expect(limits).toEqual([NODE_TIMEOUT_MS, LOOK_MS, LOOK_MS - 15_000, WAYSTONE_RUN_LIMIT_MS - 30_000]);
+      expect(await statuses()).toEqual(['queued', 'queued', 'pending']);
+      expect(log.messages('warn')).toEqual([]);
+      await knowTxids();
+      looks = {};
+      await looking();
+      expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+    });
+
+    it('leave the rest to the next run without a warning when the time ends in a further one', async () => {
+      looks = { 1: () => void (time += LOOK_MS - 20), 2: () => new Promise(() => undefined) };
+      await looking();
+      expect(limits.slice(1, 3)).toEqual([LOOK_MS, 20]);
+      expect(await statuses()).toEqual(['queued', 'pending', 'pending']);
+      expect(log.messages('warn')).toEqual([]);
+    });
+
+    it('keep what was signed when a further one gets no answer, and the next run signs the rest', async () => {
+      looks = { 2: () => Promise.reject(new Error('away')) };
+      expect(await looking()).toEqual({ partial: false });
+      expect(await statuses()).toEqual(['queued', 'pending', 'pending']);
+      expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+        expect.objectContaining({ message: NOT_CHECKED, fields: { reason: 'node unreachable: away' } }),
+      ]);
+      expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+      await knowTxids();
+      looks = {};
+      await looking();
+      expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+    });
+  });
+
+  it('signs no further grant of a run once a block came while it wrote the one before', async () => {
+    await addGrant();
+    await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
+    threeOutputs();
     const write = WaystoneGrantStore.prototype.signed;
     const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signed').mockImplementationOnce(async function (
       this: WaystoneGrantStore,

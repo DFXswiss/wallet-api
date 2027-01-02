@@ -1418,6 +1418,33 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(SCAN_OUTPUTS).toBe(400_000);
     });
 
+    it('keeps to that number after every answer, also of a call that is asked for again in halves', async () => {
+      await addresses(4);
+      node.unspents.push(...[1, 2, 3, 4].map((n) => ({ ...unspent(n), vout: 1 })));
+      const read = WaystoneNodeClient.prototype.scanScripts;
+      const parts: Awaited<ReturnType<typeof read>>[] = [];
+      /** The outputs the run holds as it asks for the next answer. */
+      const held: number[] = [];
+      const spy = jest.spyOn(WaystoneNodeClient.prototype, 'scanScripts').mockImplementation(async function (
+        this: WaystoneNodeClient,
+        scripts,
+      ) {
+        held.push(parts.reduce((sum, { unspents }) => sum + unspents.length, 0));
+        const part = await read.call(this, scripts);
+        parts.push(part);
+        return part;
+      });
+      try {
+        expect(await jobWith({ scanOutputs: 5 }, db, narrow).run()).toEqual({ partial: false });
+      } finally {
+        spy.mockRestore();
+      }
+      // Of one call for four addresses, in the end each was asked alone.
+      expect(scans().slice(-1)).toEqual([[scriptOf(4)]]);
+      expect(held).toEqual([0, 0, 0, 2, 4, 4, 4]);
+      expect(await storedNumbers()).toEqual([3, 4]);
+    });
+
     it('asks for half of the scripts when an answer is too large', async () => {
       await addresses(4);
       await jobWith({}, db, narrow).run();
@@ -1597,10 +1624,45 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     const bounded = (limitMs: number, clock?: () => number, database = db) => jobWith({ limitMs, clock }, database);
 
     it('ends with a pause below the age at which the state of the node is old', () => {
-      // The state of the node is written after the run, by one statement of its own.
+      // The state of the node is written after the run, with a missed scan in the time of one statement.
       expect(WAYSTONE_RUN_LIMIT_MS + STATEMENT_LIMIT_MS + WAYSTONE_INTERVAL_MS).toBeLessThan(
         NODE_STATE_MAX_AGE_SECONDS * 1000,
       );
+    });
+
+    it('records the missed scan and the node after it in the time of one statement', async () => {
+      await run();
+      let time = 0;
+      const limits: unknown[] = [];
+      const transaction = db.transaction.bind(db);
+      const transactions = jest
+        .spyOn(db, 'transaction')
+        .mockImplementationOnce(transaction)
+        .mockImplementationOnce((work) =>
+          transaction((tx: Queryable) =>
+            work({
+              query: async <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => {
+                if (sql.includes('statement_timeout')) {
+                  limits.push(params?.[0]);
+                } else if (sql.includes('"sync_job_state"')) {
+                  time += 3_000;
+                }
+                return tx.query<R>(sql, params);
+              },
+            }),
+          ),
+        );
+      const broken = jest
+        .spyOn(WaystoneSharedStore.prototype, 'blocks')
+        .mockRejectedValueOnce(new RunOverError(RUN_TIME_USED_UP));
+      try {
+        await expect(bounded(WAYSTONE_RUN_LIMIT_MS, () => time).run()).rejects.toThrow(RUN_TIME_USED_UP);
+      } finally {
+        transactions.mockRestore();
+        broken.mockRestore();
+      }
+      expect(limits).toEqual([`${STATEMENT_LIMIT_MS}ms`, `${STATEMENT_LIMIT_MS - 3_000}ms`]);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
     });
 
     it('ends a run of a node that answers slowly forever, and gives its one connection and its lock back', async () => {

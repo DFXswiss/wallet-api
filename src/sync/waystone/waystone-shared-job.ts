@@ -28,7 +28,7 @@ import {
   tipOf,
 } from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
-import { boundedStatements } from './waystone-statements';
+import { afterRun, boundedStatements } from './waystone-statements';
 import { WaystoneSyncStore, WaystoneUtxo, recordUtxoScan } from './waystone-store';
 import {
   SubmitBusyError,
@@ -87,9 +87,8 @@ export const READ_OVERTAKEN = 'each next run came before the node gave a block';
  */
 export const STALLED_TRIES = 3;
 /**
- * The time of the look at the tip before a grant is signed from change, and before each further grant of a run. The run
- * holds what it confirmed meanwhile, so a look costs an event this much at most; without an answer by then nothing more is
- * signed.
+ * The time of all looks at the tip of one run together; there is one before each grant it signs. The run holds what it
+ * confirmed meanwhile, so the looks cost an event this much at most; once it is used up nothing more is signed.
  */
 export const TIP_CHECK_MS = 250;
 /**
@@ -100,9 +99,9 @@ export const READ_BLOCK_MS = 5_000;
 /** Live scripts one `scantxoutset` asks for at most: a request of under a megabyte and an answer of a few. */
 export const SCAN_CHUNK = 10_000;
 /**
- * The outputs of the live addresses one run takes at most, over all calls of its scan. Each call has its own limit
- * (`SCAN_ANSWER_LIMIT_BYTES`), but a run holds the answers of all of them until it stores them. Above it the addresses with
- * the most outputs are left out: four outputs for each of 100,000 accounts fit. As many take about 130 MiB, and about 210
+ * The outputs of the live addresses one run keeps at most, over all calls of its scan. Each call has its own limit
+ * (`SCAN_ANSWER_LIMIT_BYTES`), but a run holds the answers of all of them until it stores them. After each answer that
+ * exceeds it, the addresses with the most outputs are left out: four outputs for each of 100,000 accounts fit. As many take about 130 MiB, and about 210
  * MiB while they are compared with the stored ones (measured with Node.js 26, without the answer being parsed).
  */
 export const SCAN_OUTPUTS = 400_000;
@@ -214,7 +213,10 @@ class NodeGone extends Error {}
 /** A scan the node was too busy or too slow for: the step that needs it is left out, the rest of the run goes on. */
 class ScanLeftOut extends Error {}
 
-/** The outputs of the live scripts at one tip, and the scripts the scan left out: their own outputs do not fit an answer. */
+/**
+ * The outputs of the live scripts at one tip, and the scripts the scan left out: their own outputs do not fit an answer, or
+ * they have the most of a scan that has more than `SCAN_OUTPUTS` in all.
+ */
 type LiveScan = NodeScan & { left: string[] };
 
 /** The scripts a scan read: all it was asked for but the ones it left out. */
@@ -236,7 +238,7 @@ export type SharedJobBounds = {
   fullPauseMs?: number;
   /** The bound of `ChainSpends`. */
   spendsLimit?: number;
-  /** The time of one look at the tip before a grant is signed (`TIP_CHECK_MS`). */
+  /** The time of all looks at the tip of one run together (`TIP_CHECK_MS`). */
   tipCheckMs?: number;
 };
 
@@ -362,7 +364,9 @@ export function waystoneSharedJob(
   const left = (share: number) => startedAt + limitMs * share - clock();
   const node = nodeClient.within(() => left(1));
   const scanner = nodeClient.within(() => left(UTXO_SHARE));
-  const tipChecker = nodeClient.within(() => Math.min(tipCheckMs, left(UTXO_SHARE)));
+  /** What is left of `tipCheckMs` in the current run. */
+  let lookMs = tipCheckMs;
+  const tipChecker = nodeClient.within(() => Math.min(lookMs, left(UTXO_SHARE)));
   const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
@@ -434,7 +438,7 @@ export function waystoneSharedJob(
     }
     try {
       await db.transaction(async (tx) => {
-        const bounded = boundedStatements(tx);
+        const bounded = boundedStatements(tx, afterRun(clock));
         if (full) {
           await recordUtxoScan(bounded, error.message);
         }
@@ -478,31 +482,30 @@ export function waystoneSharedJob(
     }
   };
 
-  /** What a scan of scripts read, and the scripts whose own outputs are more than one answer takes. */
-  type PartScan = { parts: NodeScan[]; left: string[] };
-
   /**
    * The scan of scripts whose answer may be larger than the client takes: it asks again for each half, down to a single
-   * script. A script whose own outputs do not fit is left out and named; it says nothing about the others.
+   * script, and gives each answer to `take` before it asks for the next one. A script whose own outputs do not fit is left
+   * out and named in the result; it says nothing about the others.
    */
-  const scanHalved = async (scripts: readonly string[]): Promise<PartScan> => {
+  const scanHalved = async (scripts: readonly string[], take: (part: NodeScan) => void): Promise<string[]> => {
+    let part: NodeScan;
     try {
-      const part = await scan(scripts);
-      scripts.forEach((script) => oversized.delete(script));
-      return { parts: [part], left: [] };
+      part = await scan(scripts);
     } catch (error) {
       if (!(error instanceof ScanTooLarge)) {
         throw error;
       }
       if (scripts.length === 1) {
         oversized.add(scripts[0]);
-        return { parts: [], left: [...scripts] };
+        return [...scripts];
       }
       const half = Math.ceil(scripts.length / 2);
-      const first = await scanHalved(scripts.slice(0, half));
-      const second = await scanHalved(scripts.slice(half));
-      return { parts: [...first.parts, ...second.parts], left: [...first.left, ...second.left] };
+      const first = await scanHalved(scripts.slice(0, half), take);
+      return [...first, ...(await scanHalved(scripts.slice(half), take))];
     }
+    scripts.forEach((script) => oversized.delete(script));
+    take(part);
+    return [];
   };
 
   /**
@@ -542,15 +545,16 @@ export function waystoneSharedJob(
       const parts: NodeScan[] = [];
       const left: string[] = [];
       const atOneTip = () => parts.every((part) => part.hash === parts[0].hash);
-      const take = (read: PartScan) => {
-        parts.push(...read.parts);
-        left.push(...read.left, ...cutDown(parts));
+      // After every answer, so the run never holds more than `scanOutputs` and the answer it just got.
+      const take = (part: NodeScan) => {
+        parts.push(part);
+        left.push(...cutDown(parts));
       };
       for (let first = 0; first < others.length && atOneTip(); first += scanChunk) {
-        take(await scanHalved(others.slice(first, first + scanChunk)));
+        left.push(...(await scanHalved(others.slice(first, first + scanChunk), take)));
       }
       for (let n = 0; n < alone.length && atOneTip(); n++) {
-        take(await scanHalved([alone[n]]));
+        left.push(...(await scanHalved([alone[n]], take)));
       }
       if (parts.length === 0) {
         // Nothing was read: the tip is the node's own.
@@ -799,19 +803,27 @@ export function waystoneSharedJob(
   };
 
   /**
-   * Whether the node still has `tip`, which the run has read, asked with one call of `TIP_CHECK_MS`. No block is read for
-   * another tip: its hash alone says that it is another one, and the next run judges it. Without an answer in time, or with
-   * a refusal, it is no as well, and the next run comes after the pause of a retry; what this run confirmed is kept. An
-   * answer that contradicts what the run knows ends the run, like every other such answer.
+   * Whether the node still has `tip`, which the run has read, asked with one call in what is left of `TIP_CHECK_MS`. No
+   * block is read for another tip: its hash alone says that it is another one, and the next run judges it. Without an
+   * answer in time, or with a refusal, it is no as well, and the next run comes after the pause of a retry; what this run
+   * confirmed is kept. When the time of the looks ends after one was answered, it is no without a warning: the grant
+   * signed after that one starts the next run, which has its own time. An answer that contradicts what the run knows
+   * ends the run, like every other such answer.
    */
   const tipStays = async (run: WaystoneRun, tip: StoredBlock): Promise<boolean> => {
     let current: NodeTip;
+    const further = lookMs < tipCheckMs;
+    const asked = clock();
     try {
       current = tipOf(await tipChecker.getBlockchainInfo());
+      lookMs -= clock() - asked;
     } catch (error) {
       const unusable = error instanceof NodeUnreachableError || error instanceof NodeRpcError;
       if (!unusable || error instanceof NodeResultError) {
         throw error;
+      }
+      if (further && error instanceof RunOverError) {
+        return false;
       }
       missedLooks++;
       lookFailure = error.message;
@@ -835,7 +847,8 @@ export function waystoneSharedJob(
     if (!full && oversized.has(signer.scriptPubKey)) {
       return undefined;
     }
-    const { parts } = await scanHalved([signer.scriptPubKey]);
+    const parts: NodeScan[] = [];
+    await scanHalved([signer.scriptPubKey], (part) => parts.push(part));
     if (parts.length > 0) {
       spends.forget();
     }
@@ -863,8 +876,8 @@ export function waystoneSharedJob(
    * included, the change of the next grant makes up for the missing ones. When the reserve has more outputs than one
    * answer takes, they are those of `provenChange`, which are proven at `tip`, the node's tip at the start of the run.
    * Either way nothing is signed when the node has another tip by then: its blocks may spend what was unspent, and the next
-   * run follows them. After the proof from change that look is `tipStays`, and so it is before every further grant of the
-   * run, because a block may have come while the one before was written. What is signed by then stays, the rest waits.
+   * run follows them. That look is `tipStays`, right before every grant is signed: a block may have come while the outputs
+   * were looked up or the grant before was written. What is signed by then stays, the rest waits.
    */
   const signGrants = async (
     run: WaystoneRun,
@@ -960,7 +973,8 @@ export function waystoneSharedJob(
         const spent = scanned.filter((output) => chosen.includes(output));
         await inScanTime(() => facts.coins(spent, reserveScan, chain));
       }
-      if (index > 0 && !(await tipStays(run, tip))) {
+      // The first grant from change follows the look after its proof at once.
+      if ((reserveScan || index > 0) && !(await tipStays(run, tip))) {
         return;
       }
       const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
@@ -1366,6 +1380,7 @@ export function waystoneSharedJob(
    */
   const once = async (run: WaystoneRun, failures: Error[]): Promise<boolean> => {
     startedAt = clock();
+    lookMs = tipCheckMs;
     toRead = null;
     let mismatch: string | null;
     let nodeTip: NodeTip;

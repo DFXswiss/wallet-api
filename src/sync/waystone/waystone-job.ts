@@ -29,6 +29,7 @@ import {
   WaystoneNodeClient,
   tipOf,
 } from './waystone-node-client';
+import { afterRun } from './waystone-statements';
 import {
   IsolatedWork,
   QueuedFaucetRequest,
@@ -266,7 +267,7 @@ export function waystoneJob(
         if (error instanceof RunOverError) {
           await store.writeNodeState('ok', null, null);
         }
-      });
+      }, afterRun(clock));
     } catch (failure) {
       log.warn('waystone regtest run rolled back without a record', { reason: (failure as Error).message });
     }

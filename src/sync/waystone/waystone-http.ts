@@ -31,8 +31,9 @@ export const MAX_WAITING_CALLS = 16;
 /**
  * `read` with a bound on the reads that are open at once, and on the calls that wait for them. A call that ends
  * (`boundedCall`) leaves its read behind, because a read the system holds cannot be ended. The next call may start one
- * more, so one read that hangs on each of the two files stops nobody. When there is no room for a further read, the calls
- * of a file wait for its newest one. A call that ended still hangs on the read it waited for, with its request, until
+ * more, so one read that hangs on a file does not stop its calls. When there is no room for a further read, the calls
+ * of a file wait for its newest one: with a read hanging on each of the two files, the one place left is shared, and a
+ * call that comes while the other file is read there waits for the read that hangs and ends at its own time. A call that ended still hangs on the read it waited for, with its request, until
  * that read ends; so once `MAX_WAITING_CALLS` do, every further call fails at once.
  */
 export function boundedReads(read: ReadLogin): ReadLogin {

@@ -1,6 +1,6 @@
 import type { SyncDatabase } from '../../../src/sync/database';
 import { waystoneJob } from '../../../src/sync/waystone/waystone-job';
-import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import { NODE_TIMEOUT_MS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import {
   FULL_PAUSE_MS,
@@ -691,7 +691,9 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
  */
 describe('the Waystone jobs on the event path', () => {
   /** Every run of the shared job is a full one, whatever started it. */
-  const AT_ONCE = { fullPauseMs: 0 };
+  /** The time of the looks at the tip in these tests: no slow machine fails one. */
+  const WIDE_LOOKS = { tipCheckMs: NODE_TIMEOUT_MS };
+  const AT_ONCE = { fullPauseMs: 0, ...WIDE_LOOKS };
   type Payment = QueuedPayment & { submitted_at: Date | null; checked: number };
   let node: WaystoneNodeMock;
   let queue: WaystoneQueueMock;
@@ -1038,7 +1040,7 @@ describe('the Waystone jobs on the event path', () => {
           clearTimeout: backoff.clearTimeout,
         };
         wake = new WaystoneWake(() => (asked = true), log, { timers });
-        const bounds = { clock: () => time, scanPauseMs: 0 };
+        const bounds = { clock: () => time, scanPauseMs: 0, ...WIDE_LOOKS };
         const now = () => Date.now();
         const job = waystoneSharedJob(db, client, submit, log, now, reserve, reserve !== null, bounds, wake);
         settle = async () => {
@@ -1812,11 +1814,13 @@ describe('the Waystone jobs on the event path', () => {
         // As the node has them only the second one is mature, and it is the one that is spent.
         node.handlers.scantxoutset = scan;
         await expect(job.run()).rejects.toThrow();
-        expect(node.calls.slice(-3)).toEqual([
+        expect(node.calls.slice(-4)).toEqual([
           { method: 'getblock', params: [node.blockHash(1), 2] },
           { method: 'getblockhash', params: [1] },
           // The best chain the node was asked for is the one of the scan.
           { method: 'getblockhash', params: [100] },
+          // The look at the tip before the signature.
+          { method: 'getblockchaininfo', params: [] },
         ]);
       });
 

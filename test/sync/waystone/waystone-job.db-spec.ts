@@ -16,6 +16,7 @@ import {
   RunOverError,
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
+import { STATEMENT_LIMIT_MS } from '../../../src/sync/waystone/waystone-statements';
 import {
   WAYSTONE_BATCH,
   WAYSTONE_RUN_LOCK,
@@ -802,6 +803,36 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
       broken.mockRestore();
       record.mockRestore();
     }
+  });
+
+  it('gives all statements after a run that was rolled back the time of one together', async () => {
+    await storeAddress();
+    let time = 0;
+    const client = new WaystoneNodeClient(port, '/c', undefined, () => cookie());
+    const job = waystoneJob(waystoneTransactions(db), client, log, undefined, { clock: () => time });
+    await job.run();
+    const broken = jest
+      .spyOn(WaystoneSyncStore.prototype, 'replaceUtxos')
+      .mockRejectedValueOnce(new RunOverError(RUN_TIME_USED_UP));
+    const utxosMissed = WaystoneSyncStore.prototype.utxosMissed;
+    const record = jest.spyOn(WaystoneSyncStore.prototype, 'utxosMissed').mockImplementation(async function (
+      this: WaystoneSyncStore,
+      reason: string,
+    ) {
+      await utxosMissed.call(this, reason);
+      time += STATEMENT_LIMIT_MS;
+    });
+    try {
+      await expect(job.run()).rejects.toThrow(RUN_TIME_USED_UP);
+    } finally {
+      broken.mockRestore();
+      record.mockRestore();
+    }
+    // The first statement took all of the time, so the second was not sent and neither is stored.
+    expect(log.messages('warn')).toContain('waystone regtest run rolled back without a record');
+    expect(
+      await owner.query(`SELECT "last_error" FROM "sync_job_state" WHERE "job" = $1`, [WAYSTONE_UTXO_STATE]),
+    ).toEqual([{ last_error: null }]);
   });
 
   it('stores the outputs and the height they were scanned at together, or neither of them', async () => {
