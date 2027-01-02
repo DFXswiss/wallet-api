@@ -1,5 +1,5 @@
-import { EVM_NETWORKS, EvmNetwork } from '../../evm/evm-networks';
-import { availableOf, estimatePayment } from '../../evm/evm-payment';
+import type { EvmNetwork } from '../../evm/evm-networks';
+import { EvmBalanceUnread, availableOf, estimatePayment } from '../../evm/evm-payment';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
@@ -71,12 +71,12 @@ export class EvmEstimatesJob implements SyncJob {
     }
   }
 
-  /** False when the provider did not answer. */
+  /** False when the provider did not answer, or the funds were not known or not the same anymore after its answer. */
   private async estimate(payment: EvmEstimating): Promise<boolean> {
     const { network, chainId, store, provider, metrics, log } = this.deps;
-    const { id, from, nonce, kind, action, params, maxFee, priorityFee, replacedCall, replacedResult } = payment;
-    const { balances, open, contracts } = await store.funds(network.id, from, nonce);
-    const nativeAssetId = `${network.id}:${EVM_NETWORKS[network.id].nativeSymbol}`;
+    const { from, nonce, kind, action, params, maxFee, priorityFee, replacedCall, replacedResult } = payment;
+    const funds = await store.funds(network.id, from, nonce);
+    const { nativeAssetId, contracts } = funds;
     try {
       const estimate = await estimatePayment(
         {
@@ -95,7 +95,7 @@ export class EvmEstimatesJob implements SyncJob {
         },
         {
           nativeAssetId,
-          available: availableOf(balances, open, nativeAssetId),
+          available: availableOf(funds),
           contractOf: (assetId) => {
             if (!contracts.has(assetId)) {
               throw new Error(`${network.id}: the registry has no asset of a prepared payment`);
@@ -108,14 +108,16 @@ export class EvmEstimatesJob implements SyncJob {
           l1DataFee: (bytes, gas) => provider.l1DataFee(bytes, gas),
         },
       );
-      await store.saveEstimate(id, estimate);
+      if (!(await store.saveEstimate(network.id, payment, estimate, funds))) {
+        return false;
+      }
       metrics.inc('wallet_sync_evm_estimates_total', 'Estimated payments by result.', {
         network: network.id,
         result: estimate.refusal?.code ?? 'prepared',
       });
       return true;
     } catch (error) {
-      if (!(error instanceof EvmProviderUnavailable)) {
+      if (!(error instanceof EvmProviderUnavailable) && !(error instanceof EvmBalanceUnread)) {
         throw error;
       }
       log.warn('evm payment not estimated', { network: network.id, error });

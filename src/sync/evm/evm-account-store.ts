@@ -763,6 +763,12 @@ async function saveBalances(
     address,
     read.filter((entry) => !kept.includes(entry)).map(([assetId]) => assetId),
   ]);
+  // What did not answer keeps its amount, but no block: after a reorg that of its last read can have the height of this
+  // one again, and it would pass for a part of this read (`BALANCE_UNREAD`).
+  await tx.query(
+    `UPDATE "evm_balance" SET "height" = 0 WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = ANY($3)`,
+    [network, address, [...balances].filter(([, amount]) => amount === null).map(([assetId]) => assetId)],
+  );
   await tx.query(
     `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height", "unexplained",
        "unexplained_height", "unexplained_since")

@@ -2585,7 +2585,7 @@ writes the database only; no route passes a request on to a node. The routes are
   signature: the first one counts. When the answer was lost, `{ "prepareId" }` alone asks for the outcome: the state, or 409
   `PaymentNotSubmitted`, which also ends the payment, so it can never be sent later.
 - **Speed up and cancel.** `speedUp` and `cancel` of each payment say whether they are possible, with the code the route
-  would answer. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
+  would answer: in a block but not final, confirmed, failed or cancelled are four answers. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
   signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
   `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
   A cancellation is no guarantee: the payment can be faster.
@@ -2602,11 +2602,13 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 404 `PrepareNotFound`                                                                       | state, release, confirm/begin, submit | no payment of this account on this network; for confirm/begin also one that is not `prepared`                      |
 | 404 `PaymentNotFound`                                                                       | speed-up, cancel                      | as above                                                                                                           |
 | 409 `AddressNotRegistered`                                                                  | prepare                               | the wallet stored no EVM address yet                                                                               |
-| 409 `AccountSyncPending`                                                                    | prepare                               | the address was not read yet; the live event `chain` tells when                                                    |
+| 409 `AccountSyncPending`                                                                    | prepare, speed-up, cancel             | the address, or the asset to pay with, was not read at the newest state yet; the live event `chain` tells when     |
 | 409 `PaymentUnresolved`                                                                     | prepare, submit                       | the payment `prepareId` of the account is `queued`                                                                 |
 | 409 `NonceTaken`                                                                            | submit                                | another payment of the address took the nonce: prepare again                                                       |
 | 409 `PaymentNotSubmitted`                                                                   | submit without `transaction`          | it was never submitted, and is ended now                                                                           |
 | 409 `PrepareAlreadySubmitted`                                                               | release, confirm/begin                | it was submitted                                                                                                   |
+| 409 `PaymentInBlock`, `CancellationInBlock`                                                 | speed-up, cancel, and the end of one  | the payment, or its cancellation, is in a block that is not final yet                                              |
+| 409 `PaymentReverted`, `PaymentCancelled`                                                   | speed-up, cancel, and the end of one  | the payment failed on the network, or was cancelled (`reason` `evmPaymentCancelled`)                               |
 | 409 `PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending` | speed-up, submit of one               | as `speedUp.reason`; `PaymentNotBroadcast` has the `reason` `evmPaymentNotBroadcast`                               |
 | 409 `PaymentConfirmed`, `PaymentNotCancellable`, `PaymentNotBroadcast`                      | cancel, submit of one                 | as `cancel.reason`; `PaymentNotBroadcast` has the `reason` `evmPaymentNotBroadcast`                                |
 | 410 `PrepareExpired`                                                                        | confirm/begin, submit                 | it expired or was released                                                                                         |
@@ -2619,10 +2621,16 @@ Errors, beside those of the guards, each with `userMessage` and `retryable`:
 | 429 `PrepareRateLimited`, `SubmitRateLimited`                                               | prepare, speed-up, cancel, submit     | too many in a minute                                                                                               |
 | 503 `ChainSyncStale`                                                                        | prepare, speed-up, cancel, state      | no head of the network for 60 seconds; for the state: no estimate within 30 seconds (`reason` `evmChainSyncStale`) |
 | 503 `FeeEstimatesStale`                                                                     | prepare, speed-up, cancel             | no fees of the last 60 seconds                                                                                     |
-| 503 `SpendLockBusy`                                                                         | all but the state and confirm/begin   | another request of the address held its lock for 100 ms; nothing was written, try again                            |
-| 503 `ChallengeLockBusy`                                                                     | confirm/begin                         | the lock of the challenges was not free for 100 ms; nothing was written, try again                                 |
+| 503 `SpendLockBusy`                                                                         | all but the state and confirm/begin   | the locks of the request were not free within 100 ms together; nothing was written, try again                      |
+| 503 `ChallengeLockBusy`                                                                     | confirm/begin                         | the locks of the challenges were not free within 100 ms together; nothing was written, try again                   |
 
-A `reason` has a sentence of its own in `userMessage`, because the sentence of the code names Bitcoin.
+A `reason` has a sentence of its own in `userMessage`, because the sentence of the code names Bitcoin or is not proven.
+A speed-up or a cancellation that was not sent says nothing of the payment it belongs to. So each error of such a version
+(`PrepareExpired`, `PrepareNotFound`, `PaymentNotSubmitted`, `NonceTaken`, `TransactionMismatch`, `SignatureInvalid`,
+`BroadcastRejected` and the errors of the confirmation) has the `reason` `evmPaymentInProgress` while the payment can
+still be mined, and `evmPaymentOvertaken` when another transaction took its nonce. Once the payment or its cancellation
+is in a block, the answer is the code of that instead. An app must not offer to pay again after any of these. An id
+nobody knows has the `reason` `evmPrepareNotFound`.
 
 The errors of the confirmation are those of Bitcoin (section "Transaction confirmation").
 

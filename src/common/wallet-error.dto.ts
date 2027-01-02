@@ -99,8 +99,10 @@ export class WalletErrorResponseDto {
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
       'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
-      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale` and `PaymentNotBroadcast`; `userMessage` ' +
-      'is then the sentence of that reason.',
+      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale`, `PaymentCancelled`, ' +
+      '`PaymentNotBroadcast` and `PrepareNotFound`. There `evmPaymentInProgress` and `evmPaymentOvertaken` come with ' +
+      'any code of a version that was not sent while the payment itself may have been. `userMessage` is then the ' +
+      'sentence of that reason.',
   })
   reason?: string;
 

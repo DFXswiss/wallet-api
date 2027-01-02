@@ -48,6 +48,8 @@ describe('the Alchemy client against the simulator', () => {
     });
     expect(await rpc.block(head.height)).toEqual(head);
     expect(await rpc.block(head.height + 1)).toBeNull();
+    expect(await rpc.header(head.height)).toEqual({ hash: head.hash, parentHash: hashAt(id, head.height - 1) });
+    expect(await rpc.header(head.height + 1)).toBeNull();
     const fees = await rpc.fees();
     expect(fees.slow <= fees.normal && fees.normal <= fees.fast).toBe(true);
     if (id === 'BinanceSmartChain') {
@@ -459,6 +461,7 @@ describe('the Alchemy client with answers of its own', () => {
     const queue = [...answers];
     const rpc = {
       request: async () => queue.shift(),
+      requestIf: async () => queue.shift(),
       result: async () => (queue.shift() as { result: unknown }).result,
       unavailable: EvmRpcClient.prototype.unavailable.bind({ options: { network: id } }),
     } as unknown as EvmRpcClient;

@@ -31,6 +31,7 @@ const Network = () => ApiParam({ name: 'network', enum: EVM_NETWORK_IDS });
 const PrepareId = () => ApiParam({ name: 'prepareId', format: 'uuid', description: 'Of a payment of this account.' });
 const error = (description: string) => ({ type: WalletErrorResponseDto, description });
 const ESTIMATING = 'The payment, `estimating`; the live event `chain` tells when that has ended.';
+const ENDED = '`PaymentNotBroadcast`, `PaymentInBlock`, `CancellationInBlock`, `PaymentReverted`, `PaymentCancelled`';
 
 // Sending on the EVM networks (docs/evm-foundation.md, section 10), from the database only: the sync service estimates
 // and sends. Guard order as EvmController. The budgets of `prepare` and `submit` are those of the account, shared with
@@ -121,8 +122,9 @@ export class EvmPaymentController {
   @ApiConflictResponse(
     error(
       '`NonceTaken`: prepare again; `PaymentNotSubmitted`; `PaymentUnresolved` (with `prepareId`); for a speed-up or ' +
-        'cancellation that is not possible anymore, or that was refused while its payment got into a block, the code of ' +
-        '`speedUp` or `cancel`',
+        'cancellation that is not possible anymore, or that expired or was refused while its payment got into a block, ' +
+        'the code of `speedUp` or `cancel` in place of any other. `reason` `evmPaymentInProgress` with any code of a ' +
+        'version that was not sent: its payment can still be mined, so it must not be paid again',
     ),
   )
   @ApiGoneResponse(error('`PrepareExpired`'))
@@ -156,7 +158,9 @@ export class EvmPaymentController {
   @ApiAcceptedResponse({ type: EvmPaymentDto, description: `A new version with a higher fee. ${ESTIMATING}` })
   @ApiBadRequestResponse(error('`BadRequest`'))
   @ApiNotFoundResponse(error('`PaymentNotFound`, `EvmNetworkUnknown`'))
-  @ApiConflictResponse(error('`PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending`'))
+  @ApiConflictResponse(
+    error(`\`PaymentAlreadyConfirmed\`, \`SpeedUpNotPossible\`, \`CancelPending\`, ${ENDED}, \`AccountSyncPending\``),
+  )
   @ApiTooManyRequestsResponse(error('`PrepareRateLimited`'))
   @ApiServiceUnavailableResponse(error('`ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy`'))
   async speedUp(
@@ -182,7 +186,7 @@ export class EvmPaymentController {
     description: `A new version that pays nothing to the own address. ${ESTIMATING}`,
   })
   @ApiNotFoundResponse(error('`PaymentNotFound`, `EvmNetworkUnknown`'))
-  @ApiConflictResponse(error('`PaymentConfirmed`, `PaymentNotCancellable`, `PaymentNotBroadcast`'))
+  @ApiConflictResponse(error(`\`PaymentConfirmed\`, \`PaymentNotCancellable\`, ${ENDED}, \`AccountSyncPending\``))
   @ApiTooManyRequestsResponse(error('`PrepareRateLimited`'))
   @ApiServiceUnavailableResponse(error('`ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy`'))
   async cancel(

@@ -13,6 +13,8 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** The block of a height with the hash of the one below it; null when the chain has none there. */
+  header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null>;
   /**
    * The transactions of the block of a height, with what each one sends; null when the chain has none there. The block
    * does not say which of them reverted, and not what a contract moved inside a call.
@@ -54,9 +56,15 @@ export interface EvmProvider {
    * hash (`EvmBlockUnknown` when the node does not have it), or at the newest one the node knows.
    */
   l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
-  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
-  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+  /**
+   * `known` when the node has it already; `refused` only for an answer about the transaction itself. The wait for the
+   * budget can be long, so `mayGo` is asked after it and right before the request: `withheld` when it says no, and
+   * nothing was sent then.
+   */
+  broadcast(raw: Hex, mayGo?: () => Promise<boolean>): Promise<EvmBroadcastAnswer | 'withheld'>;
 }
+
+export type EvmBroadcastAnswer = 'accepted' | 'known' | { refused: EvmRefusal };
 
 /** No definite answer of the provider. The text names the network and the request, never a key or an address. */
 export class EvmProviderUnavailable extends Error {

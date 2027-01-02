@@ -52,10 +52,10 @@ function isEvmTarget(target: ConfirmationTarget): target is EvmConfirmationTarge
   return (target as { kind?: unknown }).kind === 'evm-payment';
 }
 
-/** How long the begin of a confirmation of an EVM payment waits for the lock of the challenges. */
+/** How long the begin of a confirmation of an EVM payment waits for all its locks together. */
 export const EVM_CHALLENGE_LOCK_TIMEOUT_MS = 100;
 
-/** The wait for the lock of the challenges a begin for this target has of its own; undefined for the one of all begins. */
+/** The wait for all locks together a begin for this target has of its own; undefined for the one per lock of all begins. */
 export function challengeLockTimeoutOf(target: ConfirmationTarget): number | undefined {
   return isEvmTarget(target) ? EVM_CHALLENGE_LOCK_TIMEOUT_MS : undefined;
 }

@@ -4,7 +4,9 @@ import { encodeCall } from '../../src/evm/evm-abi';
 import { EvmStoredFees, gasLimitOf, paymentPrice, replacementPrice } from '../../src/evm/evm-fees';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EVM_NETWORKS } from '../../src/evm/evm-networks';
+import { EvmBalanceRow, fundsOf, fundsText } from '../../src/evm/evm-open-versions';
 import {
+  EvmBalanceUnread,
   EvmEstimateInput,
   EvmOpenVersion,
   availableOf,
@@ -85,12 +87,45 @@ describe('the funds of an address', () => {
       open({ nonce: 2n, value: 0n, feeCeiling: 50n, result: { assetId: COIN, recipient: TO, amount: '100' } }),
     ];
     expect(Object.fromEntries(reservedBy(versions, COIN))).toEqual({ [TOKEN]: 30n, [COIN]: 9n + 105n });
-    const balances = new Map([
-      [TOKEN, 20n],
-      [COIN, 200n],
-    ]);
-    const available = availableOf(balances, versions, COIN);
+    const funds = fundsOf({ assets: [balance(TOKEN, '20'), balance(COIN, '200')], open: [] }, COIN);
+    const available = availableOf({ ...funds, open: versions });
     expect([TOKEN, COIN, 'Base:ZCHF'].map(available)).toEqual([0n, 86n, 0n]);
+  });
+
+  const balance = (id: string, amount: string | null, unread = false): EvmBalanceRow => ({ id, amount, unread });
+
+  it.each<[string, EvmBalanceRow[], string[], string[]]>([
+    ['a token that did not answer', [balance(COIN, '9'), balance(TOKEN, '20', true)], [COIN, 'Base:ZCHF'], [TOKEN]],
+    ['the native coin, for all', [balance(COIN, '9', true), balance(TOKEN, '20')], [], [COIN, TOKEN, 'Base:ZCHF']],
+    ['an address that was never read', [balance(COIN, null), balance(TOKEN, null)], [], [COIN, TOKEN]],
+    ['an address without any row', [], [], [COIN, TOKEN]],
+  ])('are not known for %s: what is stored is no evidence', (_name, assets, known, unknown) => {
+    const available = availableOf(fundsOf({ assets, open: [] }, COIN));
+    known.forEach((id) => expect(available(id)).toBeGreaterThanOrEqual(0n));
+    unknown.forEach((id) => expect(() => available(id)).toThrow(EvmBalanceUnread));
+  });
+
+  it('are the same text only while nothing of them changed, whatever the order of the rows', () => {
+    const row = (nonce: string, feeCeiling = '5') => ({
+      nonce,
+      action: 'transfer',
+      result: { assetId: TOKEN, recipient: TO, amount: '30' },
+      value: '0',
+      feeCeiling,
+    });
+    const text = (assets: EvmBalanceRow[], versions: ReturnType<typeof row>[]) =>
+      fundsText(fundsOf({ assets, open: versions }, COIN));
+    const [coin, token] = [balance(COIN, '9'), balance(TOKEN, '20')];
+    const same = text([coin, token], [row('1'), row('2')]);
+    expect(text([token, coin], [row('2'), row('1')])).toBe(same);
+    for (const other of [
+      text([coin, token], [row('1')]),
+      text([coin, token], [row('1'), row('2', '6')]),
+      text([coin, balance(TOKEN, '19')], [row('1'), row('2')]),
+      text([coin, balance(TOKEN, '20', true)], [row('1'), row('2')]),
+    ]) {
+      expect(other).not.toBe(same);
+    }
   });
 
   it('say which asset is missing and how much, the fee always in the native coin', () => {
@@ -292,7 +327,7 @@ describe('what can be done with a payment', () => {
   const no = (reason: string) => ({ possible: false, reason });
   const both = (reason: string) => ({ speedUp: no(reason), cancel: no(reason) });
   const never = { speedUp: no('SpeedUpNotPossible'), cancel: no('PaymentNotCancellable') };
-  const mined = { speedUp: no('PaymentAlreadyConfirmed'), cancel: no('PaymentConfirmed') };
+  const confirmed = { speedUp: no('PaymentAlreadyConfirmed'), cancel: no('PaymentConfirmed') };
   const many = Array.from({ length: MAX_EVM_VERSIONS }, (_, at) => version(at));
 
   it.each<[string, EvmVersion[], boolean, object]>([
@@ -306,9 +341,9 @@ describe('what can be done with a payment', () => {
       false,
       { speedUp: no('CancelPending'), cancel: yes },
     ],
-    ['in a block', [version(0, { height: 5 }), version(1)], false, mined],
-    ['confirmed', [version(0, { status: 'confirmed' })], false, mined],
-    ['reverted', [version(0, { status: 'reverted' })], false, mined],
+    ['in a block', [version(0, { height: 5 }), version(1)], false, both('PaymentInBlock')],
+    ['confirmed', [version(0, { status: 'confirmed' })], false, confirmed],
+    ['reverted', [version(0, { status: 'reverted' })], false, both('PaymentReverted')],
     ['replaced', [version(0, { status: 'replaced' })], false, never],
     ['rejected', [], true, never],
     ['with a version missing', [version(0), version(2)], false, never],

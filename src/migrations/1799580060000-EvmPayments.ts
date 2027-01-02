@@ -16,8 +16,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   takes the transaction for one no node has seen. `next_attempt_at` is when the sync service has to do something with
  *   the row: send it, look whether it was lost, or decide its end once its block has the confirmed depth; null while
  *   only a reorg can bring news. `height` is the block it is in. `ended_height` is the block that decided its end, also
- *   for a version another transaction replaced, so a reorg finds everything it has to take back. `ended_at` is when it
- *   got its last state.
+ *   for a version another transaction replaced, so a reorg finds everything it has to take back. `nonce_height` is the
+ *   height at which the chain counted its nonce as used while no block had it: once that height has the confirmed depth
+ *   the sync service decides whether another transaction replaced it. `ended_at` is when it got its last state.
  *
  * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
  * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
@@ -134,6 +135,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
       "broadcast_at" timestamptz,
       "height" bigint CHECK ("height" >= 0),
       "ended_height" bigint CHECK ("ended_height" >= 0),
+      "nonce_height" bigint CHECK ("nonce_height" >= 0),
       "ended_at" timestamptz,
       "updated_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
       CONSTRAINT "CHK_evm_outgoing_transaction_ended" CHECK (("ended_at" IS NULL) = (${LIVE}))
@@ -188,7 +190,7 @@ export class EvmPayments1799580060000 implements MigrationInterface {
     await queryRunner.query(`GRANT UPDATE ("state", "refusal", "result", "call_to", "call_value", "call_data",
       "gas_limit", "l1_fee", "signing_hash") ON "evm_prepared_payment" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT UPDATE ("status", "attempts", "next_attempt_at", "last_error", "broadcast_at",
-      "height", "ended_height", "ended_at", "updated_at") ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
+      "height", "ended_height", "nonce_height", "ended_at", "updated_at") ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {

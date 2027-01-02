@@ -183,6 +183,24 @@ describe('the codes of the payment routes', () => {
     },
   );
 
+  it('says of what became of an EVM payment only what is proven', () => {
+    const sentences = [
+      ...['PaymentInBlock', 'CancellationInBlock', 'PaymentReverted'].map((code) => WALLET_ERROR_CATALOG[code]),
+      WALLET_ERROR_REASONS.evmPaymentCancelled,
+      WALLET_ERROR_REASONS.evmPaymentInProgress,
+      WALLET_ERROR_REASONS.evmPaymentOvertaken,
+      WALLET_ERROR_REASONS.evmPrepareNotFound,
+      WALLET_ERROR_REASONS.evmReplacementRejected,
+    ].map(({ userMessage }) => userMessage);
+    for (const sentence of sentences) {
+      expect(sentence).not.toMatch(/nothing (left|was sent)|already confirmed|coins are back/i);
+    }
+    expect(WalletErrors.evmPaymentCancelled().getResponse()).toMatchObject({
+      code: 'PaymentCancelled',
+      reason: 'evmPaymentCancelled',
+    });
+  });
+
   it('never says of a refused replacement that nothing left the wallet', () => {
     expect(WalletErrors.evmReplacementRejected().getResponse()).toEqual({
       statusCode: 422,

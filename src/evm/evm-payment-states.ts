@@ -1,5 +1,3 @@
-import type { EvmPayment, EvmPossible } from './evm-api.types';
-
 // The states of a payment of an EVM network with all its versions, and every transition between them: the table in
 // docs/evm-foundation.md, section 9, "States and transitions". Nothing else decides one: the broadcaster, the stores of
 // both services, the roll-back of a reorg and the answers of the routes ask here. Pure functions.
@@ -152,43 +150,87 @@ export function settled(versions: readonly EvmFollowedVersion[]): readonly EvmFo
 }
 
 /**
- * The state of the whole payment. `none`: no version that counts. `open`: one can still be mined. `inBlock`: one is in
- * a block, or has ended there. `replaced`: another transaction used the nonce.
+ * What is known of the whole payment: the one answer to "did anything leave the wallet?". `none`: no version that
+ * counts, so nothing did. `open`: one can still be mined. `inBlock`: the winner is in a block that can still be
+ * reorganised, so its result is not final. `ended`: the winner has the confirmed depth. `overtaken`: another transaction
+ * used the nonce. `isCancel`: the winner is the cancellation, not the payment or a speed-up of it.
  */
-export function wholeState(versions: readonly Pick<EvmVersion, 'status' | 'height'>[]) {
-  if (versions.length === 0) {
-    return 'none';
+export type EvmOutcome =
+  | { state: 'none' }
+  | { state: 'open' }
+  | { state: 'overtaken' }
+  | { state: 'inBlock'; isCancel: boolean }
+  | { state: 'ended'; isCancel: boolean; result: 'confirmed' | 'reverted' };
+
+export function outcomeOf(versions: readonly Pick<EvmVersion, 'kind' | 'status' | 'height'>[]): EvmOutcome {
+  const winner = versions.find(hasEndedInBlock) ?? versions.find(isInBlock);
+  if (winner !== undefined) {
+    const isCancel = winner.kind === 'cancel';
+    return hasEndedInBlock(winner)
+      ? { state: 'ended', isCancel, result: winner.status as 'confirmed' | 'reverted' }
+      : { state: 'inBlock', isCancel };
   }
-  return versions.some(isInBlock) ? 'inBlock' : versions.some(isLive) ? 'open' : 'replaced';
+  return { state: versions.length === 0 ? 'none' : versions.some(isLive) ? 'open' : 'overtaken' };
+}
+
+/** Why a payment cannot be sped up or cancelled anymore, each with a sentence that says what became of it. */
+export type EvmOutcomeCode =
+  | 'PaymentInBlock'
+  | 'CancellationInBlock'
+  | 'PaymentAlreadyConfirmed'
+  | 'PaymentConfirmed'
+  | 'PaymentReverted'
+  | 'PaymentCancelled'
+  | 'SpeedUpNotPossible'
+  | 'PaymentNotCancellable';
+
+function outcomeCode(outcome: Exclude<EvmOutcome, { state: 'none' | 'open' }>, isCancelling: boolean): EvmOutcomeCode {
+  switch (outcome.state) {
+    case 'overtaken':
+      return isCancelling ? 'PaymentNotCancellable' : 'SpeedUpNotPossible';
+    case 'inBlock':
+      return outcome.isCancel ? 'CancellationInBlock' : 'PaymentInBlock';
+    case 'ended':
+      if (outcome.isCancel) {
+        return 'PaymentCancelled';
+      }
+      if (outcome.result === 'reverted') {
+        return 'PaymentReverted';
+      }
+      return isCancelling ? 'PaymentConfirmed' : 'PaymentAlreadyConfirmed';
+  }
 }
 
 /**
- * What a submit answers for a version the network refused. It follows the whole payment: while another version of it is
- * on its way or in a block, it must never say that nothing left the wallet.
+ * What a submit or a begun confirmation answers for a version of this kind that was not sent: refused by the network,
+ * expired, released, or not accepted here. It follows the whole payment. `nothingSent`: the plain answer, whose sentence
+ * says that nothing left the wallet, which only `none` proves. `inProgress`: another version can still be mined.
+ * `overtaken`: another transaction took the place of the payment itself. Else the code of what became of it.
  */
-export function refusedAnswer(
+export function unsentAnswer(
   kind: EvmPaymentKind,
   versions: readonly EvmVersion[],
-):
-  | 'paymentRefused'
-  | 'replacementRefused'
-  | 'PaymentAlreadyConfirmed'
-  | 'PaymentConfirmed'
-  | 'SpeedUpNotPossible'
-  | 'PaymentNotCancellable' {
-  switch (wholeState(versions)) {
+): 'nothingSent' | 'inProgress' | 'overtaken' | EvmOutcomeCode {
+  const outcome = outcomeOf(versions);
+  switch (outcome.state) {
     case 'none':
-      return 'paymentRefused';
+      return 'nothingSent';
     case 'open':
-      return 'replacementRefused';
-    case 'inBlock':
-      return kind === 'cancel' ? 'PaymentConfirmed' : 'PaymentAlreadyConfirmed';
-    case 'replaced':
-      return kind === 'cancel' ? 'PaymentNotCancellable' : 'SpeedUpNotPossible';
+      return 'inProgress';
+    case 'overtaken':
+      return kind === 'payment' ? 'overtaken' : outcomeCode(outcome, kind === 'cancel');
+    default:
+      return outcomeCode(outcome, kind === 'cancel');
   }
 }
 
-const refused = (reason: string): EvmPossible => ({ possible: false, reason });
+/** Every `reason` of {@link possibleOf}. */
+export type EvmImpossible = EvmOutcomeCode | 'PaymentNotBroadcast' | 'CancelPending';
+
+/** `EvmPossible` of the answer, with the codes it can name. */
+type Possible = { possible: true } | { possible: false; reason: EvmImpossible };
+
+const refused = (reason: EvmImpossible) => ({ possible: false, reason }) as const;
 
 /**
  * Whether the payment of these versions can be sped up and cancelled (docs/evm-foundation.md, section 10). `isRejected`:
@@ -197,17 +239,17 @@ const refused = (reason: string): EvmPossible => ({ possible: false, reason });
 export function possibleOf(
   versions: readonly EvmVersion[],
   isRejected: boolean,
-): { speedUp: EvmPossible; cancel: EvmPossible } {
-  const whole = wholeState(versions);
-  if (whole === 'inBlock') {
-    return { speedUp: refused('PaymentAlreadyConfirmed'), cancel: refused('PaymentConfirmed') };
+): { speedUp: Possible; cancel: Possible } {
+  const outcome = outcomeOf(versions);
+  if (outcome.state === 'inBlock' || outcome.state === 'ended') {
+    return { speedUp: refused(outcomeCode(outcome, false)), cancel: refused(outcomeCode(outcome, true)) };
   }
-  if (whole === 'none' && !isRejected) {
+  if (outcome.state === 'none' && !isRejected) {
     return { speedUp: refused('PaymentNotBroadcast'), cancel: refused('PaymentNotBroadcast') };
   }
   // A gap between the versions: the device could not check what a replacement replaces.
   const isBroken = versions.some(({ version }, at) => version !== at);
-  if (whole !== 'open' || isBroken || versions.length >= MAX_EVM_VERSIONS) {
+  if (outcome.state !== 'open' || isBroken || versions.length >= MAX_EVM_VERSIONS) {
     return { speedUp: refused('SpeedUpNotPossible'), cancel: refused('PaymentNotCancellable') };
   }
   const newest = versions[versions.length - 1];
@@ -219,10 +261,3 @@ export function possibleOf(
     cancel: { possible: true },
   };
 }
-
-/**
- * Whether nobody knows yet what becomes of this payment, so the account starts no other one: it is queued, and no
- * version of it is in a block, which `cancel` of the answer says. `EvmPaymentTransaction.unresolved` is the same in SQL.
- */
-export const isUnresolved = ({ state, cancel }: Pick<EvmPayment, 'state' | 'cancel'>): boolean =>
-  state === 'queued' && !(cancel.possible === false && cancel.reason === 'PaymentConfirmed');

@@ -7,12 +7,12 @@ import {
   LIVE_STATES_SQL,
   MAX_EVM_VERSIONS,
   afterEvent,
-  isUnresolved,
   nextStep,
+  outcomeOf,
   possibleOf,
-  refusedAnswer,
   sendEvent,
   settled,
+  unsentAnswer,
 } from '../../src/evm/evm-payment-states';
 
 // Every row of the tables in docs/evm-foundation.md, section 9, "States and transitions", after the submit.
@@ -142,65 +142,114 @@ describe('what the customer is answered', () => {
   const no = (reason: string) => ({ possible: false, reason });
   const yes = { possible: true };
 
-  it.each<[string, string[], EvmPaymentKind, object, object, string]>([
-    ['queued', ['queued'], 'speedUp', no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'replacementRefused'],
-    ['on its way', ['broadcast'], 'cancel', yes, yes, 'replacementRefused'],
-    ['being cancelled', ['broadcast', 'broadcast'], 'speedUp', no('CancelPending'), yes, 'replacementRefused'],
+  const PAID: EvmPaymentKind[] = ['payment'];
+  const SPED_UP: EvmPaymentKind[] = ['payment', 'speedUp'];
+  const CANCELLED: EvmPaymentKind[] = ['payment', 'cancel'];
+
+  /**
+   * Every row of the table "answers" of the document: the versions, `speedUp` and `cancel`, and what a speed-up and a
+   * cancellation that were not sent are answered.
+   */
+  it.each<[string, EvmPaymentKind[], string[], object, object, string, string]>([
+    ['queued', PAID, ['queued'], no('PaymentNotBroadcast'), no('PaymentNotBroadcast'), 'inProgress', 'inProgress'],
+    ['on its way', PAID, ['broadcast'], yes, yes, 'inProgress', 'inProgress'],
     [
-      'in a block',
-      ['broadcast@7'],
-      'cancel',
-      no('PaymentAlreadyConfirmed'),
-      no('PaymentConfirmed'),
-      'PaymentConfirmed',
-    ],
-    [
-      'confirmed',
-      ['confirmed@7<7'],
-      'speedUp',
-      no('PaymentAlreadyConfirmed'),
-      no('PaymentConfirmed'),
-      'PaymentAlreadyConfirmed',
-    ],
-    ['reverted', ['reverted@7<7'], 'cancel', no('PaymentAlreadyConfirmed'), no('PaymentConfirmed'), 'PaymentConfirmed'],
-    [
-      'replaced',
-      ['replaced<9'],
-      'speedUp',
+      'on its way with a version missing',
+      [...PAID, ...SPED_UP],
+      ['broadcast', 'gap', 'broadcast'],
       no('SpeedUpNotPossible'),
       no('PaymentNotCancellable'),
-      'SpeedUpNotPossible',
+      'inProgress',
+      'inProgress',
     ],
-    [
-      'replaced',
-      ['replaced<9'],
-      'cancel',
-      no('SpeedUpNotPossible'),
-      no('PaymentNotCancellable'),
-      'PaymentNotCancellable',
-    ],
-  ])('while the payment is %s (%j), a refused %s', (_name, all, kind, speedUp, cancel, answer) => {
-    const given = answered(['payment', 'cancel'], ...all);
-    expect(possibleOf(given, true)).toEqual({ speedUp, cancel });
-    expect(refusedAnswer(kind, given)).toBe(answer);
+    ['being cancelled', CANCELLED, ['broadcast', 'broadcast'], no('CancelPending'), yes, 'inProgress', 'inProgress'],
+    ...(
+      [
+        ['in a block', PAID, ['broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
+        ['in a block, sped up', SPED_UP, ['broadcast', 'broadcast@7'], 'PaymentInBlock', 'PaymentInBlock'],
+        [
+          'in a block before its cancellation',
+          CANCELLED,
+          ['broadcast@7', 'broadcast'],
+          'PaymentInBlock',
+          'PaymentInBlock',
+        ],
+        ['cancelled in a block', CANCELLED, ['broadcast', 'broadcast@7'], 'CancellationInBlock', 'CancellationInBlock'],
+        ['confirmed', PAID, ['confirmed@7<7'], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
+        ['confirmed, sped up', SPED_UP, ['replaced<7', 'confirmed@7<7'], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
+        ['reverted', PAID, ['reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
+        ['reverted, sped up', SPED_UP, ['replaced<7', 'reverted@7<7'], 'PaymentReverted', 'PaymentReverted'],
+        [
+          'reverted beside one still queued',
+          CANCELLED,
+          ['reverted@7<7', 'queued'],
+          'PaymentReverted',
+          'PaymentReverted',
+        ],
+        ['cancelled', CANCELLED, ['replaced<7', 'confirmed@7<7'], 'PaymentCancelled', 'PaymentCancelled'],
+        [
+          'cancelled by one that reverted',
+          CANCELLED,
+          ['replaced<7', 'reverted@7<7'],
+          'PaymentCancelled',
+          'PaymentCancelled',
+        ],
+        ['overtaken', PAID, ['replaced<9'], 'SpeedUpNotPossible', 'PaymentNotCancellable'],
+      ] as [string, EvmPaymentKind[], string[], string, string][]
+    ).map(
+      ([name, kinds, all, speedUp, cancel]) =>
+        [name, kinds, all, no(speedUp), no(cancel), speedUp, cancel] as [
+          string,
+          EvmPaymentKind[],
+          string[],
+          object,
+          object,
+          string,
+          string,
+        ],
+    ),
+  ])('while the payment is %s (%j, %j)', (_name, kinds, all, speedUp, cancel, unsentSpeedUp, unsentCancel) => {
+    // A `gap` is a version that was refused, so it is not among those that count.
+    const given = answered(kinds, ...all.map((one) => (one === 'gap' ? 'rejected' : one))).filter(
+      ({ status }) => status !== 'rejected',
+    );
+    for (const isRejected of [true, false]) {
+      expect(possibleOf(given, isRejected)).toEqual({ speedUp, cancel });
+    }
+    expect([unsentAnswer('speedUp', given), unsentAnswer('cancel', given)]).toEqual([unsentSpeedUp, unsentCancel]);
   });
 
   it('says that nothing was sent only when no other version counts', () => {
-    expect(refusedAnswer('payment', [])).toBe('paymentRefused');
+    for (const kind of ['payment', 'speedUp', 'cancel'] as const) {
+      expect(unsentAnswer(kind, [])).toBe('nothingSent');
+      for (const status of ['queued', 'broadcast', 'confirmed@7<7', 'reverted@7<7', 'replaced<9']) {
+        expect(unsentAnswer(kind, answered(PAID, status))).not.toBe('nothingSent');
+      }
+    }
+    expect(unsentAnswer('payment', answered(PAID, 'replaced<9'))).toBe('overtaken');
     expect(possibleOf([], true)).toEqual({ speedUp: no('SpeedUpNotPossible'), cancel: no('PaymentNotCancellable') });
     expect(possibleOf([], false)).toEqual({ speedUp: no('PaymentNotBroadcast'), cancel: no('PaymentNotBroadcast') });
+  });
+
+  it('knows the kind, the depth and the result of the version that won', () => {
+    const outcome = (kinds: EvmPaymentKind[], ...texts: string[]) => outcomeOf(answered(kinds, ...texts));
+    expect(outcome(CANCELLED, 'broadcast@7', 'queued')).toEqual({ state: 'inBlock', isCancel: false });
+    expect(outcome(CANCELLED, 'replaced<7', 'confirmed@7<7')).toEqual({
+      state: 'ended',
+      isCancel: true,
+      result: 'confirmed',
+    });
+    expect(outcome(SPED_UP, 'replaced<7', 'reverted@7<7')).toEqual({
+      state: 'ended',
+      isCancel: false,
+      result: 'reverted',
+    });
   });
 
   it('allows no version above the last one', () => {
     const all = Array.from({ length: MAX_EVM_VERSIONS }, () => 'broadcast');
     const kinds = all.map((): EvmPaymentKind => 'speedUp');
     expect(possibleOf(answered(kinds, ...all), false).speedUp).toEqual(no('SpeedUpNotPossible'));
-  });
-
-  it('keeps the account waiting for a queued payment, unless another version of it is in a block', () => {
-    expect(isUnresolved({ state: 'queued', cancel: { possible: false, reason: 'PaymentNotBroadcast' } })).toBe(true);
-    expect(isUnresolved({ state: 'queued', cancel: { possible: false, reason: 'PaymentConfirmed' } })).toBe(false);
-    expect(isUnresolved({ state: 'broadcast', cancel: { possible: true } })).toBe(false);
   });
 
   it('gives the statements the same sets of states', () => {

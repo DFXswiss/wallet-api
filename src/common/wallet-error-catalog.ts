@@ -392,6 +392,22 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Another payment of this address was sent first. Nothing was sent. Please start a new payment.',
     retryable: false,
   },
+  // What became of a payment of an EVM network that cannot be sped up or cancelled anymore (docs/evm-foundation.md,
+  // section 9, "States and transitions"), beside the codes it shares with Bitcoin.
+  PaymentInBlock: {
+    userMessage:
+      'This payment is in a block but not final yet. It can no longer be changed. Please do not send it again.',
+    retryable: false,
+  },
+  CancellationInBlock: {
+    userMessage: 'The cancellation of this payment is in a block but not final yet. Please wait until it is final.',
+    retryable: false,
+  },
+  PaymentReverted: {
+    userMessage:
+      'This payment failed on the network. A network fee was charged. Please check your balance before you send it again.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',
@@ -605,7 +621,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * `evmAmountInvalid`, `evmBroadcastRejected`, `evmChainSyncStale` and `evmPaymentNotBroadcast`, each for the code it is
  * named after: the sentence of that code names Bitcoin and is the translation key of released clients, so it stays.
  * `evmReplacementRejected` (`BroadcastRejected`): a speed-up or a cancellation was refused, and the payment it was to
- * replace is still on its way.
+ * replace is still on its way. `evmPaymentInProgress` and `evmPaymentOvertaken` come with any code whose own sentence
+ * says that nothing was sent, when that is not proven for the whole payment: another version of it can still be mined,
+ * or another transaction took its nonce. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
+ * Bitcoin, and `evmPrepareNotFound` (`PrepareNotFound`) is for an id nobody knows anymore, which can have been that of a
+ * replacement.
  */
 export const WALLET_ERROR_REASONS = {
   notAPayment: {
@@ -635,6 +655,23 @@ export const WALLET_ERROR_REASONS = {
   evmChainSyncStale: {
     userMessage: 'The network data is not up to date. Please try again in a few seconds.',
     retryable: true,
+  },
+  evmPaymentCancelled: {
+    userMessage: 'This payment was cancelled. It did not reach its destination. A network fee was charged.',
+    retryable: false,
+  },
+  evmPaymentInProgress: {
+    userMessage: 'Nothing new was sent. Your payment is still being processed. Please do not send it again.',
+    retryable: false,
+  },
+  evmPaymentOvertaken: {
+    userMessage:
+      'Another transaction of your address took the place of this payment. Please check your balance before you send it again.',
+    retryable: false,
+  },
+  evmPrepareNotFound: {
+    userMessage: 'This payment is not known. Please check your payments before you start a new one.',
+    retryable: false,
   },
   evmPaymentNotBroadcast: {
     userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',

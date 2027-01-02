@@ -81,6 +81,12 @@ export class EvmStore {
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
+        // Waits first for everyone who holds the head (`lockHead`): a checkpoint one of them adds meanwhile is not seen by
+        // the statement that waited, and by the next one it is.
+        await tx.query(`SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2 FOR UPDATE`, [
+          network,
+          change.forkHeight,
+        ]);
         await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2`, [
           network,
           change.forkHeight,

@@ -190,6 +190,25 @@ describe('the JSON-RPC client of the EVM provider', () => {
     expect(units).toEqual([]);
   });
 
+  it('asks whether a request is still wanted after the wait for the budget, and sends nothing when it is not', async () => {
+    for (const isWanted of [true, false]) {
+      const { rpc, requests, units, budget } = client(() => json({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+      const steps: string[] = [];
+      let free: () => void;
+      jest.spyOn(budget, 'take').mockReturnValue(new Promise<void>((resolve) => (free = resolve)));
+      const answer = rpc.requestIf('eth_sendRawTransaction', ['0x02'], async () => {
+        steps.push(`asked with ${requests.length} sent`);
+        return isWanted;
+      });
+      await Promise.resolve();
+      expect([steps, requests]).toEqual([[], []]);
+      free();
+      expect(await answer).toEqual(isWanted ? { result: '0x1' } : null);
+      expect(steps).toEqual(['asked with 0 sent']);
+      expect([requests.length, units.length]).toEqual(isWanted ? [1, 1] : [0, 0]);
+    }
+  });
+
   it('knows the compute units of every method it may call', () => {
     expect(EVM_METHOD_COSTS).toMatchObject({
       eth_chainId: { units: 0, throughput: 5 },

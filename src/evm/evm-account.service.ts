@@ -6,7 +6,6 @@ import { checksumAddress } from './evm-address';
 import { EvmAddressRequests } from './evm-address-requests';
 import type { EvmAccount, EvmTransactionPage } from './evm-api.types';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
-import { isUnresolved } from './evm-payment-states';
 import { EvmPayments } from './evm-payments';
 import { EvmMovementPosition, EvmReadStore } from './evm-read.store';
 
@@ -78,7 +77,8 @@ export class EvmAccountService {
       refreshing: stored.refreshing,
       balances: stored.balances,
       outgoing,
-      unresolved: outgoing.some(isUnresolved),
+      // Over all payments: `outgoing` has the newest only.
+      unresolved: await this.payments.unresolved(walletAccountId, network),
     };
   }
 

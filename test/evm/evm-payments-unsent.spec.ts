@@ -1,0 +1,213 @@
+import { HttpException } from '@nestjs/common';
+import { walletError } from '../../src/common/wallet-error';
+import type { EvmPaymentKind, EvmVersion } from '../../src/evm/evm-payment-states';
+import type { EvmPaymentRow } from '../../src/evm/evm-payment.store';
+import { EvmPayments } from '../../src/evm/evm-payments';
+import { TestKey, recipientOf } from './support/evm.fixtures';
+
+// What is answered of a version that was not sent, on every way it can come to that: the answer follows the whole
+// payment (docs/evm-foundation.md, section 9, "States and transitions").
+
+const ID = '11111111-2222-4333-8444-555555555555';
+const KEY = new TestKey(7);
+const TO = recipientOf('aaaaaa');
+
+const version = (rest: Partial<EvmVersion>): EvmPaymentRow['versions'][number] => ({
+  version: 0,
+  kind: 'payment',
+  status: 'broadcast',
+  height: null,
+  maxFee: '10',
+  priorityFee: '1',
+  raw: null,
+  ...rest,
+});
+
+const row = (rest: Partial<EvmPaymentRow>): EvmPaymentRow => ({
+  id: ID,
+  from: KEY.address,
+  kind: 'cancel',
+  replacesId: '99999999-2222-4333-8444-555555555555',
+  nonce: '3',
+  version: 1,
+  action: 'transfer',
+  params: { assetId: 'Base:ETH', recipient: TO, amount: '5' },
+  type: 'eip1559',
+  maxFee: '20',
+  priorityFee: '2',
+  state: 'prepared',
+  refusal: null,
+  result: { assetId: 'Base:ETH', recipient: TO, amount: '5' },
+  callTo: TO,
+  callValue: '5',
+  callData: '0x',
+  gasLimit: '21000',
+  l1Fee: '0',
+  signingHash: `0x${'11'.repeat(32)}`,
+  expiresAt: new Date(0),
+  submitted: false,
+  live: true,
+  overdue: false,
+  status: null,
+  hash: null,
+  confirmations: 0,
+  versions: [version({})],
+  ...rest,
+});
+
+/** The service with one stored payment; `isTaken`, `check` and `queue` are what the database and the confirmation say. */
+function paymentsWith(
+  stored: EvmPaymentRow | null,
+  {
+    isTaken = false,
+    check = async () => null as null,
+    queue = async () => undefined,
+  }: { isTaken?: boolean; check?: () => Promise<null>; queue?: () => Promise<void> } = {},
+) {
+  const payment = async () => stored;
+  const inside = {
+    payment,
+    unresolved: async () => null as null,
+    isNonceTaken: async () => isTaken,
+    end: async () => undefined as void,
+    queue,
+  };
+  const store = {
+    payment,
+    underLock: (_network: string, _address: string, work: (tx: object) => unknown) => work(inside),
+  };
+  return new EvmPayments(store as never, {} as never, { check } as never, { get: () => 'dev' } as never);
+}
+
+const signed = (key: TestKey, { callTo, callValue, callData, gasLimit, maxFee, priorityFee, nonce }: EvmPaymentRow) =>
+  key.sign('Base', {
+    to: callTo,
+    value: BigInt(callValue),
+    data: callData,
+    gasLimit: BigInt(gasLimit),
+    maxFee: BigInt(maxFee),
+    priorityFee: BigInt(priorityFee),
+    nonce: Number(nonce),
+  });
+const failing = (code: string) => async () => {
+  throw walletError(code === 'TransactionConfirmationRequired' ? 403 : 400, code);
+};
+
+type Way = [
+  name: string,
+  code: string,
+  rest: Partial<EvmPaymentRow>,
+  work: (stored: EvmPaymentRow) => Promise<unknown>,
+];
+const submit = (payments: EvmPayments, transaction?: string) =>
+  payments.submit('account', 'Base', { prepareId: ID, transaction } as never, 'session');
+const target = (stored: EvmPaymentRow) => paymentsWith(stored).confirmationTarget('account', 'Base', ID);
+
+const WAYS: Way[] = [
+  ['the begin of its confirmation after it expired', 'PrepareExpired', { live: false }, target],
+  ['the begin of its confirmation before its estimate', 'PrepareNotFound', { state: 'estimating' }, target],
+  ['a submit after it expired', 'PrepareExpired', { live: false }, (of) => submit(paymentsWith(of), signed(KEY, of))],
+  ['the question for its outcome', 'PaymentNotSubmitted', {}, (of) => submit(paymentsWith(of))],
+  ['the question after it expired', 'PrepareExpired', { live: false }, (of) => submit(paymentsWith(of))],
+  [
+    'a submit once its nonce is used',
+    'NonceTaken',
+    {},
+    (of) => submit(paymentsWith(of, { isTaken: true }), signed(KEY, of)),
+  ],
+  ['a submit of something else', 'TransactionMismatch', {}, (of) => submit(paymentsWith(of), '0x00')],
+  [
+    'a submit signed by another key',
+    'SignatureInvalid',
+    {},
+    (of) => submit(paymentsWith(of), signed(new TestKey(8), of)),
+  ],
+  [
+    'a submit without its confirmation',
+    'TransactionConfirmationRequired',
+    {},
+    (of) => submit(paymentsWith(of, { check: failing('TransactionConfirmationRequired') }), signed(KEY, of)),
+  ],
+  [
+    'a submit whose confirmation was used up',
+    'TransactionConfirmationInvalid',
+    {},
+    (of) => submit(paymentsWith(of, { queue: failing('TransactionConfirmationInvalid') }), signed(KEY, of)),
+  ],
+  [
+    'a submit again after the network refused it',
+    'BroadcastRejected',
+    { submitted: true, status: 'rejected' },
+    (of) => submit(paymentsWith(of), signed(KEY, of)),
+  ],
+];
+
+const bodyOf = (work: Promise<unknown>) =>
+  work.then(
+    () => null,
+    (error) => {
+      if (!(error instanceof HttpException)) {
+        throw error;
+      }
+      return error.getResponse() as { code: string; reason?: string; userMessage: string };
+    },
+  );
+
+describe.each(WAYS)('%s', (_name, plain, rest, work) => {
+  const answer = (kind: EvmPaymentKind, versions: EvmPaymentRow['versions']) =>
+    bodyOf(work(row({ ...rest, kind, versions })));
+  const NOTHING = /nothing (left|was sent)/i;
+
+  it.each(['speedUp', 'cancel'] as const)('says of a %s that its payment is still on its way', async (kind) => {
+    const body = await answer(kind, [version({})]);
+    expect(body).toMatchObject({
+      code: plain,
+      reason: plain === 'BroadcastRejected' ? 'evmReplacementRejected' : 'evmPaymentInProgress',
+    });
+    expect(body.userMessage).toMatch(/do not send it again/);
+    expect(body.userMessage).not.toMatch(NOTHING);
+  });
+
+  it.each<[string, EvmPaymentRow['versions'], string, string]>([
+    ['is in a block', [version({ height: 7 })], 'PaymentInBlock', 'PaymentInBlock'],
+    ['is confirmed', [version({ status: 'confirmed', height: 7 })], 'PaymentAlreadyConfirmed', 'PaymentConfirmed'],
+    ['failed', [version({ status: 'reverted', height: 7 })], 'PaymentReverted', 'PaymentReverted'],
+    [
+      'is being cancelled in a block',
+      [version({}), version({ version: 1, kind: 'cancel', height: 7 })],
+      'CancellationInBlock',
+      'CancellationInBlock',
+    ],
+    [
+      'was cancelled',
+      [version({ status: 'replaced' }), version({ version: 1, kind: 'cancel', status: 'confirmed', height: 7 })],
+      'PaymentCancelled',
+      'PaymentCancelled',
+    ],
+    ['was overtaken', [version({ status: 'replaced' })], 'SpeedUpNotPossible', 'PaymentNotCancellable'],
+  ])('says that its payment %s', async (_state, versions, speedUp, cancel) => {
+    for (const [kind, code] of [
+      ['speedUp', speedUp],
+      ['cancel', cancel],
+    ] as const) {
+      const body = await answer(kind, versions);
+      expect(body.code).toBe(code);
+      expect(body.userMessage).not.toMatch(NOTHING);
+      expect(/already confirmed/.test(body.userMessage)).toBe(versions[0].status === 'confirmed');
+    }
+  });
+});
+
+describe('the plain answer', () => {
+  it.each(WAYS)('stays for a payment without another version: %s', async (_name, plain, rest, work) => {
+    const body = await bodyOf(work(row({ ...rest, kind: 'payment', replacesId: null, version: 0, versions: [] })));
+    expect(body).toMatchObject({ code: plain });
+    expect(body.reason).toBe(plain === 'BroadcastRejected' ? 'evmBroadcastRejected' : undefined);
+  });
+
+  it('says nothing of the payment for an id nobody knows, which can have been that of a replacement', async () => {
+    const body = await bodyOf(paymentsWith(null).payment('account', 'Base', ID));
+    expect(body).toMatchObject({ code: 'PrepareNotFound', reason: 'evmPrepareNotFound' });
+    expect(body.userMessage).not.toMatch(/nothing/i);
+  });
+});

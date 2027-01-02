@@ -17,6 +17,13 @@ export const EVM_PREPARE_CHANNEL = 'evm_prepare';
 /** `NOTIFY` of wallet-api to the sync service with the network: a signed payment is queued. */
 export const EVM_OUTGOING_CHANNEL = 'evm_outgoing';
 
+/**
+ * The advisory lock of the payments of one address of one network; its second key is the hash of {@link paymentLockKey}.
+ * wallet-api holds it for every prepare, submit and release, and the sync service while it decides by what these wrote.
+ */
+export const EVM_PAYMENT_LOCK_SQL = `SELECT pg_advisory_xact_lock(481201013, hashtext($1))`;
+export const paymentLockKey = (network: string, address: Hex): string => `${network}:${address}`;
+
 /** The open versions of one nonce of an address: one of them is mined, nobody knows which. */
 export type EvmOpenVersion = {
   nonce: bigint;
@@ -46,14 +53,33 @@ export function reservedBy(versions: readonly EvmOpenVersion[], nativeAssetId: s
   return reserved;
 }
 
-/** What an address can still spend: its balances without what its open payments take, never below 0. */
-export function availableOf(
-  balances: ReadonlyMap<string, bigint>,
-  open: readonly EvmOpenVersion[],
-  nativeAssetId: string,
-): (assetId: string) => bigint {
+/** What is stored of the funds of an address, all of one moment. */
+export type EvmFunds = {
+  nativeAssetId: string;
+  balances: ReadonlyMap<string, bigint>;
+  /** Assets whose stored balance is no evidence: it was not read with the others, or a reorg took its block back. */
+  unread: ReadonlySet<string>;
+  open: readonly EvmOpenVersion[];
+};
+
+/** What the address holds of an asset is not known now; the next read of it tells. */
+export class EvmBalanceUnread extends Error {
+  constructor(assetId: string) {
+    super(`the balance of ${assetId} is not read`);
+  }
+}
+
+/**
+ * What an address can still spend: its balances without what its open payments take, never below 0. Throws
+ * {@link EvmBalanceUnread} for an asset without evidence, and for every one while the native coin has none: it stands
+ * for the whole read.
+ */
+export function availableOf({ nativeAssetId, balances, unread, open }: EvmFunds): (assetId: string) => bigint {
   const reserved = reservedBy(open, nativeAssetId);
   return (assetId) => {
+    if (unread.has(assetId) || unread.has(nativeAssetId)) {
+      throw new EvmBalanceUnread(assetId);
+    }
     const left = (balances.get(assetId) ?? 0n) - (reserved.get(assetId) ?? 0n);
     return left > 0n ? left : 0n;
   };

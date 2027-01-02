@@ -170,6 +170,8 @@ export const WalletErrors = {
   evmReplacementRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmReplacementRejected' }),
   evmChainSyncStale: () => walletError(503, 'ChainSyncStale', { reason: 'evmChainSyncStale' }),
   evmPaymentNotBroadcast: () => walletError(409, 'PaymentNotBroadcast', { reason: 'evmPaymentNotBroadcast' }),
+  evmPaymentCancelled: () => walletError(409, 'PaymentCancelled', { reason: 'evmPaymentCancelled' }),
+  evmPrepareNotFound: () => walletError(404, 'PrepareNotFound', { reason: 'evmPrepareNotFound' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),
   destinationExpired: () => walletError(400, 'DestinationExpired'),
 };

@@ -11,9 +11,9 @@ import type { EvmFeeChoice, EvmPayment } from './evm-api.types';
 import { paymentPrice, replacementPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
-import { availableOf, missingFunds } from './evm-payment';
-import { ceilingOf, fieldsOf, nativeAssetOf, paymentAnswer, stateOf } from './evm-payment-answer';
-import { possibleOf, refusedAnswer } from './evm-payment-states';
+import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds } from './evm-payment';
+import { ceilingOf, fieldsOf, paymentAnswer, stateOf } from './evm-payment-answer';
+import { EvmImpossible, possibleOf, unsentAnswer } from './evm-payment-states';
 import { EvmPaymentRow, EvmPaymentStore, EvmPaymentTransaction } from './evm-payment.store';
 import type { EvmPrepareRequestDto, EvmSubmitRequestDto } from './evm-payment.dto';
 import { EvmReadStore } from './evm-read.store';
@@ -78,23 +78,9 @@ export class EvmPayments {
     { action, params, fee }: { action: string; params: unknown; fee: EvmFeeChoice },
     { address, fees }: Spending,
   ): Promise<EvmPayment> {
-    const handler = evmAction(action);
-    const { balances, open } = await this.store.funds(network, address);
-    const nativeAssetId = nativeAssetOf(EVM_NETWORKS[network]);
-    const available = availableOf(balances, open, nativeAssetId);
-    // Only what it spends is looked at here; the sync service builds the call.
-    const { result } = handler.build(handler.parse(params), {
-      nativeAssetId,
-      contractOf: () => null,
-      available,
-      fee: 0n,
-    });
-    const missing = missingFunds(handler.spends(result), 0n, { nativeAssetId, available });
-    if (missing !== null) {
-      const { code, ...details } = missing;
-      throw walletError(422, code, details);
-    }
     const prepareId = await this.store.underLock(network, address, async (payments) => {
+      // Under the lock too: another payment of the address can have been queued before it was free.
+      assertAffordable(await payments.funds(), action, params);
       const unresolved = await payments.unresolved(accountId);
       if (unresolved !== null) {
         throw walletError(409, 'PaymentUnresolved', { prepareId: unresolved });
@@ -166,6 +152,11 @@ export class EvmPayments {
     return (await this.store.outgoing(accountId, network)).map((row) => this.answer(network, row));
   }
 
+  /** Whether the account waits for a payment before it can start another one: of all its payments, not of a page. */
+  unresolved(accountId: string, network: EvmNetworkId): Promise<boolean> {
+    return this.store.unresolved(accountId, network);
+  }
+
   /** Releases a payment that was not submitted. */
   async release(accountId: string, network: EvmNetworkId, prepareId: string): Promise<void> {
     const { from } = await this.stored(accountId, network, prepareId);
@@ -189,11 +180,11 @@ export class EvmPayments {
       throw walletError(409, 'PrepareAlreadySubmitted');
     }
     if (!row.live) {
-      throw walletError(410, 'PrepareExpired');
+      throw unsent(row, walletError(410, 'PrepareExpired'));
     }
     if (row.state !== 'prepared') {
       // Nothing to sign: the estimate is still open, or refused the payment.
-      throw walletError(404, 'PrepareNotFound');
+      throw unsent(row, walletError(404, 'PrepareNotFound'));
     }
     return targetOf(network, row);
   }
@@ -218,32 +209,40 @@ export class EvmPayments {
       return this.submitted(network, row);
     }
     if (!row.live) {
-      throw walletError(410, 'PrepareExpired');
+      throw unsent(row, walletError(410, 'PrepareExpired'));
     }
     let confirmed: CheckedConfirmation | null;
     try {
       confirmed = await this.confirmations.check(accountId, sessionKey, targetOf(network, row), dto.confirmation);
     } catch (error) {
+      if (!isConfirmationRefusal(error)) {
+        throw error;
+      }
       // An earlier attempt of the same submit can have queued the payment and used up the confirmation meanwhile.
-      const code = error instanceof HttpException ? (error.getResponse() as { code?: string }).code : undefined;
-      const now = CONFIRMATION_REFUSALS.includes(code) ? await this.stored(accountId, network, prepareId) : row;
+      const now = await this.stored(accountId, network, prepareId);
       if (now.submitted) {
         return this.submitted(network, now);
       }
-      throw error;
+      throw unsent(now, error);
     }
     await this.store.underLock(network, row.from, async (payments) => {
       const now = await payments.payment(accountId, prepareId);
-      if (now?.submitted) {
+      if (now === null) {
+        throw WalletErrors.evmPrepareNotFound();
+      }
+      if (now.submitted) {
         return;
       }
-      if (!now?.live) {
-        throw walletError(410, 'PrepareExpired');
+      if (!now.live) {
+        throw unsent(now, walletError(410, 'PrepareExpired'));
       }
       await this.assertFree(accountId, payments, now);
       const { hash } = signed;
       const feeCeiling = ceilingOf(now);
-      await payments.queue(accountId, now, { hash, raw: transaction.toLowerCase() as Hex, feeCeiling }, confirmed);
+      const raw = transaction.toLowerCase() as Hex;
+      await payments.queue(accountId, now, { hash, raw, feeCeiling }, confirmed).catch((error) => {
+        throw isConfirmationRefusal(error) ? unsent(now, error) : error;
+      });
     });
     return this.submitted(network, await this.stored(accountId, network, prepareId));
   }
@@ -259,7 +258,8 @@ export class EvmPayments {
       assertPossible(row, row.kind);
     }
     if (await payments.isNonceTaken(row)) {
-      throw walletError(409, 'NonceTaken');
+      // For a replacement the nonce is that of its payment, which can be the one that used it.
+      throw unsent(row, walletError(409, 'NonceTaken'));
     }
   }
 
@@ -269,13 +269,13 @@ export class EvmPayments {
     try {
       signed = decodeSigned(raw);
     } catch {
-      throw walletError(422, 'TransactionMismatch');
+      throw unsent(row, walletError(422, 'TransactionMismatch'));
     }
     if (row.state !== 'prepared' || !isSameTransaction(signed.fields, fieldsOf(row, this.chainId(network)))) {
-      throw walletError(422, 'TransactionMismatch');
+      throw unsent(row, walletError(422, 'TransactionMismatch'));
     }
     if (signed.from !== row.from) {
-      throw walletError(422, 'SignatureInvalid');
+      throw unsent(row, walletError(422, 'SignatureInvalid'));
     }
     return signed;
   }
@@ -295,7 +295,7 @@ export class EvmPayments {
     }
     const now = row.submitted ? row : await this.stored(accountId, network, row.id);
     if (!now.submitted) {
-      throw row.live ? walletError(409, 'PaymentNotSubmitted') : walletError(410, 'PrepareExpired');
+      throw unsent(now, row.live ? walletError(409, 'PaymentNotSubmitted') : walletError(410, 'PrepareExpired'));
     }
     return this.submitted(network, now);
   }
@@ -303,12 +303,9 @@ export class EvmPayments {
   private submitted(network: EvmNetworkId, row: EvmPaymentRow): EvmSubmitResult {
     const state = stateOf(row);
     if (state === 'rejected') {
-      const answer = refusedAnswer(row.kind, row.versions);
-      throw answer === 'paymentRefused'
-        ? WalletErrors.evmBroadcastRejected()
-        : answer === 'replacementRefused'
-          ? WalletErrors.evmReplacementRejected()
-          : walletError(409, answer);
+      throw unsentAnswer(row.kind, row.versions) === 'inProgress'
+        ? WalletErrors.evmReplacementRejected()
+        : unsent(row, WalletErrors.evmBroadcastRejected());
     }
     return { httpStatus: state === 'queued' ? 202 : 200, body: this.answer(network, row) };
   }
@@ -317,7 +314,8 @@ export class EvmPayments {
     // Any other text can never name a payment.
     const row = UUID.test(prepareId) ? await this.store.payment(accountId, network, prepareId) : null;
     if (row === null) {
-      throw walletError(404, 'PrepareNotFound');
+      // It can have been a replacement that was deleted a day after its end, so nothing is said of its payment.
+      throw WalletErrors.evmPrepareNotFound();
     }
     return row;
   }
@@ -360,11 +358,70 @@ const targetOf = (network: EvmNetworkId, { id, signingHash }: EvmPaymentRow): Ev
   signingHash,
 });
 
+const isConfirmationRefusal = (error: unknown): error is HttpException =>
+  error instanceof HttpException && CONFIRMATION_REFUSALS.includes(codeOf(error));
+
+const codeOf = (error: HttpException): string => (error.getResponse() as { code?: string }).code;
+
+/** The error of each code of `evm-payment-states.ts`. */
+const IMPOSSIBLE: Record<EvmImpossible, () => HttpException> = {
+  PaymentNotBroadcast: () => WalletErrors.evmPaymentNotBroadcast(),
+  CancelPending: () => walletError(409, 'CancelPending'),
+  PaymentInBlock: () => walletError(409, 'PaymentInBlock'),
+  CancellationInBlock: () => walletError(409, 'CancellationInBlock'),
+  PaymentAlreadyConfirmed: () => walletError(409, 'PaymentAlreadyConfirmed'),
+  PaymentConfirmed: () => walletError(409, 'PaymentConfirmed'),
+  PaymentReverted: () => walletError(409, 'PaymentReverted'),
+  PaymentCancelled: () => WalletErrors.evmPaymentCancelled(),
+  SpeedUpNotPossible: () => walletError(409, 'SpeedUpNotPossible'),
+  PaymentNotCancellable: () => walletError(409, 'PaymentNotCancellable'),
+};
+
+/**
+ * The error of a version that was not sent. `plain` says that nothing was sent or left the wallet, so it goes out only
+ * when no other version of the payment says otherwise ({@link unsentAnswer}); every such error is made here.
+ */
+function unsent({ kind, versions }: Pick<EvmPaymentRow, 'kind' | 'versions'>, plain: HttpException): HttpException {
+  const answer = unsentAnswer(kind, versions);
+  switch (answer) {
+    case 'nothingSent':
+      return plain;
+    case 'inProgress':
+      return walletError(plain.getStatus(), codeOf(plain), { reason: 'evmPaymentInProgress' });
+    case 'overtaken':
+      return walletError(plain.getStatus(), codeOf(plain), { reason: 'evmPaymentOvertaken' });
+    default:
+      return IMPOSSIBLE[answer]();
+  }
+}
+
+/** Refuses an action its funds do not cover, without the fee, which only the estimate knows. */
+function assertAffordable(funds: EvmFunds, action: string, params: unknown): void {
+  const handler = evmAction(action);
+  const { nativeAssetId } = funds;
+  const available = availableOf(funds);
+  let missing: ReturnType<typeof missingFunds>;
+  try {
+    // Only what it spends is looked at here; the sync service builds the call.
+    const { result } = handler.build(handler.parse(params), {
+      nativeAssetId,
+      contractOf: () => null,
+      available,
+      fee: 0n,
+    });
+    missing = missingFunds(handler.spends(result), 0n, { nativeAssetId, available });
+  } catch (error) {
+    throw error instanceof EvmBalanceUnread ? walletError(409, 'AccountSyncPending') : error;
+  }
+  if (missing !== null) {
+    const { code, ...details } = missing;
+    throw walletError(422, code, details);
+  }
+}
+
 function assertPossible({ versions, status }: EvmPaymentRow, kind: 'speedUp' | 'cancel'): void {
   const answer = possibleOf(versions, status === 'rejected')[kind];
   if (answer.possible === false) {
-    throw answer.reason === 'PaymentNotBroadcast'
-      ? WalletErrors.evmPaymentNotBroadcast()
-      : walletError(409, answer.reason);
+    throw IMPOSSIBLE[answer.reason]();
   }
 }

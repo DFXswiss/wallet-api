@@ -56,6 +56,8 @@ type Options = {
   movements?: object[];
   /** The signed payments; their statement runs in test/sync/evm/evm-payments.db-spec.ts. */
   outgoing?: { state: string }[];
+  /** Whether one of all its payments, listed or not, is unresolved. */
+  unresolved?: boolean;
   /** The real requests of the address, on the same recorded database; this is what their statement does. */
   request?: () => Promise<unknown[]>;
 };
@@ -93,7 +95,10 @@ async function withApp(
       { provide: DataSource, useValue: { query } },
       { provide: ConfigService, useValue: { get: () => options.environment ?? 'dev' } },
       options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { reloaded } },
-      { provide: EvmPayments, useValue: { outgoing: async () => options.outgoing ?? [] } },
+      {
+        provide: EvmPayments,
+        useValue: { outgoing: async () => options.outgoing ?? [], unresolved: async () => options.unresolved ?? false },
+      },
       EvmReadStore,
       EvmAccountService,
       EvmNetworkGuard,
@@ -232,11 +237,12 @@ describe('GET /v1/wallet/evm/:network/account', () => {
     }));
 
   it.each([
-    [true, ['broadcast', 'queued', 'confirmed']],
-    [false, ['broadcast', 'confirmed']],
-  ])('answers the signed payments, and as unresolved whether one is queued: %s', (unresolved, states) => {
+    // A page of the newest, which need not have the one that is queued.
+    [true, ['broadcast', 'confirmed']],
+    [false, ['broadcast', 'queued', 'confirmed']],
+  ])('answers the signed payments, and as unresolved what holds for all of them: %s', (unresolved, states) => {
     const outgoing = states.map((state) => ({ state, cancel: { possible: true } }));
-    return withApp({ outgoing }, async ({ get }) => {
+    return withApp({ outgoing, unresolved }, async ({ get }) => {
       expect((await get('Base/account')).body).toMatchObject({ outgoing, unresolved });
     });
   });

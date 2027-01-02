@@ -84,10 +84,31 @@ export class EvmRpcClient {
 
   /** The result of a request, or the node's own error, for the methods where it says something. */
   async request(method: EvmMethod, params: readonly unknown[]): Promise<EvmRpcAnswer> {
-    const { network, url, key, use, budget, charge, onUnits } = this.options;
-    const price = EVM_METHOD_COSTS[method];
-    await budget.take(network, price, use, charge);
-    onUnits?.(price.units);
+    await this.take(method);
+    return this.send(method, params);
+  }
+
+  /**
+   * As `request`, for one whose reason can end while it waits for the budget: `isWanted` is asked after that wait, and
+   * the request goes out at once when it says yes. Null, and nothing sent, when it says no.
+   */
+  async requestIf(
+    method: EvmMethod,
+    params: readonly unknown[],
+    isWanted: () => Promise<boolean>,
+  ): Promise<EvmRpcAnswer | null> {
+    await this.take(method);
+    return (await isWanted()) ? this.send(method, params) : null;
+  }
+
+  private take(method: EvmMethod): Promise<void> {
+    const { network, use, budget, charge } = this.options;
+    return budget.take(network, EVM_METHOD_COSTS[method], use, charge);
+  }
+
+  private async send(method: EvmMethod, params: readonly unknown[]): Promise<EvmRpcAnswer> {
+    const { network, url, key, onUnits } = this.options;
+    onUnits?.(EVM_METHOD_COSTS[method].units);
     this.id += 1;
     let status: number;
     let text: string;

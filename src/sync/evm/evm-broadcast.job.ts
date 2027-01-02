@@ -3,6 +3,7 @@ import type { Hex } from '../../evm/evm-hex';
 import { sendEvent } from '../../evm/evm-payment-states';
 import type { JobResult, SyncJob } from '../job-runner';
 import type { EvmAccountStore } from './evm-account-store';
+import { EvmAncestry } from './evm-ancestry';
 import { EvmPaymentDependencies, PAYMENT_NOTICE_MS } from './evm-estimates.job';
 import type { EvmOutgoing } from './evm-payment-store';
 import {
@@ -22,7 +23,11 @@ export const BROADCAST_INTERVAL_MS = 60_000;
 /** The pause after the first attempt without an answer; it doubles per attempt up to `MAX_BACKOFF_MS`, as for Bitcoin. */
 export const MIN_BACKOFF_MS = 5_000;
 export const MAX_BACKOFF_MS = 5 * 60_000;
-/** A sent payment that is in no block is looked for after this time, and sent again when no node knows it. */
+/**
+ * A sent payment that is in no block is looked for after this time, and sent again when no node knows it. Whether another
+ * transaction replaced it does not wait for this: the head that gives its used nonce the confirmed depth starts that
+ * check (`followBlocks`).
+ */
 export const LOOK_AGAIN_MS = 60_000;
 /** A replaced payment is looked for this often for a day. */
 export const REPLACED_LOOK_MS = 60 * 60_000;
@@ -41,8 +46,11 @@ export class EvmBroadcastJob implements SyncJob {
   /** Payments nobody told of can wait: before a start, after a lost connection, or after a run that left some. */
   private expectsUntold = true;
 
+  private readonly ancestry: EvmAncestry;
+
   constructor(private readonly deps: EvmPaymentDependencies & { heads: Pick<EvmAccountStore, 'head'> }) {
     this.name = `evm.${deps.network.id}.broadcast`;
+    this.ancestry = new EvmAncestry(deps.network, deps.provider, deps.store);
   }
 
   /** The connection for the notifications opened: what came before it was told to nobody. */
@@ -59,7 +67,7 @@ export class EvmBroadcastJob implements SyncJob {
     const head = await heads.head(network.id);
     let isStopped = false;
     try {
-      const mined = head === null ? 0 : await store.followBlocks(network.id, head);
+      const mined = head === null ? 0 : await store.followBlocks(network.id, head, this.confirmedHeight(head));
       if (mined > 0) {
         this.count('mined', mined);
       }
@@ -142,7 +150,7 @@ export class EvmBroadcastJob implements SyncJob {
     const { network, store, provider } = this.deps;
     let answer: Awaited<ReturnType<EvmProvider['broadcast']>>;
     try {
-      answer = await provider.broadcast(payment.raw);
+      answer = await provider.broadcast(payment.raw, () => store.maySend(network.id, payment));
     } catch (error) {
       if (!(error instanceof EvmProviderUnavailable)) {
         throw error;
@@ -156,6 +164,11 @@ export class EvmBroadcastJob implements SyncJob {
       if (isStopped) {
         throw error;
       }
+      return;
+    }
+    if (answer === 'withheld') {
+      // Another version came first while this one waited for the budget: no attempt, and the next take follows that one.
+      await store.saveUnsent(payment.id, { nextMs: 0, error: null, isAttempt: false });
       return;
     }
     const error = typeof answer === 'string' ? null : answer.refused;
@@ -260,12 +273,16 @@ export class EvmBroadcastJob implements SyncJob {
       if ((known === null || isUsed) && (await this.isReplaced(head, payment))) {
         return;
       }
-      // Read again right before it: once a speed-up or a cancellation is queued, the version before is never sent again.
+      // Asked first without waiting for the budget, and decided after it: once a speed-up or a cancellation is queued, the
+      // version before is never sent again.
       if (known === null && !isUsed && (await store.nextStep(network.id, payment)) === 'send') {
         // No node has it: the same bytes again.
-        const answer = await provider.broadcast(payment.raw);
-        this.note('evm payment sent again', payment, { answer: typeof answer === 'string' ? answer : answer.refused });
-        this.count('sentAgain');
+        const answer = await provider.broadcast(payment.raw, () => store.maySend(network.id, payment));
+        if (answer !== 'withheld') {
+          const text = typeof answer === 'string' ? answer : answer.refused;
+          this.note('evm payment sent again', payment, { answer: text });
+          this.count('sentAgain');
+        }
       }
       await store.saveUnseen(payment.id, LOOK_AGAIN_MS);
     } catch (error) {
@@ -315,6 +332,7 @@ export class EvmBroadcastJob implements SyncJob {
     if (block === null || (await provider.nonce(payment.from, block.hash)) <= Number(payment.nonce)) {
       return false;
     }
+    await this.ancestry.prove(head, block);
     for (const version of await store.versionsOf(network.id, payment)) {
       const height = await this.minedAt(head, version);
       if (height !== null) {
@@ -323,17 +341,22 @@ export class EvmBroadcastJob implements SyncJob {
         return true;
       }
     }
-    if (!(await store.replace(network.id, head, payment, REPLACED_LOOK_MS, block))) {
+    const pauses = { nextMs: REPLACED_LOOK_MS, againMs: LOOK_AGAIN_MS };
+    const replaced = await store.replace(network.id, head, payment, pauses, block);
+    if (replaced === false) {
       throw this.moved();
     }
-    this.count('replaced');
+    if (replaced > 0) {
+      this.count('replaced');
+    }
     return true;
   }
 
   /**
    * The receipt of exactly this transaction, in a block of the chain the head belongs to; null without one, `ahead` for
-   * a block the head has not reached. An answer that names another transaction or another block is none: it throws
-   * `EvmProviderUnavailable`, so nothing is decided by it, also not that there is no receipt.
+   * a block the head has not reached. An answer that names another transaction, or a block that is not proven to be on
+   * that chain ({@link EvmAncestry}), is none: it throws `EvmProviderUnavailable`, so nothing is decided by it, also not
+   * that there is no receipt.
    */
   private async receiptOf(head: EvmBlock, hash: Hex): Promise<EvmReceipt | 'ahead' | null> {
     const { network, provider } = this.deps;
@@ -347,10 +370,7 @@ export class EvmBroadcastJob implements SyncJob {
     if (receipt.height > head.height) {
       return 'ahead';
     }
-    const block = receipt.height === head.height ? head : await provider.block(receipt.height);
-    if (block === null || block.hash !== receipt.blockHash) {
-      throw new EvmProviderUnavailable(`${network.id} receipt: its block is not on the chain`);
-    }
+    await this.ancestry.prove(head, { height: receipt.height, hash: receipt.blockHash });
     return receipt;
   }
 

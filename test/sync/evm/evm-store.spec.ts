@@ -43,6 +43,8 @@ describe('the EVM store', () => {
     // The checkpoints go first: what an account job still writes waits for them, or finds its block gone.
     const statement = /(DELETE FROM|UPDATE|INSERT INTO|FROM) "(\w+)"/;
     expect(db.calls.map(({ sql, params }) => [...statement.exec(sql).slice(1), params.slice(0, 2)])).toEqual([
+      // Waited for first, so a checkpoint added meanwhile is one the next statement sees.
+      ['FROM', 'evm_block', ['Base', 7]],
       ['DELETE FROM', 'evm_block', ['Base', 7]],
       ['DELETE FROM', 'evm_transfer', ['Base', 7]],
       ['UPDATE', 'evm_transaction', ['Base', 7]],

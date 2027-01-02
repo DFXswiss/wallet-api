@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, QueryFailedError } from 'typeorm';
 import { PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../bitcoin/bitcoin-limits';
+import { LockDeadline } from '../common/lock-deadline';
 import { walletError } from '../common/wallet-error';
 import {
   ConfirmationRunner,
@@ -10,9 +11,17 @@ import {
 import type { EvmPaymentRefusal } from './evm-api.types';
 import type { EvmPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
-import type { EvmNetworkId } from './evm-networks';
-import { EvmOpenRow, OPEN_VERSIONS_JSON, openVersionOf } from './evm-open-versions';
-import { ESTIMATE_SECONDS, EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL, EvmOpenVersion } from './evm-payment';
+import { EVM_NETWORKS, EvmNetworkId } from './evm-networks';
+import { BALANCE_UNREAD, EvmBalanceRow, EvmOpenRow, OPEN_VERSIONS_JSON, fundsOf } from './evm-open-versions';
+import {
+  ESTIMATE_SECONDS,
+  EVM_OUTGOING_CHANNEL,
+  EVM_PAYMENT_LOCK_SQL,
+  EVM_PREPARE_CHANNEL,
+  EvmFunds,
+  paymentLockKey,
+} from './evm-payment';
+import { nativeAssetOf } from './evm-payment-answer';
 import {
   ENDED_IN_BLOCK_SQL,
   EvmOutgoingState,
@@ -21,11 +30,10 @@ import {
   LIVE_STATES_SQL,
 } from './evm-payment-states';
 
-/** The advisory lock of the payments of one address of one network; its second key is the hash of both. */
-const EVM_PAYMENT_LOCK = 481201013;
 /**
- * How long a statement of a payment waits for a lock. A transaction under the lock takes a few milliseconds, so one that
- * waits longer is not served sooner by waiting on, and no request comes near the 500 ms of its endpoint with it.
+ * How long the transaction of a payment waits for all its locks together. One under the lock takes a few milliseconds,
+ * so one that waits longer is not served sooner by waiting on, and no request comes near the 500 ms of its endpoint with
+ * it: a request has one such transaction.
  */
 export const EVM_LOCK_TIMEOUT_MS = 100;
 
@@ -140,25 +148,16 @@ export class EvmPaymentStore {
     return row;
   }
 
-  /** The balances of an address as they were read last and the open payments of it, both of one moment. */
-  async funds(network: EvmNetworkId, address: Hex): Promise<{ balances: Map<string, bigint>; open: EvmOpenVersion[] }> {
-    const [{ balances, open }]: { balances: Record<string, string>; open: EvmOpenRow[] }[] = await this.db.query(
-      `SELECT coalesce((
-         SELECT jsonb_object_agg(b."asset_id", b."amount"::text) FROM "evm_balance" b
-         WHERE b."network_id" = $1 AND b."address" = $2
-       ), '{}'::jsonb) AS "balances", ${OPEN_VERSIONS_JSON} AS "open"`,
-      [network, address, null],
-    );
-    return {
-      balances: new Map(Object.entries(balances).map(([assetId, amount]) => [assetId, BigInt(amount)])),
-      open: open.map(openVersionOf),
-    };
+  /** Whether a payment of the account on the network is queued whose outcome nobody knows yet ({@link unresolvedOf}). */
+  async unresolved(accountId: string, network: EvmNetworkId): Promise<boolean> {
+    return (await unresolvedOf(this.db, accountId, network)) !== null;
   }
 
   /**
    * One transaction under the lock of the address on the network, which every prepare, submit and release of it holds,
-   * also those of another account with the same address. 503 `SpendLockBusy` when another request holds it longer than
-   * {@link EVM_LOCK_TIMEOUT_MS}: nothing is written then, and the client tries again.
+   * also those of another account with the same address, and the sync service while it decides to send. 503
+   * `SpendLockBusy` when its locks are not free within {@link EVM_LOCK_TIMEOUT_MS} together: nothing is written then,
+   * and the client tries again.
    */
   async underLock<T>(
     network: EvmNetworkId,
@@ -167,12 +166,9 @@ export class EvmPaymentStore {
   ): Promise<T> {
     try {
       return await this.db.transaction(async (tx) => {
-        await tx.query(`SELECT set_config('lock_timeout', $1, true)`, [String(EVM_LOCK_TIMEOUT_MS)]);
-        await tx.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, [
-          EVM_PAYMENT_LOCK,
-          `${network}:${address}`,
-        ]);
-        return work(new EvmPaymentTransaction(tx, network, address));
+        const runner = new LockDeadline(tx, EVM_LOCK_TIMEOUT_MS).runner();
+        await runner.query(EVM_PAYMENT_LOCK_SQL, [paymentLockKey(network, address)]);
+        return work(new EvmPaymentTransaction(runner, network, address));
       });
     } catch (error) {
       if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === '55P03') {
@@ -194,6 +190,24 @@ async function paymentOf(
     [prepareId, accountId, network],
   );
   return rows[0] ?? null;
+}
+
+/**
+ * A queued payment of the account on the network whose outcome nobody knows yet, so the account starts no other one: no
+ * version of it is in a block. One statement over all payments of the account, for the answer of the account and for
+ * every prepare and submit alike.
+ */
+async function unresolvedOf(db: Runner, accountId: string, network: EvmNetworkId): Promise<string | null> {
+  const rows: { prepare_id: string }[] = await db.query(
+    `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
+     WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
+       SELECT 1 FROM "evm_outgoing_transaction" m
+       WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
+         AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))
+     ) LIMIT 1`,
+    [accountId, network],
+  );
+  return rows[0]?.prepare_id ?? null;
 }
 
 export type EvmNewPayment = {
@@ -219,21 +233,22 @@ export class EvmPaymentTransaction {
     return paymentOf(this.tx, accountId, this.network, prepareId);
   }
 
-  /**
-   * The queued payment of the account on the network, whose outcome nobody knows yet: `isUnresolved` of
-   * `evm-payment-states.ts`.
-   */
-  async unresolved(accountId: string): Promise<string | null> {
-    const rows: { prepare_id: string }[] = await this.tx.query(
-      `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
-       WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
-         SELECT 1 FROM "evm_outgoing_transaction" m
-         WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
-           AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))
-       ) LIMIT 1`,
-      [accountId, this.network],
+  /** The one of {@link unresolvedOf}. */
+  unresolved(accountId: string): Promise<string | null> {
+    return unresolvedOf(this.tx, accountId, this.network);
+  }
+
+  /** The balances of the address as they were read last and the open payments of it, both of one moment. */
+  async funds(): Promise<EvmFunds> {
+    const nativeAssetId = nativeAssetOf(EVM_NETWORKS[this.network]);
+    const [row]: { assets: EvmBalanceRow[]; open: EvmOpenRow[] }[] = await this.tx.query(
+      `SELECT coalesce((
+         SELECT jsonb_agg(jsonb_build_object('id', b."asset_id", 'amount', b."amount"::text, 'unread', ${BALANCE_UNREAD}))
+         FROM "evm_balance" b WHERE b."network_id" = $1 AND b."address" = $2
+       ), '[]'::jsonb) AS "assets", ${OPEN_VERSIONS_JSON} AS "open"`,
+      [this.network, this.address, null, nativeAssetId],
     );
-    return rows[0]?.prepare_id ?? null;
+    return fundsOf(row, nativeAssetId);
   }
 
   /**

@@ -1,7 +1,15 @@
 import type { Hex } from '../../evm/evm-hex';
-import type { EvmNetworkId } from '../../evm/evm-networks';
-import { EvmOpenRow, OPEN_VERSIONS_JSON, openVersionOf } from '../../evm/evm-open-versions';
-import { ESTIMATE_SECONDS, EvmEstimate, EvmOpenVersion } from '../../evm/evm-payment';
+import { EVM_NETWORKS, EvmNetworkId } from '../../evm/evm-networks';
+import {
+  BALANCE_UNREAD,
+  EvmBalanceRow,
+  EvmOpenRow,
+  OPEN_VERSIONS_JSON,
+  fundsOf,
+  fundsText,
+} from '../../evm/evm-open-versions';
+import { ESTIMATE_SECONDS, EVM_PAYMENT_LOCK_SQL, EvmEstimate, EvmFunds, paymentLockKey } from '../../evm/evm-payment';
+import { nativeAssetOf } from '../../evm/evm-payment-answer';
 import {
   EvmFollowedVersion,
   EvmPaymentKind,
@@ -102,45 +110,69 @@ export class EvmPaymentSyncStore {
     network: EvmNetworkId,
     address: Hex,
     nonce: string,
-  ): Promise<{ balances: Map<string, bigint>; open: EvmOpenVersion[]; contracts: Map<string, Hex | null> }> {
-    type Asset = { id: string; contract: Hex | null; amount: string | null };
-    const [{ assets, open }] = await this.db.query<{ assets: Asset[]; open: EvmOpenRow[] }>(
+    db: Queryable = this.db,
+  ): Promise<EvmFunds & { contracts: Map<string, Hex | null> }> {
+    type Asset = EvmBalanceRow & { contract: Hex | null };
+    const nativeAssetId = nativeAssetOf(EVM_NETWORKS[network]);
+    const [row] = await db.query<{ assets: Asset[]; open: EvmOpenRow[] }>(
       `SELECT coalesce((
          SELECT jsonb_agg(jsonb_build_object('id', w."id", 'contract', lower(w."contract_address"),
-           'amount', b."amount"::text))
+           'amount', b."amount"::text, 'unread', ${BALANCE_UNREAD}))
          FROM "wallet_asset" w
          LEFT JOIN "evm_balance" b ON b."network_id" = $1 AND b."address" = $2 AND b."asset_id" = w."id"
          WHERE w."network_id" = $1
        ), '[]'::jsonb) AS "assets", ${OPEN_VERSIONS_JSON} AS "open"`,
-      [network, address, nonce],
+      [network, address, nonce, nativeAssetId],
     );
     return {
-      balances: new Map(assets.map(({ id, amount }) => [id, BigInt(amount ?? 0)])),
-      open: open.map(openVersionOf),
-      contracts: new Map(assets.map(({ id, contract }) => [id, contract])),
+      ...fundsOf(row, nativeAssetId),
+      contracts: new Map(row.assets.map(({ id, contract }) => [id, contract])),
     };
   }
 
-  /** Stores an estimate, unless the payment has ended or got one meanwhile. */
-  async saveEstimate(id: string, estimate: EvmEstimate): Promise<void> {
-    const { refusal, gasLimit, l1Fee, call, result, signingHash } = estimate;
-    await this.db.query(
-      `UPDATE "evm_prepared_payment" SET "state" = $2, "refusal" = $3::jsonb, "gas_limit" = $4, "l1_fee" = $5,
-         "call_to" = $6, "call_value" = $7, "call_data" = $8, "result" = $9::jsonb, "signing_hash" = $10
-       WHERE "id" = $1 AND "state" = 'estimating' AND "expires_at" > clock_timestamp()`,
-      [
-        id,
-        refusal === null ? 'prepared' : 'refused',
-        refusal === null ? null : JSON.stringify(refusal),
-        gasLimit?.toString() ?? null,
-        l1Fee?.toString() ?? null,
-        call?.to ?? null,
-        call?.value.toString() ?? null,
-        call?.data ?? null,
-        refusal === null ? JSON.stringify(result) : null,
-        signingHash ?? null,
-      ],
-    );
+  /**
+   * Stores an estimate, unless the payment has ended or got one meanwhile. The provider was asked in between, so the
+   * funds it was made with are read again under the lock of the address: false, and nothing stored, when they are not the
+   * same anymore, as after another payment of the address was queued.
+   */
+  saveEstimate(
+    network: EvmNetworkId,
+    { id, from, nonce }: Pick<EvmEstimating, 'id' | 'from' | 'nonce'>,
+    estimate: EvmEstimate,
+    funds: EvmFunds,
+  ): Promise<boolean> {
+    return this.underLock(network, from, async (tx) => {
+      if (fundsText(await this.funds(network, from, nonce, tx)) !== fundsText(funds)) {
+        return false;
+      }
+      const { refusal, gasLimit, l1Fee, call, result, signingHash } = estimate;
+      await tx.query(
+        `UPDATE "evm_prepared_payment" SET "state" = $2, "refusal" = $3::jsonb, "gas_limit" = $4, "l1_fee" = $5,
+           "call_to" = $6, "call_value" = $7, "call_data" = $8, "result" = $9::jsonb, "signing_hash" = $10
+         WHERE "id" = $1 AND "state" = 'estimating' AND "expires_at" > clock_timestamp()`,
+        [
+          id,
+          refusal === null ? 'prepared' : 'refused',
+          refusal === null ? null : JSON.stringify(refusal),
+          gasLimit?.toString() ?? null,
+          l1Fee?.toString() ?? null,
+          call?.to ?? null,
+          call?.value.toString() ?? null,
+          call?.data ?? null,
+          refusal === null ? JSON.stringify(result) : null,
+          signingHash ?? null,
+        ],
+      );
+      return true;
+    });
+  }
+
+  /** One transaction under the lock every prepare and submit of the address holds, so neither runs at the same time. */
+  private underLock<T>(network: EvmNetworkId, address: Hex, work: (tx: Queryable) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.query(EVM_PAYMENT_LOCK_SQL, [paymentLockKey(network, address)]);
+      return work(tx);
+    });
   }
 
   /**
@@ -168,6 +200,43 @@ export class EvmPaymentSyncStore {
   async nextStep(network: EvmNetworkId, payment: EvmOutgoing): Promise<ReturnType<typeof nextStep>> {
     const [versions = []] = await readVersions(this.db, network, [payment], false);
     return nextStep(versions, payment.id);
+  }
+
+  /**
+   * The last look before a version is handed to a node, after every wait: {@link nextStep} under the lock a submit queues
+   * a speed-up or a cancellation with. Either that comes first and this one is not sent anymore, or it comes after the
+   * decision and replaces what was sent.
+   */
+  maySend(network: EvmNetworkId, payment: EvmOutgoing): Promise<boolean> {
+    return this.underLock(network, payment.from, async (tx) => {
+      const [versions = []] = await readVersions(tx, network, [payment], false);
+      return nextStep(versions, payment.id) === 'send';
+    });
+  }
+
+  /** The lowest checkpoint from this height up to the head; null once a reorg took the head. */
+  async checkpointFrom(network: EvmNetworkId, height: number, headHeight: number): Promise<EvmBlockRef | null> {
+    const [row] = await this.db.query<{ height: string; hash: Hex }>(
+      `SELECT "height"::text AS "height", "hash" FROM "evm_block"
+       WHERE "network_id" = $1 AND "height" BETWEEN $2 AND $3 ORDER BY "height" LIMIT 1`,
+      [network, height, headHeight],
+    );
+    return row === undefined ? null : { height: Number(row.height), hash: row.hash };
+  }
+
+  /** Keeps a block that is proven to be below the head as a checkpoint. False when a reorg took the head meanwhile. */
+  saveCheckpoint(network: EvmNetworkId, head: EvmBlock, block: EvmBlockRef): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await lockHead(tx, network, head))) {
+        return false;
+      }
+      await tx.query(
+        `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ($1, $2, $3)
+         ON CONFLICT ("network_id", "height") DO NOTHING`,
+        [network, block.height, block.hash],
+      );
+      return true;
+    });
   }
 
   /** Ends the versions of a payment another version of which has ended in a block. */
@@ -208,13 +277,14 @@ export class EvmPaymentSyncStore {
   /**
    * Takes over the block of each payment the address data names in one: whoever read the sender of a block found it. Also
    * of one whose answer never came, and of one that was given up as replaced. Nothing is asked of the provider. Answers
-   * how many; none when a reorg took the head meanwhile.
+   * how many; none when a reorg took the head meanwhile. Also follows the nonces ({@link followNonces}).
    */
-  followBlocks(network: EvmNetworkId, head: EvmBlock): Promise<number> {
+  followBlocks(network: EvmNetworkId, head: EvmBlock, confirmedHeight: number): Promise<number> {
     return this.db.transaction(async (tx) => {
       if (!(await lockHead(tx, network, head))) {
         return 0;
       }
+      await followNonces(tx, network, head.height, confirmedHeight);
       const found = await tx.query<EvmNonce & { id: string; height: string }>(
         `SELECT o."id"::text AS "id", o."from", o."nonce"::text AS "nonce", t."height"::text AS "height"
          FROM "evm_outgoing_transaction" o
@@ -331,24 +401,31 @@ export class EvmPaymentSyncStore {
 
   /**
    * Another transaction had used the nonce of these payments at this block of confirmed depth: they are replaced, and
-   * looked for another day. False when the block is not one of the chain the head belongs to.
+   * looked for another day. Answers how many were; none when one of them got a block meanwhile, and then those in no
+   * block are looked for again after `againMs`. False when the block is not one of the chain the head belongs to.
    */
   replace(
     network: EvmNetworkId,
     head: EvmBlock,
     payment: EvmNonce,
-    nextMs: number,
+    { nextMs, againMs }: { nextMs: number; againMs: number },
     block: EvmBlockRef,
-  ): Promise<boolean> {
+  ): Promise<number | false> {
     return this.db.transaction(async (tx) => {
       if (!(await lockBlock(tx, network, head, block))) {
         return false;
       }
-      await changeVersions(tx, network, [payment], (versions) => ({
-        versions: afterEvent(versions, { type: 'overtaken', height: block.height }),
-        nextMs: (_version, isChanged) => (isChanged ? nextMs : undefined),
-      }));
-      return true;
+      let replaced = 0;
+      await changeVersions(tx, network, [payment], (before) => {
+        const versions = afterEvent(before, { type: 'overtaken', height: block.height });
+        replaced = versions.filter((version, at) => version !== before[at]).length;
+        return {
+          versions,
+          nextMs: ({ status, height }, isChanged) =>
+            isChanged ? nextMs : status === 'broadcast' && height === null ? againMs : undefined,
+        };
+      });
+      return replaced;
     });
   }
 
@@ -385,16 +462,39 @@ const DUE_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChange
 const NEVER_WHEN_CHANGED: EvmChange['nextMs'] = (_version, isChanged) => (isChanged ? null : undefined);
 
 /**
- * {@link lockHead}, and that no checkpoint of the head job names another block at this height: what a provider says of a
- * block that is not on the chain of the head is not stored.
+ * {@link lockHead}, and that the block is a checkpoint, which only a block on the chain of the head is (`EvmAncestry`
+ * makes it one): a block without that proof decides nothing.
  */
 async function lockBlock(tx: Queryable, network: EvmNetworkId, head: EvmBlock, block: EvmBlockRef): Promise<boolean> {
-  if (!(await lockHead(tx, network, head))) {
-    return false;
-  }
-  const others = await tx.query(
-    `SELECT 1 FROM "evm_block" WHERE "network_id" = $1 AND "height" = $2 AND "hash" <> $3`,
-    [network, block.height, block.hash],
+  return (await lockHead(tx, network, head)) && lockHead(tx, network, block);
+}
+
+/**
+ * Notes of each sent payment in no block the height at which the chain first counted its nonce as used
+ * (`evm_address.nonce_height` with the nonce read there), and makes it due the moment that height has the confirmed
+ * depth, which is when another transaction can have replaced it for good. So the head that decides it also starts the
+ * check. One whose check decides nothing is due again when the head of now has that depth. A reorg that takes the nonce
+ * back takes the note with it once the address is read again.
+ */
+async function followNonces(
+  tx: Queryable,
+  network: EvmNetworkId,
+  headHeight: number,
+  confirmedHeight: number,
+): Promise<void> {
+  const used = `e."nonce" > o."nonce"`;
+  const at = `coalesce(o."nonce_height", e."nonce_height")`;
+  await tx.query(
+    `UPDATE "evm_outgoing_transaction" o SET
+       "nonce_height" = CASE WHEN ${used} THEN CASE WHEN ${at} <= $3::bigint THEN $2::bigint ELSE ${at} END END,
+       "next_attempt_at" = CASE WHEN ${used} AND ${at} <= $3::bigint
+         THEN least(o."next_attempt_at", clock_timestamp()) ELSE o."next_attempt_at" END,
+       "updated_at" = greatest(o."updated_at", clock_timestamp())
+     FROM "evm_address" e
+     WHERE o."network_id" = $1 AND o."status" = 'broadcast' AND o."height" IS NULL AND o."next_attempt_at" IS NOT NULL
+       AND e."network_id" = o."network_id" AND e."address" = o."from" AND e."nonce_height" IS NOT NULL
+       AND CASE WHEN ${used} THEN o."nonce_height" IS NULL OR o."nonce_height" <= $3::bigint
+         ELSE o."nonce_height" IS NOT NULL END`,
+    [network, headHeight, confirmedHeight],
   );
-  return others.length === 0;
 }

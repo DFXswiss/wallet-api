@@ -26,6 +26,7 @@ import {
   EvmBalances,
   EvmBlock,
   EvmBlockTransactions,
+  EvmBroadcastAnswer,
   EvmBlockUnknown,
   EvmCall,
   EvmFeeData,
@@ -123,6 +124,12 @@ export class AlchemyProvider implements EvmProvider {
   async block(height: 'latest' | number): Promise<EvmBlock | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
     return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
+  }
+
+  async header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null> {
+    return this.ask('eth_getBlockByNumber', [toQuantity(height), false], (value) =>
+      nullable(value, (block: Json) => ({ hash: parseHash(block.hash), parentHash: parseHash(block.parentHash) })),
+    );
   }
 
   async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
@@ -360,8 +367,11 @@ export class AlchemyProvider implements EvmProvider {
     return this.required(results[0]) + this.required(results[1]);
   }
 
-  async broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }> {
-    const answer = await this.rpc.request('eth_sendRawTransaction', [raw]);
+  async broadcast(raw: Hex, mayGo = async () => true): Promise<EvmBroadcastAnswer | 'withheld'> {
+    const answer = await this.rpc.requestIf('eth_sendRawTransaction', [raw], mayGo);
+    if (answer === null) {
+      return 'withheld';
+    }
     if ('result' in answer) {
       this.parsed('eth_sendRawTransaction', () => parseHash(answer.result));
       return 'accepted';

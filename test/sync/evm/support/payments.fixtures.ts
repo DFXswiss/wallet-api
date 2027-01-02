@@ -89,7 +89,18 @@ export function paymentNetwork(
   const provider = new Proxy(real, {
     get: (target, name: keyof EvmProvider) => fake[name] ?? (target[name] as () => unknown).bind(target),
   });
-  const jobs = accountJobs(id, started, databaseStores(db));
+  let silent: Hex | null = null;
+  const jobs = accountJobs(id, started, databaseStores(db), {
+    wrap: (inner): EvmProvider =>
+      Object.assign(Object.create(inner), {
+        balances: async (...query: Parameters<EvmProvider['balances']>) => {
+          const answer = [...(await inner.balances(...query))];
+          const heard = (tokens: ReadonlyMap<Hex, bigint | null>) =>
+            new Map([...tokens].map(([contract, amount]) => [contract, contract === silent ? null : amount]));
+          return new Map(answer.map(([address, { native, tokens }]) => [address, { native, tokens: heard(tokens) }]));
+        },
+      }),
+  });
   const { metrics, log, state } = jobs;
   const store = new EvmPaymentSyncStore(db);
   /** When each job wanted to be woken, in milliseconds. */
@@ -120,6 +131,8 @@ export function paymentNetwork(
     estimates,
     broadcast,
     head: jobs.head,
+    /** The contract of a token that does not answer to the read of an address from now on; null for none. */
+    silence: (contract: Hex | null) => void (silent = contract),
     /** One round as the service runs it after a new head. */
     async round() {
       await jobs.head.run();
