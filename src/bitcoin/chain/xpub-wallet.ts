@@ -103,7 +103,11 @@ export class RequestAddresses {
 }
 
 /** Adds the addresses of the wallet a top-up stored because another wallet of the account held them; answers their keys. */
-async function readHeldAddresses(runner: Queryable, walletId: string, derived: DerivedAddresses): Promise<Set<string>> {
+export async function readHeldAddresses(
+  runner: Queryable,
+  walletId: string,
+  derived: DerivedAddresses,
+): Promise<Set<string>> {
   const rows: { chain: AddressChain; index: number; address: string; publicKey: string }[] = await runner.query(
     `SELECT "chain", "derivation_index" AS "index", "address", "public_key" AS "publicKey"
      FROM "account_wallet_held_address" WHERE "wallet_id" = $1`,

@@ -79,7 +79,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction", ' +
+        '"btc_wallet_descriptor", "account_wallet_binding", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction", ' +
         '"btc_address_request"',
     );
     environment = 'loc';

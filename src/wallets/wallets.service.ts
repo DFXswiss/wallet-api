@@ -235,9 +235,9 @@ function addressScriptType(type: string): FixedAddress['scriptType'] {
 /**
  * The receive address of an `xpub` wallet from its addresses and what the account sees of one another wallet of it holds
  * (`receiveAddress`). `derived` holds what the request derived for the wallet, of both chains every address its top-up
- * found missing; without a top-up (`toppedUp` false) it is derived here, as far as its bound allows (`deriveLacking`).
- * Then `waiting` says that the wallet lacks addresses a top-up will add or look at; beyond the bound no address is named,
- * because a used one may follow.
+ * found missing; without a top-up (`toppedUp` false) what an earlier one stored (`readHeld`), and the rest is derived here,
+ * as far as its bound allows (`deriveLacking`). Then `waiting` says that the wallet lacks addresses a top-up will add or
+ * look at; beyond the bound no address is named, because a used one may follow.
  */
 function receiveOf(
   row: WalletRow,
@@ -595,6 +595,7 @@ export class WalletsService {
    * `WalletNotFound` when another request removed the wallet, and its binding with it, after the proof was stored.
    */
   private async proven(walletAccountId: string, id: string, derived: RequestAddresses): Promise<WalletView> {
+    await this.store.readHeld(id, derived);
     const { items } = await this.all(walletAccountId, derived, false, id);
     const bound = items.find((item) => item.id === id);
     if (!bound) {

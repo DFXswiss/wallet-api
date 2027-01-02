@@ -493,14 +493,14 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       const one = signedBy(open.psbt, [WALLET_KEY]);
       const signed = await combine(open.preparedId, [one, signedBy(open.psbt, [DEVICE_A])], OTHER);
       expect(signed.complete).toBe(true);
-      const over = async (when: string) => {
+      const over = async (when: string, live = 0) => {
         const answers = [
           await code(ultra.submit(OTHER, REGTEST, { preparedId: open.preparedId, psbt: signed.psbt })),
           await code(combine(open.preparedId, [one], OTHER)),
         ];
         expect([when, ...answers]).toEqual([when, 'PrepareExpired', 'PrepareExpired']);
         await expect(send.findConfirmable(open.preparedId, OTHER, REGTEST)).resolves.toMatchObject({ live: false });
-        expect(await send.countLive(OTHER)).toBe(0);
+        expect(await send.countLive(OTHER)).toBe(live);
       };
       const two: Fingerprint[] = [WALLET_KEY, DEVICE_A];
       await bind(ACCOUNT, two);
@@ -516,7 +516,8 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       await scan(id);
       await expect(view(OTHER)).resolves.toMatchObject({ bound: true, spendable: 100_000, prepared: [] });
       await expect(prepare(id, {}, OTHER)).resolves.toMatchObject({ inputs: [{ value: 100_000 }] });
-      await over('spent again');
+      // Only the new payment is live.
+      await over('spent again', 1);
     });
 
     it('ends what an account had prepared from a key set it never proved', async () => {
@@ -775,7 +776,7 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       await owner.query(
         `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at",
            "key_id")
-         SELECT "blockchain", lpad(to_hex(n), 64, 'e'), 0, "address", CASE WHEN n = 1 THEN 1 ELSE 1000 + n END, "script",
+         SELECT "blockchain", lpad(to_hex(n), 64, '0'), 0, "address", CASE WHEN n = 1 THEN 1 ELSE 1000 + n END, "script",
            CASE WHEN n = 1 THEN NULL ELSE 150 END, now(), "key_id"
          FROM "btc_utxo", generate_series(1, $1::int) AS n`,
         [MAX_KEY_SET_OUTPUTS_IN_VIEW],

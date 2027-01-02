@@ -20,6 +20,7 @@ import { fillKeySetAddresses } from '../../src/sync/bitcoin/key-sets';
 import { SyncDatabase } from '../../src/sync/database';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
+import { proofOf } from '../key-set.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import {
@@ -46,7 +47,7 @@ import {
 // `bitcoinSpeedUp` off in the app's process (develop's answer for the same history rows), the share of the time that is
 // not this feature's. The submits of an ordinary payment and of the DFX Ultra route are timed here too, with 1 input and
 // with the most inputs a payment has: they are no part of the feature, but they queue their payments in the same
-// outbox. A CPU profile of one more of each request says where its time goes.
+// outbox. So are the other routes of a key set (README.md, "DFX Ultra"), with 1,000 addresses. A CPU profile of one more of each request says where its time goes.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -1085,10 +1086,24 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       }
     }, 600_000);
 
-    it('submits DFX Ultra payments of 1 input and of the most inputs a payment has', async () => {
+    /**
+     * The key set of the account, bound and scanned, with `gap` addresses per chain and `coins` outputs on its first
+     * receive address, all as the sync service writes them; the one of an earlier test goes first. Answers its id.
+     */
+    async function keySet(gap: number, coins: number): Promise<string> {
       await clean();
+      await owner.query(
+        `DELETE FROM "btc_watched_address" WHERE "descriptor_id" IN
+           (SELECT "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1)`,
+        [accountId],
+      );
+      await owner.query(`DELETE FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1`, [accountId]);
       const descriptor = ultraDescriptor();
       const receive = ultraAddress(0, 0);
+      await owner.query(`DELETE FROM "btc_utxo" WHERE "address" = $1`, [receive.address]);
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = ANY($1::text[])`, [
+        Array.from({ length: 255 }, (_, index) => previousTransactionTo(receive.script, 1_000_000, index + 1).txid),
+      ]);
       const [{ id }] = await owner.query(
         `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at",
            "first_scanned_at")
@@ -1105,11 +1120,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         await owner.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
              "status", "synced_at", "synced_tip_height")
-           VALUES ($1, $2, $3, $4, 0, 'synced', now(), 200)`,
-          [REGTEST, ultraAddress(chain, 0).address, id, chain],
+           SELECT $1, a."address", $3, $4, a."index" - 1, 'synced', now(), 200
+           FROM unnest($2::text[]) WITH ORDINALITY AS a("address", "index")`,
+          [REGTEST, Array.from({ length: gap }, (_, index) => ultraAddress(chain, index).address), id, chain],
         );
       }
-      await coinsOf(receive.address, receive.script, MAX_MULTISIG_INPUTS);
+      await coinsOf(receive.address, receive.script, coins);
       // The keys of the addresses and the id of the key set on their coins, as the sync service writes them.
       const sync = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
       try {
@@ -1117,6 +1133,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       } finally {
         await sync.close();
       }
+      return id;
+    }
+
+    it('submits DFX Ultra payments of 1 input and of the most inputs a payment has', async () => {
+      const id = await keySet(1, MAX_MULTISIG_INPUTS);
       const [a, b] = cosigners();
       for (const [inputs, amount] of [
         [1, { amount: '40000' }],
@@ -1139,6 +1160,82 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         const name = `POST ultra submit, inputs: ${inputs}`;
         figures[name] = only(await timed(submit, 202, next));
         figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
+      }
+    }, 600_000);
+
+    // The routes beside the submit, with a payment of the most inputs a payment has.
+    it('answers the other routes of a key set of 1,000 addresses and 250 outputs', async () => {
+      const id = await keySet(500, 250);
+      const keys = cosigners();
+      const descriptor = ultraDescriptor();
+      const dropChallenges = () =>
+        owner.query(`DELETE FROM "key_proof_challenge" WHERE "wallet_account_id" = $1`, [accountId]);
+      const prepare = () =>
+        call('POST', `${ULTRA}/prepare`, { id, destination: DESTINATION, feeRate: 2, amount: '99500000' });
+      const proven = async (count: number) => {
+        await dropChallenges();
+        const challenge = await call('POST', `${ULTRA}/descriptor/challenge`, { descriptor });
+        expect(challenge.status).toBe(200);
+        const { challengeId, message } = challenge.body;
+        return { descriptor, challengeId, proofs: keys.slice(0, count).map((key) => proofOf(key, message)) };
+      };
+      let body: unknown;
+      const register = () => call('POST', `${ULTRA}/descriptor`, body);
+
+      const prepared = await timed(prepare, 201, dropPayments);
+      expect(prepared.answer.body.inputs).toHaveLength(MAX_MULTISIG_INPUTS);
+      const account = await timed(() => call('POST', `${ULTRA}/account`, { id }), 200);
+      const combined = await timed(
+        () => call('POST', `${ULTRA}/combine`, body),
+        200,
+        async () => {
+          await dropPayments();
+          const { preparedId, psbt } = (await prepare()).body;
+          body = { preparedId, psbts: [cosign(psbt, keys[0]), cosign(psbt, keys[1])] };
+        },
+      );
+      await dropPayments();
+      const challenged = await timed(
+        () => call('POST', `${ULTRA}/descriptor/challenge`, { descriptor }),
+        200,
+        dropChallenges,
+      );
+      const bound = await timed(register, 201, async () => {
+        body = await proven(3);
+      });
+      // Another account holds the key set and has prepared a payment of it, which the move ends.
+      const moved = await timed(register, 201, async () => {
+        await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+        await dropPayments();
+        expect((await prepare()).status).toBe(201);
+        for (const table of ['bitcoin_prepared_payment', 'account_wallet_binding', 'btc_wallet_descriptor']) {
+          await owner.query(`UPDATE "${table}" SET "wallet_account_id" = $1 WHERE "wallet_account_id" = $2`, [
+            ACCOUNT,
+            accountId,
+          ]);
+        }
+        body = await proven(2);
+      });
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+      // Removed without the job of the sync service, so every registration takes the row with all its addresses over.
+      const removed = await timed(
+        () => call('POST', `${ULTRA}/descriptor/delete`, { id }),
+        204,
+        async () => {
+          body = await proven(1);
+          expect((await register()).status).toBe(201);
+        },
+      );
+      for (const [name, figure] of [
+        ['POST ultra prepare, inputs: 100', prepared],
+        ['POST ultra account', account],
+        ['POST ultra combine, inputs: 100', combined],
+        ['POST ultra descriptor/challenge', challenged],
+        ['POST ultra descriptor, three proofs', bound],
+        ['POST ultra descriptor, a move with two proofs', moved],
+        ['POST ultra descriptor/delete', removed],
+      ] as const) {
+        figures[name] = only(figure);
       }
     }, 600_000);
   });

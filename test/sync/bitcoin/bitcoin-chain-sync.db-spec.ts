@@ -236,7 +236,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
+        '"btc_wallet_descriptor", "account_wallet_binding", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
         '"btc_address_owner", "btc_probe_turn"',
     );
     testStart = (await one<{ now: Date }>(`SELECT clock_timestamp() AS "now"`)).now;

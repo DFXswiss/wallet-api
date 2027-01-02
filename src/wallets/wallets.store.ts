@@ -11,7 +11,13 @@ import {
 import { spendWallet } from '../bitcoin/bitcoin-send.store';
 import { bindDeviceAccount, releaseForeignPrepares } from '../bitcoin/chain/device-account';
 import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../bitcoin/chain/key-proof';
-import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import {
+  RequestAddresses,
+  fillXpubGap,
+  lockWallets,
+  readHeldAddresses,
+  topUpXpubWallet,
+} from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
@@ -304,6 +310,11 @@ export class WalletsStore {
       }
     }
     return stopped;
+  }
+
+  /** Adds to `derived` the addresses of the wallet a top-up stored because another wallet of the account held them. */
+  async readHeld(walletId: string, derived: RequestAddresses): Promise<void> {
+    await readHeldAddresses(this.dataSource, walletId, derived.of(walletId));
   }
 
   /**
