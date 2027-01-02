@@ -106,8 +106,8 @@ export const SCAN_CHUNK = 10_000;
 /**
  * The outputs of the live addresses one run keeps at most, over all calls of its scan. Each call has its own limit
  * (`SCAN_ANSWER_LIMIT_BYTES`), but a run holds the answers of all of them until it stores them. After each answer that
- * exceeds it, the addresses with the most outputs are left out: four outputs for each of 100,000 accounts fit. As many take about 130 MiB, and about 210
- * MiB while they are compared with the stored ones (measured with Node.js 26, without the answer being parsed).
+ * exceeds it, the addresses with the most outputs are left out: four outputs for each of 100,000 accounts fit. As many take about 130 MiB, and about 55
+ * MiB more while they are compared with the stored ones (measured with Node.js 26, without the answer being parsed).
  */
 export const SCAN_OUTPUTS = 400_000;
 /** How often a run asks for a scan while the node is busy with the one of another caller, and the pause in between. */

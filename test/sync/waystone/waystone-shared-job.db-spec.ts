@@ -1436,9 +1436,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       });
       const job = jobWith({ scanOutputs: 3 }, counting);
       await job.run();
-      const count = async () =>
-        (await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_utxo" WHERE "script_pubkey" = $1`, [scriptOf(1)]))[0]
-          .n;
+      const count = async () => {
+        const counted = `SELECT count(*)::int AS "n" FROM "waystone_utxo" WHERE "script_pubkey" = $1`;
+        return (await owner.query(counted, [scriptOf(1)]))[0].n;
+      };
       // What earlier scans stored of the first address; those after them leave it out.
       const kept = 2 * UTXO_READ_BATCH + 5;
       await owner.query(

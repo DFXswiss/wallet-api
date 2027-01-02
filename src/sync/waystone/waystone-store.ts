@@ -123,7 +123,8 @@ export async function storeUtxos(
       WHERE "rules_version" = $1${scripts ? ` AND "script_pubkey" = ANY($2)` : ''}`,
     scripts ? [WAYSTONE_RULES_VERSION, scripts] : [WAYSTONE_RULES_VERSION],
   );
-  for (let more = true; more; ) {
+  let more = true;
+  while (more) {
     const stored = await tx.query<UtxoRow>(`FETCH ${UTXO_READ_BATCH} FROM "waystone_utxo_stored"`);
     more = stored.length === UTXO_READ_BATCH;
     const gone = stored.filter((row) => {

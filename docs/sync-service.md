@@ -2181,7 +2181,7 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      outputs do not fit is left out with a warning and asked alone from then on: its stored outputs stay, its proof
      below is removed (`waystone_scan_uncovered`), so wallet-api marks its balance alone as stale, and the scan of the
      others counts. A run keeps at most 400000 outputs over all calls of one scan (`SCAN_OUTPUTS`), because it holds
-     them until it stores them (about 210 MiB at that number, measured without the answer being parsed): after each
+     them until it stores them (about 185 MiB at that number, measured without the answer being parsed): after each
      answer that takes it above that, the addresses with the most outputs so far are left out in the same way, until the
      rest fits. So besides them it holds one answer at most. How the scan ended is written in the same transaction to the row
      `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when the scan got through, also when it
