@@ -695,6 +695,10 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
     // One block has one coinbase transaction.
     node.unspents = [50, 40, 30].map((amount, n) => reserveOutput(`${n}a`.repeat(32), amount, 1, n === 0));
+    // That block keeps its transactions when an output of it is spent.
+    const { getblock } = node.handlers;
+    const paid = getblock([node.blockHash(1), 2]);
+    node.handlers.getblock = (params) => (params[0] === node.blockHash(1) ? paid : getblock(params));
     const write = WaystoneGrantStore.prototype.signed;
     const signed = jest.spyOn(WaystoneGrantStore.prototype, 'signed').mockImplementationOnce(async function (
       this: WaystoneGrantStore,
