@@ -244,10 +244,41 @@ measures the whole request of every call on a new, small database and names each
   the one of the history compared each of the newest 51 transactions with every row of the key (3,059,949 comparisons, and
   a temporary file). In these runs the slowest of 720 calls took 480.2 ms, so a call over the maximum was not seen again
   before the repair; that the six had this cause follows from the plans and the state, not from a record of them. Now the
-  coins are read by the key alone and matched with the addresses the request has already read, and the history looks up
-  each of its 51 transactions by its id, whatever the planner expects. Measured with 300,000 further rows per table, as
-  before, two thirds of the calls right after the rows were written, the others after an analyze (tr-9cb75356d4e9): the
-  slowest of 1,440 calls took 390.5 ms, with 3,040 addresses of 20 coins each, whose answer names 60,000 coins; that shape still
-  grows with the coins.
+  coins are read by the key alone and matched with the addresses the request has already read, and the history ranks the
+  transactions by their own height and looks up the rows of each of the newest by its id, whatever the planner expects.
+  Measured with 300,000 further rows per table and a history of 100, two thirds of the calls right after the rows were
+  written, the others after an analyze, on a test VM of 2 cores shared with Postgres 16 (tr-696ebc3b4989), 60 calls per
+  shape, slowest request, slowest statement and slowest history statement alone in ms:
+
+  | Addresses x coins, transactions of the key       | Request | Statement | History alone |
+  | ------------------------------------------------ | ------- | --------- | ------------- |
+  | 940 x 5, spread over 100,000 blocks              | 69.2    | 17.1      | 3.3           |
+  | 940 x 20, spread over 100,000 blocks             | 83.6    | 31.3      | 3.1           |
+  | 3,040 x 5, spread over 100,000 blocks            | 72.0    | 30.7      | 5.6           |
+  | 3,040 x 20, spread over 100,000 blocks           | 245.5   | 150.3     | 28.1          |
+  | 3,040 x 5, 5,000 of them unconfirmed             | 62.8    | 25.9      | 6.0           |
+  | 3,040 x 5, all 15,000 unconfirmed                | 65.0    | 34.2      | 7.2           |
+  | 3,040 x 5, 5,000 in a block only by themselves   | 178.9   | 85.2      | 65.6          |
+  | 3,040 x 5, in the last 2,000 blocks, 1,000 moved | 307.3   | 194.3     | 53.0          |
+
+  "In a block only by themselves" means that no address shows the height yet, "moved" that the address shows another one.
+
+- Known violation: the same request, maximum 500 ms, of a key with 60,000 coins (3,040 addresses of 20 each) in a state
+  in which the history has to look at many of its transactions or the machine is slow. Slowest request, slowest statement
+  and slowest history statement alone in ms, in the same measurement (tr-696ebc3b4989) and in one on a slower machine
+  (tr-39f4a1db5bbf):
+
+  | 60,000 transactions of the key    | Faster machine        | Slower machine        |
+  | --------------------------------- | --------------------- | --------------------- |
+  | All in the last 2,000 blocks      | 469.0 / 319.7 / 193.4 | 662.5 / 384.7 / 292.1 |
+  | All in a block only by themselves | 596.3 / 209.1 / 164.2 | not measured          |
+  | All unconfirmed                   | 234.6 / 79.2 / 6.3    | 506.1 / 152.1 / 5.0   |
+
+  In the first two states the history looks up all 60,000 transactions once: only the transaction says whether a reorg
+  moved it, or which of those without a height in the row is the newest. In the third it stops at ten times the limit, and
+  what is left is the answer with its 60,000 coins. The slower run had an earlier form of the statement. It did the same
+  lookups in the first state and about 900 fewer in the third, but looked up each transaction of the second state twice
+  (1,233.6 / 700.1 / 590.7), so that figure does not stand for the current one. No pull request repairs it yet.
+
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.

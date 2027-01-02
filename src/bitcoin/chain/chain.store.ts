@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
 import {
+  MAX_REORG_DEPTH_BLOCKS,
   MAX_WAITING_REQUESTS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
@@ -692,33 +693,74 @@ export class ChainStore {
         ];
       },
       history: async (limit) => {
-        // The newest by the height of the transaction, each once, as `history` reads them. Each address is synced on its
-        // own, so while a transaction of several addresses confirms, the row of one still has no height and another has
-        // it. So the limit cannot apply to the rows: the candidates are every transaction with a row without a height
-        // and the newest by the height of their rows, and the limit applies to these. Both come from
-        // `IDX_btc_address_transaction_key`. The rows of each of the newest transactions come from
-        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps the look per transaction: as a plain join the planner may
-        // read every transaction of the key for each of them.
+        // The newest by the height of the transaction itself, each once, as `history` reads them. Each address is synced on
+        // its own, so the row of an address may hold another height than the transaction: none while the address is not
+        // read again yet, or one of the blocks a reorg took away until the rollback. Each of the four parts goes by the
+        // height of the transaction (none comes first), and the limit applies to all of them together:
+        // - `unconfirmed`: no height in the row nor in the transaction, among the first rows without a height in the order
+        //   of the txid. Bounded by ten times the limit.
+        // - `waiting`: every row without a height, whatever the transaction has. Read only when `unconfirmed` does not
+        //   reach the limit, as nothing comes before those. Bounded by the rows of the key without a height; they have to
+        //   be read all, as only the transaction says which of them is the newest.
+        // - `confirmed`: the same height in both, so a transaction counts once. Read from the highest block down, up to
+        //   the limit.
+        // - `moved`: another height in the row than in the transaction, or none there. Only blocks a reorg can take away
+        //   have such rows (`MAX_REORG_DEPTH_BLOCKS`), so it is bounded by the transactions of the key in these blocks.
+        // All four come from `IDX_btc_address_transaction_key`, with one look at the transaction by its primary key per
+        // row. `waiting` and `moved` are ranked before the address of a row is looked up in the wallet, so only the rows up
+        // to the limit need that lookup. The rows of each of the newest transactions come from
+        // `IDX_btc_address_transaction_txid`. `OFFSET 0` keeps these steps in their order: as a plain join the planner may
+        // look up every address first, or read every transaction of the key for each of the newest.
+        const transactionOf = `CROSS JOIN LATERAL (
+               SELECT b."block_height" FROM "btc_transaction" b
+               WHERE b."blockchain" = $1 AND b."txid" = a."txid" LIMIT 1) t`;
+        const ofKey = `a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END`;
+        const ranked = (condition: string) => `SELECT r."txid", r."block_height" FROM (
+               SELECT a."txid", a."address", t."block_height" FROM "btc_address_transaction" a
+               ${transactionOf}
+               WHERE ${ofKey} ${condition}
+               ORDER BY t."block_height" DESC, a."txid" OFFSET 0) r
+             ${ofWallet('r."address"')}
+             GROUP BY r."block_height", r."txid"
+             ORDER BY r."block_height" DESC, r."txid"
+             LIMIT $5`;
         const own = await this.db.query(
-          `WITH "confirmed" AS (
-             SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
-             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
-               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 1
+          `WITH "unconfirmed" AS (
+             SELECT a."txid" FROM (
+               SELECT a."txid", a."address" FROM "btc_address_transaction" a
+               WHERE ${ofKey} = 0
+               ORDER BY a."block_height" DESC, a."txid"
+               LIMIT $5::int * 10) a
+             ${ofWallet('a."address"')}
+             ${transactionOf}
+             WHERE t."block_height" IS NULL
+             GROUP BY a."txid"
+             ORDER BY a."txid"
+             LIMIT $5
+           ), "waiting" AS (
+             ${ranked('= 0 AND (SELECT count(*) FROM "unconfirmed") < $5')}
+           ), "confirmed" AS (
+             SELECT a."txid", a."block_height" FROM "btc_address_transaction" a
+             ${ofWallet('a."address"')}
+             ${transactionOf}
+             WHERE ${ofKey} = 1 AND t."block_height" = a."block_height"
              GROUP BY a."block_height", a."txid"
              ORDER BY a."block_height" DESC, a."txid"
              LIMIT $5
-           ), "candidates" AS (
-             SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
-             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
-               AND CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END = 0
-             UNION
-             SELECT "txid" FROM "confirmed"
+           ), "moved" AS (
+             ${ranked(`= 1
+                 AND a."block_height" > (
+                   SELECT COALESCE(max(c."height"), 0) - ${MAX_REORG_DEPTH_BLOCKS} FROM "btc_chain_tip" c
+                   WHERE c."blockchain" = $1)
+                 AND t."block_height" IS DISTINCT FROM a."block_height"`)}
            ), "newest" AS (
-             SELECT c."txid" FROM "candidates" c
-             CROSS JOIN LATERAL (
-               SELECT b."block_height" FROM "btc_transaction" b
-               WHERE b."blockchain" = $1 AND b."txid" = c."txid" LIMIT 1) t
-             ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, c."txid"
+             SELECT c."txid" FROM (
+               SELECT "txid", NULL::int AS "block_height" FROM "unconfirmed"
+               UNION SELECT "txid", "block_height" FROM "waiting"
+               UNION SELECT "txid", "block_height" FROM "confirmed"
+               UNION SELECT "txid", "block_height" FROM "moved") c
+             ORDER BY (c."block_height" IS NOT NULL), c."block_height" DESC, c."txid"
              LIMIT $5
            )
            SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
