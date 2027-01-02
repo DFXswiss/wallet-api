@@ -114,6 +114,77 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], unreplaced: [] });
   });
 
+  it('names the next time, and of the overdue payments the last one a run would send', async () => {
+    const at = (ms: number) => new Date(Date.now() + ms);
+    await expect(store.nextAttempt()).resolves.toEqual({ ms: null, overdue: null });
+    await outgoing('a', { next_attempt_at: at(600_000) });
+    await outgoing('b', { next_attempt_at: at(60_000) });
+    const { ms, overdue } = await store.nextAttempt();
+    expect(overdue).toBeNull();
+    expect(ms).toBeGreaterThan(50_000);
+    expect(ms).toBeLessThanOrEqual(60_000);
+    await outgoing('c', { next_attempt_at: at(-20_000) });
+    await outgoing('d', { next_attempt_at: at(-10_000) });
+    // Later ones no run sends: in the mempool, replaced, final, or of another blockchain.
+    await outgoing('e', { status: 'broadcast', next_attempt_at: at(-1_000) });
+    await chain('e', 'mempool', null);
+    await outgoing('f', { status: 'broadcast', next_attempt_at: at(-1_000) });
+    await outgoing('1', { status: 'broadcast', next_attempt_at: at(600_000), replaces_txid: txid('f') });
+    await chain('1', 'mempool', null);
+    await outgoing('2', { status: 'rejected', next_attempt_at: at(-1_000) });
+    await outgoing('3', { next_attempt_at: at(-1_000) }, 'Bitcoin');
+    const due = await store.nextAttempt();
+    expect(due.overdue?.split(' ')[0]).toBe((await row('d')).id);
+    expect(due.ms).toBeGreaterThan(50_000);
+    // The same work is named the same again, and by another name once it is due at another time.
+    expect((await store.nextAttempt()).overdue).toBe(due.overdue);
+    await source.query(`UPDATE "btc_outgoing_transaction" SET "next_attempt_at" = now() WHERE "txid" = $1`, [
+      txid('d'),
+    ]);
+    expect((await store.nextAttempt()).overdue).not.toBe(due.overdue);
+  });
+
+  it('names the payments nobody tried to send yet, and none that waits for its next attempt', async () => {
+    await expect(store.firstAttempts()).resolves.toEqual([]);
+    await outgoing('a');
+    await outgoing('b', { attempts: 1 });
+    await outgoing('c', { status: 'broadcast' });
+    await outgoing('d', { status: 'rejected' });
+    await outgoing('e', {}, 'Bitcoin');
+    await expect(store.firstAttempts()).resolves.toEqual([(await row('a')).id]);
+  });
+
+  it('names the payments that follow the chain before anybody tried to send them, and no other that follows it', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a'); // in the mempool
+    await outgoing('b'); // in a block
+    await outgoing('c', { created_at: at(300) }); // replaced by '1', which is in a block
+    await outgoing('1', { replaces_txid: txid('c'), created_at: at(200) });
+    await outgoing('d', { status: 'broadcast', created_at: at(300) }); // in a block, so '2' is superseded
+    await outgoing('2', { replaces_txid: txid('d'), created_at: at(200) });
+    await outgoing('e', { attempts: 1 }); // tried before, now in the mempool
+    await outgoing('f', { attempts: 1 }); // tried before, now in a block
+    await outgoing('3', { status: 'rejected' }); // in the mempool after all
+    await outgoing('4'); // the chain knows nothing of it
+    await outgoing('5'); // dropped: still to be sent
+    for (const byte of ['a', 'e', '3']) {
+      await chain(byte, 'mempool', null);
+    }
+    for (const byte of ['b', '1', 'd', 'f']) {
+      await chain(byte, 'confirmed', 102);
+    }
+    await chain('5', 'dropped', null);
+    const first: string[] = [];
+    await store.followChain(600_000, (ids) => first.push(...ids));
+    const ids = (bytes: string[]) => Promise.all(bytes.map(async (byte) => (await row(byte)).id as string));
+    expect(first.sort()).toEqual((await ids(['a', 'b', 'c', '1', '2'])).sort());
+    expect((await store.firstAttempts()).sort()).toEqual((await ids(['4', '5'])).sort());
+    // They are named once.
+    first.length = 0;
+    await store.followChain(600_000, (again) => first.push(...again));
+    expect(first).toEqual([]);
+  });
+
   it('does not send a payment again while its replacement is in the mempool or in a block', async () => {
     const sent: string[] = [];
     const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {

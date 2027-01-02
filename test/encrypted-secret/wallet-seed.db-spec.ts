@@ -9,6 +9,7 @@ import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.se
 import { MAX_PASSWORD_CHANGE_SLOTS, WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
 import { PasswordWallet1798810000000 } from '../../src/migrations/1798810000000-PasswordWallet';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
+import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
 
@@ -505,6 +506,8 @@ describe('the password wallet in the database', () => {
       const walletManagement = (step: 'up' | 'down') => new WalletManagement1799010000000()[step](runner);
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        // The device accounts build on the wallets: they go first and come back last.
+        await new DeviceAccounts1799470000000().down(runner);
         await walletManagement('down');
         await migration.down(runner);
         expect(await purposeChecks()).toEqual(check('encrypted_secret_purpose_check', ['imported-seed']));
@@ -541,6 +544,7 @@ describe('the password wallet in the database', () => {
         await walletManagement('down');
         await migration.up(runner);
         await walletManagement('up');
+        await new DeviceAccounts1799470000000().up(runner);
       } finally {
         await runner.release();
       }
@@ -558,7 +562,8 @@ describe('the password wallet in the database', () => {
         );
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
-        // Both rolled back, newest first: the check is back to its first name with `imported-seed` alone.
+        // Rolled back newest first: the check is back to its first name with `imported-seed` alone.
+        await new DeviceAccounts1799470000000().down(runner);
         await new WalletManagement1799010000000().down(runner);
         await migration.down(runner);
         await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
@@ -575,6 +580,7 @@ describe('the password wallet in the database', () => {
         );
         await migration.up(runner);
         await new WalletManagement1799010000000().up(runner);
+        await new DeviceAccounts1799470000000().up(runner);
       } finally {
         await runner.release();
       }

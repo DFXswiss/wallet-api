@@ -1,4 +1,5 @@
 import { WalletEnvironment } from '../../config/environment';
+import { MAX_REORG_DEPTH_BLOCKS } from '../../bitcoin/bitcoin-limits';
 import { BITCOIN_NETWORKS, BitcoinNetwork } from '../../bitcoin/bitcoin-network';
 import { bitcoinBlockchainsOf } from '../../bitcoin/chain/chain-networks';
 import { Env, integerVariable } from '../config';
@@ -138,7 +139,7 @@ export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment):
   return {
     chains,
     gapLimit: integerVariable(env, 'SYNC_BITCOIN_GAP_LIMIT', 20, 1, 1000),
-    reorgDepth: integerVariable(env, 'SYNC_BITCOIN_REORG_DEPTH', 100, 6, 2016),
+    reorgDepth: integerVariable(env, 'SYNC_BITCOIN_REORG_DEPTH', 100, 6, MAX_REORG_DEPTH_BLOCKS),
     maxIndexLag: integerVariable(env, 'SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS', 2, 0, 1000),
     tipIntervalMs: integerVariable(env, 'SYNC_BITCOIN_TIP_INTERVAL_SECONDS', 5, 1, 3600) * 1000,
     feeIntervalMs: integerVariable(env, 'SYNC_BITCOIN_FEE_INTERVAL_SECONDS', 60, 5, 3600) * 1000,
