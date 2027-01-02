@@ -1006,10 +1006,12 @@ describe('the payments of an EVM network', () => {
         await own.broadcast.run();
         expect(await own.row(cancel)).toMatchObject({ status: 'queued', attempts });
       }
-      // Sent, and dropped too: only the cancellation is sent again.
+      // Sent, and dropped too: only the cancellation is sent again. Its next attempt comes before its next look, which
+      // would find it lost in the same run.
       answers(async () => 'accepted');
-      for (const sentAgain of [0, 1]) {
-        await makeDue();
+      const attemptDue = () => own.end(cancel, `"next_attempt_at" = now() - interval '1 second'`);
+      for (const [sentAgain, due] of [attemptDue, makeDue].entries()) {
+        await due();
         await own.broadcast.run();
         expect(await own.row(cancel)).toMatchObject({ status: 'broadcast' });
         expect(own.count('sentAgain')).toBe(sentAgain);
@@ -2302,12 +2304,17 @@ describe('the payments of an EVM network', () => {
            "call_value", "signing_hash", '0x02', 1 FROM "evm_prepared_payment"`,
       );
       const sent: Hex[] = [];
+      // No node answers before the run is over, so none of its places is free again while it takes payments.
+      let answer: () => void;
+      const isOver = new Promise<void>((resolve) => (answer = resolve));
       own.fake.broadcast = answering(async (raw) => {
         sent.push(raw);
+        await isOver;
         return 'accepted';
       });
       const { sender } = own.broadcast;
       await sender.run();
+      answer();
       await sender.flights.landed();
       expect(sent).toHaveLength(SENDS_AT_ONCE);
       expect(own.wakes.broadcast.at(-1)).toBe(0);
@@ -2325,12 +2332,17 @@ describe('the payments of an EVM network', () => {
       for (const channel of [EVM_PREPARE_CHANNEL, EVM_OUTGOING_CHANNEL, LIVE_EVENTS_CHANNEL]) {
         await listen.query(`LISTEN "${channel}"`);
       }
-      /** What came of one step; a query of this connection returns after the notifications before it. */
-      const of = async (work: () => Promise<unknown>) => {
-        received.length = 0;
-        await work();
+      /** A query of this connection returns after the notifications before it. */
+      const arrived = async () => {
         await listen.query('SELECT 1');
         await new Promise((resolve) => setImmediate(resolve));
+      };
+      /** What came of one step, and nothing of what was written before it. */
+      const of = async (work: () => Promise<unknown>) => {
+        await arrived();
+        received.length = 0;
+        await work();
+        await arrived();
         return [...new Set(received)].sort();
       };
       return { listen, of };
