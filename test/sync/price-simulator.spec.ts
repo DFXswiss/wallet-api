@@ -1,6 +1,7 @@
 import { PRICE_CURRENCIES, PRICE_PERIODS } from '../../src/prices/price-periods';
 import { HttpJsonClient } from '../../src/sync/prices/http-json';
-import { historyUrl } from '../../src/sync/prices/price-config';
+import { UNLIMITED } from '../../src/sync/prices/history-budget';
+import { historyUrl, quoteUrlOf } from '../../src/sync/prices/price-config';
 import { SeriesPoint, parseMarketChart, parseSimplePrice } from '../../src/sync/prices/price-parsers';
 import { PERIOD_STEP_SECONDS, headWrite, seriesHoles } from '../../src/sync/prices/price-series';
 import {
@@ -10,37 +11,78 @@ import {
   SIMULATED_PRICE_ENVIRONMENTS,
   simulatedPrice,
 } from '../../src/sync/prices/price-simulator';
+import type { PriceSource } from '../../src/sync/prices/price-writer';
 import { HISTORY_DAYS, QUOTE_JOB, historyJobName, priceJobs } from '../../src/sync/prices/prices.module';
+import { UncachedRequests } from '../../src/sync/prices/source-requests';
+import { MemoryLogger, RecordingDb } from './support/fakes';
 
 // 25 s into a minute, 3 min 25 s into a step of 5 minutes.
 const NOW_S = 1_800_000_205;
 const NOW = NOW_S * 1000;
 const DAY = 86_400;
 
-const chartUrl = (currency: string, days: string) =>
-  new URL(historyUrl(SIMULATED_PRICE_CONFIG.historyTemplate, currency, days));
+const chartUrl = (currency: string, days: string, coin?: string) =>
+  new URL(historyUrl(SIMULATED_PRICE_CONFIG.historyTemplate, currency, days, coin));
+
+const BTC: PriceSource = { asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 };
+const GRT: PriceSource = { asset: 'GRT', marketId: 'the-graph', simulatedUsd: 0.06 };
+const FPS: PriceSource = { asset: 'FPS', marketId: 'FPS', simulatedUsd: 1600 };
+const coins = async () => [BTC, GRT, FPS];
 
 describe('the price simulator', () => {
-  const simulator = new PriceSimulator(() => NOW);
+  const simulator = new PriceSimulator(coins, () => NOW);
 
   it('stands in on dev and stg only', () => {
     expect(SIMULATED_PRICE_ENVIRONMENTS).toEqual(['dev', 'stg']);
   });
 
   it('answers the current price of every currency at the start of the minute', async () => {
-    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl));
+    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl), 'bitcoin', false, NOW);
     expect(parsed).toEqual({
       quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
       sourceTime: new Date(NOW - 25_000),
+      missing: [],
     });
+  });
+
+  it('answers every coin asked that it knows, and no other', async () => {
+    const url = quoteUrlOf(SIMULATED_PRICE_CONFIG.quoteUrl, ['bitcoin', 'the-graph', 'unknown-coin']);
+    const answer = (await simulator.getJson(url)) as Record<string, unknown>;
+    expect(Object.keys(answer)).toEqual(['bitcoin', 'the-graph']);
+    expect(parseSimplePrice(answer, 'the-graph', false, NOW)?.quotes).toEqual(
+      PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25, GRT) })),
+    );
+    await expect(simulator.getJson(new URL('/simple/price', url))).resolves.toEqual({});
+  });
+
+  it('moves every coin around its own base price, each at another point of its waves', () => {
+    const range = (coin: PriceSource) =>
+      Array.from({ length: 2000 }, (_, i) => simulatedPrice('usd', NOW_S - i * 40_000, coin) / coin.simulatedUsd);
+    for (const coin of [BTC, GRT, FPS]) {
+      expect(Math.min(...range(coin))).toBeGreaterThan(0.8);
+      expect(Math.max(...range(coin))).toBeLessThan(1.2);
+      expect(new Set(range(coin)).size).toBeGreaterThan(1000);
+    }
+    expect(range(FPS)[0]).not.toBeCloseTo(range(BTC)[0], 6);
+    // The ratio between the currencies is that of Bitcoin.
+    expect(simulatedPrice('chf', NOW_S, FPS) / simulatedPrice('usd', NOW_S, FPS)).toBeCloseTo(70 / 88, 4);
+    expect(simulatedPrice('usd', NOW_S, BTC)).toBe(simulatedPrice('usd', NOW_S));
+  });
+
+  it('answers the series of the coin in the path, and refuses one it does not know', async () => {
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('usd', '7', 'FPS')), true, NOW);
+    expect(points.every((point) => point.price === simulatedPrice('usd', point.time, FPS))).toBe(true);
+    await expect(simulator.getJson(chartUrl('usd', '7', 'unknown-coin'))).rejects.toThrow(
+      'the price simulator knows no such coin',
+    );
   });
 
   it('takes the clock by default', async () => {
     // The clock is stopped: the test judges no time (A38).
     const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
     try {
-      const { sourceTime } = parseSimplePrice(await new PriceSimulator().getJson(SIMULATED_PRICE_CONFIG.quoteUrl));
-      expect(sourceTime).toEqual(new Date(NOW - 25_000));
+      const answer = await new PriceSimulator(coins).getJson(SIMULATED_PRICE_CONFIG.quoteUrl);
+      expect(parseSimplePrice(answer, 'bitcoin')?.sourceTime).toEqual(new Date(NOW - 25_000));
     } finally {
       clock.mockRestore();
     }
@@ -65,7 +107,7 @@ describe('the price simulator', () => {
   it.each(PRICE_PERIODS)('answers a series without a hole for period %s', async (period) => {
     const step = PERIOD_STEP_SECONDS[period];
     const days = HISTORY_DAYS[period] === 'max' ? SIMULATED_MAX_DAYS : Number(HISTORY_DAYS[period]);
-    const points = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
     expect(points).toHaveLength((days * DAY) / step + 1);
     expect(points[points.length - 1].time).toBe(Math.floor(NOW_S / step) * step);
     expect(points.every((point, index) => index === 0 || point.time - points[index - 1].time === step)).toBe(true);
@@ -87,22 +129,33 @@ describe('the price simulator', () => {
   it('feeds the price jobs: a price, and full series that the price extends and that are asked for once', async () => {
     const stored = new Map<string, SeriesPoint[]>();
     const writer = {
+      sources: jest.fn(async () => [BTC]),
       saveQuotes: jest.fn(async () => undefined),
-      series: jest.fn(async (currency: string, period: string) => stored.get(`${currency}/${period}`) ?? []),
-      addPoints: jest.fn(async (currency: string, period: string, points: readonly SeriesPoint[]) => {
+      series: jest.fn(async (_asset: string, currency: string, period: string) => {
+        return stored.get(`${currency}/${period}`) ?? [];
+      }),
+      addPoints: jest.fn(async (_asset: string, currency: string, period: string, points: readonly SeriesPoint[]) => {
         stored.set(`${currency}/${period}`, [...points]);
       }),
       prune: jest.fn(async () => undefined),
+      dropOtherSource: jest.fn(async () => undefined),
     };
     const asked = jest.spyOn(simulator, 'getJson');
-    const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, () => NOW);
+    // The simulator has no cache: nothing is recorded, and the answer is read at the time of the database.
+    const requests = new UncachedRequests(new RecordingDb(() => [{ now: new Date(NOW) }]));
+    const tools = { budget: UNLIMITED, requests, log: new MemoryLogger(), retry: jest.fn(), now: () => NOW };
+    const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, tools);
     const run = (name: string) => jobs.find((job) => job.name === name)?.run();
 
     await expect(run(QUOTE_JOB)).resolves.toEqual({ lagSeconds: 25 });
-    expect(writer.saveQuotes).toHaveBeenCalledWith(
-      PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
-      new Date(NOW - 25_000),
-    );
+    expect(writer.saveQuotes).toHaveBeenCalledWith([
+      {
+        asset: 'btc',
+        quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
+        sourceTime: new Date(NOW - 25_000),
+        readAt: new Date(NOW),
+      },
+    ]);
     asked.mockClear();
     for (const period of PRICE_PERIODS) {
       await run(historyJobName(period));

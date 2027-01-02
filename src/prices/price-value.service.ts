@@ -28,7 +28,7 @@ export type BtcValueResponse = {
   value: string;
   /** The source time of the price, ISO 8601. */
   sourceTime: string;
-  /** True once the price is older than 60 seconds (as `GET /v1/wallet/prices`); it is still answered. */
+  /** True once the price is older than 120 seconds (as `GET /v1/wallet/prices`); it is still answered. */
   stale: boolean;
   /** True for a test network named in `blockchain`: the value uses the BTC mainnet price. */
   testValue: boolean;

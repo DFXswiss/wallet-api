@@ -93,7 +93,10 @@ export async function forgetScanOf(tx: Queryable, scripts: readonly string[]): P
   }
 }
 
-/** Removes the proofs of registrations that are gone (`waystone_scan_forget` of the same migration). */
+/**
+ * Removes the proofs of registrations that are gone (`waystone_scan_forget` of the same migration), and what the portfolio
+ * kept of their scripts (migration `1799581500000-WaystonePortfolio`).
+ */
 export async function forgetScannedScripts(tx: Queryable): Promise<void> {
   await tx.query(`SELECT "waystone_scan_forget"() AS "gone"`);
 }

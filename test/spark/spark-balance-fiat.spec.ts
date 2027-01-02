@@ -53,8 +53,8 @@ describe('the fiat value of the balance', () => {
     expect(balanceFiat(0, quotes, NOW)).toMatchObject({ chf: '0.00', eur: '0.00', usd: '0.00', stale: false });
   });
 
-  it('gives no value for a currency whose price is missing or older than 60 seconds, and says so', () => {
-    const quotes = [quote('chf', 72514.31, 60_000), quote('eur', 77810.2, 60_001, 1000), quote('gbp', 60000)];
+  it('gives no value for a currency whose price is missing or older than 120 seconds, and says so', () => {
+    const quotes = [quote('chf', 72514.31, 120_000), quote('eur', 77810.2, 120_001, 1000), quote('gbp', 60000)];
     expect(balanceFiat(2500, quotes, NOW)).toEqual({
       chf: '1.81',
       eur: null,

@@ -35,10 +35,19 @@ export const stepOf = (time: number, step: number): number => Math.floor(time / 
  * a series without a point, which the history job starts from the source; and a series whose newest point is more
  * than `HOLE_STEPS` steps back (after a stop), which stays stale, and is answered as stale, until the history job has
  * filled that gap. A shorter gap the price is written after is a hole between two points (`GAP_STEPS`) that the
- * history job fills. `remove` is the time of the point it replaces, if any.
+ * history job fills. `remove` is the time of the point it replaces, if any. A price whose source has no history
+ * (`collected`) has only these points: it starts the series, and goes on after a gap of any length.
  */
-export function headWrite(newest: number | undefined, time: number, step: number): { remove: number | null } | null {
-  if (newest === undefined || time < newest || time - newest > HOLE_STEPS * step) {
+export function headWrite(
+  newest: number | undefined,
+  time: number,
+  step: number,
+  collected = false,
+): { remove: number | null } | null {
+  if (newest === undefined) {
+    return collected ? { remove: null } : null;
+  }
+  if (time < newest || (!collected && time - newest > HOLE_STEPS * step)) {
     return null;
   }
   return { remove: time !== newest && stepOf(time, step) === stepOf(newest, step) ? newest : null };

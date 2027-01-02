@@ -1,5 +1,7 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
-import { SYNC_ROLE } from '../../../src/database/database-roles';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { SyncDatabase } from '../../../src/sync/database';
 import {
   NODE_TIMEOUT_MS,
@@ -10,7 +12,13 @@ import { WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import { SCAN_CHUNK, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { GRANT_AMOUNT_SATS, GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { OWN_CHANGE_GRANTS, WaystoneGrantStore } from '../../../src/sync/waystone/waystone-grant-store';
+import { recordUtxoScan, storeNodeState } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { TRIPLE_KEY_TYPE, liveOutput } from '../../../src/waystone/live/live-keys';
+import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
+import { fromHex } from '../../../src/waystone/p2mr';
+import { pollUntil } from '../../support/poll';
+import { K1_KEY, P521_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { MOCK_COOKIE, WaystoneNodeMock, inputOf, scanOf } from '../support/waystone-node-mock';
@@ -20,7 +28,8 @@ import { MOCK_COOKIE, WaystoneNodeMock, inputOf, scanOf } from '../support/wayst
  * "Limits"). `WAYSTONE_VOLUME_ACCOUNTS` names the numbers of accounts, separated by commas; for the figures of a pull
  * request: `WAYSTONE_VOLUME_ACCOUNTS=1000,10000,100000`. It prints how long each run took and asserts only what the runs
  * asked for and wrote, never a time. The node is a mock: the time a real node needs to scan its coins is not in the
- * figures.
+ * figures. It prints the same way how long the events of a change take that tells every account, and a new registration
+ * of a stable address with its grant.
  */
 const ACCOUNTS = (process.env.WAYSTONE_VOLUME_ACCOUNTS ?? '1000').split(',').map(Number);
 
@@ -43,9 +52,32 @@ describe('the shared Waystone job at volume (Postgres)', () => {
     await owner?.destroy();
   });
 
+  /** Accounts 1 to `count`, each with a live address. */
+  const store = async (count: number) => {
+    await owner.query(
+      `INSERT INTO "wallet_account" ("id")
+       SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid FROM generate_series(1, $1::int) n`,
+      [count],
+    );
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version", "rules_version")
+       SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'secp256k1+secp521r1+shrincs', 'aa', 'address-' || n,
+           '5220' || lpad(n::text, 64, '0'), 'bb', 'cc', 67, 3
+         FROM generate_series(1, $1::int) n`,
+      [count],
+    );
+  };
+
+  /** The median and the slowest of `ms`. */
+  const spread = (ms: number[]) => {
+    const sorted = [...ms].sort((a, b) => a - b).map((value) => Math.round(value * 10) / 10);
+    return { medianMs: sorted[Math.floor(sorted.length / 2)], slowestMs: sorted[sorted.length - 1] };
+  };
+
   beforeEach(async () => {
     await owner.query(
-      `TRUNCATE "wallet_account", "waystone_grant", "waystone_utxo", "waystone_node_state", "waystone_chain_block" CASCADE`,
+      `TRUNCATE "sync_job_state", "wallet_account", "waystone_grant", "waystone_utxo", "waystone_node_state", "waystone_chain_block" CASCADE`,
     );
     node = new WaystoneNodeMock();
   });
@@ -107,19 +139,7 @@ describe('the shared Waystone job at volume (Postgres)', () => {
   it.each(ACCOUNTS)(
     'asks for %s addresses in bounded calls and writes only what changed',
     async (accounts) => {
-      await owner.query(
-        `INSERT INTO "wallet_account" ("id")
-         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid FROM generate_series(1, $1::int) n`,
-        [accounts],
-      );
-      await owner.query(
-        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-           "leaf_script", "control_block", "key_version", "rules_version")
-         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'secp256k1+secp521r1+shrincs', 'aa', 'address-' || n,
-             '5220' || lpad(n::text, 64, '0'), 'bb', 'cc', 67, 3
-           FROM generate_series(1, $1::int) n`,
-        [accounts],
-      );
+      await store(accounts);
       const port = await node.listen();
       /** The addresses whose output was spent and paid again, in a block of its own. */
       let moved = 0;
@@ -204,6 +224,90 @@ describe('the shared Waystone job at volume (Postgres)', () => {
       expect(Math.max(...scans.map((call) => (call.params[1] as unknown[]).length))).toBeLessThanOrEqual(SCAN_CHUNK);
     },
     // Long enough for the largest number on a slow machine: no time fails it.
+    3_600_000,
+  );
+
+  it.each(ACCOUNTS)(
+    'tells each of %s accounts once when the scan changes, and sends one event for all when the node flips in each run',
+    async (accounts) => {
+      await store(accounts);
+      const listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      let received = 0;
+      let forAll = 0;
+      listen.on('notification', ({ payload }) => {
+        received++;
+        forAll += payload === `${EVERY_ACCOUNT}:chain` ? 1 : 0;
+      });
+      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      /** Changes the state 10 times; `expected` events follow each time. */
+      const measured = async (change: string, expected: number, write: (n: number) => Promise<void>) => {
+        const written: number[] = [];
+        const told: number[] = [];
+        for (let n = 0; n < 10; n++) {
+          received = 0;
+          const started = performance.now();
+          await write(n);
+          written.push(performance.now() - started);
+          await pollUntil(() => received >= expected, 1);
+          told.push(performance.now() - started);
+          expect(received).toBe(expected);
+        }
+        figures.push({ accounts, change, events: expected, committed: spread(written), arrived: spread(told) });
+      };
+      try {
+        await measured('the scan', accounts, (n) =>
+          db.transaction((tx) => recordUtxoScan(tx, n % 2 === 0 ? null : 'busy')),
+        );
+        expect(forAll).toBe(0);
+        await measured('the node', 1, (n) =>
+          db.transaction((tx) => storeNodeState(tx, n % 2 === 0 ? 'ok' : 'unavailable', 100, null)),
+        );
+        expect(forAll).toBe(10);
+      } finally {
+        await listen.end();
+      }
+    },
+    3_600_000,
+  );
+
+  it.each(ACCOUNTS)(
+    'registers a stable address with its grant beside %s accounts',
+    async (accounts) => {
+      await store(accounts);
+      await owner.query(
+        `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "rules_version")
+         SELECT gen_random_uuid(), a."wallet_account_id", a."address", a."script_pubkey", 3 FROM "waystone_live_address" a`,
+      );
+      await owner.query('ANALYZE "wallet_account", "waystone_live_address", "waystone_grant"');
+      await storeNodeState(db, 'ok', 100, null);
+      const url = new URL(testDatabaseUrl());
+      url.searchParams.set('options', `-c role=${API_ROLE}`);
+      const api = new DataSource({ type: 'postgres', url: url.toString() });
+      await api.initialize();
+      try {
+        const service = new WaystoneLiveService(api);
+        const ms: number[] = [];
+        for (let n = 1; n <= 101; n++) {
+          const account = `00000000-0000-4000-8001-${String(n).padStart(12, '0')}`;
+          await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [account]);
+          const publicKey = `43${K1_KEY}${P521_KEY}${'cd'.repeat(44)}${n.toString(16).padStart(8, '0')}`;
+          const { address } = liveOutput(fromHex(publicKey));
+          const started = performance.now();
+          const answer = await service.registerAddress(
+            account,
+            { keyType: TRIPLE_KEY_TYPE, publicKey, address, stableAddress: true },
+            { stable: true, grant: true },
+          );
+          // The commit is in the time: the answer comes after it.
+          ms.push(performance.now() - started);
+          expect(answer.welcomeGrant).toMatchObject({ status: 'pending' });
+        }
+        figures.push({ accounts, run: 'a new stable address with its grant', ...spread(ms) });
+      } finally {
+        await api.destroy();
+      }
+    },
     3_600_000,
   );
 });

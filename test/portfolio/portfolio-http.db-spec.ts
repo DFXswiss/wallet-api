@@ -498,6 +498,36 @@ describe('portfolio routes over HTTP', () => {
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
   });
 
+  it('answers the current portfolio with prices as stale one millisecond after 120 s, whatever the series are', async () => {
+    await prices();
+    await wallet(A, 'a1', 100_000_000);
+    await job(Date.now());
+    const aged = (age: string) =>
+      source.query(`UPDATE "price_quote" SET "synced_at" = $1::timestamptz - interval '${age}'`, [held()]);
+    const portfolio = async () => (await get('?currency=chf', A)).body;
+    // Exactly at the limit the prices are current, and the answer is good for no second longer.
+    await aged('120 seconds');
+    expect(await portfolio()).toMatchObject({
+      pricesStale: false,
+      pricesSyncedAt: new Date(held().getTime() - 120_000).toISOString(),
+      total: 50_000,
+    });
+    // One millisecond later they are stale, with the last values.
+    await aged('120001 milliseconds');
+    expect(await portfolio()).toMatchObject({
+      pricesStale: true,
+      pricesSyncedAt: new Date(held().getTime() - 120_001).toISOString(),
+      total: 50_000,
+    });
+    // The series do not decide it: old points make no current price stale, and current points no old price current.
+    await source.query(`UPDATE "price_point" SET "synced_at" = $1::timestamptz - interval '1 hour'`, [held()]);
+    await aged('120 seconds');
+    expect((await portfolio()).pricesStale).toBe(false);
+    await source.query(`UPDATE "price_point" SET "synced_at" = $1`, [held()]);
+    await aged('120001 milliseconds');
+    expect((await portfolio()).pricesStale).toBe(true);
+  });
+
   it('takes the age of a price series from its newest point, not from the old points it keeps', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);
