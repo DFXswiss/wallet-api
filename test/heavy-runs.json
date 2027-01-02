@@ -212,6 +212,7 @@
         "test/sync/bitcoin-cancel-migration.db-spec.ts",
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",
+        "test/sync/device-accounts-migration.db-spec.ts",
         "test/sync/dfx-swap-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
@@ -230,7 +231,12 @@
     },
     {
       "name": "portfolio and prices",
-      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts", "test/balance-reload.db-spec.ts"],
+      "paths": [
+        "test/portfolio",
+        "test/sync/prices.db-spec.ts",
+        "test/sync/asset-reload.db-spec.ts",
+        "test/balance-reload.db-spec.ts"
+      ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
       "code": [

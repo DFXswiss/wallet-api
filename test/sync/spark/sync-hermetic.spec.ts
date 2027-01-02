@@ -75,7 +75,7 @@ const BASE_ENV = {
 
 /** A database that answers every statement but its clock with no rows, and records them. */
 function fakeDb() {
-  const db = new RecordingDb((sql) => (sql === 'SELECT now() AS "now"' ? [{ now: new Date() }] : []));
+  const db = new RecordingDb((sql) => (sql.startsWith('SELECT now() AS "now"') ? [{ now: new Date() }] : []));
   const close = jest.fn(async () => undefined);
   const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
   return {
@@ -455,10 +455,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
-        // Only the listeners of LNURL, OpenCryptoPay and the balance reload took the default listen client, on the
-        // database of the sync service, and all ended.
-        expect(listenClient.mock.calls).toEqual(Array(3).fill([BASE_ENV.SYNC_DATABASE_URL]));
-        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true]);
+        // Only the listeners of LNURL, OpenCryptoPay, the prices and the balance reload took the default listen client,
+        // on the database of the sync service, and all ended.
+        expect(listenClient.mock.calls).toEqual(Array(4).fill([BASE_ENV.SYNC_DATABASE_URL]));
+        expect(defaultListens.map((client) => client.ended)).toEqual([true, true, true, true]);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {

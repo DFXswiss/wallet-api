@@ -1,7 +1,7 @@
 import type { EvmActionContext, EvmActionCall, EvmSpend } from './actions/evm-action';
 import { evmAction } from './actions';
 import type { EvmPaymentRefusal } from './evm-api.types';
-import { EvmPrice, feeCeiling, gasLimitOf } from './evm-fees';
+import { EvmPrice, TRANSFER_GAS, feeCeiling, gasLimitOf } from './evm-fees';
 import type { Hex } from './evm-hex';
 import type { EvmNetwork } from './evm-networks';
 import type { EvmPaymentKind } from './evm-payment-states';
@@ -109,9 +109,12 @@ export function missingFunds(
       return missing;
     }
   }
-  const native = spends.reduce((sum, { assetId, amount }) => (assetId === nativeAssetId ? sum + amount : sum), 0n);
-  return lack('InsufficientFundsForFee', nativeAssetId, native + fee);
+  return lack('InsufficientFundsForFee', nativeAssetId, nativeOf(spends, nativeAssetId) + fee);
 }
+
+/** What these take of the native coin. */
+const nativeOf = (spends: readonly EvmSpend[], nativeAssetId: string): bigint =>
+  spends.reduce((sum, { assetId, amount }) => (assetId === nativeAssetId ? sum + amount : sum), 0n);
 
 /** A payment that waits for its estimate, as the database has it. */
 export type EvmEstimateInput = {
@@ -123,7 +126,10 @@ export type EvmEstimateInput = {
   kind: EvmPaymentKind;
   action: string;
   params: unknown;
-  /** The payment a `speedUp` or a `cancel` replaces: its call and its completed action stay as they were. */
+  /**
+   * The payment a `speedUp` or a `cancel` replaces. Its call and its completed action stay as they were, but for a
+   * `speedUp` of everything there is of the native coin: its `params` are those of the payment, and its amount is less.
+   */
   replaced: { call: EvmActionCall; result: unknown } | null;
 };
 
@@ -149,7 +155,8 @@ export const spendsOf = (kind: EvmPaymentKind, action: string, result: unknown):
 
 /**
  * How often the chain is asked about a call in one estimate. `max` of the native coin is the balance without its own
- * fee, so its amount is known only after the first question, and has to be asked about as well.
+ * fee, so where it needs more gas than a plain transfer its amount is known only after a question, and has to be asked
+ * about as well.
  */
 export const MAX_ESTIMATE_ROUNDS = 4;
 
@@ -162,6 +169,10 @@ const larger = (one: bigint, other: bigint): bigint => (one > other ? one : othe
  * balances are checked before the chain is asked, and with the fee after it. Only a call the chain was asked about is
  * signed, with a gas limit and a fee that cover what it said of exactly this call: when amount and fee do not settle
  * within {@link MAX_ESTIMATE_ROUNDS}, or the chain refuses the final call, the payment is refused.
+ *
+ * An amount the fee decides begins with what the fee of a plain transfer leaves: no transaction costs less, so the whole
+ * balance can never be sent, and what a receiver says of it means nothing. In a speed-up it is never more than the
+ * amount the customer confirmed for the payment.
  */
 export async function estimatePayment(
   input: EvmEstimateInput,
@@ -169,10 +180,20 @@ export async function estimatePayment(
   ask: EvmEstimator,
 ): Promise<EvmEstimate> {
   const { network, chainId, from, nonce, price, kind, replaced } = input;
+  const { nativeAssetId } = context;
   const handler = evmAction(input.action);
+  const params = handler.parse(input.params);
+  const isLeftByFee = kind !== 'cancel' && handler.leavesFee(params, nativeAssetId);
+  const confirmed =
+    replaced === null ? null : nativeOf(spendsOf('payment', input.action, replaced.result), nativeAssetId);
   const build = (fee: bigint): { call: EvmActionCall; result: unknown; spends: EvmSpend[] } => {
-    if (replaced === null) {
-      const built = handler.build(handler.parse(input.params), { ...context, fee });
+    if (replaced === null || isLeftByFee) {
+      const available = (assetId: string) => {
+        const has = context.available(assetId);
+        const isCapped = confirmed !== null && assetId === nativeAssetId && has > confirmed + fee;
+        return isCapped ? confirmed + fee : has;
+      };
+      const built = handler.build(params, { ...context, available, fee });
       return { ...built, spends: spendsOf(kind, input.action, built.result) };
     }
     const call: EvmActionCall = kind === 'cancel' ? { to: from, value: 0n, data: '0x' } : replaced.call;
@@ -194,11 +215,19 @@ export async function estimatePayment(
   }
   let gasLimit = 0n;
   let l1Fee = 0n;
+  // Why not even the fee of a plain transfer is there: then a refusal of the chain says nothing of the payment.
+  let unpayable: EvmPaymentRefusal | null = null;
+  if (isLeftByFee) {
+    l1Fee = await ask.l1DataFee(unsignedBytes(fieldsOf(built.call, TRANSFER_GAS)).length, TRANSFER_GAS);
+    const least = feeCeiling(TRANSFER_GAS, price.maxFee, l1Fee);
+    built = build(least);
+    unpayable = missingFunds(built.spends, least, context);
+  }
   for (let round = 0; round < MAX_ESTIMATE_ROUNDS; round += 1) {
     const asked = built.call;
     const estimated = await ask.gas({ ...asked, from });
     if ('refused' in estimated) {
-      return wouldRevert;
+      return unpayable === null ? wouldRevert : { refusal: unpayable, gasLimit: null, l1Fee: null };
     }
     const before = { gasLimit, l1Fee };
     // Never less than for an amount before, or the two could go back and forth for ever.

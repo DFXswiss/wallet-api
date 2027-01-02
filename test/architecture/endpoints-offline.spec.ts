@@ -6,6 +6,7 @@ import { Test } from '@nestjs/testing';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
@@ -27,6 +28,7 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { responseTimeLogger } from '../response-time-logger';
+import { CORE, deviceAddress, deviceKey, signMessage } from '../wallets/device.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
@@ -150,6 +152,7 @@ const KEEPER_CANCELLED_PREPARE = '00000000-0000-4000-8000-00000000f0a2';
 const KEEPER_LOOKUP = '00000000-0000-4000-8000-00000000f0b1';
 const KEEPER_SPARK_SEND = '00000000-0000-4000-8000-00000000f0c1';
 const KEEPER_ADDRESS_WALLET = '00000000-0000-4000-8000-00000000f0d1';
+const KEEPER_DEVICE_WALLET = '00000000-0000-4000-8000-00000000f0d2';
 const KEEPER_HISTORY_ID = `h-${'A'.repeat(22)}`;
 /** Two broadcast payments, one for the cancel and one for the speed-up, and an unconfirmed incoming transaction. */
 const KEEPER_SENT_CANCELLED = signedPayment('b', RBF_SEQUENCE);
@@ -299,7 +302,7 @@ type Context = {
   sparkSessionBody: () => Promise<unknown>;
   /**
    * The body of a Spark send in fiat, after the sync service wrote the price again: a send is converted only with a
-   * price of the last 60 seconds, and the cases before this one may take longer.
+   * price of the last 120 seconds, and the cases before this one may take longer.
    */
   sparkFiatSendBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
@@ -329,10 +332,21 @@ type Context = {
    */
   synced: (body?: unknown) => Promise<unknown>;
   /**
+   * Stores the prices of every asset at the volume of Production, so that its price routes are measured at it: each
+   * series of each asset full, `all` with one point a day since the first day CoinGecko has of Bitcoin. Gives no body.
+   */
+  pricesAtVolume: () => Promise<undefined>;
+  /** The body of a device proof: a fresh challenge of the device wallet, signed with its key. */
+  deviceProofBody: () => Promise<unknown>;
+  /** The body of a payment of the device wallet, bound, synced and funded for this case. */
+  devicePrepareBody: () => Promise<unknown>;
+  /**
    * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
    * the contract state or in that of the balances. It gives no body: the reload takes none.
    */
   reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'balance_reload') => Promise<undefined>;
+  /** The same for the keeper's reload of an asset, which has ended, with 99 accepted reloads in the last 24 hours. */
+  assetReloadsWithin: (recent: number) => Promise<undefined>;
   /**
    * The body of a Waystone submit: a payment of eight inputs, prepared for this case and signed. With `behind`, another
    * submit of that size is on its way first, whose last signature does not hold, so all its inputs are checked too.
@@ -961,6 +975,45 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
+    // The price and the price history of every asset (docs/asset-prices.md); they have no feature switch.
+    {
+      route: 'GET /v1/wallet/assets/:asset/price',
+      label: 'price of an asset',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/assets/BTC/price',
+      json: () => context.pricesAtVolume(),
+    },
+    {
+      route: 'GET /v1/wallet/assets/:asset/price/history',
+      label: 'price history of an asset',
+      status: 200,
+      method: 'GET',
+      // The longest series there is.
+      path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
+      json: () => context.pricesAtVolume(),
+    },
+    // Its reload is a request row. The keeper has one already, among those of 2,000 other accounts (storeAssetReloads):
+    // the progress of its reload, one more request while its window has room for one, and one that finds it full. The
+    // routes need no key, so a password account (e-mail login) asks and reads the same way: its first reload, and the
+    // progress of an account that may not have asked yet.
+    ...(
+      [
+        ['GET', 'the progress of a reload of an asset', 'keeper', 10, { status: 200 }],
+        ['POST', 'the last reload of an asset of a minute', 'keeper', 9, { status: 202 }],
+        ['POST', 'a reload of an asset over the limit', 'keeper', 10, { status: 429, code: 'AssetReloadRateLimited' }],
+        ['GET', 'the progress of a reload of an asset of an e-mail account', 'email', 10, { status: 200 }],
+        ['POST', 'a reload of an asset of an e-mail account', 'email', 10, { status: 202 }],
+      ] as const
+    ).map(([method, label, session, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/assets/:asset/price/reload`,
+      label,
+      method,
+      path: `/v1/wallet/assets/BTC/price/reload${method === 'POST' ? '?currency=chf&period=all' : ''}`,
+      session,
+      json: () => context.assetReloadsWithin(recent),
+      ...answer,
+    })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
@@ -2347,6 +2400,32 @@ function successCases(context: Context): Case[] {
         ),
     },
     {
+      route: 'POST /v1/wallet/wallets/:id/device/challenge',
+      label: 'a challenge for the key of a device account',
+      status: 200,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/device/challenge`,
+      session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/device',
+      label: 'bind a device account with a proof of its key',
+      status: 200,
+      method: 'POST',
+      path: `${wallets}/${KEEPER_DEVICE_WALLET}/device`,
+      session: 'keeper',
+      json: () => context.deviceProofBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment of a device account',
+      status: 201,
+      method: 'POST',
+      path: `${bitcoin}/prepare`,
+      session: 'keeper',
+      json: () => context.devicePrepareBody(),
+    },
+    {
       route: `POST ${wallets}/:id/name`,
       label: 'name a stored address wallet',
       status: 200,
@@ -2486,6 +2565,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
   const stepper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const keeper = new TestAuthenticator('localhost', 'http://localhost:3000');
+  /** What the broadcaster writes once the node took the OpenCryptoPay payments and recoveries earlier cases queued. */
+  const broadcastOpenCryptoPay = () =>
+    app.get(DataSource).query(
+      `UPDATE btc_outgoing_transaction SET status = 'broadcast'
+       WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
+    );
   const context = (): Context => ({
     submitBody: () => submitBody,
     registerBody: async () => {
@@ -2579,11 +2664,96 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return body;
     },
+    pricesAtVolume: async () => {
+      const dataSource = app.get(DataSource);
+      const keys = `(SELECT DISTINCT "price_asset" AS "asset" FROM "price_source" WHERE "price_asset" IS NOT NULL) AS k
+         CROSS JOIN unnest(ARRAY['chf', 'eur', 'usd']) AS c("currency")`;
+      await dataSource.query(
+        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
+         SELECT k."asset", c."currency", 72000, now(), now() FROM ${keys}
+         ON CONFLICT ("asset", "currency") DO UPDATE SET "source_time" = now(), "synced_at" = now()`,
+      );
+      await dataSource.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         SELECT k."asset", c."currency", r."resolution", t."time", 72000, now() FROM ${keys}
+         CROSS JOIN (VALUES
+           ('1d', interval '5 minutes', now() - interval '1 day'),
+           ('1w', interval '1 hour', now() - interval '7 days'),
+           ('1m', interval '1 hour', now() - interval '30 days'),
+           ('1y', interval '1 day', now() - interval '365 days'),
+           ('all', interval '1 day', '2013-04-28T00:00:00Z'::timestamptz)
+         ) AS r("resolution", "step", "from")
+         CROSS JOIN LATERAL generate_series(r."from", now(), r."step") AS t("time")
+         ON CONFLICT DO NOTHING`,
+      );
+      await dataSource.query('ANALYZE "price_quote", "price_point"');
+      return undefined;
+    },
+    deviceProofBody: async () => {
+      const path = `/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device/challenge`;
+      const { challengeId, message } = await post(path, {}, keeperToken);
+      return { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
+    },
+    devicePrepareBody: async () => {
+      // The account has no other payment on its way: the node took the OpenCryptoPay payments the earlier cases queued,
+      // also the one handed to the provider, which holds the account for an hour after its hand-over.
+      await app
+        .get(DataSource)
+        .query(
+          `UPDATE btc_outgoing_transaction SET status = 'broadcast' WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued'`,
+        );
+      const proof = await context().deviceProofBody();
+      await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
+      const dataSource = app.get(DataSource);
+      const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+      // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.
+      const address = deviceAddress(1, 0);
+      const { txid } = spendableUtxo(100_000, '7', address);
+      const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
+      await dataSource.query(
+        `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+         VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now()) ON CONFLICT DO NOTHING`,
+        [txid, raw, raw.length / 2],
+      );
+      await dataSource.query(
+        `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+         VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now()) ON CONFLICT DO NOTHING`,
+        [txid, address, Buffer.from(decodeWalletAddress(network, address).script).toString('hex')],
+      );
+      await dataSource.query(
+        `UPDATE btc_utxo u SET key_id = w.key_id FROM btc_watched_address w
+         WHERE w.blockchain = u.blockchain AND w.address = u.address AND w.address = $1`,
+        [address],
+      );
+      await dataSource.query(
+        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200,
+           rows_synced_at = now(), rows_key_id = key_id, rows_tx_count = 0
+         WHERE address IN (SELECT address FROM account_wallet_address WHERE wallet_id = $1)`,
+        [KEEPER_DEVICE_WALLET],
+      );
+      return context().synced({
+        importId: KEEPER_DEVICE_WALLET,
+        bip32Derivation: true,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+      });
+    },
     reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(
         `UPDATE "${table}" SET "accepted_at" =
            ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
                  FROM generate_series(10, 1, -1) n)
+         WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
+        [keeper.credentialId, recent],
+      );
+      return undefined;
+    },
+    assetReloadsWithin: async (recent) => {
+      await app.get(DataSource).query(
+        `UPDATE "asset_reload" SET "done_at" = now(), "result" = 'unchanged', "reason" = NULL, "accepted_at" =
+           ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
+                 FROM generate_series(99, 1, -1) n)
          WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
         [keeper.credentialId, recent],
       );
@@ -2636,11 +2806,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     },
     openCryptoPayBody: async (step) => {
       await context().synced();
-      // What the broadcaster writes once the node took the recovery an earlier case queued.
-      await app.get(DataSource).query(
-        `UPDATE btc_outgoing_transaction SET status = 'broadcast'
-         WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
-      );
+      await broadcastOpenCryptoPay();
       const recovers = step.startsWith('recover/');
       const body = {
         ...(recovers ? {} : { addresses: [KEEPER_PAY_ADDRESS] }),
@@ -2890,6 +3056,80 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await sync.query('BEGIN');
       await sync.query(
         'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
+  });
+
+  // The name is that of a case, so scripts/response-times/measure.js sends these requests too, after the single ones: the
+  // value of the endpoint is that of the last answer of many requests that arrive together.
+  it('POST /v1/wallet/assets/:asset/price/reload (reloads of 60 accounts at once) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Of the 2,000 other accounts of storeAssetReloads, whose reload has ended now: every third one has used its budget
+    // of the minute, the others have room for one more.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "done_at" = clock_timestamp(), "result" = 'unchanged', "accepted_at" =
+         ARRAY(SELECT now() - CASE WHEN a.n % 3 > 0 AND i = 1 THEN interval '2 minutes' ELSE interval '1 second' END
+               FROM generate_series(1, 10) i)
+       FROM (SELECT n, md5('account' || n)::uuid AS id FROM generate_series(1, 60) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const sessions = await Promise.all(accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)));
+    guard.take();
+    const answers = await Promise.all(
+      sessions.map((session) =>
+        fetch(`${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=chf&period=all`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${session}` },
+        }),
+      ),
+    );
+    const statuses = answers.map(({ status }) => status);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(guard.take()).toEqual([]);
+    expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+    // Each accepted request has a time of its own, which names it.
+    const [{ times, rows }] = await dataSource.query(
+      `SELECT count(DISTINCT "requested_at")::int AS "times", count(*)::int AS "rows" FROM "asset_reload"`,
+    );
+    expect(times).toBe(rows);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/assets/:asset/price/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeAssetReloads than above, whose reload runs; the row of the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "asset_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    // Another series than the one that runs, so each request is a new one and not one that joins.
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/assets/BTC/price/reload?currency=eur&period=1d`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        `UPDATE "asset_reload" SET "done_at" = clock_timestamp(), "result" = 'unchanged'
+         WHERE "wallet_account_id" = $1`,
         [accounts[0].id],
       );
       guard.take();
@@ -3504,9 +3744,37 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
      VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh')`,
     [KEEPER_ADDRESS_WALLET, account, KEEPER_WATCHED_ADDRESS],
   );
+  // The device account of a hardware wallet, not bound yet.
+  await dataSource.query(
+    `INSERT INTO account_wallet (id, wallet_account_id, kind, blockchain, descriptor, account_key)
+     VALUES ($1, $2, 'xpub', 'BitcoinRegtest', $3, $4)`,
+    [
+      KEEPER_DEVICE_WALLET,
+      account,
+      `${CORE.descriptor}#${CORE.checksum}`,
+      descriptorAccountKey(parseWalletDescriptor(CORE.descriptor, network, ['wpkh'])),
+    ],
+  );
   await storeContacts(dataSource, account);
   await storeReloads(dataSource, account);
+  await storeAssetReloads(dataSource, account);
   await storeHistory(dataSource, account);
+}
+
+/** A reload of Bitcoin for `account` and for each of the 2,000 other accounts of storeContacts; `account`'s has ended. */
+async function storeAssetReloads(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO asset_reload (wallet_account_id, asset, part, currency, period, requested_at)
+     SELECT a.id, 'BTC', 'price', 'chf', 'all', now() FROM (
+       SELECT $1::uuid AS id UNION ALL SELECT md5('account' || n)::uuid FROM generate_series(1, 2000) n
+     ) a`,
+    [account],
+  );
+  await dataSource.query(
+    `UPDATE asset_reload SET done_at = clock_timestamp(), result = 'unchanged' WHERE wallet_account_id = $1`,
+    [account],
+  );
+  await dataSource.query('ANALYZE asset_reload');
 }
 
 /**

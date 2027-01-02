@@ -1,11 +1,14 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
-// the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of sending
+// the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of the
+// prices of every asset (routes, migration `1799535000000-AssetPrice`) and their reload (route, migration
+// `1799561500000-AssetReload`), of sending
 // through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
 // CoinTracking export, of the wallets
-// of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
+// of an account (routes, migration `1799010000000-WalletManagement`) with the device accounts of hardware wallets
+// (migrations `1799470000000-DeviceAccounts` and `1799578200000-DeviceAccountIndexes`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
@@ -47,6 +50,11 @@ module.exports = {
     '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    // The price and the price history of every asset (docs/asset-prices.md).
+    '<rootDir>/test/asset-price.spec.ts',
+    '<rootDir>/test/asset-price-http.spec.ts',
+    '<rootDir>/test/asset-price-states.spec.ts',
+    '<rootDir>/test/asset-price-reload-http.spec.ts',
     // The reload of the balances (README.md, "Reload of the balances"); the sync side is in test/sync/.
     '<rootDir>/test/balance-reload-http.spec.ts',
     '<rootDir>/test/balance-reload.db-spec.ts',
@@ -78,6 +86,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The lifetimes of the challenges, settings of the environments.
+    '<rootDir>/test/wallet-lifetimes.spec.ts',
     // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
     '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
@@ -177,6 +187,10 @@ module.exports = {
     'src/migrations/1799110000000-PriceTick.ts',
     // The mark of a current price that the price simulator invented (sync side).
     'src/migrations/1799460000000-PriceQuoteSimulated.ts',
+    // Where the price of each asset comes from.
+    'src/migrations/1799535000000-AssetPrice.ts',
+    // The requests for a reload of an asset.
+    'src/migrations/1799561500000-AssetReload.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.
@@ -185,6 +199,7 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    'src/bitcoin/spend-lock.ts',
     // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
     'src/bitcoin/transaction-confirmations.ts',
     'src/bitcoin/transaction-confirmation.controller.ts',
@@ -254,6 +269,11 @@ module.exports = {
     // The wallets of an account (endpoint side).
     'src/wallets/**/*.ts',
     'src/migrations/1799010000000-WalletManagement.ts',
+    // The device account of a hardware wallet: its binding and the proof of its key.
+    'src/migrations/1799470000000-DeviceAccounts.ts',
+    'src/migrations/1799578200000-DeviceAccountIndexes.ts',
+    'src/bitcoin/signed-message.ts',
+    'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',

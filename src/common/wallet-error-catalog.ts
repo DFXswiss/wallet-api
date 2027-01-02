@@ -210,6 +210,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This wallet cannot be shown this way. Please reload the wallet.',
     retryable: false,
   },
+  WalletNotFound: {
+    userMessage: 'This wallet is not known. Please reload the wallet.',
+    retryable: false,
+  },
+  // A payment from an `xpub` wallet no proof of its key bound (README.md "Hardware wallets").
+  ProofRequired: {
+    userMessage: 'This account is watch-only. Please confirm it with your hardware wallet first.',
+    retryable: false,
+  },
   AmountInvalid: {
     userMessage: 'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
     retryable: false,
@@ -524,6 +533,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   ContactsRateLimited: {
     userMessage: 'Too many requests for your contacts. Please try again later.',
+    retryable: true,
+  },
+  // The reload of an asset (docs/asset-prices.md, "Reload").
+  AssetReloadRateLimited: {
+    userMessage: 'Too many reloads. Please try again later.',
+    retryable: true,
+  },
+  AssetReloadBusy: {
+    userMessage: 'The reload could not be started right now. Please try again in a moment.',
     retryable: true,
   },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play

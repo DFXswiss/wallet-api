@@ -330,10 +330,19 @@ describe('a replacement of a replacement', () => {
   const FIRST = '99999999-2222-4333-8444-555555555555';
   const NEXT = '77777777-2222-4333-8444-555555555555';
 
-  it.each<[string, Partial<EvmPaymentRow>]>([
-    ['is not estimated yet', { state: 'estimating' }],
-    ['was refused by its estimate', { state: 'refused', refusal: { code: 'WouldRevert' } as EvmPaymentRow['refusal'] }],
-  ])('that %s has the action of the payment that was sent', async (_name, rest) => {
+  const refused = { state: 'refused', refusal: { code: 'WouldRevert' } as EvmPaymentRow['refusal'] } as const;
+  const everything = (assetId: string): Partial<EvmPaymentRow> => ({
+    params: { assetId, recipient: TO, amount: null },
+    result: { assetId, recipient: TO, amount: '5' },
+  });
+
+  it.each<[string, Partial<EvmPaymentRow>, Partial<EvmPaymentRow>, string, string | null]>([
+    ['of an amount, not estimated yet,', {}, { state: 'estimating' }, 'Base:ETH', '5'],
+    ['of an amount, refused by its estimate,', {}, refused, 'Base:ETH', '5'],
+    ['of the whole token', everything('Base:USDC'), refused, 'Base:USDC', '5'],
+    // The higher fee has to come from the amount, which only the estimate knows.
+    ['of the whole coin', everything('Base:ETH'), refused, 'Base:ETH', null],
+  ])('%s has the action of the payment that was sent', async (_name, sent, rest, assetId, faster) => {
     const first = row({
       id: FIRST,
       kind: 'payment',
@@ -341,6 +350,7 @@ describe('a replacement of a replacement', () => {
       version: 0,
       submitted: true,
       status: 'broadcast',
+      ...sent,
     });
     const named = row({ kind: 'speedUp', params: first.result, result: null, ...rest });
     const rows = new Map([first, named].map((each) => [each.id, each]));
@@ -366,7 +376,7 @@ describe('a replacement of a replacement', () => {
         state: 'estimating',
         kind,
         replaces: FIRST,
-        action: { type: 'transfer', assetId: 'Base:ETH', amount: '5' },
+        action: { type: 'transfer', assetId, amount: kind === 'speedUp' ? faster : '5' },
       });
     }
   });
