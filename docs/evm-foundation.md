@@ -356,14 +356,24 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
   and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
   valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
-  at once (`rollBackPayments`), 2,000 rows a statement. `follow` takes due payments only while the head of its run is
-  still on the chain, so a run from before a reorg never uses up the look the reorg made due. `sends` counts how
+  at once (section 9, "A reorg of many payments"). `follow` takes due
+  payments only while the head of its run is still on the chain, so a run from before a reorg never uses up the look the
+  reorg made due; while the reorg is taking that head, it does not wait for it and runs again every 250 ms until it is
+  over, which is mostly once, as the transaction of the head is short. A statement that waits for the locks of several rows
+  takes them in the order of `id` as a number; it holds per statement. A transaction that locks payments in more than one
+  first locks what keeps any other one out of them: the head, or the row of `evm_payment_roll_back`. `sends` counts how
   often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
   longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
     `action`, `result`, `call_to`, `call_value`, `fee_ceiling`;
   - the sync service updates: `status`, `attempts`, `sends`, `sending_until`, `next_attempt_at`, `next_look_at`, `last_error`, `broadcast_at`, `height`,
     `ended_height`, `nonce_height`, `named_height`, `ahead_height`, `is_told`, `ended_at` (when it got its last state, whichever that is), `updated_at`.
+
+- **`evm_payment_roll_back`**, key (`network_id`, `from`, `nonce`): one row per payment a reorg took something of, until
+  that is written to its versions; `fork_height` is the last valid block. Written by the sync service alone: inserted right before
+  the head of the reorg is stored, deleted with the versions it is about. wallet-api reads it with every state of a payment. Its
+  trigger sends `chain` to every account with the address when the block, the end or the check of the payment is gone
+  (section 9, "A reorg of many payments").
 
 Neither payment table has a column that only a transfer needs, so both hold the contract calls of other features
 (section 9).
@@ -380,8 +390,17 @@ registry and 101 transfers at a time. The history pages by (`block_time`, `id`),
 
 `chain_nonce_height` has no index on purpose. Measured on Postgres 16 with 100,000 addresses and 2,500 live payments: the
 addresses whose nonce is to be read are found in 12 ms, and the nonces above the last valid block in 7 ms, with an index
-in 1 ms. Each statement of a roll-back that changes 2,000 rows takes at most 71 ms, with and without it. An index would
-be written with every read of a nonce.
+in 1 ms. An index would be written with every read of a nonce.
+
+A reorg of 2,500 payments with 25 versions each, which is 62,500 rows, beside 100,000 addresses: the events of all
+payments go out 90 to 107 ms after the head begins to be stored, and the head is stored after 0.22 s. The versions are
+written in the background in 125 parts of 20 payments, at most 500 rows and 40 ms each, all within 2.8 s. With 10,000 such
+payments the last event goes out after 0.36 s and all is written after 11 s. When all 100,000 addresses were read above
+the fork, the head takes 2.5 s, most of it for them, and the last event still goes out after 0.24 s. These figures and those
+of the next paragraph come from measuring scripts that are not part of the repository.
+
+A speed-up or a cancellation of a payment with 20 signed versions, beside 100,000 payments of other addresses, is
+prepared in 15 ms, and in 25 ms at most (60 of each), also when it names an unfinished replacement.
 
 ## 7. Jobs and request budget
 
@@ -812,8 +831,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   these nor one below them: a run prunes after it has compared.
   The reorg ends at the last checkpoint that still holds: in one
   transaction, `head` removes the checkpoints and the transfers above it, takes their transactions out of
-  their block, forgets the nonce the chain counted there, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
-  marks the addresses due. When no checkpoint holds, the job
+  their block, forgets the nonce the chain counted there, marks the payments it had decided, which are open again from then on with all their versions (section 9, "A reorg of many payments"), and
+  marks the addresses due. Whoever writes several addresses in one transaction locks them in the order of their names. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
@@ -875,7 +894,7 @@ States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the 
 
 A payment is one nonce with up to 25 signed versions: the payment itself, speed-ups and cancellations. `src/evm/evm-payment-states.ts`
 decides every transition after the submit, for the broadcaster, the follower, both stores, the roll-back of a reorg and
-the answers; statements that have to decide in the database take their states from it.
+the answers, also while that roll-back is not written yet (`VERSIONS_NOW`); statements that have to decide in the database take their states from it.
 
 **The states of a payment**, of all its versions together and of whatever else happens to its nonce. The two tables are
 one: a number is the same state in both. The first says what the customer is told, the second what the store holds and
@@ -916,12 +935,12 @@ answer says of it (section 10).
 | 7   | as before, with the block of the used nonce in `nonce_height`                                     | none                                  | used: the next payment takes a higher one     | as before, all of it                                                          | `chain` when it begins and when it ends   | 8 or 9 when the proven transaction is ours, 14 when it is another one or the nonce passed without one, 3 to 6 when a reorg takes the nonce back; no time ends it |
 | 8   | the winner `broadcast` with its `height`, the others as before                                    | none                                  | used                                          | the winner until the address is read at its block, the others until the end   | `chain`                                   | 10, 11, 12                                                                                                                                                       |
 | 9   | as 8, the winner is the cancellation                                                              | none                                  | used                                          | as 8                                                                          | `chain`                                   | 10, 13                                                                                                                                                           |
-| 10  | as before the block, without `height`, and due at once                                            | none                                  | held again                                    | the version that takes most; the balances count as unread until the next read | `chain`                                   | 3 to 9                                                                                                                                                           |
+| 10  | as before the block, without `height` (at first only by `evm_payment_roll_back`), and due at once | none                                  | held again                                    | the version that takes most; the balances count as unread until the next read | `chain`                                   | 3 to 9                                                                                                                                                           |
 | 11  | the winner `confirmed`, the others `replaced`                                                     | the winner's block                    | used for good                                 | the winner until the address is read at its block                             | `chain`                                   | 15                                                                                                                                                               |
 | 12  | the winner `reverted`, the others `replaced`                                                      | the winner's block                    | used for good                                 | as 11                                                                         | `chain`                                   | 15                                                                                                                                                               |
 | 13  | the cancellation `confirmed` or `reverted`, the others `replaced`                                 | the winner's block                    | used for good                                 | as 11; for a token its amount too, although a cancellation moves none         | `chain`                                   | 15                                                                                                                                                               |
 | 14  | all `replaced`                                                                                    | the block in which the nonce was used | used for good                                 | nothing                                                                       | `chain`                                   | 15                                                                                                                                                               |
-| 15  | each `broadcast`, or `queued` when it never was sent; due at once                                 | none                                  | held again                                    | as 10                                                                         | `chain`                                   | 3 to 9                                                                                                                                                           |
+| 15  | each `broadcast`, or `queued` when it never was sent (at first as in 10); due at once             | none                                  | held again                                    | as 10                                                                         | `chain`                                   | 3 to 9                                                                                                                                                           |
 | 16  | `rejected`, or none; the other payment has its own row with the same signing hash, not `rejected` | of the other payment                  | of the other payment                          | of the other payment                                                          | of the other payment                      | as the other payment                                                                                                                                             |
 
 Row 7 is the state of every uncertain outcome. The chain counts the nonce as used, and that says neither whether this
@@ -1013,6 +1032,31 @@ A block decides only under the lock on the head, which a reorg waits for. That l
 the address data can be ahead of it. So a block above the head that is held is not taken over: a reorg could take it back
 before the payment is written, and nothing would take back the payment then. The next head covers it. A look that began
 before a reorg does not move the next look of a payment the reorg opened again.
+
+**A reorg of many payments.** The head of a reorg waits for no payment. Right before it is stored, a transaction of its own inserts one row per payment into
+`evm_payment_roll_back`, with the last valid block (`markRollBack`): for each that has a block, an end or a note above it,
+and for each live one of an address whose nonce was counted there. So the events wait neither for the versions nor for the
+addresses, of which all that were read above the fork go back with the head. The transaction of the head does the same
+once more, for what the old head stored in between. The versions of a payment, up to 25, are written after that commit,
+in parts of 20 payments with a transaction each (`takeBackPart`), by `follow` and at the latest by whoever writes the
+payment next. In between the rows still name the block that is gone, and nobody goes by them:
+
+| Who                                                  | While the payment waits for its roll-back                                                                        |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| every route, `unresolved`, the next nonce, the funds | read the versions as the roll-back will leave them: state 10 or 15, so 3 to 6, with nonce and amount held        |
+| the live event                                       | `chain` right before the head is stored, when the block, the end or the check of the payment is gone             |
+| `submit` of a replacement                            | goes by the same state; its version is queued, and the roll-back leaves it as it is                              |
+| the sender                                           | sends no version of it; the one it has taken takes the payment back and is due again                             |
+| `follow`                                             | takes back up to 200 payments first, then goes on with the others, and begins again at once while there are more |
+| a block, an end, a replacement, the answer to a send | takes the payment back in the same transaction, then decides; so nothing it stores is taken back by a later part |
+
+`VERSIONS_NOW` in `evm-payment-states.ts` says for a statement what `afterEvent` says for a roll-back, and nothing else
+reads those columns for a state. The row goes in the transaction that writes the versions, so a stop at any moment leaves
+what is still to be done, and the next service goes on with it. A second reorg in between keeps the lower of the two
+blocks. The roll-back only opens payments, so nothing ends and nothing is released by a part. The locks are taken in one
+order: the head, the row of `evm_payment_roll_back`, the versions by their ids. A start of a send and the end by
+another transaction, which hold the lock of the address, do not wait for a reorg that takes the head and try again
+instead; the latter waits at most for one part.
 
 | From                                 | Event                                                                      | To                                                       | Siblings                                                                       | Evidence it needs                                                                                                                                                                                                            |
 | ------------------------------------ | -------------------------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1367,10 +1411,11 @@ that has no receipt yet is asked every 5 s and not without a pause.
   receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
 - **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
   data, or zero to the own address. Only a payment of `max` of the native coin has nothing else to pay the higher fee
-  from: its speed-up sends the balance less the new fee ceiling, and never more than the payment itself. Both fees are at least 12.5 % above those of the version before and not below the
-  current `fast`. Whichever version is mined decides; the others become `replaced`. A payment has at most 25 versions,
-  as for Bitcoin. A stuck cancellation is raised by a second cancel; after a cancel there is no speed-up. A `rejected`
-  version counts nowhere here.
+  from: its speed-up sends the balance less the new fee ceiling, and never more than the payment itself. Both fees are
+  at least 12.5 %, and at least one wei, above those of the version before and not below the current `fast`. Whichever
+  version is mined decides; the others become `replaced`. A payment has at most 25 versions, as for Bitcoin. A stuck
+  cancellation is raised by a second cancel; after a cancel there is no speed-up. A `rejected` version counts nowhere
+  here.
 - **Proof of what is replaced.** The answer carries the signed transactions of all versions so far, from
   `evm_outgoing_transaction.raw`. The device signs a replacement only with the nonce it finds there under its own
   signature (section 10). Otherwise a wrong nonce would turn a speed-up into a second payment. When the stored versions

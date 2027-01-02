@@ -29,6 +29,7 @@ import {
   EvmPaymentKind,
   EvmVersion,
   LIVE_STATES_SQL,
+  VERSIONS_NOW,
 } from './evm-payment-states';
 
 /**
@@ -104,14 +105,14 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
         'height', x."height", 'nonceUsed', x."nonce_height" IS NOT NULL, 'maxFee', q."max_fee"::text, 'priorityFee', q."priority_fee"::text, 'raw', ${
           raws ? `CASE WHEN p."kind" <> 'payment' AND p."state" = 'prepared' THEN x."raw" END` : 'NULL'
         }) ORDER BY x."version")
-      FROM "evm_prepared_payment" q JOIN "evm_outgoing_transaction" x ON x."prepare_id" = q."id"
+      FROM "evm_prepared_payment" q JOIN ${VERSIONS_NOW} x ON x."prepare_id" = q."id"
       WHERE (q."id" = coalesce(p."replaces_id", p."id") OR q."replaces_id" = coalesce(p."replaces_id", p."id"))
         AND x."status" <> 'rejected'
     ), '[]'::jsonb) AS "versions",
     CASE WHEN coalesce(o."status", 'rejected') = 'rejected' AND p."signing_hash" IS NOT NULL THEN coalesce((
       SELECT jsonb_agg(jsonb_build_object('version', x."version", 'kind', q."kind", 'status', x."status",
         'height', x."height", 'nonceUsed', x."nonce_height" IS NOT NULL) ORDER BY x."version")
-      FROM "evm_outgoing_transaction" x JOIN "evm_prepared_payment" q ON q."id" = x."prepare_id"
+      FROM ${VERSIONS_NOW} x JOIN "evm_prepared_payment" q ON q."id" = x."prepare_id"
       WHERE x."network_id" = p."network_id" AND x."from" = p."from" AND x."nonce" = p."nonce"
         AND x."status" <> 'rejected' AND EXISTS (
           SELECT 1 FROM "evm_outgoing_transaction" y JOIN "evm_prepared_payment" s ON s."id" = y."prepare_id"
@@ -120,7 +121,7 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
         )
     ), '[]'::jsonb) ELSE '[]'::jsonb END AS "same"
   FROM "evm_prepared_payment" p
-  LEFT JOIN "evm_outgoing_transaction" o ON o."prepare_id" = p."id"
+  LEFT JOIN ${VERSIONS_NOW} o ON o."prepare_id" = p."id"
   LEFT JOIN "evm_chain_head" h ON h."network_id" = p."network_id"`;
 
 /** Anything that runs a query: the pool, or the transaction of a payment. */
@@ -216,9 +217,9 @@ async function paymentOf(
  */
 async function unresolvedOf(db: Queryable, accountId: string, network: EvmNetworkId): Promise<string | null> {
   const rows: { prepare_id: string }[] = await db.query(
-    `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
+    `SELECT o."prepare_id" FROM ${VERSIONS_NOW} o
      WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
-       SELECT 1 FROM "evm_outgoing_transaction" m
+       SELECT 1 FROM ${VERSIONS_NOW} m
        WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
          AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))
      ) LIMIT 1`,
@@ -281,11 +282,11 @@ export class EvmPaymentTransaction {
       `WITH first AS (
          SELECT greatest(
            (SELECT greatest("nonce", "chain_nonce") FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2),
-           (SELECT max("nonce") + 1 FROM "evm_outgoing_transaction" WHERE "network_id" = $1 AND "from" = $2
+           (SELECT max("nonce") + 1 FROM ${VERSIONS_NOW} o WHERE "network_id" = $1 AND "from" = $2
               AND "status" IN (${ENDED_IN_BLOCK_SQL}, 'replaced'))
          ) AS "nonce"
        ), live AS (
-         SELECT DISTINCT "nonce" FROM "evm_outgoing_transaction"
+         SELECT DISTINCT "nonce" FROM ${VERSIONS_NOW} o
          WHERE "network_id" = $1 AND "from" = $2 AND "status" IN (${LIVE_STATES_SQL})
        )
        SELECT min(candidate."nonce")::text AS "nonce" FROM (

@@ -3,6 +3,7 @@ import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
 import { rollBackAccounts } from './evm-ledger-store';
+import { markRollBack } from './evm-payment-versions';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
 export type EvmCheckpoint = { height: number; hash: Hex };
@@ -94,6 +95,12 @@ export class EvmStore {
       unlinkedTo?: number | null;
     },
   ): Promise<void> {
+    if (change.forkHeight !== null) {
+      // First in a transaction of its own, so nobody is told later of a payment because many addresses go back as well. It
+      // only opens payments, which needs no more than the chain that shows the reorg. Until the head is stored, one can be
+      // found in a gone block again by the old head: it is marked once more below.
+      await this.db.transaction((tx) => markRollBack(tx, network, change.forkHeight));
+    }
     await this.db.transaction(async (tx) => {
       if (change.forkHeight !== null) {
         // Waits first for everyone who holds the head (`lockHead`), and deletes in a statement of its own: one that waited

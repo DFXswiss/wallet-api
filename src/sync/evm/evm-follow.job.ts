@@ -8,6 +8,7 @@ import { EvmHops, EvmUnfinished } from './evm-hops';
 import { EvmNonceReads } from './evm-nonce-reads';
 import { EvmPaymentProof, EvmUndecided } from './evm-payment-proof';
 import type { EvmOutgoing } from './evm-payment-store';
+import { ROLL_BACK_PAYMENTS } from './evm-payment-versions';
 import {
   EvmBlock,
   EvmBudgetUsedUp,
@@ -24,6 +25,8 @@ import {
 export const FOLLOW_INTERVAL_MS = 60_000;
 /** Payments that are looked for or decided at the same time. */
 export const LOOKS_AT_ONCE = 50;
+/** Parts of a roll-back of many payments one run takes back, so what is due already does not wait for the last one. */
+const PARTS_AT_ONCE = 10;
 /** The pause after a reorg took the head of a look: the next one goes by the head that is there then. */
 const MOVED_MS = 250;
 
@@ -72,7 +75,7 @@ export class EvmFollowJob implements SyncJob {
   /** The first head this service followed the payments at. */
   private first: EvmBlock | null = null;
 
-  /** `onLost`: a payment has to be sent again. */
+  /** `onLost`: a payment has to be sent, again or because a reorg opened it. */
   constructor(
     private readonly deps: EvmPaymentDependencies & {
       heads: Pick<EvmAccountStore, 'head'>;
@@ -109,8 +112,15 @@ export class EvmFollowJob implements SyncJob {
       return;
     }
     this.first ??= head;
+    await this.takeBack();
     const confirmed = this.confirmedHeight(head);
-    await store.followBlocks(network.id, head, confirmed);
+    if (await store.followBlocks(network.id, head, confirmed)) {
+      // A reorg takes the head, and what is due is for the new chain. Its end starts this again, and so does the pause.
+      wake.in(MOVED_MS);
+      this.flights.rethrow();
+      this.nonces.flights.rethrow();
+      return;
+    }
     await this.nonces.start(head);
     const { free } = this.flights;
     if (free > 0) {
@@ -125,6 +135,25 @@ export class EvmFollowJob implements SyncJob {
     }
     this.flights.rethrow();
     this.nonces.flights.rethrow();
+  }
+
+  /** Writes what a reorg took of the payments, also one from before a start; the accounts were told with its head. */
+  private async takeBack(): Promise<void> {
+    const { network, store, wake, onLost } = this.deps;
+    let isMore = true;
+    let count = 0;
+    for (let part = 0; part < PARTS_AT_ONCE && isMore; part += 1) {
+      const taken = await store.takeBack(network.id);
+      count += taken;
+      isMore = taken === ROLL_BACK_PAYMENTS;
+    }
+    if (count > 0) {
+      // It can have opened a version that was never sent.
+      onLost();
+    }
+    if (isMore) {
+      wake.in(0);
+    }
   }
 
   private confirmedHeight(head: EvmBlock): number {

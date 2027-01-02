@@ -10,6 +10,7 @@ import type { EvmPayment } from '../../../src/evm/evm-api.types';
 import { l1FeeCeiling } from '../../../src/evm/evm-fees';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { fundsText } from '../../../src/evm/evm-open-versions';
 import {
   ESTIMATE_SECONDS,
   EVM_OUTGOING_CHANNEL,
@@ -25,12 +26,17 @@ import {
   EvmPayments1799580060000,
 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmSend';
+import {
+  EVM_ROLL_BACK_TABLE,
+  EvmPaymentRollBack1799580180000,
+} from '../../../src/migrations/1799580180000-EvmPaymentRollBack';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, SENDS_AT_ONCE } from '../../../src/sync/evm/evm-broadcast.job';
 import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
-import { PAYMENT_BLOCK_COLUMNS, rollBackPayments } from '../../../src/sync/evm/evm-payment-versions';
+import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
+import { PAYMENT_BLOCK_COLUMNS, markRollBack } from '../../../src/sync/evm/evm-payment-versions';
 import {
   EvmBroadcastAnswer,
   EvmBudgetUsedUp,
@@ -48,7 +54,7 @@ import { codeOf, patiently, paymentNetwork, paymentsOf, signPayment } from './su
 
 const COIN = 10n ** 18n;
 const TABLES = `"evm_account_address", "evm_address", "evm_balance", "evm_transaction", "evm_transfer", "evm_chain_head",
-  "evm_block", "evm_fee", "evm_prepared_payment", "evm_outgoing_transaction"`;
+  "evm_block", "evm_fee", "evm_prepared_payment", "evm_outgoing_transaction", "${EVM_ROLL_BACK_TABLE}"`;
 const TO = recipientOf('aaaaaa');
 const POSSIBLE = { possible: true };
 const no = (reason: string) => ({ possible: false, reason });
@@ -122,6 +128,13 @@ describe('the payments of an EVM network', () => {
         await net.broadcast.run();
         return read(payment.prepareId);
       },
+      /** Writes what a reorg left of the payments, as the follower does after the head of it. */
+      async takeBack() {
+        let count = 0;
+        while ((count = await net.store.takeBack(id)) > 0) {
+          expect(count).toBeLessThanOrEqual(20);
+        }
+      },
       states: async () =>
         (await payments.outgoing(account, id)).map(({ prepareId, state }) => [prepareId, state] as const),
       row: async ({ prepareId }: EvmPayment) =>
@@ -179,6 +192,16 @@ describe('the payments of an EVM network', () => {
     });
     return { sent, held, broadcast };
   }
+
+  /** Until as many connections of this database wait for a lock another one holds. */
+  const blocked = (count: number) =>
+    pollUntil(async () => {
+      const [row] = await source.query(
+        `SELECT count(*)::integer AS "count" FROM pg_stat_activity
+         WHERE "datname" = current_database() AND cardinality(pg_blocking_pids("pid")) > 0`,
+      );
+      return row.count === count;
+    });
 
   /** What the open payments of the address take of its native balance. */
   async function reservedOf({ key }: Awaited<ReturnType<typeof wallet>>): Promise<bigint> {
@@ -537,10 +560,10 @@ describe('the payments of an EVM network', () => {
       const funds = await own.store.funds('Base', from, nonce);
       const estimate = { refusal: { code: 'WouldRevert' as const }, gasLimit: null as null, l1Fee: null as null };
       await source.query(`UPDATE "evm_balance" SET "amount" = "amount" - 1 WHERE "address" = $1`, [from]);
-      expect(await own.store.saveEstimate('Base', estimating[0], estimate, funds)).toBe(false);
+      expect(await own.store.saveEstimate('Base', estimating[0], estimate, funds)).toBe('changed');
       expect(await own.read(prepareId)).toMatchObject({ state: 'estimating' });
       const now = await own.store.funds('Base', from, nonce);
-      expect(await own.store.saveEstimate('Base', estimating[0], estimate, now)).toBe(true);
+      expect(await own.store.saveEstimate('Base', estimating[0], estimate, now)).toBe('stored');
       expect(await own.read(prepareId)).toMatchObject({ state: 'refused' });
     });
 
@@ -570,7 +593,7 @@ describe('the payments of an EVM network', () => {
       );
       expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
       const late = { refusal: { code: 'WouldRevert' as const }, gasLimit: null as null, l1Fee: null as null };
-      await own.store.saveEstimate('Base', begun, late, funds);
+      expect(await own.store.saveEstimate('Base', begun, late, funds)).toBe('ended');
       expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
     });
 
@@ -1490,6 +1513,7 @@ describe('the payments of an EVM network', () => {
       expect(await own.read(payment.prepareId)).toMatchObject({ confirmations: 1 });
       own.chain.mine(2);
       await own.head.run();
+      await own.takeBack();
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
       await own.broadcast.run();
       own.chain.mine(1);
@@ -1509,6 +1533,7 @@ describe('the payments of an EVM network', () => {
       own.chain.reorg(confirmations + 2);
       own.chain.mine(1);
       await own.head.run();
+      await own.takeBack();
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null, ended_at: null });
     });
 
@@ -1530,12 +1555,143 @@ describe('the payments of an EVM network', () => {
       own.chain.reorg(confirmations + 2);
       own.chain.mine(1);
       await own.head.run();
+      await own.takeBack();
       const open = { status: 'broadcast', height: null as null, ended_height: null as null, ended_at: null as null };
       for (const version of [first, cancel]) {
         expect(await own.row(version)).toMatchObject({ ...open, next_look_at: expect.any(Date) });
       }
       // Whichever of them is mined now is found and decides, and until then the customer can cancel again.
       expect(await own.read(first.prepareId)).toMatchObject({ state: 'broadcast', cancel: POSSIBLE });
+    });
+  });
+
+  describe('a payment a reorg took something of, until its versions are written', () => {
+    /** A payment that a cancellation has replaced at the confirmed depth, and the reorg of that block: only the head. */
+    async function reorganised() {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      await own.submit(cancel);
+      await own.broadcast.run();
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.row(cancel)).toMatchObject({ status: 'confirmed' });
+      own.chain.reorg(EVM_NETWORKS.Base.confirmations + 2, { drop: true });
+      own.chain.mine(1);
+      await own.head.run();
+      const marks = () => source.query(`SELECT "nonce" FROM "${EVM_ROLL_BACK_TABLE}"`);
+      expect(await marks()).toHaveLength(1);
+      // Nothing of the versions is written yet.
+      expect(await own.row(first)).toMatchObject({ status: 'replaced' });
+      return { ...own, first, cancel, marks };
+    }
+
+    it('is answered from the head on as it is after the roll-back, with its nonce and its funds held', async () => {
+      const own = await reorganised();
+      const funds = () => new EvmPaymentTransaction(source, 'Base', own.key.address).funds();
+      const answers = async () => ({
+        outgoing: await own.payments.outgoing(own.account, 'Base'),
+        each: [await own.read(own.first.prepareId), await own.read(own.cancel.prepareId)],
+        funds: fundsText(await funds()),
+      });
+      const waiting = await answers();
+      const cancelling = { state: 'broadcast', speedUp: no('CancelPending'), cancel: POSSIBLE };
+      expect(waiting.each).toMatchObject([cancelling, cancelling]);
+      // Both versions are held, and the balance, which was read in a block that is gone, is none until the next read.
+      const { open, unread } = await funds();
+      expect([open.map(({ nonce }) => nonce), unread.has('Base:ETH')]).toEqual([[0n, 0n], true]);
+      await own.takeBack();
+      expect(await own.marks()).toEqual([]);
+      expect(await answers()).toEqual(waiting);
+    });
+
+    it('is neither sent nor ended by what its rows say, and is taken back by whoever writes it first', async () => {
+      const own = await reorganised();
+      const head = await own.real.block(own.chain.height());
+      const { id, nonce, from, hash } = await own.row(own.cancel);
+      const version = { id, nonce, from, hash } as Parameters<typeof own.store.startSend>[1];
+      expect(await own.store.nextStep('Base', version)).toBe('follow');
+      expect(await own.store.startSend('Base', version)).toBeNull();
+      expect(await own.store.followBlocks('Base', head, head.height)).toBe(false);
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "next_look_at" = now() - interval '1 second'`);
+      expect(await own.store.takeDue('Base', head, head.height, 0, 10)).toEqual([]);
+      expect(await own.store.pendingLooks('Base', head.height)).toMatchObject({ nextMs: null });
+      // Its block on the new chain: what a part writes afterwards does not take it back.
+      const block = { height: head.height, hash: head.hash, provenBelow: head.hash };
+      expect(await own.store.saveHeight('Base', head, version, { hash, block })).toBeGreaterThan(0);
+      expect(await own.marks()).toEqual([]);
+      await own.takeBack();
+      expect(await own.row(own.cancel)).toMatchObject({ status: 'broadcast', height: String(head.height) });
+      expect(await own.row(own.first)).toMatchObject({ status: 'broadcast', ended_height: null });
+    });
+
+    it('is taken back by the next service when this one stops right after the head', async () => {
+      const own = await reorganised();
+      await own.service().run();
+      expect(await own.marks()).toEqual([]);
+      // Nobody has it on the new chain: the newest version is sent again, and the one it replaces is not.
+      expect(own.chain.pending((await own.row(own.cancel)).hash)).toBeDefined();
+      expect(await own.row(own.first)).toMatchObject({ status: 'broadcast', height: null, ended_at: null });
+    });
+
+    it('is open and told before the head is stored, and once more after what the old head still brought', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      const fork = await own.real.block(own.chain.height());
+      own.chain.mine(1);
+      await own.head.run();
+      const head = await own.real.block(own.chain.height());
+      const { id, nonce, from, hash } = await own.row(payment);
+      const version = { id, nonce, from, hash } as Parameters<typeof own.store.saveHeight>[2];
+      const block = { height: head.height, hash: head.hash, provenBelow: head.hash };
+      const save = () => own.store.saveHeight('Base', head, version, { hash, block });
+      await save();
+      expect(await own.read(payment.prepareId)).toMatchObject({ cancel: no('PaymentInBlock') });
+      const { address } = own.key;
+      await source.query(`UPDATE "evm_address" SET "synced_height" = $1`, [head.height]);
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      await runner.query(`SELECT 1 FROM "evm_address" WHERE "address" = $1 FOR UPDATE`, [address]);
+      let isStored = false;
+      try {
+        // Between the two transactions of the head the old one brings the block again, and the payment is taken back for it.
+        const store = new EvmStore({
+          query: (sql, params) => db.query(sql, params),
+          transaction: async (work) => {
+            const answer = await db.transaction(work);
+            if (!isStored) {
+              isStored = true;
+              expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast', cancel: POSSIBLE });
+              await save();
+              expect(await own.read(payment.prepareId)).toMatchObject({ cancel: no('PaymentInBlock') });
+            }
+            return answer;
+          },
+        });
+        const reorg = store.saveHead('Base', 1n, fork, { forkHeight: fork.height, anchor: null });
+        await blocked(1);
+        await runner.commitTransaction();
+        await reorg;
+      } finally {
+        await runner.release();
+      }
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast', cancel: POSSIBLE });
+      await own.takeBack();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+    });
+
+    it('keeps the lowest block when a second reorg comes before the first one is written', async () => {
+      await reorganised();
+      const before = await source.query(`SELECT "fork_height"::integer AS "fork" FROM "${EVM_ROLL_BACK_TABLE}"`);
+      await db.transaction((tx) => markRollBack(tx, 'Base', before[0].fork + 1));
+      expect(await source.query(`SELECT "fork_height"::integer AS "fork" FROM "${EVM_ROLL_BACK_TABLE}"`)).toEqual(
+        before,
+      );
+      await db.transaction((tx) => markRollBack(tx, 'Base', before[0].fork - 1));
+      expect(await source.query(`SELECT "fork_height"::integer AS "fork" FROM "${EVM_ROLL_BACK_TABLE}"`)).toEqual([
+        { fork: before[0].fork - 1 },
+      ]);
     });
   });
 
@@ -1719,6 +1875,7 @@ describe('the payments of an EVM network', () => {
       own.chain.reorg(confirmations + 2);
       own.chain.mine(1);
       await own.head.run();
+      await own.takeBack();
       expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', ended_height: null, ended_at: null });
     });
 
@@ -1800,6 +1957,7 @@ describe('the payments of an EVM network', () => {
       own.chain.reorg(EVM_NETWORKS.Base.confirmations + 2, { drop: true });
       own.chain.mine(1);
       await own.head.run();
+      await own.takeBack();
       const open = { status: 'broadcast', ended_height: null as null, ended_at: null as null };
       expect(await own.row(own.payment)).toMatchObject({ ...open, next_look_at: expect.any(Date) });
       // The balances count as unread until the address is read again.
@@ -1938,7 +2096,6 @@ describe('the payments of an EVM network', () => {
       own.chain.reorg(1);
       own.chain.mine(1);
       await own.head.run();
-      expect(await own.row(payment)).toMatchObject({ height: null });
       await own.broadcast.follow();
       const after = minedAt(own, payment);
       expect(after).not.toBe(before);
@@ -1956,6 +2113,7 @@ describe('the payments of an EVM network', () => {
       expect(await own.row(payment)).toMatchObject({ height: null, nonce_height: String(own.chain.height()) });
       own.chain.reorg(1, { drop: true });
       await own.head.run();
+      await own.takeBack();
       expect(await own.row(payment)).toMatchObject({ nonce_height: null, is_told: true });
       // Nobody has it on the new chain, so it is sent again; the address is not read from here on.
       await own.broadcast.run();
@@ -1984,7 +2142,8 @@ describe('the payments of an EVM network', () => {
       expect(await isDue()).toBe(true);
       // While the node has no receipt of it, it keeps its pause.
       expect(await isDue()).toBe(false);
-      await db.transaction((tx) => rollBackPayments(tx, 'Base', head.height - 1));
+      await db.transaction((tx) => markRollBack(tx, 'Base', head.height - 1));
+      await own.takeBack();
       expect(await isDue()).toBe(true);
       expect(await isDue()).toBe(false);
     });
@@ -2602,6 +2761,7 @@ describe('the payments of an EVM network', () => {
       }
       expect(await store.unlinkedHeight('Base')).toBeNull();
       expect((await store.checkpoints('Base')).map(({ hash }) => hash)).not.toContain(tip.hash);
+      await own.takeBack();
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
       // Nobody has it anymore: once its nonce was read on the new chain, the next look has it sent again.
       await own.broadcast.follow();
@@ -2680,6 +2840,8 @@ describe('the payments of an EVM network', () => {
       const before = await own.row(payment);
       await interrupted.followBlocks('Base', head, head.height - 10);
       expect(isTakenBack).toBe(true);
+      expect(await own.row(payment)).toEqual(before);
+      await own.takeBack();
       // Only the reorg has written: it looks for the payment at once, as its nonce was read above the fork.
       const times = { next_look_at: expect.any(Date), updated_at: expect.any(Date) };
       expect(await own.row(payment)).toEqual({ ...before, ...times, is_told: true });
@@ -2705,7 +2867,8 @@ describe('the payments of an EVM network', () => {
             `"is_told" = false, "next_look_at" = now() + interval '1 hour'${ofAddress ? '' : `, "${column}" = ${height}`}`,
           );
           const before = await own.row(payment);
-          await db.transaction((tx) => rollBackPayments(tx, 'Base', fork));
+          await db.transaction((tx) => rollBackAccounts(tx, 'Base', fork));
+          await own.takeBack();
           const after = await own.row(payment);
           const [address] = await source.query(`SELECT "chain_nonce", "chain_nonce_height" FROM "evm_address"`);
           expect((ofAddress ? address : after)[column]).toBe(isGone ? null : String(height));
@@ -2715,15 +2878,20 @@ describe('the payments of an EVM network', () => {
       },
     );
 
-    /** Until as many connections of this database wait for a lock another one holds. */
-    const blocked = (count: number) =>
-      pollUntil(async () => {
-        const [row] = await source.query(
-          `SELECT count(*)::integer AS "count" FROM pg_stat_activity
-           WHERE "datname" = current_database() AND cardinality(pg_blocking_pids("pid")) > 0`,
-        );
-        return row.count === count;
-      });
+    /** Another transaction beside the store: each of its locks fails where it would have to wait. Commits at the end. */
+    async function besides(work: (lock: (table: string, where: string) => Promise<unknown>) => Promise<void>) {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await work((table, where) => runner.query(`SELECT 1 FROM "${table}" WHERE ${where} FOR UPDATE NOWAIT`));
+        await runner.commitTransaction();
+      } finally {
+        if (runner.isTransactionActive) {
+          await runner.rollbackTransaction();
+        }
+        await runner.release();
+      }
+    }
 
     it('leaves a version due at once when a reorg comes between the decision to follow and the pause', async () => {
       const own = await wallet();
@@ -2779,6 +2947,7 @@ describe('the payments of an EVM network', () => {
       const proven = { hash: payment.hash, block: { height, hash, provenBelow: head.hash } };
       expect(await deciding.end('Base', head, row, 'confirmed', proven)).toBe(true);
       await reorg;
+      await own.takeBack();
       // It saw the decision, so nothing of the gone block stays.
       expect(await own.row(payment)).toMatchObject({
         status: 'broadcast',
@@ -2800,27 +2969,87 @@ describe('the payments of an EVM network', () => {
       await source.query(`UPDATE "evm_outgoing_transaction" SET "updated_at" = "updated_at" WHERE "id" = $1`, [first]);
       const head = await own.real.block(own.chain.height());
       await source.query(`UPDATE "evm_address" SET "chain_nonce" = 2, "chain_nonce_height" = $1`, [head.height]);
-      const runner = source.createQueryRunner();
-      await runner.startTransaction();
-      const lock = (id: string) =>
-        runner.query(`SELECT 1 FROM "evm_outgoing_transaction" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
-      try {
-        await lock(first);
-        const followed = own.store.followBlocks('Base', head, head.height - 10);
+      let followed: Promise<boolean> | undefined;
+      await besides(async (lock) => {
+        await lock('evm_outgoing_transaction', `"id" = ${first}`);
+        followed = own.store.followBlocks('Base', head, head.height - 10);
         await blocked(1);
         // It waits for the first one and holds nothing this transaction still needs.
-        await lock(second);
-        await runner.commitTransaction();
-        await followed;
-      } finally {
-        if (runner.isTransactionActive) {
-          await runner.rollbackTransaction();
-        }
-        await runner.release();
-      }
+        await lock('evm_outgoing_transaction', `"id" = ${second}`);
+      });
+      expect(await followed).toBe(false);
       for (const payment of payments) {
         expect(await own.row(payment)).toMatchObject({ nonce_height: String(head.height) });
       }
+    });
+
+    it('locks the versions of a payment by their ids as numbers, also where one has a digit more', async () => {
+      const own = await wallet();
+      await source.query(`SELECT setval(pg_get_serial_sequence('evm_outgoing_transaction', 'id'), 9, false)`);
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      await own.submit(cancel);
+      const [one, other] = [(await own.row(first)).id, (await own.row(cancel)).id];
+      expect([one, other]).toEqual(['9', '10']);
+      const taken = await own.store.takeQueued('Base', 5_000, 5_000);
+      expect(taken.id).toBe(other);
+      let started: ReturnType<typeof own.store.startSend> | undefined;
+      await besides(async (lock) => {
+        // As a roll-back does, from the lower id to the higher one.
+        await lock('evm_outgoing_transaction', `"id" = ${one}`);
+        started = own.store.startSend('Base', taken);
+        await blocked(1);
+        await lock('evm_outgoing_transaction', `"id" = ${other}`);
+      });
+      expect(await started).toEqual({ number: 1, isAlone: true });
+    });
+
+    it('locks the addresses by their names in a roll-back too, whichever height finds them', async () => {
+      const own = [await wallet(), await wallet()].sort((a, b) => (a.key.address < b.key.address ? -1 : 1));
+      const [one, other] = own.map(({ key }) => key.address);
+      // The later one is found by what was read of it, the earlier one only by its nonce.
+      await source.query(
+        `UPDATE "evm_address" SET "synced_height" = CASE WHEN "address" = $1 THEN 1 ELSE 9 END,
+           "chain_nonce" = CASE WHEN "address" = $1 THEN 1 END,
+           "chain_nonce_height" = CASE WHEN "address" = $1 THEN 9 END`,
+        [one],
+      );
+      let taken: Promise<void> | undefined;
+      await besides(async (lock) => {
+        await lock('evm_address', `"address" = '${one}'`);
+        taken = db.transaction((tx) => rollBackAccounts(tx, 'Base', 5));
+        await blocked(1);
+        // It holds nothing the other writer comes to later.
+        await lock('evm_address', `"address" = '${other}'`);
+      });
+      await taken;
+      expect(
+        await source.query(
+          `SELECT "synced_height"::integer AS "synced", "chain_nonce" FROM "evm_address" ORDER BY "address"`,
+        ),
+      ).toEqual([
+        { synced: 1, chain_nonce: null },
+        { synced: 5, chain_nonce: null },
+      ]);
+    });
+
+    it('takes nothing, and does not wait, while a reorg is taking the head', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      const head = await own.real.block(own.chain.height());
+      await source.query(`UPDATE "evm_address" SET "chain_nonce" = 1, "chain_nonce_height" = $1`, [head.height]);
+      await makeDue();
+      const before = await own.row(payment);
+      const take = () => own.store.takeDue('Base', head, head.height, MIN_BACKOFF_MS, 10);
+      await besides(async (lock) => {
+        await lock('evm_block', `"network_id" = 'Base' AND "height" = ${head.height}`);
+        // Both end while the other transaction still holds the head.
+        expect(await own.store.followBlocks('Base', head, head.height - 10)).toBe(true);
+        expect(await take()).toEqual([]);
+        expect(await own.row(payment)).toEqual(before);
+      });
+      expect(await own.store.followBlocks('Base', head, head.height - 10)).toBe(false);
+      expect(await take()).toMatchObject([{ id: before.id }]);
     });
 
     it.each([
@@ -2851,6 +3080,7 @@ describe('the payments of an EVM network', () => {
       const fork = await own.real.block(old.height - 1);
       // The run has read its head. The reorg comes before it takes what is due.
       await new EvmStore(db).saveHead('Base', 1n, fork, { forkHeight: fork.height, anchor: null });
+      await own.takeBack();
       await makeDue();
       const before = await own.row(payment);
       expect(await own.store.takeDue('Base', old, old.height, MIN_BACKOFF_MS, 10)).toEqual([]);
@@ -3011,6 +3241,11 @@ describe('the payments of an EVM network', () => {
         [`UPDATE "evm_outgoing_transaction" SET "raw" = '0x'`, denied, denied],
         [`SELECT nextval('evm_outgoing_transaction_id_seq')`, 'ok', denied],
         [`SELECT "${EVM_PAYMENT_FUNCTION}"()`, denied, denied],
+        [`SELECT * FROM "${EVM_ROLL_BACK_TABLE}"`, 'ok', 'ok'],
+        [`DELETE FROM "${EVM_ROLL_BACK_TABLE}"`, denied, 'ok'],
+        [`UPDATE "${EVM_ROLL_BACK_TABLE}" SET "fork_height" = 1`, denied, 'ok'],
+        [`UPDATE "${EVM_ROLL_BACK_TABLE}" SET "nonce" = 1`, denied, denied],
+        [`INSERT INTO "${EVM_ROLL_BACK_TABLE}" VALUES ('Base', '0x${'ab'.repeat(20)}', 0, 1)`, denied, 'ok'],
       ];
       for (const [sql, api, sync] of cases) {
         expect([sql, await asRole(API_ROLE, sql), await asRole(SYNC_ROLE, sql)]).toEqual([sql, api, sync]);
@@ -3032,17 +3267,19 @@ describe('the payments of an EVM network', () => {
              WHERE ("attrelid" = 'evm_address'::regclass AND "attname" LIKE 'chain\\_nonce%')
                OR ("attrelid" = 'evm_chain_head'::regclass AND "attname" = 'unlinked_height')
            ) AS "columns" FROM pg_class WHERE "relname" = ANY($1)`,
-          [[...EVM_PAYMENT_TABLES]],
+          [[...EVM_PAYMENT_TABLES, EVM_ROLL_BACK_TABLE]],
         );
       try {
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
+        await new EvmPaymentRollBack1799580180000().down(runner);
         await new EvmSend1799580120000().down(runner);
         expect(await sends()).toMatchObject([{ on: 0 }]);
         await new EvmPayments1799580060000().down(runner);
         expect(await tables()).toEqual([{ count: 0, columns: 0 }]);
         await new EvmPayments1799580060000().up(runner);
         await new EvmSend1799580120000().up(runner);
-        expect(await tables()).toEqual([{ count: 2, columns: 3 }]);
+        await new EvmPaymentRollBack1799580180000().up(runner);
+        expect(await tables()).toEqual([{ count: 3, columns: 3 }]);
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
       } finally {
         await runner.release();

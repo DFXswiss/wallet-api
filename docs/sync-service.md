@@ -110,7 +110,9 @@ reads. The address of an account and the time of its last request (`evm_account_
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
 The payments (`evm_prepared_payment`, `evm_outgoing_transaction`, migration `1799580060000-EvmPayments`) are inserted by
 wallet-api, which may change only the times of their end and submit; the sync service may write only the estimate and what
-became of a sent one (`test/sync/evm/evm-payments.db-spec.ts`).
+became of a sent one (`test/sync/evm/evm-payments.db-spec.ts`). Which of them a reorg still has to take back
+(`evm_payment_roll_back`, migration `1799580180000-EvmPaymentRollBack`) is written by the sync service and read by
+wallet-api.
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 So is its state per address (`deuro_frankencoin_account`, `deuro_savings_account`, migration
@@ -205,7 +207,7 @@ An accepted reload of an asset and its end do so for the account that asked (mig
 The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
 `evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`), the latter for every account
-with the address. The contract
+with the address, as does the one on `evm_payment_roll_back` (migration `1799580180000-EvmPaymentRollBack`). The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
@@ -2726,6 +2728,7 @@ timer is only the safety net.
 | `index` stores what a look found                                       | `follow`                                                                          | the same, for what the blocks did not show                                |
 | `history` stores a batch of a page                                     | `follow`                                                                          | after a stop a payment can stand in any batch of the gap                  |
 | `broadcast` stores the answer to a send, or that there was none        | `follow`                                                                          | a node can have the payment now                                           |
+| `follow` takes back payments a reorg took something of                 | itself while there are more, and `broadcast`                                      | the head has only marked them, and one can have to be sent                |
 | `follow` stores the nonce of an address, read at the head              | itself                                                                            | the chain can have used the nonce of a payment                            |
 | `follow` finds that no node has a sent payment                         | `broadcast`                                                                       | it has to be sent again                                                   |
 | `history` ends a scan                                                  | `addresses`, whose snapshot wakes `follow`                                        | the end itself stores no transaction and no nonce                         |
@@ -3062,7 +3065,7 @@ the whole suites.
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
   migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
-  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments`, `1799580120000-EvmSend` and `1799580180000-EvmPaymentRollBack`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and

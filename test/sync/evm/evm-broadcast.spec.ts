@@ -17,6 +17,7 @@ import { EvmParents } from '../../../src/sync/evm/evm-ancestry';
 import { EvmUnfinished } from '../../../src/sync/evm/evm-hops';
 import { EvmPaymentProof, EvmProvenTransaction } from '../../../src/sync/evm/evm-payment-proof';
 import { SENDING_MS } from '../../../src/sync/evm/evm-payment-store';
+import { ROLL_BACK_PAYMENTS } from '../../../src/sync/evm/evm-payment-versions';
 import {
   EvmBroadcastAnswer,
   EvmProvider,
@@ -189,7 +190,8 @@ function payment(versions: EvmFollowedVersion[]) {
       return event.type;
     },
     pendingSends: async () => ({ queued: 0, oldestSeconds: 0, nextMs: null as null }),
-    followBlocks: async () => undefined as void,
+    takeBack: async () => 0,
+    followBlocks: async () => false,
     unreadNonces: async () => [] as Hex[],
     takeDue: async () => due.splice(0).map(row) as object[],
     sendAgain: async ({ id }: { id: string }) => void queue.push(id),
@@ -984,7 +986,7 @@ describe('a node that does not answer one payment', () => {
     const told: string[] = [];
     const gates = new Map<string, () => void>();
     /** Whether the nonce of an address has to be read, which the provider answers only behind a gate. */
-    const own = { isWaiting: false };
+    const own = { isWaiting: false, isReorg: false, wakes: [] as number[], parts: [] as number[] };
     const bytes = (name: string): Hex => `0x${Buffer.from(name).toString('hex')}`;
     const payments = new Map<Hex, string>();
     const row = (name: string, height: number | null) => {
@@ -1006,7 +1008,14 @@ describe('a node that does not answer one payment', () => {
       startSend: async () => ({ number: 1, isAlone: true }),
       saveSent: async (_network: string, { id }: { id: string }) => void told.push(`${id} sent`),
       pendingSends: async () => ({ queued: queue.length, oldestSeconds: 0, nextMs: queue.length > 0 ? 0 : null }),
-      followBlocks: async () => undefined as void,
+      takeBack: async () => {
+        const count = own.parts.shift() ?? 0;
+        if (count > 0) {
+          told.push(`${count} taken back`);
+        }
+        return count;
+      },
+      followBlocks: async () => own.isReorg,
       unreadNonces: async (_network: string, _height: number, _limit: number, without: readonly Hex[]) =>
         [FROM].filter((address) => own.isWaiting && !without.includes(address)),
       saveNonce: async (_network: string, _head: unknown, _address: Hex, nonce: number) => told.push(`nonce ${nonce}`),
@@ -1046,9 +1055,63 @@ describe('a node that does not answer one payment', () => {
         log,
       },
       heads,
+      (job, ms) => {
+        if (job === 'follow') {
+          own.wakes.push(ms);
+        }
+      },
     );
     return { ...jobs, own, queue, due, told, gates };
   }
+
+  it('takes nothing while a reorg takes the head, asks nothing at it, and runs again soon', async () => {
+    const { own, follower, due, told, gates } = many();
+    Object.assign(own, { isReorg: true, isWaiting: true });
+    due.push('mined');
+    await follower.run();
+    expect([due, told, gates.size, own.wakes]).toEqual([['mined'], [], 0, [250]]);
+    Object.assign(own, { isReorg: false, isWaiting: false });
+    await follower.run();
+    await follower.flights.landed();
+    expect(told).toEqual(['mined ended']);
+  });
+
+  it('takes back what a reorg took before anything is looked for, also what was left at a stop', async () => {
+    const { own, follower, sender, due, told } = many();
+    const woken = jest.spyOn(sender, 'run');
+    own.parts.push(ROLL_BACK_PAYMENTS, 3, 1);
+    due.push('mined');
+    // A service that has just started: nobody told it of the reorg.
+    await follower.run();
+    await follower.flights.landed();
+    expect(told).toEqual(['20 taken back', '3 taken back', 'mined ended']);
+    expect([own.parts, own.wakes]).toEqual([[1], [0]]);
+    expect(woken).not.toHaveBeenCalled();
+  });
+
+  it('follows the other payments between the parts of a long roll-back, and wakes itself for the rest', async () => {
+    const { own, follower, run, due, told } = many();
+    own.parts.push(...Array.from({ length: 10 }, () => ROLL_BACK_PAYMENTS), 1);
+    due.push('mined');
+    await follower.run();
+    await follower.flights.landed();
+    expect(told.slice(9)).toEqual(['20 taken back', 'mined ended']);
+    expect(own.wakes).toContain(0);
+    await run();
+    expect(told.at(-1)).toBe('1 taken back');
+  });
+
+  it('wakes the sender when a version that was never sent can be open again', async () => {
+    const { own, queue, follower, told, run } = many();
+    own.parts.push(1);
+    // Queued by the roll-back itself: nothing else tells the sender of it.
+    jest.spyOn(follower, 'run').mockImplementationOnce(async () => {
+      queue.push('opened');
+      await follower.run();
+    });
+    await run();
+    expect(told).toEqual(['1 taken back', 'opened sent']);
+  });
 
   it('holds no payment either when it does not answer the nonce of an address', async () => {
     const { own, follower, due, told, gates } = many();

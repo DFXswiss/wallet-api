@@ -1,4 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
+import { MAX_EVM_VERSIONS } from '../../../src/evm/evm-payment-states';
 import { EvmPayments1799580060000 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import {
@@ -18,7 +19,10 @@ import { EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import {
   PAYMENT_BLOCK_COLUMNS,
   ROLL_BACK_PAYMENTS,
-  rollBackPayments,
+  changeVersions,
+  markRollBack,
+  readVersions,
+  takeBackPart,
 } from '../../../src/sync/evm/evm-payment-versions';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
 import { RecordingDb } from '../support/fakes';
@@ -211,29 +215,46 @@ describe('the statements of the account data', () => {
 
   it('take a reorg back in parts, until a part is not full', async () => {
     const counts = [2_000, 3, 0, 2_000, 2_000, 1];
-    const nonces = [ROLL_BACK_PAYMENTS, 1];
-    const db = new RecordingDb((sql) =>
-      sql.startsWith('UPDATE "evm_address"')
-        ? Array.from({ length: nonces.shift() }, () => ({}))
-        : sql.startsWith('WITH')
-          ? [{ count: counts.shift() }]
-          : [],
-    );
+    const db = new RecordingDb((sql) => (sql.startsWith('WITH') ? [{ count: counts.shift() }] : []));
     await rollBackAccounts(db, 'Base', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE|FROM) "(\w+)"/.exec(sql)[2])).toEqual([
+      // One statement marks the payments, by the nonces of the addresses too, which go last.
+      'evm_outgoing_transaction',
       'evm_transfer',
       'evm_transfer',
       'evm_transaction',
       'evm_address',
       'evm_address',
       'evm_address',
-      'evm_outgoing_transaction',
-      'evm_outgoing_transaction',
-      // What the chain counted above the block, by which the payments before were found.
-      'evm_address',
-      'evm_address',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+    // The head writes no version, however many there are.
+    expect(db.calls.filter(({ sql }) => sql.includes('UPDATE "evm_outgoing_transaction"'))).toEqual([]);
+  });
+
+  it('lock the addresses in one order, whoever writes several of them', async () => {
+    const { db, store } = storeOn((sql) => (sql.includes('FOR SHARE') ? [{}] : []));
+    await rollBackAccounts(db, 'Base', 50);
+    await store.takeRequests('Base');
+    await store.makeDue('Base', [ME, OTHER]);
+    await store.markSent('Base', new Map([[ME, 9]]));
+    await store.reopenHistories('Base', 5);
+    await store.saveChecked('Base', head, { changed: [OTHER], unchanged: [ME], sent: [] });
+    const writes = db.calls.filter(({ sql }) => /UPDATE "evm_address"/.test(sql));
+    const isOrdered = ({ sql }: { sql: string }) => /ORDER BY (e\.)?"address"[^)]*FOR UPDATE/.test(sql);
+    // The last two come behind a statement that locks the addresses of both.
+    expect(writes.map(isOrdered)).toEqual([true, true, true, true, true, false, false]);
+    const at = db.calls.indexOf(writes[5]);
+    expect([isOrdered(db.calls[at - 1]), db.calls[at - 1].params]).toEqual([true, ['Base', [OTHER, ME]]]);
+    // A roll-back finds an address by either height in the same statement.
+    expect(writes[0].sql).toContain('("synced_height" > $2 OR "chain_nonce_height" > $2)');
+  });
+
+  it('store the snapshots of several addresses in the order of the addresses', async () => {
+    const { db, store } = storeOn((sql) => (sql.includes('FOR SHARE') ? [{}] : []));
+    const snapshots = [OTHER, ME].map((address) => ({ address }) as EvmSnapshot);
+    await store.saveSnapshots('Base', head, REGISTRY, snapshots);
+    expect(db.calls.slice(1).map(({ params }) => params[1])).toEqual([ME, OTHER]);
   });
 
   it('know every column of a payment a block can set', async () => {
@@ -244,31 +265,50 @@ describe('the statements of the account data', () => {
     expect(Object.values(PAYMENT_BLOCK_COLUMNS).flat().sort()).toEqual(columns.sort());
   });
 
+  /** A database with these payments marked, each with its versions. */
+  function marked(payments: Record<string, object[]>, forkHeight = 50) {
+    const waiting = new Set(Object.keys(payments));
+    const db = new RecordingDb((sql, params) => {
+      const asked = () => (JSON.parse(`${params[1]}`) as { nonce: string }[]).map(({ nonce }) => nonce);
+      if (sql.includes('AS "forkHeight"')) {
+        const of = sql.includes('LIMIT') ? [...waiting].slice(0, ROLL_BACK_PAYMENTS) : asked();
+        return of.filter((nonce) => waiting.has(nonce)).map((nonce) => ({ from: ME, nonce, forkHeight }));
+      }
+      if (sql.startsWith('DELETE')) {
+        asked().forEach((nonce) => waiting.delete(nonce));
+        return [];
+      }
+      return sql.includes('AS "endedHeight"') ? asked().flatMap((nonce) => payments[nonce]) : [];
+    });
+    const written = () =>
+      db.calls
+        .filter(({ sql }) => sql.startsWith('UPDATE "evm_outgoing_transaction"'))
+        .map(({ params }) => JSON.parse(`${params[0]}`));
+    return { db, waiting, written };
+  }
+  const version = (nonce: number, at: number, rest: object) => ({
+    id: `${nonce * 100 + at}`,
+    from: ME,
+    nonce: `${nonce}`,
+    version: at,
+    sent: true,
+    height: null as string | null,
+    endedHeight: '60',
+    ...rest,
+  });
+
   // What the statements do is tested in evm-payments.db-spec.ts, for each column too.
   it.each(Object.values(PAYMENT_BLOCK_COLUMNS).flat())('find a payment by its %s above the block', async (column) => {
     const db = new RecordingDb();
-    await rollBackPayments(db, 'Base', 50);
-    const [decided, noted] = db.calls.map(({ sql }) => sql);
+    await markRollBack(db, 'Base', 50);
+    expect(db.calls).toHaveLength(1);
+    const [decided, noted] = db.calls[0].sql.split('UNION');
     const isNoted = PAYMENT_BLOCK_COLUMNS.noted.some((each) => each === column);
     expect([decided, noted].map((sql) => sql.includes(`o."${column}" > $2::bigint`))).toEqual([!isNoted, isNoted]);
-    expect(noted.includes(`"${column}" = CASE WHEN o."${column}" <= $2::bigint THEN o."${column}" END`)).toBe(isNoted);
-  });
-
-  it('take the notes of the payments back in parts, each behind the last payment of the one before', async () => {
-    const top = '9007199254740993';
-    const full = Array.from({ length: ROLL_BACK_PAYMENTS }, (_, at) => ({ id: at === 7 ? top : String(at + 1) }));
-    const parts = [full, [{ id: '9007199254740994' }]];
-    const db = new RecordingDb((sql) => (sql.startsWith('WITH touched') ? parts.shift() : []));
-    await rollBackPayments(db, 'Base', 50);
-    const statements = db.calls.map(({ sql }) => /^(WITH touched|SELECT|UPDATE "evm_address")/.exec(sql)[1]);
-    // The nonces of the addresses go after the last part: by them each part finds its payments.
-    expect(statements).toEqual(['SELECT', 'WITH touched', 'WITH touched', 'UPDATE "evm_address"']);
-    const noted = db.calls.filter(({ sql }) => sql.startsWith('WITH touched'));
-    expect(noted.map(({ params }) => params)).toEqual([
-      ['Base', 50, '0'],
-      ['Base', 50, top],
-    ]);
-    expect(noted.every(({ sql }) => sql.includes(`LIMIT ${ROLL_BACK_PAYMENTS} FOR UPDATE`))).toBe(true);
+    const { db: back } = marked({ 1: [version(1, 0, { status: 'broadcast', height: '60' })] });
+    await takeBackPart(back, 'Base');
+    const write = back.calls.find(({ sql }) => sql.startsWith('UPDATE'));
+    expect(write.sql.includes(`"${column}" = CASE WHEN o."${column}" > v."forkHeight" THEN NULL`)).toBe(isNoted);
   });
 
   it('are taken up for a look only while the head of the run is on the chain', async () => {
@@ -280,50 +320,112 @@ describe('the statements of the account data', () => {
       expect(await store.takeDue('Base', head, 50, 5_000, 10)).toEqual([]);
       expect(db.calls[0].params).toEqual(['Base', 60, HASH]);
       expect(db.calls.slice(1).map(({ sql }) => sql.startsWith('WITH due'))).toEqual(isThere ? [true] : []);
+      // True: nothing was followed, and the run has to begin again with the head there is then.
+      db.calls.splice(0);
+      expect(await store.followBlocks('Base', head, 50)).toBe(!isThere);
+      expect(db.calls).toHaveLength(isThere ? 3 : 1);
+      // Neither waits for a reorg that is taking the head.
+      expect(db.calls[0].sql).toContain('FOR SHARE SKIP LOCKED');
     }
   });
 
-  it('take the payments back in parts, each with every version the block had decided', async () => {
-    const from = ME;
-    const row = (nonce: number, version: number, rest: object) => ({
-      id: `${nonce * 10 + version}`,
-      from,
-      nonce: `${nonce}`,
-      version,
-      sent: true,
-      height: null as string | null,
-      endedHeight: '60',
-      ...rest,
-    });
-    const parts = [Array.from({ length: ROLL_BACK_PAYMENTS }, () => ({ from, nonce: '1' })), [{ from, nonce: '2' }]];
-    const db = new RecordingDb((sql, params) => {
-      if (sql.includes('LIMIT')) {
-        return parts.shift() ?? [];
+  it('takes back as many payments at once as a part has, with no more versions than these can have', async () => {
+    const full = (nonce: number, count: number) =>
+      Array.from({ length: count }, (_, at) => version(nonce, at, { status: 'replaced' }));
+    const payments = Object.fromEntries(
+      Array.from({ length: ROLL_BACK_PAYMENTS + 1 }, (_, nonce) => [nonce, full(nonce, MAX_EVM_VERSIONS - 1)]),
+    );
+    const { db, waiting, written } = marked(payments);
+    // Another version is queued once the payments of the part are chosen: it is written too, and the bound still holds.
+    const query = db.query.bind(db);
+    jest.spyOn(db, 'query').mockImplementation(async (sql, params) => {
+      const rows = await query(sql, params);
+      if (sql.includes('SKIP LOCKED')) {
+        payments[0].push(...full(0, MAX_EVM_VERSIONS).slice(payments[0].length));
       }
-      if (!sql.includes('FOR UPDATE')) {
-        return [];
-      }
-      return String(params[1]).includes('"nonce":"1"')
-        ? [
-            row(1, 0, { status: 'replaced' }),
-            row(1, 1, { status: 'confirmed', height: '60' }),
-            row(1, 2, { status: 'replaced', sent: false }),
-          ]
-        : [row(2, 0, { status: 'broadcast', height: '40', endedHeight: null })];
+      return rows as never;
     });
-    await rollBackPayments(db, 'Base', 50);
-    const written = db.calls
-      .filter(({ sql }) => sql.startsWith('UPDATE "evm_outgoing_transaction"'))
-      .map(({ params }) => JSON.parse(`${params[0]}`));
-    // What a node has is looked for at once, and what never was sent is sent at once: each is due for its own job.
-    const open = { height: null as null, endedHeight: null as null, isChanged: true };
-    expect(written).toEqual([
-      [
-        { id: '10', version: 0, status: 'broadcast', sent: true, ...open, lookMs: 0 },
-        { id: '11', version: 1, status: 'broadcast', sent: true, ...open, lookMs: 0 },
-        { id: '12', version: 2, status: 'queued', sent: false, ...open, sendMs: 0 },
+    expect(await takeBackPart(db, 'Base')).toBe(ROLL_BACK_PAYMENTS);
+    expect(waiting.size).toBe(1);
+    expect(await takeBackPart(db, 'Base')).toBe(1);
+    expect(await takeBackPart(db, 'Base')).toBe(0);
+    const counts = written().map(({ length }) => length);
+    expect(counts).toEqual([ROLL_BACK_PAYMENTS * (MAX_EVM_VERSIONS - 1) + 1, MAX_EVM_VERSIONS - 1]);
+    expect(counts.every((count) => count <= ROLL_BACK_PAYMENTS * MAX_EVM_VERSIONS)).toBe(true);
+  });
+
+  it('takes a payment back before anything else is stored of it, and a mark goes with what it stands for', async () => {
+    const { db, waiting, written } = marked({ 1: [version(1, 0, { status: 'confirmed', height: '60' })] });
+    await changeVersions(db, 'Base', [{ from: ME, nonce: '1' }], (versions) => ({ versions, due: () => undefined }));
+    expect(written()).toMatchObject([[{ status: 'broadcast', height: null, endedHeight: null, forkHeight: 50 }]]);
+    expect(waiting.size).toBe(0);
+    // The mark is locked before the versions, and the versions are read again once they are taken back.
+    const steps = db.calls.map(({ sql }) => /^(SELECT r|SELECT o|UPDATE|DELETE)/.exec(sql)[1]);
+    expect(steps).toEqual(['SELECT r', 'SELECT o', 'UPDATE', 'DELETE', 'SELECT o']);
+  });
+
+  it('starts no send of a payment that waits for its roll-back, and only follows it', async () => {
+    for (const isMarked of [true, false]) {
+      const own = version(1, 0, { status: 'queued', sent: false, endedHeight: null, sends: 0, sendingMs: 0 });
+      const db = new RecordingDb((sql) =>
+        sql.includes('AS "endedHeight"') ? [own] : sql.includes('"evm_payment_roll_back"') && isMarked ? [{}] : [],
+      );
+      const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+      const store = new EvmPaymentSyncStore({ query: db.query.bind(db), transaction } as never);
+      const payment = own as never;
+      expect(await store.nextStep('Base', payment)).toBe(isMarked ? 'follow' : 'send');
+      expect(await store.startSend('Base', payment)).toEqual(isMarked ? null : { number: 1, isAlone: true });
+      expect(db.calls.some(({ sql }) => sql.includes('"sending_until" ='))).toBe(!isMarked);
+    }
+  });
+
+  it('does not wait for a reorg with the lock of an address', async () => {
+    const db = new RecordingDb();
+    const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+    const store = new EvmPaymentSyncStore({ query: db.query.bind(db), transaction } as never);
+    const block = { height: 9, hash: HASH, provenBelow: HASH };
+    expect(await store.replace('Base', head, { from: ME, nonce: '1' }, { hash: HASH, block })).toBe(false);
+    expect(db.calls[1].sql).toContain('FOR SHARE SKIP LOCKED');
+  });
+
+  it('asks for no other estimate of a payment nobody waits for anymore, also when its funds have changed', async () => {
+    const db = new RecordingDb();
+    const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+    const store = new EvmPaymentSyncStore({ query: db.query.bind(db), transaction } as never);
+    expect(await store.saveEstimate('Base', { id: 'a', from: ME, nonce: '1' }, {} as never, {} as never)).toBe('ended');
+    // The lock, and the look at the payment itself: the funds are not read.
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[1].sql).toMatch(/"state" = 'estimating' AND "expires_at" > clock_timestamp\(\)/);
+  });
+
+  it('locks the versions of a payment in the order of their ids as numbers', async () => {
+    const db = new RecordingDb();
+    await readVersions(db, 'Base', [{ from: ME, nonce: '1' }], true);
+    expect(db.calls[0].sql).toMatch(/ORDER BY o\."id" FOR UPDATE$/);
+  });
+
+  it('take a payment back with every version the block had decided', async () => {
+    const { db, written } = marked({
+      1: [
+        version(1, 0, { status: 'replaced' }),
+        version(1, 1, { status: 'confirmed', height: '60' }),
+        version(1, 2, { status: 'replaced', sent: false }),
       ],
-      [{ id: '20', version: 0, status: 'broadcast', sent: true, ...open, height: 40, isChanged: false, lookMs: 0 }],
+      // Nothing of it was decided: only its notes go.
+      2: [version(2, 0, { status: 'broadcast', height: '40', endedHeight: null })],
+      // Ended by a block that is still there.
+      3: [version(3, 0, { status: 'confirmed', height: '50', endedHeight: '50' })],
+    });
+    expect(await takeBackPart(db, 'Base')).toBe(3);
+    // What a node has is looked for at once, and what never was sent is sent at once: each is due for its own job.
+    const open = { height: null as null, endedHeight: null as null, isChanged: true, forkHeight: 50 };
+    expect(written()).toEqual([
+      [
+        { id: '100', version: 0, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '101', version: 1, status: 'broadcast', sent: true, ...open, lookMs: 0 },
+        { id: '102', version: 2, status: 'queued', sent: false, ...open, sendMs: 0 },
+        { id: '200', version: 0, status: 'broadcast', sent: true, ...open, height: 40, isChanged: false },
+      ],
     ]);
   });
 
@@ -504,7 +606,7 @@ describe('the statements of the account data', () => {
     const reorg = new RecordingDb(() => [{ count: 0 }]);
     await rollBackAccounts(reorg, 'Ethereum', 50);
     // The statement that removes the transfers notes whose they were.
-    expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
+    expect(reorg.calls[1].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
     const { db, store } = storeOn(() => [{ hash: HASH }]);
     expect(await store.withoutBlock('Ethereum', ME, 5)).toEqual({ hashes: [HASH], more: false });
     expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');

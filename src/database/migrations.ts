@@ -90,6 +90,7 @@ import { DeviceAccountIndexes1799578200000 } from '../migrations/1799578200000-D
 import { WaystoneScanRights1799578260000 } from '../migrations/1799578260000-WaystoneScanRights';
 import { EvmPayments1799580060000 } from '../migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../migrations/1799580120000-EvmSend';
+import { EvmPaymentRollBack1799580180000 } from '../migrations/1799580180000-EvmPaymentRollBack';
 import { WaystonePortfolio1799581500000 } from '../migrations/1799581500000-WaystonePortfolio';
 
 /**
@@ -197,5 +198,6 @@ export const WALLET_MIGRATIONS = [
   WaystoneScanRights1799578260000,
   EvmPayments1799580060000,
   EvmSend1799580120000,
+  EvmPaymentRollBack1799580180000,
   WaystonePortfolio1799581500000,
 ];

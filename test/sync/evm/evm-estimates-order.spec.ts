@@ -43,7 +43,7 @@ function estimates() {
     saveEstimate: async (_network: string, { id }: EvmEstimating) => {
       saved.push(Number(id));
       end(Number(id));
-      return true;
+      return 'stored';
     },
   };
   const provider = {
