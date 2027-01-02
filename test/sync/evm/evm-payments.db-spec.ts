@@ -947,7 +947,10 @@ describe('the payments of an EVM network', () => {
       const balance = own.chain.balance(own.key.address, null);
       const first = await own.sent({ amount: undefined, max: true, recipient: recipientOf('c0de01') });
       const { prepareId } = await own.payments.replace(own.account, 'Base', first.prepareId, 'speedUp', 'normal');
-      expect(await own.read(prepareId)).toMatchObject({ state: 'estimating', action: { ...first.action, amount: null } });
+      expect(await own.read(prepareId)).toMatchObject({
+        state: 'estimating',
+        action: { ...first.action, amount: null },
+      });
       const sent = [first];
       for (let versions = 1; versions < 3; versions += 1) {
         const before = sent.at(-1);
