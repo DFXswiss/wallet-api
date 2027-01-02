@@ -79,8 +79,8 @@ The migration also adds the rows of the five networks beside `Ethereum`.
 - Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
   a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
 - Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive` of 89
-  entries: from then on the sync stores what arrives and the routes answer it. Pull request 6 sets `send`, so the
-  registry never offers what the service cannot do.
+  entries: from then on the sync stores what arrives and the routes answer it. Migration `1799580120000-EvmSend` of pull
+  request 6 sets `send` of the same 89, so the registry never offers what the service cannot do.
 - `receive` stays false for four ZCHF entries; those of Ethereum and Polygon, which DFX trades, are received:
   - `Arbitrum:ZCHF`, `Optimism:ZCHF`, `Base:ZCHF`: the listed contracts are the older tokens of each network's own
     bridge, backed 1:1 on Ethereum. Frankencoin names `0xD4dD9e2F021BB459D5A5f6c24C12fE09c5D45553`, bridged over
@@ -110,13 +110,22 @@ implementation. Amounts are `bigint` in the smallest unit; addresses and hashes 
 ```ts
 export interface EvmProvider {
   chainId(): Promise<bigint>;
-  /** The newest block, or the block of a height; null when the chain has none there. */
+  /** The newest block, or the block of a height, with the hash of the one below it; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** The block of a height with the hash of the one below it; null when the chain has none there. */
+  header(height: number): Promise<{ hash: Hex; parentHash: Hex } | null>;
   /**
    * The transactions of the block of a height, with what each one sends and who signed an authorization in it (EIP-7702);
    * it does not say which of them reverted.
    */
   blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /** The hash of the block of this height, at most 250 below the block of this hash, from the state after that one. */
+  ancestor(blockHash: Hex, height: number): Promise<Hex>;
+  /**
+   * Who used this nonce in the block of a height, and all its transactions: the whole block or an error, never a part of
+   * it; authorizations in pages.
+   */
+  nonceUser(height: number, address: Hex, nonce: number, skip?: number): Promise<EvmNonceRead | null>;
   /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
   subscribeHeads(listener: EvmHeadListener): () => void;
   /** With the height of the newest block they are of; null where the network names none. */
@@ -141,8 +150,14 @@ export interface EvmProvider {
    * where the network charges none.
    */
   l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
-  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
-  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+  /**
+   * `known` when the node has it already; `refused` only for an answer about the transaction itself. `mayGo` is asked
+   * after the wait for the budget and right before the request: `withheld` when it says no.
+   */
+  broadcast(
+    raw: Hex,
+    mayGo?: () => Promise<boolean>,
+  ): Promise<'accepted' | 'known' | { refused: EvmRefusal } | 'withheld'>;
 }
 ```
 
@@ -156,7 +171,7 @@ answer, so two requests never combine two blocks. A node that says it does not h
 failure (`EvmBlockUnknown`): it says nothing about the address that was asked for.
 
 **Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
-4 MiB per answer. The methods used:
+4 MiB per answer, 32 MiB for the requests of `follow`, which reads whole blocks. The methods used:
 
 - Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
 - New blocks as events: `eth_subscribe` with `newHeads` over a WebSocket of the same endpoint, one connection per network
@@ -175,8 +190,17 @@ failure (`EvmBlockUnknown`): it says nothing about the address that was asked fo
   `external` and, where indexed, `internal`.
 - Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
   `eth_getTransactionByHash`.
+- A whole block, for who used a nonce (section 9, "A whole block"): `eth_getBlockByNumber` with transactions and
+  `eth_getBlockTransactionCountByHash` of the same block, 20 CU each. Compared on public nodes of all six networks,
+  also for blocks of Polygon with a state-sync transaction: the count was the length of the list each time. Whether
+  Alchemy's nodes answer the same has to be confirmed before `evm` is switched on; where they do not, a payment stays
+  uncertain and is never ended wrongly.
 - L1 data fee: `eth_call` of the OP Stack `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) with
   `getL1FeeUpperBound` and `getOperatorFee`.
+- Blocks far below the head (section 9, "Proof of a block"): `eth_call` of Multicall3 with `getBlockHash`, on Arbitrum of
+  `ArbSys` (`0x0000000000000000000000000000000000000064`) with `arbBlockHash`, and the nonce, each at the state of an old
+  block. That needs the archive of the provider, which every plan of Alchemy has
+  ([plans](https://www.alchemy.com/docs/reference/pricing-plans)).
 
 Alchemy indexes `internal` transfers on Ethereum, Polygon, Base and BNB Smart Chain, not on Arbitrum and Optimism
 ([reference](https://www.alchemy.com/docs/data/transfers-api/transfers-endpoints/alchemy-get-asset-transfers)).
@@ -264,13 +288,17 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
 `wallet_account_id` cascades with the account.
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`, `checked_at` (when
-  the provider was last asked for its newest block, null: not yet; a block it only told of leaves it as it is).
+  the provider was last asked for its newest block, null: not yet; a block it only told of leaves it as it is),
+  `unlinked_height` (the checkpoints from here up were not all compared with the chain by the hashes yet, null: they
+  were; section 8, "Reorg").
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
   10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
   the first head, which is stored only together with it. The newest one of confirmed depth
   always stays, so a reorg has a block to end at also after the first run and after a long stop. The newest one of
   confirmed depth below that one stays too, or the lowest there is: after a stop the first of the two is the last head of
-  before, and a reorg can have replaced it.
+  before, and a reorg can have replaced it. While
+  `unlinked_height` is set none is removed, whatever its age: the one removed could be the last that is on the chain, and
+  a reorg would have no block to end at. Only the head job writes them. They say where a reorg ends, and prove nothing of any other block (section 9, "Proof of a block").
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
   of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
@@ -279,7 +307,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   (the wallet was open), `asked_at` (the user opened or reloaded it, with each reload). Written by wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
   `synced_at`, `due_at`, `nonce_height` (up to where everything that used a nonce is known, section 7;
-  while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `explained_height` (up to where
+  while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `chain_nonce` and `chain_nonce_height` (the nonce the chain
+  counted at the newest read and its block, whatever used the ones before: for the payments, section 9; written with each snapshot and by `follow`, and null after a reorg that took its block), `explained_height` (up to where
   the ledger explained every balance), `asked_at` (the newest request that was taken up),
   `asked_height` (the newest block of the provider when it was asked after that request), `comparing` (generated,
   section 7: the comparison a user asked for has not ended), `index_due` (the next read asks the transfer index without
@@ -305,20 +334,35 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, `<hash>:external` for what the
   transaction itself sends, the index's own id for an internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
   None of them depends on where the transfer was read, so the block and the index write it once.
-- **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
-  and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
+- **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `replaces_id`, `expires_at` where
+  not submitted, and `created_at` where `estimating`. An unsubmitted row is deleted a day after its end, by the next
+  `prepare` of anybody; a submitted one stays as long as the account. wallet-api inserts the row and each side updates
+  only its own columns:
   - wallet-api: `wallet_account_id`, `network_id`, `from`, `action` (text with a `CHECK`, today only `transfer`),
     `params` (jsonb, the request of the action), `kind` (`payment`, `speedUp`, `cancel`), `replaces_id`, `nonce`,
     `version`, type and fee fields, `expires_at`, `submitted_at`;
   - sync service: `state`, `refusal` (jsonb), `result` (jsonb, the completed action), `call_to`, `call_value`,
     `call_data`, `gas_limit`, `l1_fee`, `signing_hash`.
-- **`evm_outgoing_transaction`**, key `id`, unique `prepare_id`, unique (`network_id`, `hash`), unique (`network_id`,
-  `from`, `nonce`, `version`) where `queued` or `broadcast`, index (`network_id`, `next_attempt_at`) where the same,
-  index (`wallet_account_id`, `network_id`, `created_at`):
+- **`evm_outgoing_transaction`**, key `id`, unique `prepare_id`, unique (`network_id`, `hash`) where not `rejected` (the
+  same bytes can be paid again after a refusal), unique (`network_id`, `from`, `nonce`, `version`) where `queued` or
+  `broadcast`, indexes (`network_id`, `from`, `nonce`), (`network_id`, `next_attempt_at`), (`network_id`, `next_look_at`),
+  (`network_id`, `height`) and (`network_id`, `ended_height`) where they are set, and (`wallet_account_id`, `network_id`,
+  `created_at`). Two jobs work on the rows, each by its own time: `next_attempt_at` is when the row has to be handed to a
+  node, the first time or again, and `next_look_at` when it has to be looked for or, in a block of the confirmed depth,
+  decided. Each is null while its job has nothing to do with the row. `ended_height` is the block that decided the end of the row, also when that is the block of
+  another version or of another transaction, so a reorg finds every row it has to take back. `nonce_height` is the block
+  at which the chain counted the nonce of a queued or sent row in no block as used: the payment is being checked since
+  then (section 9, state 7). `named_height` is the block of the history the row was last made due for, and `ahead_height`
+  a block above the head a node named for it: each makes the row due at once, and once. `is_told`: news made the row due,
+  and no look has answered them yet (section 7, "Hard rule on events"). A reorg takes each of these heights above the last
+  valid block back, and with it the nonce the chain counted there, and has every live payment of such an address looked for
+  at once (`rollBackPayments`). `sends` counts how
+  often the bytes were about to be handed to a node, and `sending_until` is when the latest of these requests can no
+  longer be on its way (null: none is; section 9, "The starts of one version"):
   - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
     `action`, `result`, `call_to`, `call_value`, `fee_ceiling`;
-  - the sync service updates: `status`, `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `height`,
-    `confirmed_at`, `updated_at`.
+  - the sync service updates: `status`, `attempts`, `sends`, `sending_until`, `next_attempt_at`, `next_look_at`, `last_error`, `broadcast_at`, `height`,
+    `ended_height`, `nonce_height`, `named_height`, `ahead_height`, `is_told`, `ended_at` (when it got its last state, whichever that is), `updated_at`.
 
 Neither payment table has a column that only a transfer needs, so both hold the contract calls of other features
 (section 9).
@@ -341,8 +385,10 @@ One set per effective network; a network that is switched off has none. Costs ar
 `eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
 
 - **`evm.<network>.head`**, on each new block the subscription tells of and on the `NOTIFY` of a request of a user,
-  together at most twice a second; at the latest every 15 s: head, comparison with the last checkpoint, fees. 30 to 80 CU
-  a run; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
+  together at most twice a second; at the latest every 15 s: head, comparison of the checkpoints with its parents
+  (section 8, "Reorg"), fees. 30 to 80 CU a run, and 20 for each block below it whose parent is not known: after a gap,
+  since the subscription names the parent of every block it tells of. What is more than 1,000 blocks below costs 26 CU
+  for 250 blocks, at most five such requests a run, with the share and the cap of `proof`. A block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
   after the told one is stored, 20 CU, and 20 more when it is another one, once for all users of the network.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
@@ -366,15 +412,40 @@ One set per effective network; a network that is switched off has none. Costs ar
   `addresses` begins the history anew meanwhile, the turn stores no progress of the old scan and ends. The load of a gap
   (section 8, "After a stop") comes before every old history. 480 CU per page of 1,000 in every direction, and the
   receipts of its own transactions.
-- **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
-  (section 9). At most 75 CU.
-- **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
-  follows those that are out. 40 CU per send and per check.
+- **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, at the latest every 15 s: completes the prepared payments
+  (section 9), 10 at a time. At most 75 CU each. One the provider did not answer, whose asset was not read, or whose funds
+  changed while the provider was asked, is estimated again after 1 s, while its 30 s last.
+- **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, after each head, when `follow` finds that no node has a sent
+  payment anymore, and at the moment the next row is due (`next_attempt_at`); at the latest every 60 s: hands the signed
+  bytes to a node, 40 CU each, and nothing else. At most 20 payments are on their way at once, each on its own, and its
+  requests are capped at 300 in any minute, so at most 12,000 CU. A first refusal costs 20 CU more: no node may show the
+  transaction (section 9, "What a refusal needs").
+- **`evm.<network>.follow`**, after each head, when `addresses` or `index` stored something of an address, after each batch
+  `history` stored, after each send ([sync-service.md](sync-service.md#evm-networks), "Who wakes the follower"), and at the
+  moment the next row is due (`next_look_at`); at the latest every 60 s: finds the block of a payment, its depth and its
+  end, and never waits for a send. At most 50 payments at once, each on its own, each look noted before it is made and the
+  longest untried first, so one without an answer waits 5 s and keeps no other back. The receipt is asked when the address
+  data names the transaction and again at the confirmed depth, 20 CU each, and 20 more for each block between the head and
+  the one the receipt names whose parent no job has read yet, at most 300 in an attempt (section 9, "Proof of a block").
+  While the service runs that is almost none. What is more than 300 blocks below the head, as after a stop, is asked with
+  the share `proof` and a cap of its own, 240 requests in any minute, so at most 6,240 CU. A payment that is in no block is looked for every minute, about 80 CU, and
+  marked for `broadcast` when no node has it. Whether another transaction replaced one does not wait for that minute: the
+  head that gives its used nonce the confirmed depth starts that check, about 120 CU and 20 to 40 for each step back to
+  the block that used the nonce. With each head it reads the nonce of every address with a payment that is in no block
+  and whose nonce is not noted as used yet, 20 CU each, ten at once and beside the payments, the longest unread first. The
+  cap of these reads is 120 at once and 4 more each second, so at most 7,200 CU in any minute. Once those
+  at once are used up, each of N waiting addresses is read every N/4 seconds. On
+  Arbitrum, Base and BinanceSmartChain, with two stored heads a second, that is every N/2 heads. None is left out, but beyond 240 addresses the look of each minute comes first, and what it finds then is a gap of the events (below).
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
-([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
-designed, `estimates` and `broadcast` find the outcome of a sent transaction by polling; pull request 6, which builds
-them, has to wake them with the same events, with the interval as the safety net.
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). What the
+net of these finds without an event is logged and counted
+(`evm prepare event gap`, `evm outgoing event gap`, `evm payment event gap`). What waited before the service listened is
+no gap: of a payment in a block that is the first head the service saw or a block below it, while that head is on the
+chain. A block that replaced it at the same height came later. For a payment that is a property of the look and not of what it finds: news make the payment due and are noted
+with it (`is_told`). A look without any, which the timer brought, and which stores a block, another block, an end or a
+replacement, is a gap. So is one that comes between a block and the answer to the read of its nonce, which is rare and
+harmless. That a node has a payment, or has it no longer, is told by no event, so the look finds it alone and that is no gap.
 
 **The event path of the account data.** Every link pushes:
 
@@ -581,10 +652,23 @@ weight from both before it is sent, so neither maximum can be exceeded:
   provider's plan has to allow it: 10,000 a second with payment by use, 300 without payment.
 - **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
   (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
-- **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
-  and addresses up to 85 %, the looks at the index up to 75 %, the old history up to 50 %. So a long history never delays
+- **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the following of payments up to
+  97 %, the head up to 95 %, changes
+  and addresses up to 85 %, the proofs of old blocks up to 80 %, the looks at the index up to 75 %, the old history up to
+  50 %. So a long history never delays
   a payment, and looks leave at least 10 % to the balances, 3,600 CU in a minute. The load of a gap is
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
+- **Sending and following leave each other room.** 3 % of a minute stay for sends, 27 of them, whatever is followed. The
+  cap of 300 requests of `broadcast` leaves two thirds of the minute to everything else, whatever waits to be sent.
+- **The nonces of the payments** take the share of the following, with a cap of their own below it: 120 requests at once
+  and 4 more each second, at most 360 and so 7,200 CU in any minute. It refills all the time and not once a minute, so
+  no payment goes without a read for the rest of a minute. That share is above the one of the balances, so the reads are
+  taken from what the balances could use. One waiting payment costs 2,400 CU a minute on Arbitrum, with two stored heads
+  a second, as on Base and BinanceSmartChain, and those of three addresses or more up to the cap. Of the 30,600 CU of the balances 28,200 are left then, and 23,400 at the
+  cap. The head and the changes after it need up to 25,000, so with one waiting payment there is room for both; at the
+  cap up to 1,600 can be missing in a minute, and then the balances of some heads are read with a later one.
+- **Proofs of old blocks never hold a balance back.** Their cap of 240 requests leaves the changes and addresses 24,360 CU
+  of their 30,600 in any minute. Looks at the index and histories leave them at least 1,800 CU, so they go on beside both.
 - **The state per address of `dEUROFrankencoin`** takes the share of the addresses too, with a cap of its own below it:
   400 requests, 10,400 CU, in any minute, each counted when it is sent, 40 of them for closed wallets alone
   ([sync-service.md](sync-service.md), "EVM networks").
@@ -614,6 +698,17 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
   by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
   receipt (`hasTransfer`, section 9).
+- **No token takes a fee from a transfer today.** The exact value is right only for a token that moves what was asked.
+  Checked on 2 January 2027 for all 87 tokens of the registry: a transfer simulated at the latest block of the real chain
+  moved exactly the amount, in its event and in both balances. The list has no rebasing token, such as stETH or AMPL. Two
+  kinds have a fee that is 0 today and that their issuer can raise. A new token is checked the same way before `send` is
+  on for it, and these again when their fee changes:
+  - `Ethereum:USDT` (`basisPointsRate`, `maximumFee`): the event to the recipient would carry the amount less the fee, and
+    a mined payment would end as `reverted` although it paid. Before such a fee is used, `send` of it goes off or the
+    proof accepts the lower value.
+  - `Polygon:DGC` and `Polygon:DSC` (`feeRate`, at most 5 % a year, at least 182.5 days between two raises): a fee for
+    holding, taken from the balance over time. The event of a payment keeps the exact amount, so its proof holds; the
+    balance would fall without an event until the contract collects the fee, and a `max` payment could revert.
 - **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
   of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
   address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
@@ -697,9 +792,20 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
     for any range at once, 480 CU and at most 240 more for the look at the end.
   - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
     difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
-- **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
-  last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
-  their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
+- **Reorg.** `head` compares its checkpoints with the chain of each new block by the parent hashes from that block down,
+  50 blocks in a run. What a node says of a height does not count there: one that is behind still names the block a reorg
+  took, and a checkpoint kept by its word would stay beside a head that is not above it. Where the asked nodes do not
+  lead down to the last checkpoint, the block is not stored, and the next run asks again. Over a longer way, as after a
+  stop, the heights decide first, so the head is stored at once, but never for good: the runs after it compare each
+  checkpoint the hashes did not reach yet, however long the gap was, up to 1,000 blocks below the head by the parents and
+  further below by the links of 250 blocks (section 9, "Far below the head"). They begin with the lowest one, a few
+  requests in each run, and `unlinked_height` notes where they stand, so a restart goes on there. What is then not on the
+  chain is removed in the same way, with the payments in it opened again. Until every one is compared none is pruned, neither
+  these nor one below them: a run prunes after it has compared.
+  The reorg ends at the last checkpoint that still holds: in one
+  transaction, `head` removes the checkpoints and the transfers above it, takes their transactions out of
+  their block, forgets the nonce the chain counted there, opens the payments it had decided again with all their versions (section 9, "States and transitions") and
+  marks the addresses due. When no checkpoint holds, the job
   fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
@@ -714,7 +820,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   - **The newest 40 blocks** are known by the parent hashes from the head down, as far as the run has read them. An answer
     that names one of them has to agree with that, not only with a second answer of the same node. Where the row of
     parents stops before it, because a node does not have a block or answers from another chain, the answer is refused:
-    the address is read again with the next head.
+    the address is read again with the next head. The same holds for an older block as long as it is not at the confirmed
+    depth, where that is more than 40.
   - **The index** names no hash and can lag behind a reorg. An entry of the newest 40 blocks counts only when its
     transaction is in the block that is there now and its receipt there says the same: a token transfer needs its event
     at the same place of the block, every other one a transaction that succeeded, or the fee of one the address sent. It
@@ -734,25 +841,463 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
 States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the start: `estimating`, `prepared` or
 `refused`, `queued`, `broadcast`, `confirmed`, and `rejected`, `reverted`, `replaced`, `expired` as ends.
 
-1. **Prepare.** Under an advisory lock per network and address, wallet-api refuses while a payment of the account is
+1. **Prepare.** wallet-api checks the amount against the balance without what open payments take (below). Under an
+   advisory lock per network and address, it refuses while a payment of the account is
    `queued` (`PaymentUnresolved`), ends the account's earlier unsubmitted one, takes the nonce and stores the action as
    `estimating`. The answer is 202. Gas depends on the recipient (a contract may need more than 21,000, a blocked one
    makes a token revert), so only the provider can tell it, and a request never waits for the provider: accept and
    return, as `POST /v1/wallet/spark/send` does.
 2. **Estimate.** The sync service estimates gas and L1 data fee and completes the row with the pure functions of
    `src/evm/`, which wallet-api uses as well. A revert, or a fee the native coin does not cover, ends it as `refused`
-   with the reason. An estimate that does not come within 30 s is answered 503 `ChainSyncStale` and the payment expires.
+   with the reason; a call the chain refuses for its funds counts as one that would revert. What is signed is always a
+   call the chain was asked about. `max` of the native coin needs the fee before its amount is known, so the chain is
+   asked again about the final amount, with the larger gas limit and L1 fee of all answers. When amount and fee do not
+   settle within four questions, or the final call is refused, the payment is `refused` with `WouldRevert`. An estimate that does not
+   come within 30 s is not made anymore: the payment answers 503 `ChainSyncStale` until it expires.
 3. **Sign.** The device checks the fields and signs (section 10).
 4. **Submit.** wallet-api decodes the signed transaction and compares every field with the prepared one: type, chain id,
    nonce, gas limit, fees, `to`, value, data, empty access list. It recovers the signer (low `s` only), which must
-   be the account's address, checks the confirmation, and queues the row in the same transaction.
+   be the account's address, checks the confirmation, and queues the row in the same transaction. Under the same lock it
+   checks the funds once more ("The funds at a submit").
 5. **Broadcast.** The sync service sends the row and follows its hash.
+
+### States and transitions
+
+A payment is one nonce with up to 25 signed versions: the payment itself, speed-ups and cancellations. `src/evm/evm-payment-states.ts`
+decides every transition after the submit, for the broadcaster, the follower, both stores, the roll-back of a reorg and
+the answers; statements that have to decide in the database take their states from it.
+
+**The states of a payment**, of all its versions together and of whatever else happens to its nonce. The two tables are
+one: a number is the same state in both. The first says what the customer is told, the second what the store holds and
+what can come next. The two tables after them are the transitions of one version.
+
+`speedUp` and `cancel` are those of section 10. "Not sent" is what every route answers for a version that was not sent:
+refused by the network, expired, released, not submitted, with a used nonce, or not accepted for its content or its
+confirmation. A repeated submit of a version that was sent answers its state. "Pay again" is what the sentence of that
+answer says of it (section 10).
+
+| #   | The payment                                                               | `speedUp`                 | `cancel`                 | Not sent: answer and `reason`                                                                                   | Pay again                                      |
+| --- | ------------------------------------------------------------------------- | ------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1   | not submitted                                                             | `PaymentNotBroadcast`     | `PaymentNotBroadcast`    | its own code: nothing was sent                                                                                  | yes, once it has ended                         |
+| 2   | its only version was refused by the network                               | `SpeedUpNotPossible`      | `PaymentNotCancellable`  | 422 `BroadcastRejected`, `evmBroadcastRejected`: nothing left the wallet                                        | yes                                            |
+| 3   | its newest version waits for a node                                       | `PaymentNotBroadcast`     | `PaymentNotBroadcast`    | its own code, `evmPaymentInProgress`; for a refusal 422 `BroadcastRejected`, `evmReplacementRejected`           | no                                             |
+| 4   | on its way                                                                | possible                  | possible                 | as 3                                                                                                            | no                                             |
+| 5   | on its way, the newest version is a cancellation                          | `CancelPending`           | possible                 | as 3                                                                                                            | no                                             |
+| 6   | on its way with 25 versions, or with a gap between them                   | `SpeedUpNotPossible`      | `PaymentNotCancellable`  | as 3                                                                                                            | no                                             |
+| 7   | being checked: its nonce is used, and by what is not proven               | `PaymentBeingChecked`     | `PaymentBeingChecked`    | 409 `PaymentBeingChecked`                                                                                       | no: it can be the one that used the nonce      |
+| 8   | the payment or a speed-up is in a block below the confirmed depth         | `PaymentInBlock`          | `PaymentInBlock`         | 409 `PaymentInBlock`                                                                                            | no                                             |
+| 9   | its cancellation is in a block below the confirmed depth                  | `CancellationInBlock`     | `CancellationInBlock`    | 409 `CancellationInBlock`                                                                                       | not before that is final                       |
+| 10  | a shallow reorg took the block of 8 or 9                                  | as 3 to 6                 | as 3 to 6                | as 3                                                                                                            | no                                             |
+| 11  | the payment or a speed-up is `confirmed`                                  | `PaymentAlreadyConfirmed` | `PaymentConfirmed`       | 409 `PaymentAlreadyConfirmed`, for a cancellation `PaymentConfirmed`                                            | no: it arrived                                 |
+| 12  | the payment or a speed-up is `reverted`                                   | `PaymentReverted`         | `PaymentReverted`        | 409 `PaymentReverted`                                                                                           | after a look at the balance                    |
+| 13  | its cancellation is `confirmed` or `reverted`                             | `PaymentCancelled`        | `PaymentCancelled`       | 409 `PaymentCancelled`, `evmPaymentCancelled`                                                                   | not named: the sentence says it did not arrive |
+| 14  | its nonce was used by none of its versions, proven at the confirmed depth | `SpeedUpNotPossible`      | `PaymentNotCancellable`  | its own code, for a valid submit 409 `NonceTaken`, each with `evmPaymentOvertaken`                              | after a look at the balance                    |
+| 15  | a deep reorg took the block that decided 11, 12, 13 or 14                 | as 3 to 6                 | as 3 to 6                | as 3                                                                                                            | no                                             |
+| 16  | not sent, but its very transaction was, under another `prepareId`         | as 1, 2, or its versions  | as 1, 2, or its versions | by the other payment: its own code with `evmPaymentInProgress` or `evmPaymentOvertaken`, or the code of 8 to 13 | as the other payment says                      |
+
+| #   | Versions                                                                                          | `ended_height`                        | Nonce                                         | Reserved of the balance                                                       | Event                                     | Next                                                                                                                                                             |
+| --- | ------------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | none, only the prepared payment                                                                   | none                                  | chosen, not held: another payment can take it | nothing                                                                       | `chain` for the estimate and an early end | 3, or its end                                                                                                                                                    |
+| 2   | `rejected`                                                                                        | none                                  | free again                                    | nothing                                                                       | `chain`                                   | none                                                                                                                                                             |
+| 3   | the newest `queued`, the others `broadcast`                                                       | none                                  | held; no other payment of the account starts  | the version that takes most                                                   | `chain`; the broadcaster is told          | 2 to 9, 14                                                                                                                                                       |
+| 4   | all `broadcast`                                                                                   | none                                  | held                                          | the version that takes most                                                   | `chain`                                   | 3, 7, 8, 14                                                                                                                                                      |
+| 5   | all `broadcast`                                                                                   | none                                  | held                                          | the version that takes most                                                   | `chain`                                   | 3, 7, 8, 9, 14                                                                                                                                                   |
+| 6   | as 3 or 4                                                                                         | none                                  | held                                          | the version that takes most                                                   | as 3 or 4                                 | 7, 8, 9, 14                                                                                                                                                      |
+| 7   | as before, with the block of the used nonce in `nonce_height`                                     | none                                  | used: the next payment takes a higher one     | as before, all of it                                                          | `chain` when it begins and when it ends   | 8 or 9 when the proven transaction is ours, 14 when it is another one or the nonce passed without one, 3 to 6 when a reorg takes the nonce back; no time ends it |
+| 8   | the winner `broadcast` with its `height`, the others as before                                    | none                                  | used                                          | the winner until the address is read at its block, the others until the end   | `chain`                                   | 10, 11, 12                                                                                                                                                       |
+| 9   | as 8, the winner is the cancellation                                                              | none                                  | used                                          | as 8                                                                          | `chain`                                   | 10, 13                                                                                                                                                           |
+| 10  | as before the block, without `height`, and due at once                                            | none                                  | held again                                    | the version that takes most; the balances count as unread until the next read | `chain`                                   | 3 to 9                                                                                                                                                           |
+| 11  | the winner `confirmed`, the others `replaced`                                                     | the winner's block                    | used for good                                 | the winner until the address is read at its block                             | `chain`                                   | 15                                                                                                                                                               |
+| 12  | the winner `reverted`, the others `replaced`                                                      | the winner's block                    | used for good                                 | as 11                                                                         | `chain`                                   | 15                                                                                                                                                               |
+| 13  | the cancellation `confirmed` or `reverted`, the others `replaced`                                 | the winner's block                    | used for good                                 | as 11; for a token its amount too, although a cancellation moves none         | `chain`                                   | 15                                                                                                                                                               |
+| 14  | all `replaced`                                                                                    | the block in which the nonce was used | used for good                                 | nothing                                                                       | `chain`                                   | 15                                                                                                                                                               |
+| 15  | each `broadcast`, or `queued` when it never was sent; due at once                                 | none                                  | held again                                    | as 10                                                                         | `chain`                                   | 3 to 9                                                                                                                                                           |
+| 16  | `rejected`, or none; the other payment has its own row with the same signing hash, not `rejected` | of the other payment                  | of the other payment                          | of the other payment                                                          | of the other payment                      | as the other payment                                                                                                                                             |
+
+Row 7 is the state of every uncertain outcome. The chain counts the nonce as used, and that says neither whether this
+payment did it nor whether it arrived. So the customer is told that it is being checked and not to send it again, the
+amount and the fee stay reserved, and the payment is looked for like any other. It begins when a read of the address
+counts the nonce as used and the history names no version of the payment. Only four things end it: a version of ours in
+a proven block, another transaction that is proven to have used the nonce at the confirmed depth, the proof that the nonce
+passed there without any of ours ("What ends a payment"), and a reorg after which the nonce is unused. While none of them is known it goes on, for as long as that takes: after an hour as after a week a
+payment that is uncertain is not replaced. From the confirmed depth on the search is repeated every 5 s while the
+provider does not answer, and every minute while the proof is not finished or its block decides nothing. Each
+goes on where the one before ended, and each failure is logged (`evm payment not looked for`). "Proof of a block" says
+what can keep a payment here and how each of it ends.
+
+Row 16: after a refusal the nonce is free, so a second prepare can have the same content and with it the same signing
+hash, and is signed to the same bytes. Once those are queued, the first payment may not say anymore that nothing left the
+wallet. So each answer of a version that was not sent first looks for another payment of the same network, address and
+nonce with its signing hash that was submitted and not refused (`decisiveOf`). It is the signing hash and not the hash
+of the bytes, so another signature of the same transaction counts, and so does one of another account with the address. The
+first payment reads as `replaced`, no longer as `rejected` or `expired`. `speedUp` and `cancel` still follow its own
+versions: those of 1 for one that was not submitted, those of 2 for one that was refused.
+
+An answer can therefore change by the payment of another account with the same address, and so can `unresolved`, when a
+version of that account gets into a block. So each change of a submitted payment sends `chain` to every account with the
+address, in the transaction of the change. This is the event of every row from 2 on; an estimate and an early end concern
+the account alone.
+
+Only 1 and 2 say that nothing was sent or left the wallet, because only there no version can be with a node. A
+cancellation that reverts still used the nonce, so the payment is cancelled. An id nobody knows (404 `PrepareNotFound`,
+`evmPrepareNotFound`) says nothing of a payment either: a replacement is deleted a day after its end.
+
+One function decides the first table from the states of all versions (`outcomeOf`, with `unsentAnswer` and `possibleOf`).
+
+What each rule that guards the money comes from:
+
+| Rule                                                                                         | Rows                             |
+| -------------------------------------------------------------------------------------------- | -------------------------------- |
+| A version whose cancellation was queued is not sent, also not after a wait ("The last look") | 3, 5                             |
+| Only a proof in a proven block ends a payment ("What ends a payment")                        | 7 to 9, 11 to 14                 |
+| An uncertain outcome stays live and reserved without a time limit (row 7)                    | 7                                |
+| Only a definite answer to the very request is a refusal ("What a refusal needs")             | 2, 3                             |
+| A version that was not sent never says that nothing was sent while another one counts        | 3 to 15, "Not sent"              |
+| The winner, its depth and its result are told apart                                          | 8, 9, 11 to 13                   |
+| A balance counts only with its evidence ("What can be spent")                                | 8 to 13, 15, "Reserved"          |
+| The used nonce starts the check, not the timer ("Replaced")                                  | 7, 14                            |
+| A request waits at most 100 ms for its locks together ("Locks")                              | every one a request enters: 1, 3 |
+| Only the first start, while it is the only one, can be refused ("The starts of one version") | 2, 3                             |
+| A replacement goes out after what it replaces has arrived ("The starts of one version")      | 3, 5                             |
+| A signed call is one the chain was asked about, and is paid for at the submit too            | 1                                |
+| The same transaction under another `prepareId` is looked for first                           | 2, 16                            |
+
+The tests name the rows by their numbers. `test/evm/evm-payment-states.spec.ts` has the first table and each transition
+below that changes a state or a block, `test/evm/evm-payments-unsent.spec.ts` the answers and their sentences on every
+route, and `test/evm/evm-payment-locks.spec.ts` the locks. `test/sync/evm/evm-broadcast.spec.ts` has the starts of one
+version, each order of their answers held and released by the test, every refusal and what is none, and a node that
+answers nothing while another payment is followed. `test/sync/evm/evm-payment-proof.spec.ts` has the evidence of the
+table "What ends a payment" and everything that is none, and `test/sync/evm/evm-hops.spec.ts` the proofs far below the
+head with the figures of their table. `test/sync/evm/evm-payments.db-spec.ts` has what needs a
+database and a node: what each row reserves, the events, row 7, the reorgs of 10 and 15, the table before the submit, and
+the transitions that change nothing (no definite answer, seen waiting, dropped). The first and the last of these three
+have the version a node shows after each answer to its send was lost.
+
+**Before the submit** (`evm_prepared_payment`). Nothing was sent, so no other version is touched.
+
+| From                     | Event                                                                                   | To           | Effect                                                                             |
+| ------------------------ | --------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| none                     | prepared                                                                                | `estimating` | the account's earlier unsubmitted one expires; the sync service is told            |
+| `estimating`             | estimate ready                                                                          | `prepared`   | event `chain`; the device can sign                                                 |
+| `estimating`             | estimate refused                                                                        | `refused`    | event `chain`; the reason stands in `refusal`                                      |
+| `estimating`, `prepared` | its 10 minutes are over                                                                 | `expired`    | no event: the client knows `expiresAt`                                             |
+| `estimating`, `prepared` | released, followed by another prepare, or asked for its outcome without a submit before | `expired`    | event `chain`                                                                      |
+| `prepared`               | confirmed by passkey or password                                                        | `prepared`   | the confirmation is checked, and used up with the submit in one transaction        |
+| `prepared`               | submitted                                                                               | `queued`     | event `chain`; the broadcaster is told; refused when the nonce or version is taken |
+| `prepared`               | submitted, but the funds do not cover amount and fee ceiling anymore                    | `prepared`   | 422 `InsufficientFunds` or `InsufficientFundsForFee`; nothing is queued            |
+| `prepared`               | submitted while a balance it needs is unread                                            | `prepared`   | 409 `AccountSyncPending`; the same bytes can be submitted again                    |
+
+**The funds at a submit.** The balance can fall after the estimate without a new nonce: somebody with an allowance moves
+a token. So `submit` compares what the payment spends and its fee ceiling with the funds again, under the lock of the
+address and in the transaction that queues the row. What the other open payments take is left out of the funds, but not
+what the versions of the same nonce take, because only one of them can be mined. Between two looks at the address the
+chain can still change, which only the chain itself can decide: then the payment reverts.
+
+**After the submit** (`evm_outgoing_transaction`), for one version and its siblings, the other versions of the nonce. A
+`rejected` version is out of the payment and changes no more. Each change of a state or a block sends `chain` to every
+account with the address. The last column is the evidence without which the transition does not happen; "proven" always
+means by the one function of "Proof of a block", on the chain of the head that is locked with the write. A transition
+that neither ends a version nor releases what it reserves needs none of that.
+
+A block decides only under the lock on the head, which a reorg waits for. That lock keeps the blocks up to this head, and
+the address data can be ahead of it. So a block above the head that is held is not taken over: a reorg could take it back
+before the payment is written, and nothing would take back the payment then. The next head covers it. A look that began
+before a reorg does not move the next look of a payment the reorg opened again.
+
+| From                                 | Event                                                                      | To                                                       | Siblings                                                                       | Evidence it needs                                                                                                                                                                                                            |
+| ------------------------------------ | -------------------------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queued`                             | a node accepted or knew it                                                 | `broadcast`                                              | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `queued`, its only start             | refused, but not for a used nonce                                          | `rejected`, nothing reserved                             | unchanged: the payment goes on with them                                       | the definite answer to exactly this start ("What a refusal needs"), no other start, and no node that shows the transaction                                                                                                   |
+| `queued`, its only start             | refused for a used nonce                                                   | `broadcast`                                              | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `queued`, a start before or after it | refused                                                                    | `broadcast`                                              | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `queued`                             | a sibling is still on its way to a node                                    | `queued`, due when that is over                          | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `queued`                             | no definite answer                                                         | `queued`, and looked for at once                         | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `queued`                             | no definite answer, but a node shows it waiting                            | `broadcast`                                              | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `broadcast`                          | seen waiting at a node                                                     | `broadcast`                                              | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `broadcast`, the newest version      | dropped: no node has it, the nonce is unused                               | `broadcast`, sent again                                  | unchanged                                                                      | none: nothing ends                                                                                                                                                                                                           |
+| `broadcast`, an older version        | dropped                                                                    | `broadcast`, never sent again                            | unchanged: only the newest one is sent                                         | none: nothing ends                                                                                                                                                                                                           |
+| `queued`, `broadcast`                | the history names it, or the chain counts its nonce as used                | unchanged, looked for at once and at the confirmed depth | unchanged                                                                      | none: both only say where to look                                                                                                                                                                                            |
+| `queued`, `broadcast`, `replaced`    | mined at a block                                                           | `broadcast` in that block                                | unchanged; none is sent while one is in a block                                | this very transaction, by its receipt or by the block that holds it, in a proven block                                                                                                                                       |
+| `broadcast` in a block               | its block has the confirmed depth                                          | `confirmed`                                              | all `replaced`, by the same block                                              | its receipt of now with success and, for a token, the transfer, in a proven block of that depth                                                                                                                              |
+| `broadcast` in a block               | the same, but it reverted or moved no token                                | `reverted`                                               | all `replaced`, by the same block                                              | the same receipt with the failure, or without the transfer                                                                                                                                                                   |
+| `queued`, `broadcast`                | another transaction used the nonce at the confirmed depth                  | `replaced`, by that block, nothing reserved              | the same                                                                       | that transaction itself: its hash, which is none of ours, at this nonce in a proven block of that depth                                                                                                                      |
+| `queued`, `broadcast`                | the nonce passed at the confirmed depth without a transaction that used it | `replaced`, by that block, nothing reserved              | the same                                                                       | the nonce at two proven blocks, one right above the other: that of the payment or lower after the lower one, higher after the upper one, which has the confirmed depth, was read in full and holds no version of the payment |
+| `queued`, `broadcast`                | the nonce is used, and by what is not proven                               | unchanged, all of it reserved: state 7                   | unchanged                                                                      | nothing can end it without one of the rows above                                                                                                                                                                             |
+| `queued`                             | found beside a version that has ended in a block                           | `replaced`, by that block                                | unchanged                                                                      | the stored end of that version, which had its own proof, read with all versions locked                                                                                                                                       |
+| `broadcast` in a block               | shallow reorg: that block is gone                                          | `broadcast` in no block                                  | unchanged, and due at once                                                     | the other chain the head job has proven; it only opens again                                                                                                                                                                 |
+| `confirmed`, `reverted`              | deep reorg: that block is gone                                             | `broadcast` in no block                                  | each `replaced` one as before: `broadcast`, or `queued` when it never was sent | the same                                                                                                                                                                                                                     |
+| `replaced` by none of its versions   | deep reorg: that block is gone                                             | `broadcast`, or `queued` when it never was sent          | the same                                                                       | the same                                                                                                                                                                                                                     |
+| any                                  | a reorg above the block that decided it                                    | unchanged                                                | unchanged                                                                      | none: nothing changes                                                                                                                                                                                                        |
+
+**Shown by a node.** The answer to a send can be lost each time although the bytes arrived. So the look for a `queued`
+version after such an attempt also counts when it finds the transaction waiting, but only the very one: its hash, sender,
+nonce, target and value are those of the version, and the stored bytes have that hash. Anything else is no answer.
+The version is `broadcast` then, the payment in state 4 or 5 instead of 3: `chain` tells every account with the address,
+the app shows the payment as on its way, and `speedUp` and `cancel` are possible. A start that is still open keeps its
+time, so a replacement goes out after it as always.
+
+**The starts of one version.** A start is the moment the bytes are about to go out. It is noted under the lock of the
+address, in the transaction that looks at all versions for the last time (`startSend`): `sends` goes up by one, which is
+the number of the start, and `sending_until` is set 20 s ahead. That is the longest a start may take to begin (5 s, or
+the bytes are kept back), the longest its request may take (10 s), and 5 s for bytes that still travel then. An answer
+is stored for the start it belongs to, and what it means is decided in the transaction that stores it (`sendEvent`):
+
+| Start                         | Answer                                         | Meaning                                 | `sends`   | `sending_until`                                        |
+| ----------------------------- | ---------------------------------------------- | --------------------------------------- | --------- | ------------------------------------------------------ |
+| the only one                  | accepted, known                                | `broadcast`                             | stays     | cleared                                                |
+| the only one                  | refused, but not for a used nonce              | `rejected`                              | stays     | cleared                                                |
+| the only one                  | refused, but a node shows it                   | `broadcast`                             | stays     | cleared                                                |
+| the only one                  | refused, and no node says whether it has it    | none: `queued`                          | stays     | stays until it has passed                              |
+| the only one                  | refused for a used nonce                       | `broadcast`, followed                   | stays     | cleared                                                |
+| the latest of several         | accepted, known or refused                     | `broadcast`, followed                   | stays     | cleared, unless the one before can still be on its way |
+| one that a later one followed | accepted, known or refused                     | `broadcast`, followed: never `rejected` | stays     | stays: it is that of the later one                     |
+| any                           | none, or none that is definite                 | `queued`, or `broadcast` as before      | stays     | stays until it has passed                              |
+| the latest                    | the bytes were kept back                       | no start                                | one less  | cleared, as for an answer                              |
+| not allowed                   | none: no budget, or another version came first | no start and no attempt                 | unchanged | unchanged                                              |
+
+So a start and the submit of a replacement have one order, that of the lock:
+
+| First                     | Then                      | What happens                                                                                                    |
+| ------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| the replacement is queued | the version before starts | It does not: its last look sees the replacement, and its bytes stay here.                                       |
+| the version before starts | the replacement is queued | The replacement waits (`wait`) until that start is answered, and is due at once then, or until `sending_until`. |
+
+The first time and each later time go the same way. A row somebody writes at the moment is left out when the next due one
+is taken, so one that is just being rejected is never taken again. What remains is a request that reaches a node more than
+20 s after its start. The node then has both versions and keeps the one with the higher fee, which is the replacement.
+
+**What a refusal needs.** A refusal ends a payment only when the answer leaves no doubt. All of this has to hold; else
+there was no answer, the payment stays live and the start counts as one a node can have:
+
+1. The answer is to exactly this request. Every send has a JSON-RPC id of its own, and the answer is one object that
+   carries that id. Another id, none, a list or several objects are no answer.
+2. It is well formed and has one outcome: `jsonrpc` `2.0`, and either a `result` or an `error` with a whole number and a
+   text, never both and never neither. A refusal comes with HTTP 200 only; every other status, a broken connection and a
+   timeout are none.
+3. Its error is on the closed list of `src/sync/evm/evm-send-refusals.ts`: the codes -32000, -32003 and -32010, with a
+   text that begins with one of its sentences. Each entry has its reason there. An unknown code or text is no answer, and
+   "already known" says that the node has the transaction.
+4. Nothing contradicts it. Before a refusal counts, the transaction is asked for by its hash: a node that shows it has it.
+   Without an answer to that there is none to the start either.
+5. It answers the very first start, while that is the only one. A used nonce never rejects: this very transaction can have
+   used it.
+
+| Refusal             | For example                                                 | Why it is definite                                             |
+| ------------------- | ----------------------------------------------------------- | -------------------------------------------------------------- |
+| `nonceTooLow`       | `nonce too low`                                             | never an end: it only starts the search for who used the nonce |
+| `underpriced`       | `replacement transaction underpriced`                       | checked before the pool took it                                |
+| `insufficientFunds` | `insufficient funds for gas * price + value`                | checked before the pool took it                                |
+| `invalid`           | `invalid sender`, `intrinsic gas too low`, `oversized data` | the signed bytes break a rule of the chain and never change    |
+
+**What ends a payment.** One function checks the evidence of every write that gives a payment a block, ends it or releases
+what it reserves (`lockProof` in `evm-payment-store.ts`): a transaction in a proven block, or the proven block in which the
+nonce passed without one. Only `EvmPaymentProof` (`src/sync/evm/evm-payment-proof.ts`) makes either, for the very head that
+is locked with the write. What is neither cannot be handed to it:
+
+| What is known                                                | What it says                                         |
+| ------------------------------------------------------------ | ---------------------------------------------------- |
+| a row of the history or of the index names the transaction   | where to look: it is asked for its receipt at once   |
+| the chain counts the nonce as used                           | that the payment is being checked (state 7)          |
+| no version has a receipt                                     | nothing: a node can lack it                          |
+| a height, also one below the head                            | nothing: the block there can be another one          |
+| a receipt whose block is not proven                          | nothing, also not that there is no receipt           |
+| a transaction proven below a head that is not stored anymore | nothing: it is asked for again below the head of now |
+
+Who used a nonce is looked for like this, from one head. The nonce of the address at the proven block of the confirmed
+depth has to be above that of the payment. Each version is asked for its receipt. Without one the block is searched
+after which the nonce was used first, by the nonce at the hash of proven blocks, and read in full: the transaction of the
+address with this nonce is the winner or, when the address sent none, the one that carries its authorization of this
+nonce (EIP-7702), which uses a nonce too. Of the authorizations those of this nonce have their signers recovered, 1,000 a
+page and four pages an attempt; the next attempt goes on with the next page. When its hash is that of a version, this
+version is mined, whether its receipt is there or not. When it is another one, it replaces them. A version a node names a
+block for without a receipt is looked for in that block in the same way, and gets it only when the block holds it.
+
+**A whole block.** What a block does not hold counts only when nothing of it is missing. A list of its transactions is
+taken as whole when all of this holds; otherwise it is no answer, and is asked for again:
+
+- the block has the hash that is proven on the chain of the locked head;
+- each transaction names that hash, that height and its own place in the block, with no place twice and none left out;
+- their number is the one the provider states for the block of this hash (`eth_getBlockTransactionCountByHash`), a
+  request of its own that can reach another node. So a list that lacks its end is found too, and an empty one as well.
+
+**The nonce passed without a transaction.** When the block names none, the payment is replaced all the same once all of
+this is proven:
+
+1. The block is on the chain of the locked head, by the one function of "Proof of a block", and has the confirmed depth.
+2. The nonce of the address is that of the payment or a lower one after the block right below it, and higher after this
+   one. Both are read at the hashes of these blocks.
+3. The block was read whole, to the last page, and holds no transaction with the hash of any version of the payment.
+
+A block takes a transaction only while the nonce of its sender is the one the transaction has, and then raises it; no
+block lowers it. So a version in a block below would have left a higher nonce there, in this block no version stands, and
+above it the nonce is gone. No version can ever be on this chain, whatever raised the nonce. It may have been lower before
+the block: then it rose by more than one in it, as when the payment waited behind an earlier nonce, and the same holds.
+What raises it is mostly a transaction or an authorization, which
+are named then; but since EIP-7702 an address that has delegated its code can also create a contract inside a call of
+somebody else, which raises its nonce and leaves nothing to name. What ends the payment is not who won but that ours lost.
+It is state 14, with the same answer as after another transaction: nothing of this payment left the wallet, and what it
+reserved is free. A reorg that takes the block opens the payment again like every other end.
+
+The end comes by events alone, as after another transaction, also when nothing else of the address moved. With each head
+`follow` reads the nonce of every address whose payment is in no block (section 7), and stores what the chain counts
+(`chain_nonce`) also while nothing explains it, beside the explained `nonce` the history of the address goes by (section
+8). That one never stands in for it here, as it can still count a transaction a reorg took. A snapshot of the address stores it as well. So the payment is being checked from that read on (state 7), and the head
+that gives its block the confirmed depth decides it. Such a read ends nothing by itself. One that fails is made again with
+the next head, and the look of each minute is only the safety net.
+
+Each of these has to hold for itself. A block read in part, a nonce that is not read or not at that hash, and a block
+without any transaction, in which no nonce can move, leave the payment uncertain. The proof names the versions that were
+looked for, and the store refuses it when there is another one by now, as one queued while the block was read. It looks
+at them and ends them under the lock of the address, which every submit needs.
+
+`settle` and the roll-back of a reorg need no new proof. `settle` carries the stored end of one version over to the others
+of its nonce. The roll-back only opens payments again and reserves what they take; its own proof is that of the head.
+`rejected` is the only end without a block, and needs the refusal above.
+
+**What a receipt proves.** A receipt decides only when each of these holds. Otherwise it is no answer, and is asked for
+again after 5 s:
+
+| Field      | Has to be                                                         |
+| ---------- | ----------------------------------------------------------------- |
+| hash       | that of the version                                               |
+| sender     | the address of the payment                                        |
+| target     | the `to` of the signed call                                       |
+| status     | `0x0` or `0x1`; any other value, or none, is no result            |
+| block      | proven to be on the chain of the head, as below                   |
+| each log   | of the same transaction and block, and not marked as removed      |
+| `Transfer` | for a token, of the amount confirmed; without it it is `reverted` |
+
+The other answers are checked in the same way: a block or a header is that of the height asked for, a transaction that of
+the hash asked for, a transfer of a range of blocks is inside of it, and an accepted broadcast names the hash of the bytes
+that were sent.
+
+**Proof of a block.** Every block of the section above is proven to be on the chain of the stored head. Near it, up to
+300 blocks below, there is one proof (`src/sync/evm/evm-ancestry.ts`): an unbroken row of parent hashes from that head
+down to the block. That the provider has the same block at that height proves nothing, because both answers can be of a fork, and a
+checkpoint proves nothing either. Which block is the parent of which is part of its hash and never becomes wrong, so the
+jobs of a network remember it together and ask for each header once; a reorg only leads to other blocks. The transaction
+that decides locks the head the proof began at: with another head stored meanwhile it writes nothing. An answer that
+fails this is no answer. It decides nothing, also not that the version has no receipt, and is asked again after 5 s; a
+long way down goes on where the attempt before ended.
+
+**Far below the head**, as for a payment of before a stop of the service, a row of every header would be too long. There
+the row has one link per 250 blocks (`src/sync/evm/evm-hops.ts`). Each chain keeps the hashes of the 256 blocks below a
+block in the state after it, for its contracts. That state is asked for by the hash of the block, which is the head or the
+end of the link before, so each link leads to an ancestor just as a parent hash does, and no height is trusted. The links
+end at the multiples of 250, where the ways down from all heads meet: a later head adds its own links and uses the rest.
+What was learned is kept in memory: the links, the blocks between which the nonce was used, and the page of a block that
+comes next. So an attempt that the budget ends is no loss, and the next one goes on a minute later, also below another
+head. A restart begins again. A hop was compared with the headers on the public nodes of Ethereum, Polygon, Optimism and
+Base over two hours of blocks and led to the same hash; those of BinanceSmartChain and Arbitrum have no old state to ask.
+
+A stop of `B` blocks costs at most, with `L` the logarithm of `B` to the base 2, rounded up:
+
+- a block the receipt names: `B / 250 + 1` links of 26 CU;
+- the search for who used the nonce: `2B / 250 + 2L + 4` links, `2L + 3` nonces of 20 CU, and two requests, 40 CU, for
+  each page.
+
+| Network           | Seconds per block | Stop | Blocks  | Named block: requests, CU | Search: requests, CU | Minutes of the cap |
+| ----------------- | ----------------- | ---- | ------- | ------------------------- | -------------------- | ------------------ |
+| Ethereum          | 12                | 2 h  | 600     | 4, 104                    | 54, 1,254            | 1                  |
+| BinanceSmartChain | 0.45              | 2 h  | 16,000  | 65, 1,690                 | 193, 4,820           | 1                  |
+| Polygon           | 1.5               | 2 h  | 4,800   | 21, 546                   | 100, 2,414           | 1                  |
+| Arbitrum          | 0.25              | 2 h  | 28,800  | 117, 3,042                | 300, 7,590           | 2                  |
+| Optimism          | 2                 | 2 h  | 3,600   | 16, 416                   | 86, 2,062            | 1                  |
+| Base              | 0.2               | 2 h  | 36,000  | 145, 3,770                | 361, 9,164           | 2                  |
+| Ethereum          | 12                | 24 h | 7,200   | 30, 780                   | 119, 2,908           | 1                  |
+| BinanceSmartChain | 0.45              | 24 h | 192,000 | 769, 19,994               | 1,617, 41,796        | 7                  |
+| Polygon           | 1.5               | 24 h | 57,600  | 232, 6,032                | 534, 13,662          | 3                  |
+| Arbitrum          | 0.25              | 24 h | 345,600 | 1,384, 35,984             | 2,850, 73,842        | 12                 |
+| Optimism          | 2                 | 24 h | 43,200  | 174, 4,524                | 419, 10,672          | 2                  |
+| Base              | 0.2               | 24 h | 432,000 | 1,729, 44,954             | 3,541, 91,808        | 15                 |
+
+The figures are calculated, and the test counts that no search needs more. The last column is for the search: how many
+minutes of 240 requests it takes. An attempt that ends with the cap waits a minute, so one payment alone needs that
+minute and the time of its own requests for each. Payments of one network share the links, and only the nonces and
+the pages are asked for each. While histories and looks at the index use all they may, 1,800 CU a minute are left, and
+the units are what counts. Beyond the cap nothing is decided: the payment stays uncertain and reserved, and its proof
+goes on. The minutes hold only while the budget has room for these requests, which it may not have on Arbitrum ("Where the
+budget can hold a proof back").
+
+**What can keep a payment uncertain**, and what ends it:
+
+| Condition                                                       | How it ends                                               |
+| --------------------------------------------------------------- | --------------------------------------------------------- |
+| the provider does not answer, or the budget is used up          | asked again after 5 s                                     |
+| the node is behind, ahead of the head, or on another chain      | with the next answers, or the head that reaches the block |
+| the proof is not finished                                       | each minute goes on with it; the table above is its bound |
+| the receipt is missing                                          | the block itself proves it                                |
+| the list of a block lacks a transaction, or may lack one        | asked again until it is whole                             |
+| the authorization stands behind many others in its block        | its page is read                                          |
+| the provider has no state of an old block                       | once it has; its plan has to contain the archive          |
+| the full block names nothing that used the nonce                | replaced: the nonce passed without a version of ours      |
+| the minute of the budget is taken by others, far below the head | asked again each minute; see below                        |
+
+None of them is permanent by what the chain can hold: each block in which the nonce passed decides, whoever raised it and
+by how much. What is left depends on the provider alone: a proof needs its answers, its state of old blocks and room in
+the budget.
+
+**Where the budget can hold a proof back.** A proof far below the head takes nothing once 28,800 of the 36,000 CU of the
+minute are used (80 %, `compute-budget.ts`). On Arbitrum the head, the blocks read for their senders and one open wallet
+can use 25,900 to 31,900 CU a minute. So a block more than 300 below the head may not be proven there for as long as that
+lasts. The payment stays uncertain and reserved then, nothing is decided, and the proof is tried again each minute and
+goes on where it stood. The share has to be set by a measurement on Arbitrum before `evm` is switched on.
+
+Everything that compares blocks near the head rests on this function: the checkpoints of the head job, the receipts and
+used nonces of payments, and what `addresses`, `index` and `history` read of a block above the confirmed depth. The
+checkpoints far below the head rest on the links of 250 blocks, as the payments there do.
+
+A payment is `PaymentUnresolved` for the next one of the account while it is `queued` and none of its versions is in a
+block. One statement over all payments of the account decides that, for `prepare`, `submit` and `unresolved` of the
+account route.
+
+**Locks.** All locks of a request together are waited for at most 100 ms: for a payment 503 `SpendLockBusy`, for
+`confirm/begin` 503 `ChallengeLockBusy`. Both existed for Bitcoin. Nothing is written then, and the client tries again.
+The work under the locks takes milliseconds, so a longer wait would only hold a connection. PostgreSQL bounds each wait
+alone (`lock_timeout`), so `LockDeadline` (`src/common/lock-deadline.ts`) sets it before every statement to what is left
+of one deadline. A statement that waits twice can use it twice, so these are counted:
+
+| Request                                     | Its transaction waits for                                                                                                                           | At most in one statement |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `prepare`, speed-up, cancel                 | the address; the one unsubmitted row it ends; the insert, which holds the account and the payment it replaces; the notification at the commit       | 2, the insert            |
+| `submit`                                    | the address; the credential or login it was confirmed with and its challenge; the insert, which holds the account and the payment; the notification | 2, each of both          |
+| release, and a submit without a transaction | the address; the row it ends; the notification                                                                                                      | 1                        |
+| `confirm/begin`                             | the challenges; the one challenge it evicts when the account has too many; the insert                                                               | 2, the insert            |
+
+The rows a cleanup deletes are never waited for: both cleanups, of old payments and of expired challenges, leave out what
+another request holds (`SKIP LOCKED`), however many there are. Each request has one such transaction, so its waits end
+after 100 ms, and the last statement adds at most the same again for its second wait: 200 ms in the worst case, below the
+500 ms of the whole request. The look at the funds in a submit is one more read under the lock of the address: it waits
+for no lock, so the worst case stays 200 ms. The reads of payments wait for no lock. `GET account` notes its request in the one row of the
+account (section 7), which every writer holds for one statement.
+
+The sync service takes the lock of the address too, in two places: when it stores an estimate, and for the last look
+before it hands a payment to a node, with the note of the start. Neither asks the provider while it holds it.
 
 **Nonce.** The lowest free one: the lowest nonce from the chain's nonce on for which the address has no version that is
 `queued` or `broadcast`, all from the database. So a nonce that became free below a live one, because its payment ended
-as `rejected`, is taken by the next payment, and the later payments that waited for it can be mined. The unique index
-on `nonce` and `version` decides between two payments, also of two accounts with the same address: the second submit
-gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves nothing against other accounts.
+as `rejected`, is taken by the next payment, and the later payments that waited for it can be mined. The chain's nonce is
+the one the address was read at, or the one the chain counted (`chain_nonce`) where that is higher, so a nonce is never
+taken that is used already without an explanation; when a payment of ours has ended on the chain above it, the nonce
+after that one counts.
+The lock and the unique index on `nonce` and `version` decide between two payments, also of two accounts with the same
+address: the second submit gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves nothing
+against other accounts.
+
+**What can be spent** is the balance that was read, without what the payments of the address take that it does not show
+yet: those that are `queued` or `broadcast`, and those in a block after the one the address was read at, also when they
+are `confirmed` or `reverted` by now. Balances and payments are read in one statement, in both services, so a payment that
+gets into its block meanwhile is in one of them. A payment is followed by its receipt, so it can end while the read of its address
+fails. Of several versions of one nonce the one that takes most
+counts, with its fee ceiling. So a second payment right after the first one cannot be signed for coins that are gone.
+
+A stored balance counts only with the evidence for it: its row was read at the same block as that of the native coin, and
+that block is still on the chain. A token that did not answer at the last read keeps its old amount for the display, but
+gets the height 0: that amount can lack a payment the other balances show. After a reorg the block of the read is above
+the height the address is known up to, until it is read again. Such an asset is unread: a payment of it, and of anything
+while the native coin is unread, gets 409 `AccountSyncPending`, and its estimate waits. An asset without a row was never
+seen and counts as 0. `prepare` and `submit` check the funds under the lock of the address, and the sync service stores an
+estimate only while the funds it was made with are still the same.
 
 **Idempotent.** One outgoing row per prepared payment. A repeated submit answers its state, also with another valid
 signature: the first stored transaction counts. Submitting the `prepareId` alone answers the outcome or 409
@@ -761,27 +1306,53 @@ signature: the first stored transaction counts. Submitting the `prepareId` alone
 **Fees.** Type 2: `maxFeePerGas` is twice the base fee plus the priority fee of the choice (`slow`, `normal`, `fast`),
 with the 25 gwei floor of Polygon. Legacy: the gas price of the choice. The gas limit is the estimate, plus 20 % unless
 it is exactly 21,000. The fee ceiling is gas limit times maximum fee per gas, plus the L1 data fee with 25 % on top. The
-signature bounds the first part; on Optimism and Base the L1 data fee is an estimate, and the answer says so.
+signature bounds the first part; on Optimism and Base the L1 data fee is an estimate, and the answer says so. On Arbitrum
+the L1 share is gas: the estimate of the chain holds it, so it is in the gas limit and in the ceiling.
 
 **Missing fee.** `refused` with `InsufficientFundsForFee` and `assetId`, `required`, `available` and `missing` of the
-native coin. For the native coin, `required` includes the amount. `max` of it is the balance less the fee ceiling.
+native coin. For the native coin, `required` includes the amount. `max` of it is the balance less the fee ceiling of
+exactly that amount.
 
-**Broadcaster.** `known` counts as sent. No answer keeps the row `queued`, with the backoff of Bitcoin but without its end
+**Broadcaster.** It sends, and decides nothing else. `known` counts as sent. No answer keeps the row `queued`, with the backoff of Bitcoin but without its end
 after 24 h: a signed EVM transaction does not expire, so giving it up would leave a payment that may still happen. No
 payment is declared as ended while its transaction can still be mined:
 
-- **`rejected`** needs a refusal of the very first attempt. Before each attempt the row notes it (`attempts`). When an
-  earlier attempt had no definite answer, a node may hold the transaction, and a later refusal proves nothing: the row
-  becomes `broadcast` and is followed by its hash. `nonceTooLow` never rejects; it starts the search for the receipt.
+- **`rejected`** needs a definite refusal ("What a refusal needs") of the very first start, while that is still the only
+  one ("The starts of one version"). With any other start a node may hold the transaction, whichever answer comes first, and a refusal proves nothing: the row
+  becomes `broadcast` and is followed by its hash. `nonceTooLow` never rejects; it starts the search for the receipt. An
+  attempt the budget did not allow was none. `attempts` only counts for the pause until the next one.
+- **The last look.** The request waits for the budget first, up to 5 s, and what was decided before can be wrong by then.
+  So whether a version may be sent is decided after that wait, right before the bytes go out, under the lock a submit
+  holds, together with the note that it starts. A cancellation that was queued in between keeps the payment back; one that
+  is queued after it sees the note and goes out once the payment has arrived, so it replaces what was sent. This holds for the first attempt and for each later one. A version that was kept back made no attempt.
+- **Each payment on its own.** A run only starts the sends that are due, at most 20 at once, and ends; none waits for
+  another one. A payment whose send is open is not taken again, and the end of a send starts the next run.
+
+**Follower.** It finds out what becomes of the payments, and sends nothing. The two jobs share only the rows: what one
+writes for the other is a time (`next_look_at` after a send, `next_attempt_at` for a lost payment), and the last look
+before a start, under the lock of the address, sees everything the follower wrote until then. So the order of a start and
+its replacement above does not depend on which job is faster.
+
+News of a payment makes it due at once, whenever its next look was planned, and also while a look at it is on its way: that
+one can no longer put the next one off. Each block of the history and each block above the head does so once, so a node
+that has no receipt yet is asked every 5 s and not without a pause.
+
 - **After an accepted, known or unanswered attempt** a payment ends only by the chain, at a block of the depth of section
   2: `confirmed` or `reverted` by a receipt of one of its versions, `replaced` as below.
-- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
-  the payment stays `broadcast`, and the customer can speed it up or cancel it.
-- **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
-  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, hash)`
-  of that block is above the nonce, and after that read no version has a receipt. Until then the payment stays
-  `broadcast`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt for
-  another 24 h, and a receipt of ours always wins: the payment becomes `confirmed` or `reverted`.
+- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute, of
+  the newest version alone: once a cancellation is queued, the payment before it is only followed. The payment stays `broadcast`, and the customer can speed it up or cancel it.
+- **Replaced:** another transaction used the nonce, for example a payment from another wallet with the same seed, and it
+  is proven itself, or the nonce passed without any version of the payment, at the depth of section 2 and never at the
+  head ("What ends a payment"). What starts the check is an
+  event: with each head the nonce the chain counts is read and stored for every address with such a payment, whether
+  anything else of it moved or not, the next run notes the block of the
+  first one above the nonce of the payment (`nonce_height`) and makes the payment due, as it can be in that block itself,
+  and the head that gives this block the confirmed depth makes
+  it due again, also when no transaction used the nonce. The timer of a minute only covers what was lost of this. A `queued` payment is checked in the same way,
+  after each attempt without an answer: a node that answers reads but takes no transaction would otherwise keep the
+  account waiting for good. It keeps the pause of its attempts and is sent by them alone. Until either is proven the
+  payment stays `broadcast` or `queued` and is being checked (state 7). A row that ended as `replaced` is not looked for
+  anymore: one nonce has one transaction on a chain, and only a reorg can bring another.
 - **A token payment** is `confirmed` only when its receipt holds the matching `Transfer` event (section 8). A successful
   receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
 - **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
@@ -822,20 +1393,26 @@ An action is one file in `src/evm/actions/`, used by wallet-api and the sync ser
 export interface EvmActionHandler<Params, Result> {
   /** The value of the column `action` and of `action.type` in the answers. */
   type: string;
-  /** The feature that must be effective besides the family; undefined for `transfer`. */
-  feature?: WalletFeature;
   /** Checks the stored parameters; pure, without the database. */
   parse(params: unknown): Params;
   /** The call and the completed action, from the parameters and values of the database only; pure. */
-  build(params: Params, context: EvmActionContext): { call: EvmCall; result: Result; spends: EvmSpend[] };
+  build(params: Params, context: EvmActionContext): { call: EvmActionCall; result: Result };
+  /** What the completed action takes, for the balance check of this payment and of the later ones. */
+  spends(result: Result): EvmSpend[];
+  /** The `Transfer` without which a mined payment did not do what was confirmed; null when its success is enough. */
+  proof(result: Result, call: EvmActionCall, from: Hex): TransferEvent | null;
 }
 export type EvmSpend = { assetId: string; amount: bigint };
 ```
 
+The first action that belongs to a feature adds `feature?: WalletFeature` to it, and the check of it to the generic
+prepare and submit: `transfer` has none, so there is nothing to test yet.
+
 A feature adds four things:
 
 1. the handler, and a migration that adds its name to the `CHECK` of `action`;
-2. a prepare route of its own, which checks its request and calls the shared `EvmPayments.prepare` with the parameters.
+2. a prepare route of its own, which checks its request and calls the shared `EvmPayments.prepare` with the parameters
+   (as `prepareTransfer` does).
    No route takes a contract address or call data from a client;
 3. the same call in the device's code (section 10), because the device signs no action it cannot build itself;
 4. its own table keyed by `prepare_id`, when it has to remember more than the payment.
@@ -866,8 +1443,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
 - **`GET account`** answers `EvmAccount`. `balances` holds the native coin once it was read, also with 0, and every token
   above 0, in the order of the registry, which bounds their number; `receive` of the entry plays no part. The read is a
   request of the user and starts a comparison unless `refresh` is `false`; `refreshing` says whether one runs or waits
-  (section 7). Another value of `refresh` is 400 `BadRequest`. `address` is that of the network and always answered: `receive` says for which assets a client offers it. Until pull request 6 there
-  is no payment: `outgoing` is empty and `unresolved` false. Error: 409 `AddressNotRegistered`, an account without an
+  (section 7). Another value of `refresh` is 400 `BadRequest`. `address` is that of the network and always answered: `receive` says for which assets a client offers it. `outgoing`
+  are the signed payments of the account (section 12, "Where each state of a payment appears"). Error: 409 `AddressNotRegistered`, an account without an
   address of the chain `ethereum`.
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
   `EvmTransactionPage`, newest first and within one block time by `id`. The cursor is opaque: time and `id` of the last
@@ -880,33 +1457,72 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   without code: an estimate, no upper bound. A contract can need more, and on Arbitrum the gas of the L1 part comes on
   top; only the estimate of `prepare` knows either.
 - **`POST prepare`** (`EvmPrepareRequest`) answers 202 with the `EvmPayment`, `estimating`. Errors: 400
-  `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
-  `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
+  `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `AddressNotRegistered`, `PaymentUnresolved` (with the
+  `prepareId` of that payment), `AccountSyncPending`; 422 `InsufficientFunds` (with `assetId`, `required`, `available`
+  and `missing`), `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
   `SpendLockBusy`.
 - **`GET payments/:prepareId`** answers the `EvmPayment`; the client has to read it on the live event `chain`, never
-  in a polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
+  in a polling loop, until it is no longer `estimating`. No event tells that an estimate did not come: the client reads
+  once more 30 s after it prepared. Errors: 404 `PrepareNotFound`; 503 `ChainSyncStale` for an estimate that did not
+  come in 30 s, until the payment expires.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
-  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
+  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 503 `SpendLockBusy`.
 - **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of
-  Bitcoin.
+  Bitcoin; 503 `ChallengeLockBusy` comes after 100 ms (section 9, "Locks"). A payment that is not `prepared` has nothing to sign: 404 `PrepareNotFound`.
 - **`POST submit`** (`EvmSubmitRequest`) answers 202 with the `EvmPayment` while it is `queued`, else 200. Errors: 403
-  `TransactionConfirmationRequired`; 409 `NonceTaken`, `PaymentNotSubmitted`; 410 `PrepareExpired`; 422
-  `TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected`; 429 `SubmitRateLimited`.
+  `TransactionConfirmationRequired`; 404 `PrepareNotFound`; 409 `NonceTaken`, `PaymentNotSubmitted`, `PaymentUnresolved`
+  (a payment of another device was queued meanwhile), `AccountSyncPending`, and for a speed-up or a cancellation that is not possible anymore
+  its code of the list below. Every error of a version that was not sent follows the column "Not sent" of the first table
+  in section 9, here and for `confirm/begin`; 410 `PrepareExpired`; 422
+  `TransactionMismatch` (also for what is no signed transaction), `SignatureInvalid`, `InsufficientFunds` and
+  `InsufficientFundsForFee` as for `prepare` when the balance fell after the estimate, `BroadcastRejected`; 429
+  `SubmitRateLimited`; 503 `SpendLockBusy`.
 - **`POST payments/:prepareId/speed-up`** (`fee`) and **`POST payments/:prepareId/cancel`** (no body) answer 202 with a
   new `EvmPayment`, `estimating`, which is signed and submitted like any other. `:prepareId` is that of any version of
-  the payment; all mean the same payment. Errors: 404 `PaymentNotFound`, and 409 with a code of the list below.
+  the payment; all mean the same payment. Errors: 404 `PaymentNotFound`, 409 with a code of the list below, and 429 and
+  503 as for `prepare`.
 
 **Whether they are possible** stands in `speedUp` and `cancel` of every `EvmPayment`, with the code the route would
 answer. It covers what is known without a fee: the route can still refuse for the funds. All versions of a payment carry
 the same answer. The first that applies:
 
-- a version is in a block: `PaymentAlreadyConfirmed` for a speed-up, `PaymentConfirmed` for a cancel;
-- the payment has ended otherwise, or has 25 versions: `SpeedUpNotPossible`, `PaymentNotCancellable`;
+- a version is in a block below the confirmed depth: `PaymentInBlock`, or `CancellationInBlock` when it is the
+  cancellation;
+- a version has ended in a block: `PaymentCancelled` for a cancellation, `PaymentReverted` for one that reverted, else
+  `PaymentAlreadyConfirmed` for a speed-up and `PaymentConfirmed` for a cancel;
+- the chain counts the nonce as used, and by what is not proven: `PaymentBeingChecked`;
+- the payment has ended otherwise, has 25 versions, or misses one in between: `SpeedUpNotPossible`,
+  `PaymentNotCancellable`;
 - the newest version is `queued`, or the payment was not submitted: `PaymentNotBroadcast`;
 - the newest version is a cancellation: `CancelPending`, for a speed-up only.
 
-The codes exist for Bitcoin. Where the text of an existing code names Bitcoin, the pull request that uses the code here
-gives it a text that fits both.
+`PaymentBeingChecked`, `PaymentInBlock`, `CancellationInBlock` and `PaymentReverted` are new, and so is `InsufficientFundsForFee` of a submit; the other codes exist for Bitcoin. Where the sentence of an existing code names Bitcoin, it stays as it is, because released
+clients use it as their translation key. The EVM routes answer such a code with a `reason` that has a sentence of its own,
+as `DestinationInvalid` with `evmAddressInvalid` (below); code and status are the same. Sending needs these sentences as
+new translation keys in the app:
+
+| Code                      | `reason`                 | `userMessage`                                                                                                           |
+| ------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `AmountInvalid`           | `evmAmountInvalid`       | This amount is not valid. Please enter another amount.                                                                  |
+| `BroadcastRejected`       | `evmBroadcastRejected`   | The network refused this payment. Nothing left your wallet. Please start a new payment.                                 |
+| `BroadcastRejected`       | `evmReplacementRejected` | The network refused this change. Your original payment is still on its way. Please do not send it again.                |
+| `ChainSyncStale`          | `evmChainSyncStale`      | The network data is not up to date. Please try again in a few seconds.                                                  |
+| `PaymentNotBroadcast`     | `evmPaymentNotBroadcast` | This payment is still being sent. Please try again once the network has accepted it.                                    |
+| `DestinationInvalid`      | `evmAddressInvalid`      | This address is not valid. Please check what you scanned or entered.                                                    |
+| `AssetUnsupported`        | none                     | The wallet cannot send this asset.                                                                                      |
+| `NonceTaken`              | none                     | Another payment of this address was sent first. Nothing was sent. Please start a new payment.                           |
+| `PaymentBeingChecked`     | none                     | Your payment is being checked. Please do not send it again.                                                             |
+| `PaymentInBlock`          | none                     | This payment is in a block but not final yet. It can no longer be changed. Please do not send it again.                 |
+| `CancellationInBlock`     | none                     | The cancellation of this payment is in a block but not final yet. Please wait until it is final.                        |
+| `InsufficientFundsForFee` | none                     | Your balance is not enough for the network fee.                                                                         |
+| `PaymentReverted`         | none                     | This payment failed on the network. A network fee was charged. Please check your balance before you send it again.      |
+| `PaymentCancelled`        | `evmPaymentCancelled`    | This payment was cancelled. It did not reach its destination. A network fee was charged.                                |
+| `PrepareNotFound`         | `evmPrepareNotFound`     | This payment is not known. Please check your payments before you start a new one.                                       |
+| any, section 9            | `evmPaymentInProgress`   | Nothing new was sent. Your payment is still being processed. Please do not send it again.                               |
+| any, section 9            | `evmPaymentOvertaken`    | The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again. |
+
+`speedUp.reason` and `cancel.reason` carry the code alone: for `PaymentNotBroadcast` and `PaymentCancelled` of an EVM
+payment the client shows the sentences of `evmPaymentNotBroadcast` and `evmPaymentCancelled`.
 
 ### Types
 
@@ -1053,7 +1669,10 @@ export type EvmPayment = {
   signing: { transaction: EvmUnsignedTransaction; signingHash: Hex } | null;
   /** In the native coin. `l1DataFee` is an estimate within `ceiling`. Null while `estimating`. */
   fee: { assetId: string; ceiling: Amount; l1DataFee: Amount } | null;
-  /** The values of the amount and of `fee.ceiling` (section 11), only while `prepared`; left out without any price. */
+  /**
+   * The values of the amount and of `fee.ceiling` (section 11), only while `prepared`; left out without any price. Comes
+   * with pull request 7.
+   */
   fiat?: EvmFiat;
   speedUp: EvmPossible;
   cancel: EvmPossible;
@@ -1140,7 +1759,8 @@ It signs no message and no typed data (EIP-191, EIP-712). Before it signs, the d
 A device that is asked to speed up or cancel signs nothing whose `kind` is another one. With check 6 at most one of the
 versions can ever be in a block, whatever the service answers.
 
-**Limits** are those of Bitcoin: 10 prepares and 30 submits a minute, a prepared payment lives 10 minutes. `prepare`
+**Limits** are those of Bitcoin and shared with it: 10 prepares (speed-ups and cancellations included), 30 submits and 10
+begins of a confirmation a minute for an account. A prepared payment lives 10 minutes. `prepare`
 refuses the zero address and every registry contract as recipient.
 
 **`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
@@ -1232,9 +1852,11 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
   comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
-- **Live events.** Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4), and on
-  `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
-  the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
+- **Live events.** Triggers on `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6) send the kind
+  `chain` to the account of the payment when an estimate ended and when a payment that was not submitted is ended before its
+  time, and to every account with the address when one is queued, for each new state or block of it, and when a check of it begins or ends (section 9, rows 7 and 16). That its 10 minutes are over sends nothing: nobody
+  writes then, and the client has `expiresAt`. Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4) send it to every
+  account that has the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
   another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read
   again, a token that cannot be read or can again, a difference that opens or closes, balances read
   again after a reorg, and the end of a comparison the user asked for. A write to them that changes only heights, times or the bookkeeping of the sync sends
@@ -1262,6 +1884,7 @@ of DFX has the `kind` `send`; an entry of DFX keeps its own kind and state.
 - **`replaced` by an own speed-up**: no entry of its own. The entry of the payment names the version that was mined.
 - **`replaced` by an own cancel**: in `outgoing` the cancel is `confirmed`. History `failed`, `outcome` `cancelled`,
   with the fee as its only leg.
+- **`replaced` by the same transaction under another `prepareId`**: only in `outgoing`. The other payment has the entry.
 - **`replaced` by a transaction that is not ours**: only in `outgoing`; an entry that was `pending` is removed. The
   other transaction has its own entry from the chain data.
 - **`estimating`, `prepared`, `refused`, `expired`**: neither in `outgoing` nor in the history; nothing was sent.

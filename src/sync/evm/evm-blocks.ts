@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import { answerOrNull } from './evm-account-run';
+import { EvmParents } from './evm-ancestry';
 import type { EvmBlock, EvmBlockTransactions, EvmProvider } from './evm-provider';
 
 /**
@@ -17,11 +18,15 @@ export class EvmBlocks {
   readonly sentAt = new Map<Hex, number>();
   private readonly blocks = new Map<number, Promise<EvmBlockTransactions | null>>();
 
-  constructor(private readonly provider: Pick<EvmProvider, 'blockTransactions'>) {}
+  constructor(
+    private readonly provider: Pick<EvmProvider, 'blockTransactions'>,
+    /** The same for every job of the network that proves where a block is (`EvmAncestry`). */
+    readonly parents = new EvmParents(),
+  ) {}
 
   /**
    * The blocks from the head down to this height, at most `MAX_READ_BLOCKS`, the newest first. Each one is the parent of
-   * the one before, so a block that a reorg replaced is never among them. Fewer when one is not there.
+   * the one before (`EvmParents`), so a block that a reorg replaced is never among them. Fewer when one is not there.
    */
   async downTo(fromHeight: number, head: Pick<EvmBlock, 'height' | 'hash'>): Promise<EvmBlockTransactions[]> {
     const lowest = Math.max(0, fromHeight, head.height - MAX_READ_BLOCKS + 1);
@@ -46,7 +51,8 @@ export class EvmBlocks {
         break;
       }
       linked.push(block);
-      hash = block.parentHash;
+      this.parents.note(block.hash, block.parentHash);
+      hash = this.parents.parentOf(block.hash);
     }
     return linked;
   }

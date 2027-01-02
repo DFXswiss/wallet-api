@@ -141,6 +141,7 @@ export class EmailConfirmations implements PasswordConfirmations {
     sessionKey: string;
     client: ClientKeys | null;
     digest: Uint8Array;
+    lockTimeoutMs?: number;
   }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }> {
     const account = await this.passwordAccount(input.accountId);
     if (!account) {
@@ -159,6 +160,7 @@ export class EmailConfirmations implements PasswordConfirmations {
         input.sessionKey,
         input.client,
         challenge,
+        input.lockTimeoutMs,
       );
       return {
         challengeId,

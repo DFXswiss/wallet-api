@@ -60,6 +60,8 @@ const migrations = [
   'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
   'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
   'src/migrations/1799577480000-AssetPriceLink.ts',
+  'src/migrations/1799580060000-EvmPayments.ts',
+  'src/migrations/1799580120000-EvmSend.ts',
 ];
 const files = [
   ...migrations,
@@ -165,6 +167,8 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_account',
       'deuro_savings_account',
       'asset_reload',
+      'evm_prepared_payment',
+      'evm_outgoing_transaction',
       'balance_reload',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
