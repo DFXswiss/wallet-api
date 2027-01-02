@@ -4,7 +4,7 @@ import { walletError } from '../../common/wallet-error';
 import { WalletFamilies } from '../../config/wallet-families';
 import { isPublicEsploraPath, isValidEsploraPath, isValidEsploraQuery } from '../../proxy/proxy-config';
 import { Queryable } from '../../database/read-snapshot';
-import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_UTXO_LIMIT } from '../account-view';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { storedEstimates } from '../bitcoin-send.service';
 import { decodeWalletAddresses } from '../bitcoin-network';
@@ -18,8 +18,9 @@ import {
 } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore, FeeRow, PASSKEY_WALLET, WalletSelector } from './chain.store';
+import { ChainStore, FeeRow, PASSKEY_WALLET, WalletReads, WalletSelector } from './chain.store';
 import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
+import { decodeUtxoCursor, encodeUtxoCursor } from './utxo-cursor';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
 import { AccountWallet, accountWallet, walletReads } from './xpub-wallet';
 import {
@@ -90,7 +91,11 @@ export class ChainService {
    * `TooManyAddresses` beyond the cap of the account or the waiting-request cap, `MAX_WAITING_REQUESTS`; see
    * `requestWatchedAddresses`). Everything is read in one read-only snapshot, so balances,
    * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6),
-   * with the view read so far.
+   * with the view read so far and the reads of the wallet.
+   *
+   * The outputs come in pages: at most {@link MAX_UTXO_LIMIT} per answer, the largest first, and `utxosNextCursor` names
+   * the place of the next page (null after the last one). The balance is the one of the addresses and never the sum of a
+   * page.
    */
   async account<T = undefined>(
     walletAccountId: string,
@@ -99,16 +104,26 @@ export class ChainService {
       addresses?: unknown;
       receiveAddresses?: unknown;
       historyLimit?: number;
+      utxoLimit?: number;
+      utxoCursor?: unknown;
       importId?: unknown;
       scriptType?: unknown;
     },
-    alongside?: (db: Queryable, wallet: WalletSelector, view: ChainAccountView) => Promise<T>,
+    alongside?: (db: Queryable, wallet: WalletSelector, view: ChainAccountView, reads: WalletReads) => Promise<T>,
     now: number = Date.now(),
-  ): Promise<ChainAccountView & { alongside: T | undefined; receive?: ReceiveState }> {
+  ): Promise<ChainAccountView & { utxosNextCursor: string | null; alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
     const historyLimit = request.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
       throw walletError(400, 'HistoryLimitInvalid');
+    }
+    const utxoLimit = request.utxoLimit ?? MAX_UTXO_LIMIT;
+    if (!Number.isInteger(utxoLimit) || utxoLimit < 1 || utxoLimit > MAX_UTXO_LIMIT) {
+      throw walletError(400, 'UtxoLimitInvalid');
+    }
+    const after = request.utxoCursor === undefined ? null : decodeUtxoCursor(request.utxoCursor);
+    if (after === undefined) {
+      throw walletError(400, 'UtxoCursorInvalid');
     }
     const wallet = parseWalletSelector(request);
     const hasAddresses = request.addresses !== undefined && request.addresses !== null;
@@ -147,11 +162,14 @@ export class ChainService {
       const reads = await walletReads(chain, blockchain, walletAccountId, wallet, { stored, given, fresh });
       const { addresses, rows } = reads;
       const tip = await chain.tip(blockchain);
-      const utxos = await reads.utxos();
+      // One more than the page, which tells whether another one follows.
+      const found = await reads.utxos({ after, limit: utxoLimit + 1 });
+      const utxos = found.slice(0, utxoLimit);
+      const utxosNextCursor = found.length > utxoLimit ? encodeUtxoCursor(utxos[utxoLimit - 1]) : null;
       const history = await reads.history(historyLimit + 1);
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
-      const extra = alongside ? await alongside(db, wallet, view) : undefined;
-      return { ...view, alongside: extra };
+      const extra = alongside ? await alongside(db, wallet, view, reads) : undefined;
+      return { ...view, utxosNextCursor, alongside: extra };
     });
     if (!ordered) {
       return view;

@@ -196,6 +196,15 @@ next receive address the wallet list computes when a transaction arrives during 
 container of the earlier image, and the row comes with the next top-up. Coins an earlier sync service writes carry no
 key; the job `.keys` marks them.
 
+**The block of a transaction in the rows of its addresses, and the rollout of `AddressTransactionHeight1799580180000`.**
+A row of `btc_address_transaction` carries `block_height` and `block_time` of its `btc_transaction`. The trigger
+`bitcoin_transaction_height` writes them into every row of a transaction with the statement that changes them there, so
+a transaction of several addresses changes its block at once for all of them, also before the other addresses are read
+again. `POST account` reads the newest transactions by these columns alone, and the balance history and the portfolio read
+them as well. The migration takes its one table lock as above, creates the trigger, and then corrects the rows from before
+in batches outside the transaction of the run, each transaction on its own; a repeated run finishes an interrupted one.
+An API or sync container of an earlier image may run beside the new one: the trigger follows its writes too.
+
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
@@ -834,8 +843,10 @@ defect of the event path` with the job and the number of rows (`src/sync/woken-j
   ("Failed runs of the woken jobs"), also when the transaction that held the row rolls back and no event follows. It ends no prepared
   payment: that is the work of `.releases`, which goes by `account_key_address` and needs no `key_id`. Until then
   wallet-api answers a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such
-  an address on its own for the account view, and derives nothing in the request. An address its descriptor does not
-  derive keeps no key, and the run fails after it filled the others.
+  an address on its own for the account view, and derives nothing in the request. Nothing bounds the rows of these
+  addresses, so the view reads at most 10,000 coins and transactions of them (`MAX_ROWS_BY_ADDRESS`); with more it answers
+  them `syncing` with their balance, and the transaction that writes the public key notifies the account. An address its
+  descriptor does not derive keeps no key, and the run fails after it filled the others.
 - **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
   the transaction that brings an address its first transaction the account sees, or takes its last one away (a shorter
   gap may fit under the cap that stopped the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job,

@@ -20,18 +20,24 @@ function historyIdsOf(enabled: boolean): HistoryIds {
   return ids;
 }
 
-function setup(receive?: object, wallet: { importId: string | null } = { importId: null }, historyIds?: HistoryIds) {
+function setup(
+  receive?: object,
+  wallet: { importId: string | null } = { importId: null },
+  historyIds?: HistoryIds,
+  history = [HISTORY_ROW],
+) {
   const db = { query: jest.fn() };
+  const reads = { unspentOf: jest.fn(async (): Promise<object[]> => []) };
   const chain = {
     account: jest.fn(
       async (
         _account: string,
         _blockchain: string,
         _dto: unknown,
-        alongside: (db: unknown, selected: { importId: string | null }, view: unknown) => unknown,
+        alongside: (db: unknown, selected: { importId: string | null }, view: unknown, reads: unknown) => unknown,
       ) => {
-        const view = { blockchain: 'BitcoinRegtest', complete: true, history: [HISTORY_ROW] };
-        return { ...view, alongside: await alongside(db, wallet, view), ...(receive ? { receive } : {}) };
+        const view = { blockchain: 'BitcoinRegtest', complete: true, history };
+        return { ...view, alongside: await alongside(db, wallet, view, reads), ...(receive ? { receive } : {}) };
       },
     ),
   };
@@ -53,7 +59,7 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
     { take: jest.fn() } as unknown as AccountLimiter,
     historyIds,
   );
-  return { controller, chain, send, db, request: { walletAccountId: 'acc' } as AuthenticatedRequest };
+  return { controller, chain, send, db, reads, request: { walletAccountId: 'acc' } as AuthenticatedRequest };
 }
 
 describe('POST account answer', () => {
@@ -91,6 +97,23 @@ describe('POST account answer', () => {
       db,
     );
     expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], reserved, parents);
+  });
+
+  it('asks for an unspent output of each unconfirmed row, only for the speed-up, and keeps the page of the answer', async () => {
+    const open = { ...HISTORY_ROW, txid: 'ef'.repeat(32), confirmed: false };
+    const { controller, send, reads, request } = setup(undefined, undefined, undefined, [open, HISTORY_ROW]);
+    await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
+    expect(reads.unspentOf).not.toHaveBeenCalled();
+    const reserved = new Set<string>();
+    const coin = { txid: open.txid, vout: 7, confirmed: false };
+    send.speedUpReservations.mockResolvedValueOnce(reserved);
+    reads.unspentOf.mockResolvedValueOnce([coin]);
+    const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
+    expect(reads.unspentOf.mock.calls).toEqual([[[open.txid], reserved]]);
+    const rows = { history: [open, HISTORY_ROW], utxos: [coin] };
+    expect(send.historyWithSpeedUp).toHaveBeenLastCalledWith(rows, [QUEUED], reserved, undefined);
+    expect(answer).not.toHaveProperty('coins');
+    expect(answer).not.toHaveProperty('utxos');
   });
 
   it('names the sale on the history row of its payment, read on the same snapshot and not answered itself', async () => {

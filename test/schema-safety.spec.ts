@@ -63,6 +63,7 @@ const migrations = [
   'src/migrations/1799578200000-DeviceAccountIndexes.ts',
   'src/migrations/1799580060000-EvmPayments.ts',
   'src/migrations/1799580120000-EvmSend.ts',
+  'src/migrations/1799580180000-AddressTransactionHeight.ts',
   'src/migrations/1799581500000-WaystonePortfolio.ts',
 ];
 const files = [

@@ -269,6 +269,8 @@ module.exports = {
     // The device account of a hardware wallet: its binding and the proof of its key.
     'src/migrations/1799470000000-DeviceAccounts.ts',
     'src/migrations/1799578200000-DeviceAccountIndexes.ts',
+    // The block of a transaction in the rows of its addresses, by which the newest transactions of a key are read.
+    'src/migrations/1799580180000-AddressTransactionHeight.ts',
     'src/bitcoin/signed-message.ts',
     'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.

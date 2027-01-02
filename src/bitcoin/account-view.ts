@@ -2,6 +2,9 @@
 export const DEFAULT_HISTORY_LIMIT = 50;
 export const MAX_HISTORY_LIMIT = 100;
 
+/** Unspent outputs one answer of `POST account` names by default, and at most; the others come in further pages. */
+export const MAX_UTXO_LIMIT = 1_000;
+
 export type AddressView = {
   address: string;
   confirmed: number;
@@ -21,6 +24,9 @@ export type UtxoView = {
   height: number | null;
   confirmations: number;
 };
+
+/** An unspent output as the history looks at it: whether a transaction still has one of the wallet. */
+export type HistoryCoin = Pick<UtxoView, 'txid' | 'vout' | 'confirmed'>;
 
 export type HistoryDirection = 'incoming' | 'outgoing' | 'self';
 

@@ -112,6 +112,20 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       });
     });
 
+    it.each([0, 1001, 1.5])('answers 400 UtxoLimitInvalid for utxoLimit %s', async (utxoLimit) => {
+      await expect(call('POST', 'BitcoinRegtest/account', { addresses: [RECEIVE], utxoLimit })).resolves.toEqual({
+        status: 400,
+        body: error(400, 'UtxoLimitInvalid'),
+      });
+    });
+
+    it.each(['', 'x', 'bnVsbA', 'e30'])('answers 400 UtxoCursorInvalid for utxoCursor "%s"', async (utxoCursor) => {
+      await expect(call('POST', 'BitcoinRegtest/account', { addresses: [RECEIVE], utxoCursor })).resolves.toEqual({
+        status: 400,
+        body: error(400, 'UtxoCursorInvalid'),
+      });
+    });
+
     // Without addresses the account answers from the registered descriptors (step 3); here there is none.
     it('answers 404 DescriptorNotRegistered without addresses and without a descriptor', async () => {
       await expect(call('POST', 'BitcoinRegtest/account', {})).resolves.toEqual({
@@ -126,6 +140,8 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       ['a string historyLimit', { addresses: [RECEIVE], historyLimit: '5' }],
       ['a null historyLimit', { addresses: [RECEIVE], historyLimit: null }],
       ['null addresses', { addresses: null }],
+      ['a string utxoLimit', { addresses: [RECEIVE], utxoLimit: '5' }],
+      ['a null utxoCursor', { addresses: [RECEIVE], utxoCursor: null }],
     ])('answers 400 BadRequest for %s', async (_case, body) => {
       const response = await call('POST', 'BitcoinRegtest/account', body);
       expect(response.status).toBe(400);

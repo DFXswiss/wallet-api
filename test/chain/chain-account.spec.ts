@@ -36,7 +36,6 @@ function history(): HistoryRow[] {
   return [
     {
       txid: funding.txid,
-      address: A,
       received: 10_000,
       sent: 0,
       blockHeight: 100,
@@ -46,7 +45,6 @@ function history(): HistoryRow[] {
     },
     {
       txid: spend.txid,
-      address: A,
       received: 0,
       sent: 10_000,
       blockHeight: 105,
@@ -56,7 +54,6 @@ function history(): HistoryRow[] {
     },
     {
       txid: spend.txid,
-      address: B,
       received: 3_000,
       sent: 0,
       blockHeight: 105,
@@ -66,7 +63,6 @@ function history(): HistoryRow[] {
     },
     {
       txid: transfer.txid,
-      address: B,
       received: 0,
       sent: 3_000,
       blockHeight: null,
@@ -76,7 +72,6 @@ function history(): HistoryRow[] {
     },
     {
       txid: transfer.txid,
-      address: A,
       received: 2_500,
       sent: 0,
       blockHeight: null,

@@ -372,6 +372,14 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The history could not be loaded with these settings.',
     retryable: false,
   },
+  UtxoLimitInvalid: {
+    userMessage: 'The coins of this wallet could not be loaded with these settings.',
+    retryable: false,
+  },
+  UtxoCursorInvalid: {
+    userMessage: 'The next coins of this wallet could not be loaded. Please load the wallet again.',
+    retryable: false,
+  },
   TooManyAddresses: {
     userMessage: 'This wallet has asked for too many addresses. Please try again in a few days.',
     retryable: false,
