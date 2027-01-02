@@ -19,7 +19,7 @@ export class BtcValueDto {
   @ApiProperty({ description: 'Source time of the price, ISO 8601.' })
   sourceTime: string;
 
-  @ApiProperty({ description: 'True once the price is older than 60 seconds; it is still answered.' })
+  @ApiProperty({ description: 'True once the price is older than 120 seconds; it is still answered.' })
   stale: boolean;
 
   @ApiProperty({
@@ -34,7 +34,7 @@ export class BtcValueDto {
 // Feature `fiatValues`: 403 `WalletFeatureDisabled` while it is off, before anything else. Public, no session, like
 // `GET /v1/wallet/prices`: the answer is the same for every caller and tells nothing about an account. It reads one
 // table of this service's database (`price_quote`). A fresh answer carries `Cache-Control: public, max-age=<seconds>`
-// (what is left of the 60 seconds), so the CDN may keep it that long; a stale one `no-cache`. Every error, the 403 of
+// (what is left of the 120 seconds), so the CDN may keep it that long; a stale one `no-cache`. Every error, the 403 of
 // the switched-off feature included, carries `no-store` from the exception filter (WalletExceptionFilter; README.md,
 // "Wallet families"), so no cache keeps a refusal.
 @ApiTags('prices')

@@ -43,6 +43,7 @@ const migrations = [
   'src/migrations/1799512100000-DfxSwapIndexes.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
+  'src/migrations/1799535000000-AssetPrice.ts',
   'src/migrations/1799541600000-EvmAccounts.ts',
   'src/migrations/1799548800000-EvmReceive.ts',
   'src/migrations/1799552160000-OpenCryptoPay.ts',
@@ -53,6 +54,7 @@ const migrations = [
   'src/migrations/1799557300000-EvmLiveHeads.ts',
   'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
   'src/migrations/1799561300000-ContactLiveEvents.ts',
+  'src/migrations/1799561500000-AssetReload.ts',
   'src/migrations/1799561600000-BalanceReload.ts',
   'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   'src/migrations/1799573280000-SparkSendWait.ts',
@@ -63,6 +65,7 @@ const migrations = [
   'src/migrations/1799580120000-EvmSend.ts',
   'src/migrations/1799580180000-WaitingRequestBound.ts',
   'src/migrations/1799580240000-WaitingRequestIndexes.ts',
+  'src/migrations/1799581500000-WaystonePortfolio.ts',
 ];
 const files = [
   ...migrations,
@@ -118,6 +121,10 @@ describe('wallet schema safety', () => {
       'price_quote',
       'price_point',
       'price_tick',
+      'price_source',
+      'price_contract_quote',
+      'price_request_day',
+      'price_source_request',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',
@@ -169,9 +176,13 @@ describe('wallet schema safety', () => {
       'deuro_frankencoin_reload',
       'deuro_frankencoin_account',
       'deuro_savings_account',
+      'asset_reload',
       'evm_prepared_payment',
       'evm_outgoing_transaction',
       'balance_reload',
+      'waystone_balance_change',
+      'waystone_address_read',
+      'waystone_portfolio_mark',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
