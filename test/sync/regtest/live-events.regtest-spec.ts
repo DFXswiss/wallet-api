@@ -10,6 +10,8 @@ import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { WalletExceptionFilter } from '../../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../../src/config/wallet-features';
+import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { LiveAddressRequests } from '../../../src/live-events/live-address-requests';
 import { LiveEventsController } from '../../../src/live-events/live-events.controller';
 import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { LiveConnectionSource, poolConnectionSource } from '../../../src/live-events/live-events.listener';
@@ -19,6 +21,7 @@ import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
 import { events, openSse, SseReader } from '../../live-events/live-events.fixtures';
 import { pause, testEnded, throwIfEnded } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
+import { networksWith } from '../../wallet-networks.fixtures';
 import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -85,10 +88,12 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
       controllers: [LiveEventsController],
       providers: [
         { provide: WalletFeatures, useValue: featuresWith({}) },
+        { provide: WalletNetworks, useValue: networksWith() },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: DataSource, useValue: source },
         { provide: LiveConnectionSource, useFactory: poolConnectionSource, inject: [DataSource] },
         LiveEventsHub,
+        { provide: LiveAddressRequests, useValue: { opened: () => undefined } },
         SessionGuard,
         WalletFeatureGuard,
       ],

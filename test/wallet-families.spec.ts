@@ -73,7 +73,11 @@ function addressesWith(families: WalletFamilies) {
   };
   const dataSource = {
     transaction: jest.fn(async (work: (manager: unknown) => Promise<unknown>) =>
-      work({ create: (_entity: unknown, value: unknown) => value, save: async (value: unknown) => value }),
+      work({
+        create: (_entity: unknown, value: unknown) => value,
+        save: async (value: unknown) => value,
+        query: async () => [],
+      }),
     ),
   };
   return {

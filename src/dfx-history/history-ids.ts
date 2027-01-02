@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { WalletFeatures } from '../config/wallet-features';
+import { historyEntries } from './history-source';
 
 /** An opaque history id: `h-` and 16 random bytes in base64url (README.md, "History ids"). */
 export const OPAQUE_HISTORY_ID = /^h-[A-Za-z0-9_-]{22}$/;
@@ -84,19 +85,28 @@ export class HistoryIds {
   }
 
   /**
-   * The id in `wallet_history_entry` of the entry an opaque id of the account names, or undefined for an unknown id. A
-   * chain transaction that is part of a DFX entry (or of an entry of the fiat balance) has no entry of its own: its id
-   * names the entry that holds it. A known id without an entry (a transaction the sync service has not matched yet)
-   * answers its key, which no entry has.
+   * The id among the stored entries ({@link historyEntries}) of the entry an opaque id of the account names, or
+   * undefined for an unknown id. A chain transaction that is part of a DFX entry (or of an entry of the fiat balance)
+   * has no entry of its own: its id names the entry that holds it. So does the id of a payment of the Spark wallet that
+   * became part of a swap (`joined`, only while the feature `dfxSwap` is on: without it every payment has its own entry).
+   * A known id without an entry (a transaction the sync service has not matched yet) answers its key, which no entry has.
    */
   async entryId(walletAccountId: string, id: string): Promise<string | undefined> {
     const key = await this.key(walletAccountId, id);
+    if (key?.startsWith('s-') && this.features.isEnabled('dfxSwap')) {
+      const [swap]: { id: string }[] = await this.db.query(
+        `SELECT "id" FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1 AND $2 = ANY("joined")
+         ORDER BY "time" DESC, "id" DESC LIMIT 1`,
+        [walletAccountId, key],
+      );
+      return swap?.id ?? key;
+    }
     const chain = key === undefined ? null : /^c-([A-Za-z0-9_]+)-([A-Za-z0-9_-]+)$/.exec(key);
     if (!chain) {
       return key;
     }
     const [row]: { id: string }[] = await this.db.query(
-      `SELECT "id" FROM "wallet_history_entry"
+      `SELECT "id" FROM ${historyEntries(this.features.isEnabled('dfxSwap'))} "history"
        WHERE "wallet_account_id" = $1 AND ("id" = $2 OR "entry" -> 'chainTxIds' @> $3::jsonb)
        ORDER BY ("id" = $2) DESC, "time" DESC, "id" DESC LIMIT 1`,
       [walletAccountId, key, JSON.stringify([{ networkId: chain[1], txId: chain[2] }])],

@@ -12,6 +12,8 @@ export type WalletErrorBody = {
   retryable?: boolean;
   /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
   prepareId?: string;
+  /** For `PaymentUnresolved`: the OpenCryptoPay payment that one belongs to, when it does. */
+  openCryptoPayId?: string;
   /**
    * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
    * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
@@ -42,27 +44,34 @@ export type WalletErrorBody = {
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
-  /** For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). */
+  /** For a code answered with a sentence of its own for one reason: that reason (`WALLET_ERROR_REASONS`). */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
   index?: number;
   /** For `ContactAddressDuplicate`: the contact of the same account that holds the address already. */
   contact?: { id: string; name: string };
+  /** For `InsufficientFunds` of an EVM network: the asset, and amounts in its smallest unit. */
+  assetId?: string;
+  required?: string;
+  available?: string;
+  missing?: string;
 };
 
 /** The reasons of a code that has a sentence of its own for one of them (`WALLET_ERROR_REASONS`). */
 export type WalletErrorReason = keyof typeof WALLET_ERROR_REASONS;
 
 /**
- * Fields an error may carry besides its code: `prepareId` (`PaymentUnresolved`), `min` and `max` of
+ * Fields an error may carry besides its code: `prepareId` and `openCryptoPayId` (`PaymentUnresolved`), `min` and `max` of
  * `FeeRateOutOfRange` (`min` also of `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a
  * block; cancel: the live version), `packageFee` of `FeeExceedsAmount`, `retryAfter`, `sendId` (`SparkInvoiceSendOpen`:
  * the Spark send that holds the invoice), `reason` (a reason of `WALLET_ERROR_REASONS`, whose sentence replaces
- * the code's), `index` (the refused address of a contact) and `contact` (`ContactAddressDuplicate`: the contact of the
- * account that holds the address).
+ * the code's), `index` (the refused address of a contact), `contact` (`ContactAddressDuplicate`: the contact of the
+ * account that holds the address), and `assetId`, `required`, `available` and `missing` (`InsufficientFunds` of an EVM
+ * network).
  */
 export type WalletErrorDetails = {
   prepareId?: string;
+  openCryptoPayId?: string;
   min?: number;
   max?: number;
   replacedBy?: string;
@@ -72,6 +81,10 @@ export type WalletErrorDetails = {
   reason?: WalletErrorReason;
   index?: number;
   contact?: { id: string; name: string };
+  assetId?: string;
+  required?: string;
+  available?: string;
+  missing?: string;
 };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
@@ -146,6 +159,19 @@ export const WalletErrors = {
   // An LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
   // section 4): the same code, with the reason and its own sentence.
   destinationHostNotAllowed: () => walletError(400, 'DestinationUnsupported', { reason: 'hostNotAllowed' }),
+  // The destinations of the EVM networks (docs/evm-foundation.md, section 10), each with its reason and sentence.
+  destinationNotAPayment: () => walletError(400, 'DestinationUnsupported', { reason: 'notAPayment' }),
+  destinationNameNotSupported: () => walletError(400, 'DestinationUnsupported', { reason: 'nameNotSupported' }),
+  destinationAssetNotListed: () => walletError(400, 'DestinationUnsupported', { reason: 'assetNotListed' }),
+  destinationEvmAddressInvalid: () => walletError(400, 'DestinationInvalid', { reason: 'evmAddressInvalid' }),
+  // The payments of the EVM networks (docs/evm-foundation.md, section 10): codes of Bitcoin, whose sentences name it.
+  evmAmountInvalid: () => walletError(400, 'AmountInvalid', { reason: 'evmAmountInvalid' }),
+  evmBroadcastRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmBroadcastRejected' }),
+  evmReplacementRejected: () => walletError(422, 'BroadcastRejected', { reason: 'evmReplacementRejected' }),
+  evmChainSyncStale: () => walletError(503, 'ChainSyncStale', { reason: 'evmChainSyncStale' }),
+  evmPaymentNotBroadcast: () => walletError(409, 'PaymentNotBroadcast', { reason: 'evmPaymentNotBroadcast' }),
+  evmPaymentCancelled: () => walletError(409, 'PaymentCancelled', { reason: 'evmPaymentCancelled' }),
+  evmPrepareNotFound: () => walletError(404, 'PrepareNotFound', { reason: 'evmPrepareNotFound' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),
   destinationExpired: () => walletError(400, 'DestinationExpired'),
 };

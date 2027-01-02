@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { KeySets1799500000000 } from '../../src/migrations/1799500000000-KeySets';
+import { KeySets1799581200000 } from '../../src/migrations/1799581200000-KeySets';
+import { KeySetIndexes1799581260000 } from '../../src/migrations/1799581260000-KeySetIndexes';
 import { cosigners, ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { freshSchema } from './support/database';
 
@@ -20,19 +21,26 @@ const present = async (source: DataSource) =>
     await source.query(
       `SELECT (SELECT count(*)::int FROM information_schema.columns
                WHERE ("table_name", "column_name") IN (('account_wallet_binding', 'descriptor_id'),
+                 ('key_proof_challenge', 'blockchain'), ('key_proof_challenge', 'descriptor'),
                  ('btc_wallet_descriptor', 'first_scanned_at'), ('btc_wallet_descriptor', 'removed_at'),
                  ('btc_watched_address', 'multisig_keys'), ('btc_watched_address', 'multisig_waiting'))) AS "columns",
          (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_watched_address_multisig_waiting',
             'IDX_btc_watched_address_multisig_free', 'IDX_btc_utxo_key_spent')) AS "indexes",
-         (SELECT count(*)::int FROM pg_trigger WHERE "tgname" LIKE 'multisig_address_%') AS "triggers",
-         (SELECT count(*)::int FROM pg_proc WHERE "proname" = 'multisig_address_waiting') AS "functions",
+         (SELECT count(*)::int FROM pg_trigger
+          WHERE "tgname" LIKE 'multisig_address_%' OR "tgname" LIKE 'key_set_%') AS "triggers",
+         (SELECT count(*)::int FROM pg_proc
+          WHERE "proname" = 'multisig_address_waiting' OR "proname" LIKE 'key_set_%') AS "functions",
+         (SELECT count(*)::int FROM pg_constraint
+          WHERE "conrelid" = 'btc_watched_address'::regclass AND NOT "convalidated") AS "unvalidated",
+         (SELECT count(*)::int FROM pg_constraint
+          WHERE "conname" IN ('CHK_key_proof_challenge_subject', 'FK_key_proof_challenge_account')) AS "subjects",
          (SELECT count(*)::int FROM pg_tables WHERE "tablename" = 'account_wallet_held_address') AS "tables",
          (SELECT array_agg("conname"::text ORDER BY "conname") FROM pg_constraint
           WHERE "conrelid" = 'account_wallet_binding'::regclass) AS "constraints"`,
     )
   )[0];
 
-describe('migration KeySets1799500000000', () => {
+describe('the migrations KeySets1799581200000 and KeySetIndexes1799581260000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -112,7 +120,7 @@ describe('migration KeySets1799500000000', () => {
     expect(await mayDelete(source, SYNC_ROLE, 'btc_wallet_descriptor')).toBe(true);
   });
 
-  it('lets wallet_api alone keep the addresses another wallet holds, and drops them with their wallet', async () => {
+  it('lets both roles keep the addresses another wallet holds, and drops them with their wallet', async () => {
     const may = async (role: string) =>
       (
         await source.query(
@@ -122,7 +130,7 @@ describe('migration KeySets1799500000000', () => {
         )
       )[0];
     expect(await may(API_ROLE)).toEqual({ read: true, add: true });
-    expect(await may(SYNC_ROLE)).toEqual({ read: false, add: false });
+    expect(await may(SYNC_ROLE)).toEqual({ read: true, add: true });
     const hold = (publicKey: string) =>
       source.query(`INSERT INTO "account_wallet_held_address" VALUES ($1, 0, 3, 'held', $2)`, [WALLET, publicKey]);
     await expect(hold('ab')).rejects.toThrow('CHK_account_wallet_held_address_public_key');
@@ -144,6 +152,29 @@ describe('migration KeySets1799500000000', () => {
     await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [first]);
     await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [WALLET]);
     expect(await source.query(`SELECT * FROM "account_wallet_binding"`)).toEqual([]);
+  });
+
+  it('takes a challenge for a wallet or for a key set, and removes it with the account', async () => {
+    const challenge = (walletId: string | null, blockchain: string | null, descriptor: string | null) =>
+      source.query(
+        `INSERT INTO "key_proof_challenge" ("wallet_account_id", "wallet_id", "blockchain", "descriptor", "nonce",
+           "expires_at") VALUES ($1, $2, $3, $4, $5, now())`,
+        [ACCOUNT, walletId, blockchain, descriptor, '0a'.repeat(16)],
+      );
+    for (const subject of [
+      [null, null, null],
+      [WALLET, REGTEST, 'wsh(x)'],
+      [WALLET, REGTEST, null],
+      [null, null, 'wsh(x)'],
+    ] as const) {
+      await expect(challenge(...subject)).rejects.toThrow('CHK_key_proof_challenge_subject');
+    }
+    await challenge(WALLET, null, null);
+    await challenge(null, REGTEST, 'wsh(x)');
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [WALLET]);
+    expect(await source.query(`SELECT "descriptor" FROM "key_proof_challenge"`)).toEqual([{ descriptor: 'wsh(x)' }]);
+    await source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [ACCOUNT]);
+    expect(await source.query(`SELECT 1 FROM "key_proof_challenge"`)).toEqual([]);
   });
 
   it('keeps for the addresses of a key set, and for no other, whether they wait', async () => {
@@ -201,12 +232,16 @@ describe('migration KeySets1799500000000', () => {
     const before = await present(source);
     const runner = source.createQueryRunner();
     try {
-      await new KeySets1799500000000().down(runner);
+      await new KeySetIndexes1799581260000().down(runner);
+      expect(await present(source)).toEqual({ ...before, indexes: 0 });
+      await new KeySets1799581200000().down(runner);
       expect(await present(source)).toEqual({
         columns: 0,
         indexes: 0,
         triggers: 0,
         functions: 0,
+        unvalidated: 0,
+        subjects: 0,
         tables: 0,
         constraints: ['FK_account_wallet_binding_wallet', 'PK_account_wallet_binding', 'UQ_account_wallet_binding_key'],
       });
@@ -218,12 +253,26 @@ describe('migration KeySets1799500000000', () => {
         expect(await mayDelete(source, API_ROLE, table)).toBe(false);
       }
       expect(await mayDelete(source, SYNC_ROLE, 'btc_wallet_descriptor')).toBe(false);
-      await new KeySets1799500000000().up(runner);
+      await new KeySets1799581200000().up(runner);
+      // The first one reads no row of the addresses.
+      expect(await present(source)).toEqual({ ...before, indexes: 0, unvalidated: 1 });
+      expect(await waiting('multisig')).toEqual({ waiting: null, keys: null });
+      await new KeySetIndexes1799581260000().up(runner);
+      // Repeatable: it finds nothing left to do.
+      await new KeySetIndexes1799581260000().up(runner);
     } finally {
       await runner.release();
     }
     expect(await present(source)).toEqual(before);
-    expect(before).toMatchObject({ columns: 5, indexes: 3, triggers: 2, functions: 1, tables: 1 });
+    expect(before).toMatchObject({
+      columns: 7,
+      indexes: 3,
+      triggers: 4,
+      functions: 3,
+      unvalidated: 0,
+      subjects: 2,
+      tables: 1,
+    });
     // The first scan of a key set stored before ended when it was scanned; its addresses wait for their keys and belong
     // to no account that asked for them.
     expect(

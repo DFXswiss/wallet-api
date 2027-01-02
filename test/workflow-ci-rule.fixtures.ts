@@ -30,7 +30,6 @@ export const RELEASE_STATUS_NAMES = [
   'release gate',
   'release gate / light checks',
   'release gate / heavy test runs',
-  'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
   'release gate / response times',

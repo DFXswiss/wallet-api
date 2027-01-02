@@ -2,14 +2,29 @@ import { JobStateStore } from './job-state.store';
 import { SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 
-/** What a run reports: the lag of the data it keeps, in seconds, when the job knows it. */
-export type JobResult = { lagSeconds?: number } | void;
+/**
+ * What a run reports: the lag of the data it keeps, in seconds, when the job knows it. `partial` is a run that did only
+ * a part of the job's work, between two whole ones: it is no success of the job, so the last success, the last error and
+ * the health stay those of the last whole run.
+ */
+export type JobResult = { lagSeconds?: number; partial?: boolean } | void;
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
   name: string;
   intervalMs: number;
   run(): Promise<JobResult>;
+  /**
+   * For a job with work that takes many runs, or one long run, before its data is complete (the subscriptions after a
+   * start): Unix milliseconds of the last advance while such work is open, null otherwise. While it is open, the last
+   * advance decides on the job's health instead of its last success.
+   */
+  advancedAt?(): number | null;
+  /**
+   * A job no other part of the service depends on (`independentModule`): while it does not succeed, `/health` is
+   * `degraded`, never `unhealthy`, so the container platform keeps the service and its other jobs running.
+   */
+  independent?: boolean;
 };
 
 export type JobHealth = {
@@ -17,9 +32,11 @@ export type JobHealth = {
   lastSuccessAt: string | null;
   lastError: string | null;
   healthy: boolean;
+  /** Present for a job no other part of the service depends on (`SyncJob.independent`). */
+  independent?: true;
 };
 
-type Timers = {
+export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 };
@@ -33,7 +50,8 @@ type JobSlot = {
   lastError: string | null;
 };
 
-const realTimers: Timers = {
+/** Timers that never keep the process alive. */
+export const realTimers: Timers = {
   setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
   clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };
@@ -97,7 +115,10 @@ export class JobRunner {
     await Promise.all([...this.slots.values()].map((slot) => slot.running));
   }
 
-  /** Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start. */
+  /**
+   * Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start; a job with open
+   * long work (`advancedAt`) while that work advanced within the same time.
+   */
   health(): JobHealth[] {
     const now = this.now();
     return [...this.slots.values()].map(({ job, lastSuccessAt, lastError }) => {
@@ -106,7 +127,8 @@ export class JobRunner {
         job: job.name,
         lastSuccessAt: lastSuccessAt === null ? null : new Date(lastSuccessAt).toISOString(),
         lastError,
-        healthy: now - (lastSuccessAt ?? this.startedAt) <= limit,
+        healthy: now - (job.advancedAt?.() ?? lastSuccessAt ?? this.startedAt) <= limit,
+        ...(job.independent ? { independent: true as const } : {}),
       };
     });
   }
@@ -135,6 +157,13 @@ export class JobRunner {
     await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
     try {
       const result = await slot.job.run();
+      if (result && result.partial) {
+        this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', {
+          job: name,
+          result: 'partial',
+        });
+        return;
+      }
       const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
       slot.lastSuccessAt = this.now();
       slot.lastError = null;

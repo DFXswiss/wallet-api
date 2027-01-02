@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
+import { storeKeyAddresses } from '../bitcoin/chain/account-key-address';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
@@ -80,6 +81,9 @@ export type CandidateState = {
   confirmed: number;
   unconfirmed: number;
 };
+
+/** Addresses this service derived, and the id of the account key they come from (`accountKeyId`). */
+export type DerivedByKey = { keyId: string; addresses: readonly string[] };
 
 /** Why a write stored nothing. */
 export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
@@ -200,11 +204,16 @@ export class WalletsStore {
     return rows.map((row) => ({ ...row, used: row.used && row.visible }));
   }
 
-  /** Stores that the first scan of these `xpub` wallets ended; an earlier mark stays. */
+  /**
+   * Stores that the first scan of these `xpub` wallets ended; an earlier mark stays. The rows are locked in the order of
+   * their ids, so two requests of the account never wait for each other in a circle.
+   */
   async markScanned(walletAccountId: string, ids: readonly string[]): Promise<void> {
     await this.dataSource.query(
-      `UPDATE "account_wallet" SET "scanned_at" = now()
-       WHERE "wallet_account_id" = $1 AND "id" = ANY($2::uuid[]) AND "scanned_at" IS NULL`,
+      `UPDATE "account_wallet" SET "scanned_at" = now() WHERE "id" IN (
+         SELECT "id" FROM "account_wallet"
+         WHERE "wallet_account_id" = $1 AND "id" = ANY($2::uuid[]) AND "scanned_at" IS NULL
+         ORDER BY "id" FOR NO KEY UPDATE)`,
       [walletAccountId, ids],
     );
   }
@@ -219,19 +228,33 @@ export class WalletsStore {
     return row;
   }
 
-  /** A challenge for a proof of the key of exactly this registration ({@link createProofChallenge}). */
-  createProofChallenge(
+  /**
+   * Stores a new challenge for a proof of the `xpub` wallet, valid for `lifetimeSeconds` by the database clock. It belongs
+   * to the wallet and is removed with it. With {@link MAX_OPEN_PROOF_CHALLENGES} open ones of the account it stores
+   * nothing and answers the seconds until the first of them expires; `not-found` when the wallet was deleted meanwhile.
+   * Under the account's lock of its wallets, so parallel requests cannot pass the limit and the wallet stays.
+   */
+  async createProofChallenge(
     walletAccountId: string,
-    blockchain: string,
-    descriptor: string,
+    walletId: string,
     lifetimeSeconds: number,
-  ): Promise<ProofChallenge | { retryAfter: number }> {
-    return createProofChallenge(this.dataSource, { walletAccountId, blockchain, descriptor }, lifetimeSeconds);
+  ): Promise<ProofChallenge | { retryAfter: number } | 'not-found'> {
+    return this.dataSource.transaction(async (manager) => {
+      await lockWallets(manager, walletAccountId);
+      const found: unknown[] = await manager.query(
+        `SELECT 1 FROM "account_wallet" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+        [walletId, walletAccountId],
+      );
+      if (found.length === 0) {
+        return 'not-found';
+      }
+      return createProofChallenge(manager, { walletAccountId, walletId }, lifetimeSeconds);
+    });
   }
 
-  /** The nonce of an open challenge of the account for exactly this registration, or undefined. */
-  proofNonce(walletAccountId: string, wallet: XpubWalletRow, challengeId: string): Promise<string | undefined> {
-    return proofNonce(this.dataSource, { ...wallet, walletAccountId }, challengeId);
+  /** The nonce of an open challenge of exactly this wallet of the account, or undefined. */
+  proofNonce(walletAccountId: string, walletId: string, challengeId: string): Promise<string | undefined> {
+    return proofNonce(this.dataSource, { walletAccountId, walletId }, challengeId);
   }
 
   /**
@@ -254,7 +277,7 @@ export class WalletsStore {
       if (found.length === 0) {
         return 'not-found';
       }
-      if (!(await useProofChallenge(manager, { ...wallet, walletAccountId }, challengeId))) {
+      if (!(await useProofChallenge(manager, { walletAccountId, walletId: wallet.id }, challengeId))) {
         return 'challenge-invalid';
       }
       await bindDeviceAccount(manager, { ...wallet, walletAccountId });
@@ -269,7 +292,8 @@ export class WalletsStore {
    */
   async topUpXpubWallets(walletAccountId: string, cap: number, derived = new RequestAddresses()): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
-      `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub' ORDER BY "created_at", "id"`,
+      `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub'
+       ORDER BY "created_at", "id"`,
       [walletAccountId],
     );
     const stopped = new Set<string>();
@@ -280,6 +304,29 @@ export class WalletsStore {
       }
     }
     return stopped;
+  }
+
+  /**
+   * Stores which key derives these addresses before the caller hands one of them out, for an address no row of the wallet
+   * holds: the one after a transaction that came between the top-up and the read, or one another wallet of the account
+   * holds. It is committed with the end of what others had prepared from them (`releaseForeignPrepares`), so the account
+   * the key is bound to owns the address before anybody learns it. Nothing is written for addresses stored already.
+   */
+  async storeDerived(blockchain: string, { keyId, addresses }: DerivedByKey): Promise<void> {
+    const missing: { address: string }[] = await this.dataSource.query(
+      `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+       WHERE NOT EXISTS (SELECT 1 FROM "account_key_address" k
+                         WHERE k."blockchain" = $1 AND k."address" = a."address")`,
+      [blockchain, addresses],
+    );
+    if (missing.length === 0) {
+      return;
+    }
+    const list = missing.map((row) => row.address);
+    await this.dataSource.transaction(async (manager) => {
+      await storeKeyAddresses(manager, blockchain, keyId, list);
+      await releaseForeignPrepares(manager, blockchain, keyId, list);
+    });
   }
 
   /** The number of the account's watch-only wallets (`xpub` and `address`), read in `manager`. */
@@ -479,18 +526,28 @@ export class WalletsStore {
    * service refused for its long history (`refusedForHistory`, more history entries than it follows) is never synced
    * again and its transactions are deleted: it is no longer `syncing` and makes its group `refused` (used), whether it
    * was refused before or after the account saw it. The refusal is a property of the address that every account asking
-   * for it gets, so it tells nothing about another account.
+   * for it gets, so it tells nothing about another account. `keys` names the groups whose key can be bound to an account:
+   * which key derives their addresses is stored before they are requested (`storeKeyAddresses`), so they belong to that
+   * account from now on, whoever asked for them, and what others had prepared from them ends.
    */
   async candidateStates(
     walletAccountId: string,
     blockchain: string,
     groups: readonly (readonly string[])[],
     cap: number,
+    keys: readonly DerivedByKey[],
   ): Promise<CandidateState[] | 'too-many-addresses'> {
     const all = [...new Set(groups.flat())];
-    const requested = await this.dataSource.transaction((manager) =>
-      requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap),
-    );
+    const requested = await this.dataSource.transaction(async (manager) => {
+      for (const { keyId, addresses } of keys) {
+        await storeKeyAddresses(manager, blockchain, keyId, addresses);
+      }
+      const rows = await requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap);
+      for (const { keyId, addresses } of keys) {
+        await releaseForeignPrepares(manager, blockchain, keyId, addresses);
+      }
+      return rows;
+    });
     if (!requested) {
       return 'too-many-addresses';
     }
@@ -556,9 +613,11 @@ export class WalletsStore {
    * account, like the delete of an imported seed. The account's requests of the fixed addresses stay and expire as usual.
    * A bound device account goes with its binding and the ownership of its addresses, and is refused (`payment-pending`)
    * while a payment of it is prepared and can still be submitted, or is queued: one stored for it, or one the account
-   * prepared from its addresses before the proof (`spendWallet`). What others had prepared from its addresses is ended
-   * before the binding goes (`releaseForeignPrepares`), so it stays ended without it. The row of the binding is locked, so
-   * no other account moves the key away in between.
+   * prepared from its addresses before the proof (`spendWallet`). What others had prepared from its addresses stays
+   * blocked: the deletion of the binding leaves the work to end it for good in this transaction (trigger `key_unbound`),
+   * the row of work blocks it from the commit on (`blockedByRemoval`), and the job `.releases` of the sync service ends it
+   * and takes the row away. So the request does not wait for it, whatever the number of addresses. The row of the binding
+   * is locked, so no other account moves the key away in between.
    */
   async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean | 'payment-pending'> {
     return this.dataSource.transaction(async (manager) => {
@@ -569,8 +628,8 @@ export class WalletsStore {
       // The wallet lock as well, which a top-up of an xpub wallet holds while it adds addresses (no path takes the two
       // in the other order).
       await lockWallets(manager, walletAccountId);
-      const [binding]: { blockchain: string; keyId: string }[] = await manager.query(
-        `SELECT "blockchain", "key_id" AS "keyId" FROM "account_wallet_binding"
+      const [binding]: { blockchain: string }[] = await manager.query(
+        `SELECT "blockchain" FROM "account_wallet_binding"
          WHERE "wallet_id" = $1 AND "wallet_account_id" = $2 FOR UPDATE`,
         [id, walletAccountId],
       );
@@ -591,7 +650,6 @@ export class WalletsStore {
         if (pending.length > 0) {
           return 'payment-pending';
         }
-        await releaseForeignPrepares(manager, binding.blockchain, binding.keyId);
       }
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(

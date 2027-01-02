@@ -1,6 +1,8 @@
+import type { BalanceReloadSource } from '../balances/balance-reloads';
 import type { JobResult } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
+import { AddressReloads } from './address-reloads';
 import type { BitcoinChainConfig } from './bitcoin-config';
 import {
   AddressSync,
@@ -30,6 +32,8 @@ import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS
 import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
 import { ElectrumDisconnectedError, ElectrumError, ElectrumTimeoutError } from './electrum-client';
+import { GROUPS_PER_STAGE, SUBSCRIPTIONS_AT_ONCE } from './electrum-connection';
+import { SubscriptionProgress } from './subscription-progress';
 
 /** The JSON-RPC error code of a method the server does not know: an Electrum server without the fee histogram. */
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
@@ -37,17 +41,24 @@ const JSON_RPC_METHOD_NOT_FOUND = -32601;
 /** The part of the Electrum connection the sync uses. */
 export type ElectrumApi = {
   readonly connected: boolean;
-  /** Whether a connect is still subscribing every wanted scripthash again. */
+  /** The number of the current connection; a new one starts with nothing subscribed. */
+  readonly connects: number;
+  /** How many scripthashes the server confirmed on the current connection. */
+  readonly subscribed: number;
+  /** Whether a connect is still subscribing its stage of the wanted scripthashes again. */
   readonly resubscribing: boolean;
   readonly tip: { height: number; hex: string } | undefined;
   request<T>(method: string, params?: readonly unknown[]): Promise<T>;
-  /** One at a time; none is sent once `stop` answers true, and the rest stays wanted but not subscribed. */
+  /**
+   * In groups, one after the other; none is sent once `stop` (asked before each group) answers true, and the rest stays
+   * wanted but not subscribed.
+   */
   subscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<Map<string, string | null>>;
   /** One at a time; none is sent once `stop` answers true, and the rest is unwatched all the same. */
   unsubscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<void>;
   isSubscribed(scripthash: string): boolean;
   unwatch(scripthash: string): void;
-  /** Every scripthash the connection keeps subscribed (and subscribes again after a reconnect). */
+  /** Every scripthash the connection keeps (subscribed now, or to be subscribed again). */
   watched(): string[];
 };
 
@@ -212,9 +223,9 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T
 export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
   /**
-   * Scripthashes whose subscription failed: one the server refused in the batch of an address run goes back to
-   * probation in that same run, without counting a failure, and one that timed out there becomes a suspect
-   * (`demoteSubscribeFailures` in the `finally` of `syncConfirmedAddresses`); one that failed at a (re)connect waits for
+   * Scripthashes whose subscription failed: one the server refused in the stage of an address run goes back to
+   * probation in that same run, without counting a failure, and one that timed out alone there becomes a suspect
+   * (`demoteSubscribeFailures` in the `finally` of `subscribeStage`); one that failed at a (re)connect waits for
    * the next address run. The subscription that confirms an address after its read on probation, and the one of a
    * decision on a suspect, book the failure instead (`confirmAddress`, `judgeSuspects`).
    */
@@ -233,8 +244,8 @@ export class BitcoinChainSync {
    * a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
    * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
-   * probe, no gap round. A batch subscription or an unsubscribe of the expiry goes out one at a time and stops before
-   * its next one (`stop` of the connection); the one already sent cannot be withdrawn.
+   * probe, no gap round. The subscriptions of a stage go out group by group and the unsubscribes of the expiry one at a
+   * time, and both stop before the next one (`stop` of the connection); what is already sent cannot be withdrawn.
    */
   private runTimedOut = false;
   /**
@@ -243,13 +254,32 @@ export class BitcoinChainSync {
    */
   private firstTimeout: string | undefined;
   private readonly descriptors = new Map<string, RegisteredDescriptor>();
+  /**
+   * Whether `unsubscribed` holds every confirmed address that is not subscribed on the connection `loadedFor` (its
+   * number). False after a start and after everything that can leave an address confirmed but not subscribed; the next
+   * pass then loads every confirmed address again.
+   */
   private loadedAll = false;
+  private loadedFor = 0;
+  /** The scripthashes of confirmed addresses still to subscribe, one stage per pass (`subscribeStage`). */
+  private unsubscribed: string[] = [];
+  /** Whether the last pass ended its stage with the server working and no timeout or reconnect in the way. */
+  private stageDone = false;
+  /** Whether the last pass read a whole `PROBE_BATCH` on probation, so more addresses may wait. */
+  private probesLeft = false;
+  /** Whether a pass of the run left addresses it was to read (`syncRows`). */
+  private rowsLeft = false;
+  private readonly progress = new SubscriptionProgress();
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
   /** Requests made after this time are checked for a sync since (`requestedSinceSync`); null: all of them. */
   private requestCursor: Date | null = null;
+  /** Whether a rollback left addresses to be read again that no address pass has looked for yet. */
+  private rolledBack = false;
   private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
+  /** The reloads of the balances accounts asked for, and which of their addresses are still to be read. */
+  private readonly reloads: AddressReloads;
 
   constructor(
     private readonly chain: BitcoinChainConfig,
@@ -264,7 +294,10 @@ export class BitcoinChainSync {
     private readonly addressElectrumOf: () => ElectrumApi = electrumOf,
     /** The connection of the addresses on probation; the same as `addressElectrumOf` when there is no own one. */
     private readonly probeElectrumOf: () => ElectrumApi = addressElectrumOf,
-  ) {}
+    balanceReloads?: BalanceReloadSource,
+  ) {
+    this.reloads = new AddressReloads(store, balanceReloads);
+  }
 
   get blockchain(): string {
     return this.chain.network.blockchain;
@@ -305,6 +338,7 @@ export class BitcoinChainSync {
    */
   onSubscribeFailed(scripthash: string, error: Error): void {
     this.subscribeFailures.set(scripthash, error);
+    this.progress.decided();
     if (error instanceof ElectrumTimeoutError) {
       // Also reported by `onTimeout`, before this; the run sends nothing more from now on.
       this.noteTimeout(timeoutKey(SUBSCRIBE, [scripthash]));
@@ -318,6 +352,45 @@ export class BitcoinChainSync {
    */
   onTimeout(method: string, params: readonly unknown[]): void {
     this.noteTimeout(timeoutKey(method, params));
+  }
+
+  /**
+   * Further subscriptions on the address connection, the only one with subscriptions. More to come after a group: the
+   * subscriptions are open (again), from the first group of a reconnect on.
+   */
+  onSubscribed(connects: number, subscribed: number): void {
+    if (subscribed < this.addressElectrum.watched().length) {
+      this.progress.begin();
+    }
+    this.progress.subscribed(connects, subscribed);
+  }
+
+  /** While subscriptions are open: when they last advanced (`SubscriptionProgress`); null otherwise. */
+  get subscriptionsAdvancedAt(): number | null {
+    return this.progress.advancedAt;
+  }
+
+  /**
+   * The subscriptions for `/health`: `subscribed` of `total` confirmed addresses, degraded while some are not subscribed,
+   * with `advancedAt`, the time of the last advance, while a start or a reconnect with more than one group subscribes
+   * them (null otherwise). `total` is null before the first pass has read the addresses. Reads the memory only.
+   */
+  subscriptionHealth(): HealthCheck {
+    const name = `bitcoin.${this.blockchain}.subscriptions`;
+    const { subscribed } = this.addressElectrum;
+    const { advancedAt, total } = this.progress;
+    const wanted = this.addressElectrum.watched().length;
+    if (advancedAt === null && subscribed >= wanted) {
+      return { name, status: 'ok', subscribed, total: subscribed };
+    }
+    return {
+      name,
+      status: 'degraded',
+      reason: 'subscribing the addresses',
+      subscribed,
+      total: total === null ? null : Math.max(total, wanted, subscribed),
+      advancedAt: advancedAt === null ? null : new Date(advancedAt).toISOString(),
+    };
   }
 
   /** Records a timeout: the first one of a run is the only one that can be its address's own. */
@@ -373,6 +446,7 @@ export class BitcoinChainSync {
       return;
     }
     this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history lookup timed out' });
+    this.progress.decided();
     this.addressElectrum.unwatch(hash);
     this.suspects.delete(hash);
     this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
@@ -521,6 +595,7 @@ export class BitcoinChainSync {
       return;
     }
     const addresses = await this.store.rollback(forkHeight);
+    this.rolledBack = true;
     this.metrics.inc('wallet_sync_bitcoin_reorgs_total', 'Reorgs detected and rolled back.', this.labels);
     this.log.warn('reorg rolled back', {
       blockchain: this.blockchain,
@@ -647,7 +722,10 @@ export class BitcoinChainSync {
 
   /**
    * One run of the address work: first the confirmed addresses (synced before, not failed since) on the address
-   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. An address on
+   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection; a full batch
+   * triggers the next run for the rest. A round subscribes
+   * at most one stage of the confirmed addresses (`subscribeStage`); while some are left, the run triggers the next one,
+   * so after a start with many addresses a newly requested one is read after a stage, not after all of them. An address on
    * probation whose read or confirming subscription times out, and an address that fails otherwise while the server
    * answers the control request, is quarantined and counted, not a failure of the run. A confirmed address whose read or
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
@@ -659,8 +737,8 @@ export class BitcoinChainSync {
    * sends no further request to the server, which may still be busy with that lookup: no expiry,
    * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
    * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,
-   * so it extends its gap); a batch subscription or an unsubscribe of the expiry, sent one at a time, stops before its
-   * next one. The
+   * so it extends its gap); the subscriptions of a stage and the unsubscribes of the expiry stop before the next group
+   * or the next one. The
    * status hashes the run took go back to the next run (`endAfterTimeout`), and a suspect whose decision was cut short
    * stays a suspect. While a connection resubscribes after a reconnect, no read whose timeout would be booked at once
    * (on probation, in a decision) is sent: the pass ends, nothing is booked, and the address waits for a later run.
@@ -676,18 +754,33 @@ export class BitcoinChainSync {
    * failed control request while refused batch subscriptions are
    * handled fails nothing: nothing is booked, every confirmed address is loaded again, and the run goes on. A timeout
    * closes its connection. After a timed-out read or decision the remaining addresses of that connection wait for the
-   * next run, and the run does not fail; a timed-out subscription fails its scripthash, and the other subscriptions
-   * still open on that connection are lost, which fails the run. After a failed run every confirmed address is loaded
-   * again, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address write, never
-   * for the whole run, so the tip runs in between.
+   * next run, and the run does not fail; a timed-out subscription that was sent alone fails its scripthash, and the
+   * other subscriptions still open on that connection are lost, which fails the run. The timeout of a group of several
+   * subscriptions names no address: the whole group is lost, which fails the run, and the connection sends each of them
+   * alone from then on. After a failed run every confirmed address is loaded again, and so it is on every new
+   * connection, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address write, never
+   * for the whole run, so the tip runs in between. First of all the run takes up the reloads of the balances accounts
+   * asked for (`AddressReloads`), before it asks the server anything; their confirmed addresses are read after everything
+   * else (`readReloads`), where a change goes first, and the others by the probe.
+   *
+   * `requestedSince` is the time of the earliest request that left work for this run (`BitcoinStore.requestWork`), null
+   * without one: the run looks at the requests from there on, also when their transaction ended so late that an earlier
+   * run went past that time without seeing them.
    */
-  async syncAddresses(): Promise<void> {
+  async syncAddresses(requestedSince: Date | null = null): Promise<void> {
+    await this.reloads.look();
+    if (requestedSince && this.requestCursor && requestedSince <= this.requestCursor) {
+      // The time has microseconds in the database and milliseconds here, and the cursor itself is left out.
+      this.requestCursor = new Date(requestedSince.getTime() - 1);
+    }
     if (!this.addressElectrum.connected) {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
     // A subscription that timed out before the run (at a reconnect) counts for it; none of them is this run's own.
     this.runTimedOut = [...this.subscribeFailures.values()].some((error) => error instanceof ElectrumTimeoutError);
     this.firstTimeout = undefined;
+    this.probesLeft = false;
+    this.rowsLeft = false;
     if (!this.runTimedOut) {
       // Unsubscribes expired addresses: requests to the server, whose answers nobody awaits; a timeout of one is reported
       // (`onTimeout`) and ends the run.
@@ -703,6 +796,21 @@ export class BitcoinChainSync {
         this.trigger('addresses');
       }
     }
+    if (this.probesLeft) {
+      // The rest right after this run, not at the next interval: a wallet's window is two batches.
+      this.trigger('addresses');
+    }
+    await this.readReloads();
+    // A run that sent no stage (a decision or a reconnect in the way) triggers nothing: it would repeat without a pause.
+    if (this.stageDone && this.unsubscribed.length > 0) {
+      this.trigger('addresses');
+    } else if (this.stageDone) {
+      // Only now, not after the last stage: its reads can take longer than a job may go without a success.
+      this.progress.finish();
+    }
+    if (this.reloads.goesOn) {
+      this.trigger('addresses');
+    }
     this.metrics.set(
       'wallet_sync_bitcoin_watched_addresses',
       'Watched addresses.',
@@ -715,6 +823,15 @@ export class BitcoinChainSync {
       this.labels,
       await this.store.countFailing(),
     );
+  }
+
+  /**
+   * Whether the last run of {@link syncAddresses} ended without a failure but left work to a later one: a timeout or a
+   * reconnect cut it short, a suspect waits for its decision, or confirmed addresses have to be loaded and subscribed
+   * again. The job repeats it after a pause (`Work.unfinished`), which a slow server gets that way too.
+   */
+  get unfinished(): boolean {
+    return this.rowsLeft || this.suspects.size > 0 || !this.loadedAll;
   }
 
   /**
@@ -761,9 +878,53 @@ export class BitcoinChainSync {
     }
   }
 
-  private async syncChangedAddresses(): Promise<boolean> {
+  /**
+   * The addresses the reloads of the balances wait for, the last reads of a run and one after the other: before each of
+   * them the run looks whether the server told of a change, in the mempool or in a block, or a rollback left addresses to
+   * be read again, and reads those first. So a change waits for one address of a reload at most, never for the rest of
+   * the pass. A change of a descriptor address ends the pass: the next run follows at once, extends the gap, and goes on
+   * with the reloads. Nothing is read while a timeout of this run or a suspect is undecided.
+   */
+  private async readReloads(): Promise<void> {
+    const wanted = this.reloads.next();
+    if (wanted.length === 0) {
+      return;
+    }
+    try {
+      for (const row of await this.store.addressesByScripthash(wanted)) {
+        if ((this.notified.size > 0 || this.rolledBack) && (await this.syncChangedAddresses(false))) {
+          this.trigger('addresses');
+          return;
+        }
+        if (this.runTimedOut || this.suspects.size > 0) {
+          return;
+        }
+        if (!this.reloads.waitsFor(row.address) || !this.addressElectrum.isSubscribed(row.scripthash as string)) {
+          // Read with a change meanwhile, or not subscribed: a later stage subscribes it.
+          continue;
+        }
+        const { used, cut } = await this.syncRows([row], this.addressElectrum, 'confirmed');
+        if (used && row.electrumStatus === null) {
+          // First known as used by this read: the next run extends the gap of its descriptor.
+          this.trigger('addresses');
+        }
+        if (cut) {
+          this.endAfterTimeout(false, new Map());
+          return;
+        }
+      }
+    } catch (error) {
+      // As after any failed run, the next one loads every confirmed address.
+      this.loadedAll = false;
+      throw error;
+    }
+  }
+
+  /** The confirmed addresses, then with `probe` those on probation; answers whether a descriptor address is used. */
+  private async syncChangedAddresses(probe = true): Promise<boolean> {
     const statuses = new Map(this.notified);
     this.notified.clear();
+    this.rolledBack = false;
     try {
       // After any timeout of this run (`runTimedOut`), on either connection, the run sends no further request to the
       // server: electrs may still be busy with that lookup (it finishes it), so a probe read, a control request or a
@@ -774,7 +935,7 @@ export class BitcoinChainSync {
         // Also while a timeout on the address connection is still undecided.
         return this.endAfterTimeout(confirmedUsed, statuses);
       }
-      const probedUsed = await this.probeAddresses();
+      const probedUsed = probe && (await this.probeAddresses());
       if (this.runTimedOut) {
         return this.endAfterTimeout(confirmedUsed || probedUsed, statuses);
       }
@@ -806,8 +967,8 @@ export class BitcoinChainSync {
    * timeout may have come from another connection, which leaves the address connection open: no resubscription brings
    * the status hashes of the confirmed addresses again, so the ones the run took go back to the next run
    * (`keepNotifications`), as after a failed run. A step the timeout skipped or did not book (a confirming subscription
-   * of an address synced on probation, a subscription that timed out behind an earlier timeout, a batch subscription
-   * stopped after its first subscriptions) can leave an address confirmed in the database but not subscribed: the next run
+   * of an address synced on probation, a subscription that timed out behind an earlier timeout, a stage stopped after
+   * its first groups) can leave an address confirmed in the database but not subscribed: the next run
    * loads every confirmed address and subscribes the ones that are not, as after a failed run.
    */
   private endAfterTimeout(used: boolean, statuses: ReadonlyMap<string, string | null>): false {
@@ -999,6 +1160,7 @@ export class BitcoinChainSync {
    */
   private async quarantine(hash: string, error: Error): Promise<void> {
     this.log.warn('address sync failed', { blockchain: this.blockchain, error });
+    this.progress.decided();
     this.addressElectrum.unwatch(hash);
     await this.store.quarantine(hash, error);
     this.suspects.delete(hash);
@@ -1009,66 +1171,106 @@ export class BitcoinChainSync {
   }
 
   /**
-   * The confirmed addresses, on the address connection: all of them subscribed (after a start or a server failure),
-   * then read again where the status changed, a rollback asked for it, or an account asked for the address after its
-   * last sync (`requestedSinceSync`, so the account sees it after this pass), the longest unsynced first. Before them,
-   * the suspects of earlier runs are decided (`judgeSuspects`). Answers whether a descriptor address is used.
+   * Subscribes the next stage of the confirmed addresses that are not subscribed (`GROUPS_PER_STAGE` groups): the ones
+   * of `first` (scripthashes) before those left from earlier stages. `connects` is the connection `unsubscribed` was
+   * loaded for. Their status hashes go to `statuses`. A refused subscription is handled here; a lost connection throws,
+   * and the next run loads all of them again. After a timeout of this run, on any connection, no further group is sent.
+   * Answers the rows of the stage, read anew, so an address that is no confirmed one any more is left out.
+   */
+  private async subscribeStage(
+    first: readonly string[],
+    connects: number,
+    statuses: Map<string, string | null>,
+  ): Promise<WatchedAddress[]> {
+    const waiting = [...new Set([...first, ...this.unsubscribed])].filter(
+      (hash) => !this.addressElectrum.isSubscribed(hash),
+    );
+    this.progress.setTotal(this.addressElectrum.subscribed + waiting.length);
+    const stage = waiting.slice(0, GROUPS_PER_STAGE * SUBSCRIPTIONS_AT_ONCE);
+    const rows = await this.store.addressesByScripthash(stage);
+    const confirmed = new Set(rows.map((row) => row.scripthash as string));
+    const rest = new Set(waiting.slice(stage.length));
+    let groups = GROUPS_PER_STAGE;
+    try {
+      const answers = await this.addressElectrum.subscribe(
+        stage.filter((hash) => confirmed.has(hash)),
+        () => this.runTimedOut || groups-- <= 0,
+      );
+      answers.forEach((status, hash) => statuses.set(hash, status));
+      this.unsubscribed = waiting.filter(
+        (hash) =>
+          rest.has(hash) ||
+          (confirmed.has(hash) && !this.addressElectrum.isSubscribed(hash) && !this.subscribeFailures.has(hash)),
+      );
+      this.loadedAll = true;
+      this.loadedFor = connects;
+    } finally {
+      await this.demoteSubscribeFailures();
+    }
+    // Not while the server fails (`demoteSubscribeFailures`): then the addresses are loaded and subscribed again.
+    this.stageDone = this.loadedAll;
+    return rows;
+  }
+
+  /**
+   * The confirmed addresses, on the address connection: a stage of those not subscribed, the ones an account asked for
+   * and the changed ones first (`subscribeStage`), then the subscribed ones read again where the status changed, a
+   * rollback asked for it, or an account asked for the address after its last sync (`requestedSinceSync`, so the account
+   * sees it after this pass), the longest unsynced first. The addresses a reload of the balances waits for are among the
+   * first to be subscribed, and read later (`readReloads`). Before them, the suspects of earlier runs are decided
+   * (`judgeSuspects`). Answers whether a descriptor address is used.
    */
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
+    this.stageDone = false;
     await this.demoteSubscribeFailures();
     const judged = await this.judgeSuspects();
     if (judged.cut) {
       // A timeout (of a decision, or before it) or the connection is gone: the rest waits for the next run.
       return judged.used;
     }
-    const loaded = this.loadedAll
-      ? await this.store.pendingConfirmedAddresses()
-      : await this.store.confirmedAddresses();
+    // Read before the addresses: a connection that opens meanwhile has them loaded again by the next run.
+    const connects = this.addressElectrum.connects;
+    if (!this.loadedAll || this.loadedFor !== connects) {
+      this.unsubscribed = (await this.store.confirmedAddresses()).map((row) => row.scripthash as string);
+    }
+    const loaded = await this.store.pendingConfirmedAddresses();
     const notifiedRows = await this.store.addressesByScripthash([...statuses.keys()]);
     const requested = await this.store.requestedSinceSync(this.requestCursor);
     const resync = new Set(requested.rows.map((row) => row.address));
-    const names = new Set<string>();
-    const rows = [...loaded, ...notifiedRows, ...requested.rows].filter(
-      (row) => !names.has(row.address) && names.add(row.address),
-    );
-    const unsubscribed = rows
-      .map((row) => row.scripthash as string)
-      .filter((hash) => !this.addressElectrum.isSubscribed(hash));
+    const toRead = this.reloads.next();
+    const reloading = toRead.length === 0 ? [] : await this.store.addressesByScripthash(toRead);
+    const known = [...requested.rows, ...notifiedRows, ...loaded, ...reloading];
+    let staged: WatchedAddress[] = [];
     if (this.runTimedOut) {
-      // A timeout of this run (also of a reconnect meanwhile): no batch, no read; the rest waits for the next run.
+      // A timeout of this run (also of a reconnect meanwhile): no stage, no read; the rest waits for the next run.
       return judged.used;
     }
     if (this.addressElectrum.resubscribing) {
-      // A reconnect still resubscribes on the address connection, one at a time: a batch now would run beside it at the
-      // server and send again the scripthashes it has not reached yet. The rest stays not subscribed, and a later run
-      // loads every confirmed address and subscribes the ones that are not; the subscribed ones are read below.
+      // A reconnect still resubscribes on the address connection: a stage now would run beside it at the server and send
+      // again the scripthashes it has not reached yet. The rest stays not subscribed, and a later run loads every
+      // confirmed address and subscribes the ones that are not; the subscribed ones are read below.
       this.loadedAll = false;
+      this.unsubscribed = [];
     } else {
-      try {
-        // A refused subscription is handled below; a lost connection throws, and the next run tries again. After a
-        // timeout of this run, on any connection, no further subscription is sent: the rest stays not subscribed, and
-        // the next run (`endAfterTimeout`) subscribes it.
-        (await this.addressElectrum.subscribe(unsubscribed, () => this.runTimedOut)).forEach((status, hash) =>
-          statuses.set(hash, status),
-        );
-        this.loadedAll = true;
-      } finally {
-        await this.demoteSubscribeFailures();
-      }
+      staged = await this.subscribeStage(
+        known.map((row) => row.scripthash as string),
+        connects,
+        statuses,
+      );
     }
     if (this.runTimedOut) {
-      // A subscription of the batch timed out, and the others answered before it: the server may still be busy with its
-      // lookup, so no address is read in this run; the cursor stays.
+      // A request timed out during the stage: the server may still be busy with its lookup, so no address is read in
+      // this run; the cursor stays.
       return judged.used;
     }
+    const names = new Set<string>();
+    const rows = [...known, ...staged].filter((row) => !names.has(row.address) && names.add(row.address));
+    const isChanged = (row: WatchedAddress) =>
+      row.status !== 'synced' ||
+      resync.has(row.address) ||
+      (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus);
     const changed = rows
-      .filter(
-        (row) =>
-          this.addressElectrum.isSubscribed(row.scripthash as string) &&
-          (row.status !== 'synced' ||
-            resync.has(row.address) ||
-            (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus)),
-      )
+      .filter((row) => this.addressElectrum.isSubscribed(row.scripthash as string) && isChanged(row))
       .sort((a, b) => (a.syncedAt as Date).getTime() - (b.syncedAt as Date).getTime());
     // A requested row that is not subscribed now is left out of this pass: its subscription was refused or timed out
     // (on probation again, or nothing booked while the server fails), or the connection is down.
@@ -1079,7 +1281,8 @@ export class BitcoinChainSync {
     if (everyRequestedRead && !cut && this.addressElectrum.connected) {
       // Every requested row was subscribed and read in this pass (a read that failed otherwise than by a timeout put the
       // row into quarantine, out of the confirmed addresses); later passes look at newer requests only, with a margin for
-      // requests whose transaction started earlier but committed later. When a requested row was left out, or a timeout
+      // requests whose transaction started earlier but committed later (one that took longer than the margin takes the
+      // cursor back with the work it left, `syncAddresses`). When a requested row was left out, or a timeout
       // closed the connection (also when it is open again by now), the cursor stays and the same requests are looked at
       // again, however long that takes.
       this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);
@@ -1100,7 +1303,8 @@ export class BitcoinChainSync {
    */
   private async probeAddresses(): Promise<boolean> {
     const rows: ProbationAddress[] = [];
-    for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
+    const listed = await this.store.probationAddresses(PROBE_BATCH);
+    for (const row of listed) {
       if (row.scripthash === null) {
         let hash: string;
         try {
@@ -1120,9 +1324,12 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
+    const { used, cut } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
       this.store.takeTurn(row.turnAccountId),
     );
+    // After a timeout or a lost connection the rest waits for the repetition (`unfinished`), so a slow server gets its
+    // pause.
+    this.probesLeft = listed.length === PROBE_BATCH && !cut;
     return used;
   }
 
@@ -1182,6 +1389,7 @@ export class BitcoinChainSync {
       }
       if (used !== undefined) {
         ok++;
+        this.progress.read();
         descriptorUsed ||= used && row.descriptorId !== null;
         // Alone and before the next read; a status that differs from the stored one is read again by the next pass. Not
         // after a timeout of this run: the address is then confirmed in the database but not subscribed, and the next
@@ -1201,6 +1409,7 @@ export class BitcoinChainSync {
       { ...this.labels, result: 'ok' },
       ok,
     );
+    this.rowsLeft ||= cut;
     return { used: descriptorUsed, cut };
   }
 
@@ -1286,6 +1495,7 @@ export class BitcoinChainSync {
   private async syncAddress(row: WatchedAddress, electrum: ElectrumReads): Promise<boolean> {
     const hash = row.scripthash as string;
     const script = addressScript(row.address, this.chain.network);
+    const reloaded = this.reloads.begin(row.address);
     const history = await electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]);
     if (row.descriptorId === null && history.length > MAX_REQUESTED_ADDRESS_HISTORY) {
       // Before its unspent outputs or any transaction is read or written.
@@ -1311,10 +1521,12 @@ export class BitcoinChainSync {
     // The reads above run without the chain lock, so the tip never waits for a slow server answer. The block lookup
     // and the write take it: a rollback never interleaves with them, and a reorg after the reads changes the address's
     // status hash, so Electrum's notification has it read again.
-    return this.lock.run(async () => {
+    const used = await this.lock.run(async () => {
       const blocks = await this.blocks(heights, headers, electrum);
       return this.saveAddress(row, script, { tipHeight, history, unspent, txids, transactions, blocks });
     });
+    reloaded();
+    return used;
   }
 
   /** Stores what `syncAddress` read; runs under the chain lock. */

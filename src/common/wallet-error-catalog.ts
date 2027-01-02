@@ -1,7 +1,7 @@
 /**
  * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel`,
- * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`) with the
- * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
+ * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`, and those of
+ * `/v1/wallet/evm/:network/`) with the sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
  * compare it. A code answers with its entry on every route that answers it, whichever route that is.
@@ -292,6 +292,37 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment request is not known. Please scan it again.',
     retryable: false,
   },
+  // OpenCryptoPay (`/v1/wallet/open-crypto-pay`, feature `openCryptoPay`).
+  OpenCryptoPayNotFound: {
+    userMessage: 'This payment request is not known. Please scan it again.',
+    retryable: false,
+  },
+  OpenCryptoPayNotReady: {
+    userMessage: 'This payment is not ready yet. Please wait a moment or scan the code again.',
+    retryable: true,
+  },
+  OpenCryptoPayMethodUnavailable: {
+    userMessage: 'This way of paying is not available for this payment. Please choose another one.',
+    retryable: false,
+  },
+  OpenCryptoPayExpired: {
+    userMessage: 'This payment request has expired. Nothing left your wallet. Please request it again.',
+    retryable: false,
+  },
+  // Also answered by a Spark send of the same payment.
+  OpenCryptoPayUnresolved: {
+    userMessage:
+      'You already paid this request or its payment is still being processed. It is not paid a second time; please wait for the result.',
+    retryable: false,
+  },
+  OpenCryptoPayNotRecoverable: {
+    userMessage: 'The coins of this payment cannot be taken back now.',
+    retryable: false,
+  },
+  OpenCryptoPayRateLimited: {
+    userMessage: 'Too many payment requests were opened. Please try again in a minute.',
+    retryable: true,
+  },
   // A Spark send of a lookup (`POST /v1/wallet/spark/send` with `lookupId`).
   LnurlLookupNotReady: {
     userMessage: 'This payment request is still being looked up. Please wait a moment.',
@@ -311,6 +342,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   SaleInvalid: {
     userMessage: 'The details of this sale are not valid. Please start the sale again.',
+    retryable: false,
+  },
+  SwapInvalid: {
+    userMessage: 'The details of this swap are not valid. Please start the swap again.',
     retryable: false,
   },
   AddressInvalid: {
@@ -347,6 +382,48 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   EsploraNotConfigured: {
     userMessage: 'This Bitcoin network is not available.',
+    retryable: false,
+  },
+  // The routes of the EVM networks (`/v1/wallet/evm/:network/`).
+  EvmNetworkUnknown: {
+    userMessage: 'This network is not available.',
+    retryable: false,
+  },
+  AddressNotRegistered: {
+    userMessage: 'This wallet has no address on this network yet.',
+    retryable: false,
+  },
+  AssetUnsupported: {
+    userMessage: 'The wallet cannot send this asset.',
+    retryable: false,
+  },
+  NonceTaken: {
+    userMessage: 'Another payment of this address was sent first. Nothing was sent. Please start a new payment.',
+    retryable: false,
+  },
+  // What became of a payment of an EVM network that cannot be sped up or cancelled anymore (docs/evm-foundation.md,
+  // section 9, "States and transitions"), beside the codes it shares with Bitcoin.
+  PaymentBeingChecked: {
+    userMessage: 'Your payment is being checked. Please do not send it again.',
+    retryable: false,
+  },
+  PaymentInBlock: {
+    userMessage:
+      'This payment is in a block but not final yet. It can no longer be changed. Please do not send it again.',
+    retryable: false,
+  },
+  CancellationInBlock: {
+    userMessage: 'The cancellation of this payment is in a block but not final yet. Please wait until it is final.',
+    retryable: false,
+  },
+  PaymentReverted: {
+    userMessage:
+      'This payment failed on the network. A network fee was charged. Please check your balance before you send it again.',
+    retryable: false,
+  },
+  // The coin of an EVM network that pays the fee, also of a token.
+  InsufficientFundsForFee: {
+    userMessage: 'Your balance is not enough for the network fee.',
     retryable: false,
   },
   // Wait for the sync service, the lock or the limit.
@@ -450,12 +527,16 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This contact does not exist any more.',
     retryable: false,
   },
+  ContactChanged: {
+    userMessage: 'This contact was changed in the meantime. Please check it and try again.',
+    retryable: false,
+  },
   ContactsRateLimited: {
     userMessage: 'Too many requests for your contacts. Please try again later.',
     retryable: true,
   },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
-  // money of an isolated test node, never any network.
+  // money of an isolated test node or of the shared test network, never of a network with real value.
   WaystoneRateLimited: {
     userMessage: 'Too many requests for the regtest experiment. Please try again later.',
     retryable: true,
@@ -484,22 +565,25 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please create the regtest address first.',
     retryable: false,
   },
-  // A stable live address of the shared DEV network never changes and never becomes disposable (README.md, "Welcome
+  // A stable live address of the shared test network never changes and never becomes disposable (README.md, "Welcome
   // grant").
   WaystoneStableAddressLocked: {
     userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',
     retryable: false,
   },
   WaystoneKeyTypeRetired: {
-    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    userMessage: 'This key type is no longer used on the test network. Please update the app.',
     retryable: false,
   },
   WaystoneStableAddressRequired: {
     userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
     retryable: false,
   },
+  // Prepared from an earlier address of the wallet, or its coins were spent or taken by another payment meanwhile, or
+  // one is a coinbase output that lost its 100 confirmations in a reorg.
   WaystonePrepareStale: {
-    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
+    userMessage:
+      'This payment is out of date: its address or its coins are no longer usable. Please start a new payment.',
     retryable: false,
   },
   WaystoneFaucetUnavailable: {
@@ -552,9 +636,73 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
- * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
+ * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10), and so are
+ * `evmAmountInvalid`, `evmBroadcastRejected`, `evmChainSyncStale` and `evmPaymentNotBroadcast`, each for the code it is
+ * named after: the sentence of that code names Bitcoin and is the translation key of released clients, so it stays.
+ * `evmReplacementRejected` (`BroadcastRejected`): a speed-up or a cancellation was refused, and the payment it was to
+ * replace is still on its way. `evmPaymentInProgress` and `evmPaymentOvertaken` come with any code whose own sentence
+ * says that nothing was sent, when that is not proven for the whole payment: another version of it can still be mined,
+ * or its nonce was used without it. `evmPaymentCancelled` (`PaymentCancelled`) names the fee and no coins of
+ * Bitcoin, and `evmPrepareNotFound` (`PrepareNotFound`) is for an id nobody knows anymore, which can have been that of a
+ * replacement.
  */
 export const WALLET_ERROR_REASONS = {
+  notAPayment: {
+    userMessage: 'This request asks for something other than a simple payment. The wallet cannot carry it out.',
+    retryable: false,
+  },
+  nameNotSupported: {
+    userMessage: 'The wallet cannot send to a name yet. Please ask the recipient for the address.',
+    retryable: false,
+  },
+  assetNotListed: {
+    userMessage: 'This request asks for a token the wallet does not support.',
+    retryable: false,
+  },
+  evmAddressInvalid: {
+    userMessage: 'This address is not valid. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  evmAmountInvalid: {
+    userMessage: 'This amount is not valid. Please enter another amount.',
+    retryable: false,
+  },
+  evmBroadcastRejected: {
+    userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  evmChainSyncStale: {
+    userMessage: 'The network data is not up to date. Please try again in a few seconds.',
+    retryable: true,
+  },
+  evmPaymentCancelled: {
+    userMessage: 'This payment was cancelled. It did not reach its destination. A network fee was charged.',
+    retryable: false,
+  },
+  evmPaymentInProgress: {
+    userMessage: 'Nothing new was sent. Your payment is still being processed. Please do not send it again.',
+    retryable: false,
+  },
+  evmPaymentOvertaken: {
+    userMessage:
+      'The transaction number (nonce) of this payment was used without it. Please check your balance before you send it again.',
+    retryable: false,
+  },
+  evmPrepareNotFound: {
+    userMessage: 'This payment is not known. Please check your payments before you start a new one.',
+    retryable: false,
+  },
+  evmPaymentNotBroadcast: {
+    userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
+    retryable: true,
+  },
+  evmReplacementRejected: {
+    userMessage:
+      'The network refused this change. Your original payment is still on its way. Please do not send it again.',
+    retryable: false,
+  },
   hostNotAllowed: {
     userMessage:
       'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',

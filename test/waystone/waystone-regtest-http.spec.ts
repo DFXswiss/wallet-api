@@ -34,7 +34,7 @@ const ACCOUNTS: Record<string, { id: string; seedProtection: 'prf' | 'password' 
 };
 
 const PRIVATE_KEY = sha256(new TextEncoder().encode('dfx.swiss/waystone-regtest/http-test-key'));
-const PUBLIC_KEY = toHex(schnorr.getPublicKey(PRIVATE_KEY));
+const PUBLIC_KEY = `01${toHex(schnorr.getPublicKey(PRIVATE_KEY))}`;
 const PREPARE = '/v1/wallet/waystone/regtest/prepare';
 const VERIFY = '/v1/wallet/waystone/regtest/verify';
 
@@ -101,7 +101,7 @@ function verifyBody(prepared: any, signature?: string) {
     prevouts: prepared.spend.prevouts,
     inputIndex: 0,
     witness: [
-      signature ?? toHex(schnorr.sign(fromHex(prepared.spend.sigHash), PRIVATE_KEY)),
+      signature ?? `${toHex(schnorr.sign(fromHex(prepared.spend.sigHash), PRIVATE_KEY))}01`,
       prepared.leaves[0].script,
       prepared.leaves[0].controlBlock,
     ],
@@ -169,7 +169,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
         expect(prepared.body).toEqual(JSON.parse(JSON.stringify(new WaystoneRegtestService().prepare(PUBLIC_KEY))));
         const verified = await call(baseUrl, VERIFY, verifyBody(prepared.body), token);
         expect([verified.status, verified.cache]).toEqual([200, 'no-store']);
-        expect(verified.body).toEqual({ valid: true, leafVersion: 192, merkleRoot: prepared.body.output.merkleRoot });
+        expect(verified.body).toEqual({ valid: true, leafVersion: 0xc2, merkleRoot: prepared.body.output.merkleRoot });
         expect(accounts.requireAccountId).toHaveBeenCalledWith(token);
       } finally {
         await app.close();
@@ -184,12 +184,12 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
       const password = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY }, 'password-token');
       expect(password.body).toEqual(prf.body);
       const tampered = verifyBody(prf.body);
-      tampered.witness[0] = `${tampered.witness[0].slice(0, -2)}${tampered.witness[0].endsWith('00') ? '01' : '00'}`;
+      tampered.witness[0] = `${tampered.witness[0].startsWith('00') ? '01' : '00'}${tampered.witness[0].slice(2)}`;
       for (const token of Object.keys(ACCOUNTS)) {
         expect((await call(baseUrl, VERIFY, tampered, token)).body).toEqual({
           valid: false,
           error: 'invalid-signature',
-          leafVersion: 192,
+          leafVersion: 0xc2,
           merkleRoot: prf.body.output.merkleRoot,
         });
       }
@@ -205,6 +205,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     [VERIFY, { unsignedTx: '00', prevouts: [], inputIndex: '0', witness: [] }],
     [VERIFY, { unsignedTx: '00', prevouts: [], inputIndex: 0, witness: [1] }],
     [VERIFY, { unsignedTx: '00', prevouts: {}, inputIndex: 0, witness: [] }],
+    [VERIFY, { unsignedTx: '00', prevouts: [], inputIndex: 0, witness: [], annexes: {} }],
   ])('answers 400 BadRequest for wrong JSON types (%s %j), before the budget', async (path, body) => {
     const { app, baseUrl, limiter } = await start(true);
     const take = jest.spyOn(limiter, 'take');
@@ -221,7 +222,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     const { app, baseUrl, limiter } = await start(true);
     const take = jest.spyOn(limiter, 'take');
     try {
-      const key = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY.toUpperCase() });
+      const key = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY.slice(2) });
       expect([key.status, key.body.code]).toEqual([400, 'WaystonePublicKeyInvalid']);
       const request = await call(baseUrl, VERIFY, { unsignedTx: 'zz', prevouts: [], inputIndex: 0, witness: [] });
       expect([request.status, request.body.code]).toEqual([400, 'WaystoneRequestInvalid']);
@@ -311,8 +312,8 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     },
   );
 
-  it('answers 403 WaystoneRegtestUnavailable where BitcoinRegtest is not served, after the budget', async () => {
-    const { app, accounts, baseUrl, limiter } = await start(true, 'prd');
+  it('answers 403 WaystoneRegtestUnavailable in an unknown environment, after the budget', async () => {
+    const { app, accounts, baseUrl, limiter } = await start(true, 'staging');
     const take = jest.spyOn(limiter, 'take');
     try {
       const prepare = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY });
@@ -353,7 +354,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     }
   });
 
-  it.each(['stg', 'dev', 'loc'])('answers on %s, where BitcoinRegtest is served', async (environment) => {
+  it.each(['prd', 'stg', 'dev', 'loc'])('answers on %s', async (environment) => {
     const { app, baseUrl } = await start(true, environment);
     try {
       expect((await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY })).status).toBe(200);

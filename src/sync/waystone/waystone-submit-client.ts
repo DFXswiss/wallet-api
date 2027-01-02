@@ -1,6 +1,5 @@
-import { readFile } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
-import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { ReadLogin, WaystoneStopped, boundedCall, loopbackCall, readLogin } from './waystone-http';
+import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
  * The one client of the private submission queue of the shared Waystone network's block producer (live-config.ts,
@@ -9,14 +8,15 @@ import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
  * every call. Two calls:
  *
  * - `POST /v1/submit` with `{ hex }` hands a signed transaction to the queue; idempotent by txid, so the same hex may be
- *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 refuse the
- *   transaction itself (`SubmitRefusedError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After` seconds
- *   (`SubmitBusyError`); 401, 503 and anything else mean the queue cannot take it now (`SubmitUnreachableError`).
+ *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 with one of
+ *   `REFUSAL_CODES` refuse the transaction itself (`SubmitRefusedError`), without one they say nothing about it
+ *   (`SubmitUnclearError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After` seconds (`SubmitBusyError`);
+ *   401, 503 and anything else mean the queue cannot take it now (`SubmitUnreachableError`).
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
  *   does not know the txid (a record it dropped, or never had), 429 as above.
  *
- * The interface is the one of the producer's queue in DFXswiss/packages (`packages/waystone/harness/site`, "Private
- * submission queue").
+ * The interface is the one of the producer's queue in waystoneinfo/waystone.info (`harness/site`, "Private submission
+ * queue").
  *
  * The queue's `mined` is a hint only: a payment is confirmed only when the sync service sees it in a block of the node.
  */
@@ -25,8 +25,18 @@ import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
 export class SubmitUnreachableError extends Error {}
 
 /**
- * The queue refused the transaction itself (400 or 413 to a submission: `invalid-hex`, `not-a-transaction`,
- * `too-large`); the same hex would be refused again. The message is the queue's code and reason.
+ * The queue answered a submission with 400 or 413 but named none of its codes (`REFUSAL_CODES`), or named a transaction
+ * rejected without a reason: that says nothing about the transaction, which may have been taken. It stays queued, and the
+ * queue can be asked about the others.
+ */
+export class SubmitUnclearError extends SubmitUnreachableError {}
+
+/** The codes with which the queue refuses the transaction itself; no other text is a refusal. */
+export const REFUSAL_CODES: readonly string[] = ['invalid-hex', 'not-a-transaction', 'too-large'];
+
+/**
+ * The queue refused the transaction itself (400 or 413 to a submission with one of `REFUSAL_CODES`); the same hex would
+ * be refused again. The message is the queue's code and reason.
  */
 export class SubmitRefusedError extends Error {}
 
@@ -58,6 +68,7 @@ export type SubmitStatus = 'queued' | 'mined' | 'rejected';
 export type SubmitAnswer = {
   txid: string;
   status: SubmitStatus;
+  /** Why the node refused it; never null with the status `rejected`. */
   reason: string | null;
   /** The block the queue's producer mined it in, as the queue says (a hint, never a confirmation). */
   blockhash: string | null;
@@ -72,74 +83,89 @@ export type HttpCall = (
   token: string,
   body: string | null,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<{ status: number; body: string; retryAfter?: string }>;
 
+/** The longest one call takes, from its start to the last byte of the answer. */
 export const SUBMIT_TIMEOUT_MS = 30_000;
 
 const TXID = /^[0-9a-f]{64}$/;
 const STATUSES: readonly string[] = ['queued', 'mined', 'rejected'];
 
-/** `submission refused: <code>[ (<reason>)]` of a refusal's body, or with the HTTP status when it names no code. */
-function refusal(status: number, body: string): string {
-  let parsed: { error?: unknown; reason?: unknown } | null = null;
+/** The code of the body of an error, and its text `<code>[ (<reason>)]`; null when the body names no code. */
+function errorOf(body: string): { code: string; text: string } | null {
+  let parsed: { error?: unknown; reason?: unknown } | null;
   try {
     parsed = JSON.parse(body);
   } catch {
-    // no JSON: the status alone
+    return null;
   }
-  const code = typeof parsed?.error === 'string' ? parsed.error : `HTTP ${status}`;
-  return typeof parsed?.reason === 'string'
-    ? `submission refused: ${code} (${parsed.reason})`
-    : `submission refused: ${code}`;
+  const code = parsed?.error;
+  if (typeof code !== 'string' || code.trim() === '') {
+    return null;
+  }
+  return { code, text: typeof parsed?.reason === 'string' ? `${code} (${parsed.reason})` : code };
 }
 
-export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =>
-  new Promise((resolve, reject) => {
-    const call = httpRequest(
-      {
-        host: WAYSTONE_NODE_HOST,
-        port,
-        path,
-        method,
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(body === null ? {} : { 'content-type': 'application/json' }),
-        },
-        timeout: timeoutMs,
-      },
-      (response) => {
-        let text = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () =>
-          resolve({
-            status: response.statusCode as number,
-            body: text,
-            retryAfter: response.headers['retry-after'],
-          }),
-        );
-      },
-    );
-    call.on('timeout', () => call.destroy(new Error('the submission queue did not answer in time')));
-    call.on('error', reject);
-    call.end(body ?? undefined);
+/** The largest answer taken from the queue: one record or one refusal, far below a kilobyte. */
+export const SUBMIT_ANSWER_LIMIT_BYTES = 64 * 1024;
+
+const QUEUE_LATE = 'the submission queue did not answer in time';
+
+export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
+  loopbackCall({
+    port,
+    method,
+    path,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body === null ? {} : { 'content-type': 'application/json' }),
+    },
+    body,
+    timeoutMs,
+    late: QUEUE_LATE,
+    maxBytes: SUBMIT_ANSWER_LIMIT_BYTES,
+    signal,
   });
 
+/** `stop` ends every open call and refuses new ones, both with `WaystoneStopped`: the sync service is stopping. */
 export class WaystoneSubmitClient {
   constructor(
     private readonly port: number,
     private readonly tokenPath: string,
     private readonly call: HttpCall = httpCall,
-    private readonly readToken: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
+    private readonly readToken: ReadLogin = readLogin,
     private readonly timeoutMs = SUBMIT_TIMEOUT_MS,
+    private readonly stop?: AbortSignal,
+    private readonly remainingMs: () => number = () => Infinity,
   ) {}
+
+  /**
+   * The same client for the runs of a job: a call takes at most `remainingMs()`, and with nothing left it fails as
+   * `SubmitUnreachableError` without asking the queue (as `within` of the node client).
+   */
+  within(remainingMs: () => number): WaystoneSubmitClient {
+    return new WaystoneSubmitClient(
+      this.port,
+      this.tokenPath,
+      this.call,
+      this.readToken,
+      this.timeoutMs,
+      this.stop,
+      remainingMs,
+    );
+  }
 
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
     const answer = await this.request('POST', '/v1/submit', JSON.stringify({ hex }));
     this.busy(answer);
     if (answer.status === 400 || answer.status === 413) {
-      throw new SubmitRefusedError(refusal(answer.status, answer.body));
+      const refusal = errorOf(answer.body);
+      if (refusal === null || !REFUSAL_CODES.includes(refusal.code)) {
+        throw new SubmitUnclearError(`submission queue answered HTTP ${answer.status}`);
+      }
+      throw new SubmitRefusedError(`submission refused: ${refusal.text}`);
     }
     if (answer.status !== 200 && answer.status !== 202) {
       throw new SubmitUnreachableError(`submission queue answered HTTP ${answer.status}`);
@@ -167,21 +193,28 @@ export class WaystoneSubmitClient {
   private busy(answer: { status: number; body: string; retryAfter?: string }): void {
     if (answer.status === 429) {
       const seconds = retryAfterSeconds(answer.retryAfter);
-      throw new SubmitBusyError(
-        `${refusal(429, answer.body).replace('submission refused', 'submission queue busy')}`,
-        seconds,
-      );
+      throw new SubmitBusyError(`submission queue busy: ${errorOf(answer.body)?.text ?? 'HTTP 429'}`, seconds);
     }
   }
 
   private async request(method: 'GET' | 'POST', path: string, body: string | null) {
     try {
-      const token = (await this.readToken(this.tokenPath)).trim();
-      if (token === '') {
-        throw new Error('the token file is empty');
+      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      if (timeoutMs <= 0) {
+        throw new Error(RUN_TIME_USED_UP);
       }
-      return await this.call(this.port, method, path, token, body, this.timeoutMs);
+      // As in the client of the node, for the token file as well.
+      return await boundedCall({ timeoutMs, late: QUEUE_LATE, signal: this.stop }, async (bounded) => {
+        const token = (await this.readToken(this.tokenPath)).trim();
+        if (token === '') {
+          throw new Error('the token file is empty');
+        }
+        return this.call(this.port, method, path, token, body, timeoutMs, bounded);
+      });
     } catch (error) {
+      if (this.stop?.aborted) {
+        throw new WaystoneStopped();
+      }
       throw new SubmitUnreachableError(`submission queue unreachable: ${(error as Error).message}`);
     }
   }
@@ -196,10 +229,14 @@ export class WaystoneSubmitClient {
     if (parsed?.txid !== txid || typeof parsed.status !== 'string' || !STATUSES.includes(parsed.status)) {
       throw new SubmitUnreachableError('submission queue answered another transaction or an unknown status');
     }
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim() !== '' ? parsed.reason : null;
+    if (parsed.status === 'rejected' && reason === null) {
+      throw new SubmitUnclearError('submission queue rejected the transaction without a reason');
+    }
     return {
       txid,
       status: parsed.status as SubmitStatus,
-      reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      reason,
       blockhash: typeof parsed.blockhash === 'string' ? parsed.blockhash : null,
       height: Number.isSafeInteger(parsed.height) ? (parsed.height as number) : null,
     };

@@ -6,8 +6,8 @@
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`) with the device accounts of hardware wallets
-// (migration `1799470000000-DeviceAccounts`), of the key sets (migration `1799500000000-KeySets`), of the fiat balances
-// (endpoint side in
+// (migrations `1799470000000-DeviceAccounts` and `1799578200000-DeviceAccountIndexes`), of the key sets (migrations
+// `1799581200000-KeySets` and `1799581260000-KeySetIndexes`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
@@ -16,7 +16,17 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), and of the
+// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
+// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
+// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
+// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of the reload of the balances
+// (migration `1799561600000-BalanceReload`), of OpenCryptoPay (routes, sync jobs, migrations
+// `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the
+// dEURO savings
+// (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
+// `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+// `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
+// `1799577000000-DeuroFrankencoinReloadId`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -25,88 +35,104 @@
 // "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 //
 // The heavy runs of test/heavy-runs.json start parts of the suite without coverage (`--coverage=false`). The 100 % of
-// coverageThreshold below is checked by a run of the whole suite, `npm run test:sync`. Neither runs in the CI.
+// coverageThreshold below is judged by the run `sync coverage` there, which starts the whole suite. None runs in the CI.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
   testMatch: [
-          '<rootDir>/test/sync/**/*.spec.ts',
-          '<rootDir>/test/sync/**/*.db-spec.ts',
-          '<rootDir>/test/chain/**/*.spec.ts',
-          '<rootDir>/test/chain/**/*.db-spec.ts',
-          '<rootDir>/test/send/**/*.spec.ts',
-          '<rootDir>/test/send/**/*.db-spec.ts',
-          '<rootDir>/test/price-history.spec.ts',
-          '<rootDir>/test/price-history-http.spec.ts',
-          // The fiat values of sats and of a prepared payment (feature fiatValues).
-          '<rootDir>/test/price-value.spec.ts',
-          '<rootDir>/test/wallet-lookups.spec.ts',
-          // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
-          '<rootDir>/test/custom-fee-rate.spec.ts',
-          // The next-block fee rate and the wide custom bound (feature nextBlockFee).
-          '<rootDir>/test/next-block-fee.spec.ts',
-          // The switches of the wallet networks (README.md, "Wallet networks"): the answers of the portfolio, the
-          // history, the receipts, the destination check and the wallet routes while a network is off.
-          '<rootDir>/test/wallet-networks.spec.ts',
-          '<rootDir>/test/wallet-networks-scan-to-pay.spec.ts',
-          '<rootDir>/test/wallet-network-wiring.spec.ts',
-          // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
-          // `npm test`, not here).
-          '<rootDir>/test/passkey/**/*.db-spec.ts',
-          // M-03 part B: the encrypted secrets and the imported seeds on top of them.
-          '<rootDir>/test/encrypted-secret/**/*.spec.ts',
-          '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
-          // The central asset registry and the feature switches.
-          '<rootDir>/test/assets/**/*.db-spec.ts',
-          // The PDF receipts of chain transactions.
-          '<rootDir>/test/receipts/**/*.spec.ts',
-          '<rootDir>/test/receipts/**/*.db-spec.ts',
-          '<rootDir>/test/wallet-features.spec.ts',
-          // The lifetimes of the challenges, settings of the environments.
-          '<rootDir>/test/wallet-lifetimes.spec.ts',
-          // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
-          '<rootDir>/test/loc-profile.spec.ts',
-          // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
-          '<rootDir>/test/fiat/**/*.spec.ts',
-          // The own Lightning address (step L1 of docs/lightning-address.md).
-          '<rootDir>/test/lightning-address/**/*.spec.ts',
-          '<rootDir>/test/lightning-address/**/*.db-spec.ts',
-          '<rootDir>/test/fiat/**/*.db-spec.ts',
-          // The destination check of the send field.
-          '<rootDir>/test/destination/**/*.spec.ts',
-          // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
-          '<rootDir>/test/lnurl/**/*.spec.ts',
-          // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
-          '<rootDir>/test/dfx-history/**/*.spec.ts',
-          // The pre-computed portfolio (sync job and routes).
-          '<rootDir>/test/portfolio/**/*.spec.ts',
-          '<rootDir>/test/portfolio/**/*.db-spec.ts',
-          // The business receipts of the merged history and its CoinTracking export.
-          '<rootDir>/test/business-receipts/**/*.spec.ts',
-          '<rootDir>/test/business-receipts/**/*.db-spec.ts',
-          // The wallets of an account (README, "Wallets").
-          '<rootDir>/test/wallets/**/*.spec.ts',
-          '<rootDir>/test/wallets/**/*.db-spec.ts',
-          // The reload secret of a wallet session (README, "Reload secret").
-          '<rootDir>/test/session-reload/**/*.spec.ts',
-          '<rootDir>/test/session-reload/**/*.db-spec.ts',
-          // The settings of a wallet account (README, "Wallet settings").
-          '<rootDir>/test/wallet-settings/**/*.spec.ts',
-          '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
-          // The contact book of a wallet account (README, "Contacts").
-          '<rootDir>/test/contacts/**/*.spec.ts',
-          '<rootDir>/test/contacts/**/*.db-spec.ts',
-          // The live account events (README, "Live events"): the stream, its listener, and the triggers.
-          '<rootDir>/test/live-events/**/*.spec.ts',
-          '<rootDir>/test/live-events/**/*.db-spec.ts',
-          // The e-mail login (README, "E-mail login"): its routes, keys, throttle, and table.
-          '<rootDir>/test/email-login/**/*.spec.ts',
-          '<rootDir>/test/email-login/**/*.db-spec.ts',
-          // The Waystone regtest experiment (README, "Waystone regtest experiment"): its routes, the live path and its table;
-          // the sync job of its node is under test/sync/waystone/.
-          '<rootDir>/test/waystone/**/*.spec.ts',
-          '<rootDir>/test/waystone/**/*.db-spec.ts',
+    '<rootDir>/test/sync/**/*.spec.ts',
+    '<rootDir>/test/sync/**/*.db-spec.ts',
+    '<rootDir>/test/chain/**/*.spec.ts',
+    '<rootDir>/test/chain/**/*.db-spec.ts',
+    '<rootDir>/test/send/**/*.spec.ts',
+    '<rootDir>/test/send/**/*.db-spec.ts',
+    '<rootDir>/test/price-history.spec.ts',
+    '<rootDir>/test/price-history-http.spec.ts',
+    // The reload of the balances (README.md, "Reload of the balances"); the sync side is in test/sync/.
+    '<rootDir>/test/balance-reload-http.spec.ts',
+    '<rootDir>/test/balance-reload.db-spec.ts',
+    // The fiat values of sats and of a prepared payment (feature fiatValues).
+    '<rootDir>/test/price-value.spec.ts',
+    '<rootDir>/test/wallet-lookups.spec.ts',
+    // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
+    '<rootDir>/test/custom-fee-rate.spec.ts',
+    // The next-block fee rate and the wide custom bound (feature nextBlockFee).
+    '<rootDir>/test/next-block-fee.spec.ts',
+    // The switches of the wallet networks (README.md, "Wallet networks"): the answers of the portfolio, the
+    // history, the receipts, the destination check and the wallet routes while a network is off.
+    '<rootDir>/test/wallet-networks.spec.ts',
+    '<rootDir>/test/wallet-networks-scan-to-pay.spec.ts',
+    '<rootDir>/test/wallet-network-wiring.spec.ts',
+    // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
+    // `npm test`, not here).
+    '<rootDir>/test/passkey/**/*.db-spec.ts',
+    // M-03 part B: the encrypted secrets and the imported seeds on top of them.
+    '<rootDir>/test/encrypted-secret/**/*.spec.ts',
+    '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+    // The central asset registry and the feature switches.
+    '<rootDir>/test/assets/**/*.db-spec.ts',
+    // The swap through DFX (feature dfxSwap): its assets and the swap of a payment; the sync side is in
+    // test/sync/dfx/.
+    '<rootDir>/test/swap/**/*.spec.ts',
+    '<rootDir>/test/swap/**/*.db-spec.ts',
+    // The PDF receipts of chain transactions.
+    '<rootDir>/test/receipts/**/*.spec.ts',
+    '<rootDir>/test/receipts/**/*.db-spec.ts',
+    '<rootDir>/test/wallet-features.spec.ts',
+    // The lifetimes of the challenges, settings of the environments.
+    '<rootDir>/test/wallet-lifetimes.spec.ts',
+    // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+    '<rootDir>/test/loc-profile.spec.ts',
+    // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
+    '<rootDir>/test/fiat/**/*.spec.ts',
+    // The own Lightning address (step L1 of docs/lightning-address.md).
+    '<rootDir>/test/lightning-address/**/*.spec.ts',
+    '<rootDir>/test/lightning-address/**/*.db-spec.ts',
+    '<rootDir>/test/fiat/**/*.db-spec.ts',
+    // The destination check of the send field.
+    '<rootDir>/test/destination/**/*.spec.ts',
+    // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
+    '<rootDir>/test/lnurl/**/*.spec.ts',
+    // OpenCryptoPay (README, "OpenCryptoPay"; endpoint side, the sync side is under test/sync/open-crypto-pay/).
+    '<rootDir>/test/open-crypto-pay/**/*.spec.ts',
+    '<rootDir>/test/open-crypto-pay/**/*.db-spec.ts',
+    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+    '<rootDir>/test/dfx-history/**/*.spec.ts',
+    // The pre-computed portfolio (sync job and routes).
+    '<rootDir>/test/portfolio/**/*.spec.ts',
+    '<rootDir>/test/portfolio/**/*.db-spec.ts',
+    // The business receipts of the merged history and its CoinTracking export.
+    '<rootDir>/test/business-receipts/**/*.spec.ts',
+    '<rootDir>/test/business-receipts/**/*.db-spec.ts',
+    // The wallets of an account (README, "Wallets").
+    '<rootDir>/test/wallets/**/*.spec.ts',
+    '<rootDir>/test/wallets/**/*.db-spec.ts',
+    // The reload secret of a wallet session (README, "Reload secret").
+    '<rootDir>/test/session-reload/**/*.spec.ts',
+    '<rootDir>/test/session-reload/**/*.db-spec.ts',
+    // The settings of a wallet account (README, "Wallet settings").
+    '<rootDir>/test/wallet-settings/**/*.spec.ts',
+    '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
+    // The contact book of a wallet account (README, "Contacts").
+    '<rootDir>/test/contacts/**/*.spec.ts',
+    '<rootDir>/test/contacts/**/*.db-spec.ts',
+    // The live account events (README, "Live events"): the stream, its listener, and the triggers.
+    '<rootDir>/test/live-events/**/*.spec.ts',
+    '<rootDir>/test/live-events/**/*.db-spec.ts',
+    // The e-mail login (README, "E-mail login"): its routes, keys, throttle, and table.
+    '<rootDir>/test/email-login/**/*.spec.ts',
+    '<rootDir>/test/email-login/**/*.db-spec.ts',
+    // The Waystone regtest experiment (README, "Waystone regtest experiment"): its routes, the live path and its table;
+    // the sync job of its node is under test/sync/waystone/.
+    '<rootDir>/test/waystone/**/*.spec.ts',
+    '<rootDir>/test/waystone/**/*.db-spec.ts',
+    // The EVM networks (docs/evm-foundation.md): the shared code, the simulator and the start check; the client, the
+    // budget and the head job are under test/sync/evm/.
+    '<rootDir>/test/evm/**/*.spec.ts',
+    // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin); the sync side is under
+    // test/sync/evm/.
+    '<rootDir>/test/deuro-frankencoin/**/*.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -145,6 +171,9 @@ module.exports = {
     // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
     'src/migrations/1799000000000-UltraMultisig.ts',
     'src/bitcoin/ultra/**/*.ts',
+    // The reload of the balances an account asks for.
+    'src/balances/**/*.ts',
+    'src/migrations/1799561600000-BalanceReload.ts',
     // Every fetched current price kept for good (sync side).
     'src/migrations/1799110000000-PriceTick.ts',
     // The mark of a current price that the price simulator invented (sync side).
@@ -186,6 +215,10 @@ module.exports = {
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
     'src/migrations/1799400000000-LnurlLookup.ts',
+    // OpenCryptoPay: its routes and its table (the sync jobs are under src/sync/).
+    'src/open-crypto-pay/**/*.ts',
+    'src/migrations/1799552160000-OpenCryptoPay.ts',
+    'src/migrations/1799556360000-OpenCryptoPaySend.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
@@ -194,6 +227,15 @@ module.exports = {
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // Which entries of the registry are the same asset.
     'src/migrations/1799490000000-AssetIdentity.ts',
+    // The networks and assets of the EVM family in the registry.
+    'src/migrations/1799520000000-EvmAssets.ts',
+    'src/migrations/1799548800000-EvmReceive.ts',
+    // The coin of the Waystone test network in the registry.
+    'src/migrations/1799555100000-WaystoneAsset.ts',
+    // The swap through DFX: its assets and the swap of a payment.
+    'src/swap/**/*.ts',
+    'src/migrations/1799512000000-DfxSwap.ts',
+    'src/migrations/1799512100000-DfxSwapIndexes.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -216,7 +258,9 @@ module.exports = {
     'src/migrations/1799010000000-WalletManagement.ts',
     // The device account of a hardware wallet: its binding and the proof of its key.
     'src/migrations/1799470000000-DeviceAccounts.ts',
-    'src/migrations/1799500000000-KeySets.ts',
+    'src/migrations/1799578200000-DeviceAccountIndexes.ts',
+    'src/migrations/1799581200000-KeySets.ts',
+    'src/migrations/1799581260000-KeySetIndexes.ts',
     'src/bitcoin/signed-message.ts',
     'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.
@@ -232,6 +276,8 @@ module.exports = {
     // The contact book of a wallet account.
     'src/contacts/**/*.ts',
     'src/migrations/1799492160000-WalletContacts.ts',
+    // Its live event: the triggers that notify the account of a changed contact.
+    'src/migrations/1799561300000-ContactLiveEvents.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -244,13 +290,37 @@ module.exports = {
     // The Waystone regtest experiment: its routes, the live path, and its tables (the sync job is under src/sync/).
     'src/waystone/**/*.ts',
     'src/migrations/1799240000000-WaystoneRegtest.ts',
-    // Its shared DEV mode: the scanned blocks and the submissions of the payments.
+    // Its shared mode: the scanned blocks and the submissions of the payments.
     'src/migrations/1799250000000-WaystoneSharedMode.ts',
     'src/migrations/1799260000000-WaystoneQueueCheck.ts',
-    // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
+    // The welcome grant of the shared mode, the stable live address and the incoming outputs.
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
     // The triple key of the DFX test network v2: the hard cut of the shared mode.
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
+    // The proof that a scan read a live address, and the push of every change of `balanceStale`.
+    'src/migrations/1799561400000-WaystoneAddressScan.ts',
+    // Only the roles of the sync job may call the functions of a scan.
+    'src/migrations/1799578260000-WaystoneScanRights.ts',
+    // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
+    // the jobs are under src/sync/).
+    'src/evm/**/*.ts',
+    'src/migrations/1799531400000-EvmChain.ts',
+    // Their account data: addresses, balances, transactions, transfers.
+    'src/migrations/1799541600000-EvmAccounts.ts',
+    'src/migrations/1799557300000-EvmLiveHeads.ts',
+    // Their payments, and the assets the wallet sends.
+    'src/migrations/1799580060000-EvmPayments.ts',
+    'src/migrations/1799580120000-EvmSend.ts',
+    // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
+    'src/deuro-frankencoin/**/*.ts',
+    'src/migrations/1799553700000-DeuroFrankencoinState.ts',
+    'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
+    'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
+    'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
+    'src/migrations/1799573500000-DeuroFrankencoinBounds.ts',
+    'src/migrations/1799577000000-DeuroFrankencoinReloadId.ts',
+    // The rules generation of every Waystone row: the standard of waystone.info on a chain of its own.
+    'src/migrations/1799561961000-WaystoneRulesVersion.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

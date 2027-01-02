@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 
 /** The longest text a QR code, a paste or a manual entry may be. */
 export const MAX_DESTINATION_INPUT_LENGTH = 2048;
@@ -9,7 +10,7 @@ export const DEFAULT_DESTINATION_BLOCKCHAIN = 'Bitcoin';
 export class DestinationRequestDto {
   @ApiProperty({
     description:
-      'The raw text of a QR code, a paste or a manual entry: a BOLT11 invoice, a Spark address, a Bitcoin address, or a BIP-21 URI.',
+      'The raw text of a QR code, a paste or a manual entry: a BOLT11 invoice, a Spark address, a Bitcoin address, a BIP-21 URI, an EVM address, or an ERC-681 URI.',
     minLength: 1,
     maxLength: MAX_DESTINATION_INPUT_LENGTH,
   })
@@ -31,7 +32,7 @@ export class DestinationRequestDto {
 }
 
 export class DestinationDto {
-  @ApiProperty({ enum: ['bolt11', 'sparkAddress', 'bitcoinAddress', 'lnurlPay', 'lightningAddress'] })
+  @ApiProperty({ enum: ['bolt11', 'sparkAddress', 'bitcoinAddress', 'lnurlPay', 'lightningAddress', 'evmAddress'] })
   kind: string;
 
   @ApiPropertyOptional({
@@ -41,7 +42,14 @@ export class DestinationDto {
   })
   resolver?: string;
 
-  @ApiProperty({ enum: ['spark', 'bitcoin'], description: 'The wallet family that pays the destination.' })
+  @ApiPropertyOptional({
+    description:
+      'True on an OpenCryptoPay link, absent otherwise: pay it through `POST /v1/wallet/open-crypto-pay/payments`, which ' +
+      'offers every way of paying the link and the wallet have in common.',
+  })
+  openCryptoPay?: boolean;
+
+  @ApiProperty({ enum: ['spark', 'bitcoin', 'evm'], description: 'The wallet family that pays the destination.' })
   family: string;
 
   @ApiProperty({ description: 'The destination as the send routes take it.' })
@@ -77,4 +85,26 @@ export class DestinationDto {
       'as on-chain, not Lightning, with its on-chain fee, and the user confirms that; it is never paid silently.',
   })
   fallback?: { from: 'lightning'; reason: string };
+
+  @ApiPropertyOptional({
+    enum: EVM_NETWORK_IDS,
+    isArray: true,
+    description: 'For an EVM address: the networks it can be paid on; for an ERC-681 request only its own.',
+  })
+  networks?: string[];
+
+  @ApiPropertyOptional({ enum: EVM_NETWORK_IDS, description: 'For an ERC-681 request: its network.' })
+  network?: string;
+
+  @ApiPropertyOptional({
+    description: 'For an ERC-681 request: the asset to pay, an id of `GET /v1/wallet/assets`.',
+    example: 'Ethereum:USDC',
+  })
+  assetId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For an ERC-681 request that names an amount: a whole number in the smallest unit of the asset, decimal.',
+  })
+  amount?: string;
 }

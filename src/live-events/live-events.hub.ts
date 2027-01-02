@@ -1,7 +1,9 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
-import { LiveEventKind, parseLiveNotification } from './live-events.channel';
+import { WalletNetworks } from '../config/wallet-networks';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
+import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
 
@@ -25,8 +27,9 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams; the notifications
- * of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
+ * all of them, and a kind whose routes are switched off here reaches none; the notifications of one account within `coalesceMs` are merged into one `changed` with the union of
+ * their kinds.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -37,6 +40,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly features: WalletFeatures,
+    private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
   ) {}
@@ -44,6 +48,11 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** The number of open streams of the process. */
   get open(): number {
     return this.total;
+  }
+
+  /** The accounts with an open stream. */
+  accountIds(): string[] {
+    return [...this.streams.keys()];
   }
 
   get listening(): boolean {
@@ -97,10 +106,40 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
     const notification = parseLiveNotification(payload);
-    if (!notification || !this.streams.has(notification.accountId)) {
+    if (!notification) {
       return;
     }
-    const { accountId, kinds } = notification;
+    const { accountId } = notification;
+    const kinds = notification.kinds.filter((kind) => this.serves(kind, accountId));
+    if (kinds.length === 0) {
+      return;
+    }
+    if (accountId === EVERY_ACCOUNT) {
+      [...this.streams.keys()].forEach((id) => this.queue(id, kinds));
+    } else if (this.streams.has(accountId)) {
+      this.queue(accountId, kinds);
+    }
+  }
+
+  /**
+   * Whether this service has routes that answer the kind. The sync service has switches of its own, so a kind may be
+   * notified while its routes answer 403 here. `chain` for every account is the node of the Waystone network, gone or
+   * back; for one account it is any chain of that account.
+   */
+  private serves(kind: LiveEventKind, accountId: string): boolean {
+    switch (kind) {
+      case 'deuroFrankencoin':
+        return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+      case 'evmHead':
+        return this.networks.anyEffective(EVM_NETWORK_IDS);
+      case 'chain':
+        return accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
+      default:
+        return true;
+    }
+  }
+
+  private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
     const entry = this.pending.get(accountId);
     if (entry) {
       kinds.forEach((kind) => entry.kinds.add(kind));

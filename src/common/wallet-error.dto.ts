@@ -44,6 +44,14 @@ export class WalletErrorResponseDto {
   prepareId?: string;
 
   @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'For `PaymentUnresolved`: the OpenCryptoPay payment the queued one belongs to, when it does. Its outcome and its ' +
+      'recovery are on `GET /v1/wallet/open-crypto-pay/payments/:id`.',
+  })
+  openCryptoPayId?: string;
+
+  @ApiPropertyOptional({
     description:
       'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
       'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +
@@ -90,8 +98,11 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` of a scan-to-pay target: why it is refused; `userMessage` is then the sentence of ' +
-      'that reason.',
+      'For `DestinationUnsupported` and `DestinationInvalid` why it is refused, and on the payment routes of the EVM ' +
+      'networks for `AmountInvalid`, `BroadcastRejected`, `ChainSyncStale`, `PaymentCancelled`, ' +
+      '`PaymentNotBroadcast` and `PrepareNotFound`. There `evmPaymentInProgress` and `evmPaymentOvertaken` come with ' +
+      'any code of a version that was not sent while the payment itself may have been. `userMessage` is then the ' +
+      'sentence of that reason.',
   })
   reason?: string;
 
@@ -109,6 +120,18 @@ export class WalletErrorResponseDto {
       'request itself names the address twice.',
   })
   contact?: WalletErrorContactDto;
+
+  @ApiPropertyOptional({ description: 'For `InsufficientFunds` of an EVM network: the asset that is missing.' })
+  assetId?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: what the payment needs, in the smallest unit of the asset.' })
+  required?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: the balance without what open payments take.' })
+  available?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: `required` less `available`.' })
+  missing?: string;
 
   @ApiPropertyOptional({
     description:

@@ -7,6 +7,7 @@ import { WalletLookups } from '../src/config/wallet-lookups';
 import { WalletNetworks, sparkMethodNetworks } from '../src/config/wallet-networks';
 import { DestinationContext, classifyDestination } from '../src/destination/destination';
 import { DestinationService } from '../src/destination/destination.service';
+import { EvmReadStore } from '../src/evm/evm-read.store';
 import { LnurlLookupGuard } from '../src/lnurl/lnurl-lookup.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../src/portfolio/portfolio.store';
@@ -79,6 +80,8 @@ describe('the destination check by network', () => {
       new WalletLookups({ lnurl: false, ens: false }),
       LnurlHostList.forEnvironment('loc', undefined),
       networks,
+      featuresWith({ openCryptoPay: false }),
+      {} as EvmReadStore,
     );
   }
 
@@ -96,10 +99,10 @@ describe('the destination check by network', () => {
 });
 
 describe('the LNURL lookups of scan to pay by network', () => {
-  const guard = (networks: WalletNetworks, families = allFamiliesOn(), lnurl = true) =>
-    new LnurlLookupGuard(families, new WalletLookups({ lnurl, ens: false }), networks);
+  const guard = (networks: WalletNetworks, families = allFamiliesOn(), lnurl = true, openCryptoPay = false) =>
+    new LnurlLookupGuard(families, new WalletLookups({ lnurl, ens: false }), networks, featuresWith({ openCryptoPay }));
 
-  it('answers the family first, then the network Lightning, then the lookup switch', () => {
+  it('answers the family first, then the network Lightning, then the two switches', () => {
     expect(walletCode(() => guard(networksWith({ Lightning: false }), launchFamilies()).canActivate())).toEqual({
       status: 403,
       code: 'WalletFamilyDisabled',
@@ -109,6 +112,8 @@ describe('the LNURL lookups of scan to pay by network', () => {
       status: 403,
       code: 'LookupDisabled',
     });
+    // Either switch alone opens the routes; the service then decides per target.
+    expect(guard(networksWith(), allFamiliesOn(), false, true).canActivate()).toBe(true);
     // Spark transfers have nothing to do with a lookup: switching Spark off keeps it.
     expect(guard(networksWith({ Spark: false })).canActivate()).toBe(true);
   });

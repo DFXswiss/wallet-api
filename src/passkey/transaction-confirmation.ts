@@ -25,7 +25,13 @@ export type SparkConfirmationTarget = {
   swapSats: number | null;
 };
 
-export type ConfirmationTarget = BitcoinConfirmationTarget | SparkConfirmationTarget;
+/**
+ * A prepared payment of an EVM network (docs/evm-foundation.md, section 9, "Confirmation"). `signingHash` is the hash
+ * the device signs: it covers the whole transaction, while the hash of the transaction would also cover the signature.
+ */
+export type EvmConfirmationTarget = { kind: 'evm-payment'; network: string; prepareId: string; signingHash: string };
+
+export type ConfirmationTarget = BitcoinConfirmationTarget | SparkConfirmationTarget | EvmConfirmationTarget;
 
 /** The domain of the digest, so a confirmation challenge can never be read as the challenge of another ceremony. */
 export const CONFIRMATION_DOMAIN = 'dfx-wallet-transaction-confirmation:v1';
@@ -35,14 +41,31 @@ const DIGEST_BYTES = 32;
 /** The domain of the digest of a Spark send, so it can never be read as the digest of a Bitcoin payment. */
 export const SPARK_CONFIRMATION_DOMAIN = 'dfx-wallet-spark-send-confirmation:v1';
 
+/** The domain of the digest of an EVM payment. */
+export const EVM_CONFIRMATION_DOMAIN = 'dfx-wallet-evm-confirmation:v1';
+
 function isSparkTarget(target: ConfirmationTarget): target is SparkConfirmationTarget {
   return (target as { kind?: unknown }).kind === 'spark-send';
+}
+
+function isEvmTarget(target: ConfirmationTarget): target is EvmConfirmationTarget {
+  return (target as { kind?: unknown }).kind === 'evm-payment';
+}
+
+/** How long the begin of a confirmation of an EVM payment waits for all its locks together. */
+export const EVM_CHALLENGE_LOCK_TIMEOUT_MS = 100;
+
+/** The wait for all locks together a begin for this target has of its own; undefined for the one per lock of all begins. */
+export function challengeLockTimeoutOf(target: ConfirmationTarget): number | undefined {
+  return isEvmTarget(target) ? EVM_CHALLENGE_LOCK_TIMEOUT_MS : undefined;
 }
 
 /**
  * SHA-256 of the domain and the target, one field per line. For a Spark send: the domain
  * `dfx-wallet-spark-send-confirmation:v1`, the lower-case send id, the lower-case request id (empty without one), the
- * destination as stored, the amount, the fee and the swap sats (empty without a swap), whole numbers in decimal.
+ * destination as stored, the amount, the fee and the swap sats (empty without a swap), whole numbers in decimal. For an
+ * EVM payment: the domain `dfx-wallet-evm-confirmation:v1`, the network id, the lower-case `prepareId` and the
+ * lower-case signing hash with `0x`.
  */
 export function confirmationDigest(target: ConfirmationTarget): Buffer {
   if (isSparkTarget(target)) {
@@ -58,6 +81,12 @@ export function confirmationDigest(target: ConfirmationTarget): Buffer {
           target.swapSats === null ? '' : String(target.swapSats),
         ].join('\n'),
       )
+      .digest();
+  }
+  if (isEvmTarget(target)) {
+    const { network, prepareId, signingHash } = target;
+    return createHash('sha256')
+      .update([EVM_CONFIRMATION_DOMAIN, network, prepareId.toLowerCase(), signingHash.toLowerCase()].join('\n'))
       .digest();
   }
   return createHash('sha256')

@@ -4,14 +4,15 @@ import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../../common/wallet-error';
 import { WalletFeatures } from '../../config/wallet-features';
 import type { ConfirmationTarget } from '../../passkey/transaction-confirmation';
+import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { fromHex } from '../p2mr';
 import { parseTransaction } from '../p2mr-transaction';
 import { liveAvailable, readWaystoneLiveConfig } from './live-config';
-import { TRIPLE_KEY_TYPE, txidOf } from './live-keys';
+import { txidOf } from './live-keys';
 
 /**
- * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone DEV network is a regtest
- * chain), the label the existing clients already sign for (`WalletBitcoinBlockchain`).
+ * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone test network is a
+ * regtest chain), the label the existing clients already sign for (`WalletBitcoinBlockchain`).
  */
 export const WAYSTONE_CONFIRMATION_BLOCKCHAIN = 'BitcoinRegtest';
 
@@ -22,7 +23,7 @@ export function waystoneTxid(unsignedTx: string): string {
   return txidOf(parseTransaction(fromHex(unsignedTx)));
 }
 
-/** Whether the shared mode of the live path runs here: the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`. */
+/** Whether the shared mode of the live path runs here: the switch `waystoneRegtest` and mode `shared`. */
 export function sharedLiveMode(config: ConfigService, features: WalletFeatures): boolean {
   const live = readWaystoneLiveConfig((name) => config.get<string>(name));
   return (
@@ -37,7 +38,7 @@ export function sharedLiveMode(config: ConfigService, features: WalletFeatures):
  * (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation" and "Welcome grant"):
  * `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` asks it only after the Bitcoin prepared
  * payments of the account answered 404 `PrepareNotFound`, so it never overrides or shadows a Bitcoin target. It answers
- * only in the shared mode (`dev`, `loc`), only for `BitcoinRegtest`, and only for a prepare of this account made from
+ * only in the shared mode, only for `BitcoinRegtest`, and only for a prepare of this account made from
  * its stable address; anything else is no target (the caller keeps its 404). Same refusals as a Bitcoin target: 409
  * `PrepareAlreadySubmitted`, 410 `PrepareExpired`.
  */
@@ -61,9 +62,9 @@ export class WaystoneConfirmationTargets {
     if (!prepare) {
       return null;
     }
-    // The shared mode runs only the triple key: a prepare of an earlier key is no target (the caller keeps its 404),
-    // so it is never confirmed for a v2 signer. A payment already queued from it is answered as before.
-    if (!prepare.used && (await stalePrepare(this.dataSource.manager, walletAccountId, prepareId))) {
+    // A prepare of an earlier generation or key is no target (the caller keeps its 404), so it is never confirmed. A
+    // payment already queued from it is answered as before.
+    if (!prepare.used && (await stalePrepare(this.dataSource.manager, walletAccountId, prepareId, true))) {
       return null;
     }
     if (prepare.used) {
@@ -77,16 +78,16 @@ export class WaystoneConfirmationTargets {
 }
 
 /**
- * Whether a prepare of the account is stale in the shared mode (README.md, "Triple key"): it is usable only while it was
- * made from the account's current live address and that address is a triple key, so a prepare of an earlier key (a
- * legacy key before the hard cut) never reaches a v2 signer, the confirmation or the queue. True only for a prepare of
- * the account without a payment (a repeat of a queued payment is answered as one by the caller) whose leaf is not the
- * leaf of the account's current triple key; false for anything else, also a prepare that is not the account's.
+ * Whether a prepare of the account is stale (README.md, "The key"): made under an earlier rules generation, whose chain
+ * has ended, or, with `currentKeyOnly` (the shared mode), not from the account's current live key. Such a prepare never
+ * reaches a signer, the confirmation or the queue. True only for a prepare of the account without a payment (a repeat of
+ * a queued payment is answered as one by the caller); false for anything else, also a prepare that is not the account's.
  */
 export async function stalePrepare(
   manager: Pick<EntityManager, 'query'>,
   walletAccountId: string,
   prepareId: string,
+  currentKeyOnly: boolean,
 ): Promise<boolean> {
   const [row] = (await manager.query(
     `SELECT EXISTS (
@@ -94,9 +95,9 @@ export async function stalePrepare(
          LEFT JOIN "waystone_live_address" a ON a."wallet_account_id" = p."wallet_account_id"
         WHERE p."id" = $1 AND p."wallet_account_id" = $2
           AND NOT EXISTS (SELECT 1 FROM "waystone_payment" pay WHERE pay."prepare_id" = p."id")
-          AND (a."key_type" IS DISTINCT FROM $3 OR a."leaf_script" IS DISTINCT FROM p."leaf_script")
+          AND (p."rules_version" <> $3 OR ($4 AND a."leaf_script" IS DISTINCT FROM p."leaf_script"))
      ) AS "stale"`,
-    [prepareId, walletAccountId, TRIPLE_KEY_TYPE],
+    [prepareId, walletAccountId, WAYSTONE_RULES_VERSION, currentKeyOnly],
   )) as { stale: boolean }[];
   return row.stale;
 }
@@ -104,7 +105,8 @@ export async function stalePrepare(
 /**
  * A prepare of the account that spends a stable address, or undefined: made from the account's stable address, or
  * spending an address that any account holds as stable now (one seed in two accounts, or a prepare made before the
- * address became stable). The coins are the address's, so its stability is judged at the time of the call.
+ * address became stable). The coins are the address's, so its stability is judged at the time of the call, and only by an
+ * address of the prepare's own rules generation, whose chain the coins are on.
  */
 export async function stablePrepare(
   manager: Pick<EntityManager, 'query'>,
@@ -117,7 +119,7 @@ export async function stablePrepare(
        FROM "waystone_prepare" p WHERE p."id" = $1 AND p."wallet_account_id" = $2
         AND (p."stable" OR EXISTS (
           SELECT 1 FROM "waystone_prepare_input" i JOIN "waystone_live_address" a ON a."script_pubkey" = i."script_pubkey"
-           WHERE i."prepare_id" = p."id" AND a."stable"))`,
+           WHERE i."prepare_id" = p."id" AND a."stable" AND a."rules_version" = p."rules_version"))`,
     [prepareId, walletAccountId],
   )) as { unsigned_tx: string; used: boolean; expired: boolean }[];
   return row;

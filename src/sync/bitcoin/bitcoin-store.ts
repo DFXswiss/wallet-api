@@ -1,5 +1,7 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import type { NextDue } from '../next-run';
+import { storeKeyAddresses } from '../../bitcoin/chain/account-key-address';
 import {
   HISTORY_TOO_LONG,
   LOCK_ACCOUNT_REQUESTS,
@@ -7,8 +9,16 @@ import {
   refusedForHistory as refused,
   requestExpired,
 } from '../../bitcoin/chain/address-request';
+import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import {
+  AccountAddressParams,
+  currentRequestedAddressesSql,
+  ownDescriptorAddressesSql,
+} from '../../bitcoin/chain/account-addresses';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -23,6 +33,9 @@ export type WatchedAddress = {
 
 /** An address on probation, with the account whose turn it is (null: a derived address, or one without a request). */
 export type ProbationAddress = WatchedAddress & { turnAccountId: string | null };
+
+/** An address whose balance an account has; `confirmed`: read on the address connection, otherwise by the probe. */
+export type BalanceAddress = { accountId: string; address: string; scripthash: string | null; confirmed: boolean };
 
 /**
  * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
@@ -42,6 +55,10 @@ const CONFIRMED_ROW = (row = ''): string => {
   return `${prefix}"synced_at" IS NOT NULL AND ${prefix}"failed_attempts" = 0 AND ${prefix}"status" <> 'error'`;
 };
 const CONFIRMED = CONFIRMED_ROW();
+
+/** SQL: `row` is an address of this network on probation, whether its quarantine has ended or not. */
+const ON_PROBATION = (row: string): string => `NOT (${CONFIRMED_ROW(row)})
+  AND NOT (${row}."status" = 'error' AND ${row}."scripthash" IS NULL) AND NOT ${refused(row)}`;
 
 /**
  * SQL: the request row `request` (an alias of `btc_address_request`) is of a fixed address of a wallet of its own
@@ -136,6 +153,22 @@ const READ_AGAIN = `UPDATE "btc_watched_address" w
         ORDER BY s."address" FOR NO KEY UPDATE) l
   WHERE w."blockchain" = $1 AND w."address" = l."address"`;
 
+/**
+ * SQL: tells the accounts that see one of the addresses `$2`, the same ones as the trigger of the watch rows
+ * (`live_address_changed`, migration `1799210000000-LiveAccountEvents`). It only reads, so it waits for no request.
+ */
+const NOTIFY_ACCOUNTS = `SELECT pg_notify('${LIVE_EVENTS_CHANNEL}', a."id"::text || ':chain')
+  FROM (SELECT w."wallet_account_id" AS "id" FROM "btc_watched_address" w
+        WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])
+        UNION SELECT d."wallet_account_id" FROM "btc_watched_address" w
+        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+        WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])
+        UNION SELECT r."wallet_account_id" FROM "btc_address_request" r
+        WHERE r."blockchain" = $1 AND r."address" = ANY($2::text[])
+        UNION SELECT f."wallet_account_id" FROM "account_wallet_address" f
+        WHERE f."blockchain" = $1 AND f."address" = ANY($2::text[])) a
+  WHERE a."id" IS NOT NULL`;
+
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -202,7 +235,8 @@ export class BitcoinStore {
    * quarantine or back on probation keeps that state and is read by the probe). The addresses are marked first, in
    * batches of their own transactions ({@link ROLLBACK_BATCH}), because requests write the same rows: the transaction
    * then finds none left to lock. A run that ends in between has only marked addresses to be read again, and the next one
-   * finds the same fork. Answers the number of addresses affected.
+   * finds the same fork. The marks notify before anything is rolled back, so the transaction notifies the accounts itself:
+   * who reads on its event sees the transactions unconfirmed. Answers the number of addresses affected.
    */
   async rollback(forkHeight: number): Promise<number> {
     const params = [this.blockchain, forkHeight];
@@ -230,7 +264,9 @@ export class BitcoinStore {
         `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
         params,
       );
-      await tx.query(READ_AGAIN, [this.blockchain, affected.map((row) => row.address)]);
+      const addresses = affected.map((row) => row.address);
+      await tx.query(READ_AGAIN, [this.blockchain, addresses]);
+      await tx.query(NOTIFY_ACCOUNTS, [this.blockchain, addresses]);
       return affected.length;
     });
   }
@@ -280,6 +316,13 @@ export class BitcoinStore {
    *
    * `from` are the next indexes the caller read. Nothing is written once they are others or the descriptor was removed: a
    * key set removed and registered again meanwhile is scanned from its first address, which the next run does.
+   *
+   * For a `wpkh` descriptor and for a key set it is stored first which key derives the addresses, also those left out
+   * here: the account a proof binds the key to owns them from now on, whoever derived them first
+   * (`account-key-address.ts`). One statement then locks the rows of the addresses in address order, the order of the requests, whatever the order of derivation.
+   *
+   * The addresses leave the account's cap of requested addresses, so an `xpub` wallet the cap had stopped may have room:
+   * the triggers `wallet_view_derived` and `wallet_view_taken_over` leave the work for the account.
    */
   async addDerived(
     descriptorId: string,
@@ -289,45 +332,61 @@ export class BitcoinStore {
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
-      const current = await tx.query(`SELECT 1 FROM "btc_wallet_descriptor" d WHERE ${AS_READ} FOR NO KEY UPDATE`, [
-        descriptorId,
-        ...from,
-      ]);
+      const current = await tx.query<{ accountKey: string | null }>(
+        `SELECT CASE WHEN d."descriptor" LIKE 'wpkh(%' THEN d."account_key" END AS "accountKey"
+         FROM "btc_wallet_descriptor" d WHERE ${AS_READ} FOR NO KEY UPDATE`,
+        [descriptorId, ...from],
+      );
       if (current.length === 0) {
         return;
       }
-      for (const row of rows) {
-        await tx.query(
-          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-             "derivation_index", "scripthash", "key_id", "multisig_keys")
-           SELECT $1::text, $2::text, CASE WHEN $8::uuid IS NULL THEN $3::uuid END, $4::uuid, $5::smallint, $6::integer,
-             $7::text, $8::uuid, $9::text[]
-           WHERE $8::uuid IS NOT NULL OR NOT EXISTS (
-             SELECT 1 FROM "btc_address_owner" o
-             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
-           ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
-             "derivation_index" = $6, "scripthash" = $7,
-             "wallet_account_id" = CASE WHEN $8::uuid IS NULL
-               THEN COALESCE("btc_watched_address"."wallet_account_id", $3) END,
-             "key_id" = COALESCE($8::uuid, "btc_watched_address"."key_id"), "multisig_keys" = $9,
-             "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
-               ELSE "btc_watched_address"."status" END,
-             "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
-               ELSE "btc_watched_address"."last_error" END
-           WHERE "btc_watched_address"."descriptor_id" IS NULL`,
-          [
-            this.blockchain,
-            row.address,
-            row.walletAccountId,
-            row.descriptorId,
-            row.chain,
-            row.index,
-            row.scripthash,
-            row.keySet?.keyId ?? null,
-            row.keySet?.publicKeys ?? null,
-          ],
+      const [{ accountKey }] = current;
+      const keyId = accountKey === null ? rows[0]?.keySet?.keyId : accountKeyId('wpkh', accountKey);
+      if (keyId) {
+        await storeKeyAddresses(
+          tx,
+          this.blockchain,
+          keyId,
+          rows.map((row) => row.address),
         );
       }
+      await tx.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index", "scripthash", "key_id", "multisig_keys")
+         SELECT $1::text, a."address", CASE WHEN a."key_set" IS NULL THEN a."account" END, a."descriptor", a."chain",
+           a."index", a."scripthash", a."key_set", string_to_array(a."keys", ',')
+         FROM unnest($2::text[], $3::uuid[], $4::uuid[], $5::smallint[], $6::integer[], $7::text[], $8::uuid[], $9::text[])
+           AS a("address", "account", "descriptor", "chain", "index", "scripthash", "key_set", "keys")
+         WHERE a."key_set" IS NOT NULL OR NOT EXISTS (
+           SELECT 1 FROM "btc_address_owner" o
+           WHERE o."blockchain" = $1::text AND o."address" = a."address"
+             AND o."wallet_account_id" IS DISTINCT FROM a."account")
+         ORDER BY a."address"
+         ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = EXCLUDED."descriptor_id",
+           "chain" = EXCLUDED."chain", "derivation_index" = EXCLUDED."derivation_index",
+           "scripthash" = EXCLUDED."scripthash",
+           "wallet_account_id" = CASE WHEN EXCLUDED."key_id" IS NULL
+             THEN COALESCE("btc_watched_address"."wallet_account_id", EXCLUDED."wallet_account_id") END,
+           "key_id" = COALESCE(EXCLUDED."key_id", "btc_watched_address"."key_id"),
+           "multisig_keys" = EXCLUDED."multisig_keys",
+           "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
+             ELSE "btc_watched_address"."status" END,
+           "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
+             ELSE "btc_watched_address"."last_error" END
+         WHERE "btc_watched_address"."descriptor_id" IS NULL`,
+        [
+          this.blockchain,
+          rows.map((row) => row.address),
+          rows.map((row) => row.walletAccountId),
+          rows.map((row) => row.descriptorId),
+          rows.map((row) => row.chain),
+          rows.map((row) => row.index),
+          rows.map((row) => row.scripthash),
+          rows.map((row) => row.keySet?.keyId ?? null),
+          // An array of arrays is no list of rows to `unnest`.
+          rows.map((row) => row.keySet?.publicKeys.join(',') ?? null),
+        ],
+      );
       await tx.query(
         `UPDATE "btc_wallet_descriptor" SET "next_receive_index" = $2, "next_change_index" = $3, "scanned_at" = NULL,
            "last_error" = NULL
@@ -387,13 +446,14 @@ export class BitcoinStore {
 
   /**
    * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address), then deletes its
-   * transaction and output rows, in the caller's transaction; answers whether it was marked.
+   * transaction and output rows, in the caller's transaction; answers whether it was marked. The row counts none from then
+   * on (`rows_tx_count`), so a sync after the refusal brings a first transaction again (`wallet_view_gap_moved`).
    */
   private async refuseForHistory(tx: Queryable, address: string, condition: string): Promise<boolean> {
     const params = [this.blockchain, address];
     const marked = await tx.query(
       `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
-         "unconfirmed_balance" = 0, "electrum_status" = NULL
+         "unconfirmed_balance" = 0, "electrum_status" = NULL, "rows_tx_count" = 0
        WHERE "blockchain" = $1 AND "address" = $2 ${condition}
        RETURNING "address"`,
       [...params, HISTORY_TOO_LONG],
@@ -422,6 +482,12 @@ export class BitcoinStore {
    * the addresses are deleted in a transaction of their own that locks them in address order and touches nothing else,
    * and the requests of each account in one more under that account's advisory lock. The expiry never touches
    * `btc_address_owner`: the owner of an address stays when its watch row goes.
+   *
+   * It makes no room under an account's cap of requested addresses: a request left the count `windowDays` after it was
+   * last made (`capRoomAt`), and only then can it be deleted. But a used address the account forgets with it may have been
+   * the last used one of a gap, or have lost its transactions just before (`gaps_left`): the trigger
+   * `wallet_view_forgotten` leaves work for the account (`account_gap_work`) and wakes `.gaps`, with every deleted
+   * request, because the trigger cannot know that this one deletes none that counts.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     const deleted = await this.db.transaction(async (tx) =>
@@ -465,6 +531,29 @@ export class BitcoinStore {
   }
 
   /**
+   * What requests left for the address job since it last ended (`address_request_work`), the earliest request first. The
+   * transaction of a request writes the row and wakes the job with its id, so one a run finds without that notification
+   * was missed (`WokenJob`), however long that transaction took.
+   */
+  requestWork(): Promise<{ id: string; at: Date }[]> {
+    return this.db.query<{ id: string; at: Date }>(
+      `SELECT "id", "first_requested_at" AS "at" FROM "address_request_work" WHERE "blockchain" = $1
+       ORDER BY "first_requested_at"`,
+      [this.blockchain],
+    );
+  }
+
+  /** The job looked for the addresses of this work ({@link requestWork}); work left meanwhile stays. */
+  async requestWorkDone(ids: readonly string[]): Promise<void> {
+    if (ids.length > 0) {
+      await this.db.query(`DELETE FROM "address_request_work" WHERE "blockchain" = $1 AND "id" = ANY($2::uuid[])`, [
+        this.blockchain,
+        ids,
+      ]);
+    }
+  }
+
+  /**
    * Addresses an account asked for after their last sync (`first_requested_at` of a request newer than `synced_at`),
    * among the requests made after `since` (all when null), and the database time to continue from. wallet-api answers
    * such an address as not synced to that account until the next sync, so the sync reads it again even when Electrum
@@ -484,6 +573,57 @@ export class BitcoinStore {
     );
     const [{ now }] = await this.db.query<{ now: Date }>(`SELECT now() AS "now"`);
     return { rows, now };
+  }
+
+  /**
+   * The watched addresses whose balances these accounts have: those of their descriptors and those they asked for, as the
+   * portfolio counts them (`account-addresses.ts`). Without the ones the sync does not read: refused for a long history,
+   * or no address of this network. An address on probation is among them; the probe reads it.
+   *
+   * Only those not synced since `takenAt` of their account (`databaseTime`), and at most `limit` per account: the
+   * confirmed ones first, the longest unsynced first. Name few accounts: the database goes through the addresses of each.
+   */
+  balanceAddresses(
+    reloads: readonly { accountId: string; takenAt: string }[],
+    limit: number,
+  ): Promise<BalanceAddress[]> {
+    const params: AccountAddressParams = {
+      account: `"asked"."account"`,
+      blockchain: '$1',
+      windowDays: '$3',
+      activeWindowDays: '$4',
+    };
+    return this.db.query<BalanceAddress>(
+      `SELECT "asked"."account" AS "accountId", "left"."address", "left"."scripthash", "left"."confirmed"
+       FROM unnest($2::uuid[], $5::timestamptz[]) AS "asked"("account", "taken_at")
+       CROSS JOIN LATERAL (
+         SELECT w."address", w."scripthash", w."synced_at", ${CONFIRMED_ROW('w')} AS "confirmed"
+         FROM (
+           SELECT own."address" FROM (${ownDescriptorAddressesSql(params)}) own
+           UNION
+           SELECT req."address" FROM (${currentRequestedAddressesSql(params)}) req
+         ) a
+         JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+         WHERE NOT ${refused('w')} AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+           AND (w."synced_at" IS NULL OR w."synced_at" <= "asked"."taken_at")
+         ORDER BY "confirmed" DESC, w."synced_at", w."address" LIMIT $6
+       ) "left"
+       ORDER BY "asked"."account", "left"."confirmed" DESC, "left"."synced_at", "left"."address"`,
+      [
+        this.blockchain,
+        reloads.map(({ accountId }) => accountId),
+        REQUESTED_ADDRESSES_WINDOW_DAYS,
+        REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+        reloads.map(({ takenAt }) => takenAt),
+        limit,
+      ],
+    );
+  }
+
+  /** The time of the clock that writes `synced_at`, to the microsecond (a `Date` would cut it to the millisecond). */
+  async databaseTime(): Promise<string> {
+    const [{ time }] = await this.db.query<{ time: string }>(`SELECT clock_timestamp()::text AS "time"`);
+    return time;
   }
 
   /** Every confirmed address, the longest unsynced first. */
@@ -540,8 +680,8 @@ export class BitcoinStore {
          SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
            w."failed_attempts", w."first_requested_at"
          FROM "btc_watched_address" w
-         WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
-           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
+         WHERE w."blockchain" = $1 AND ${ON_PROBATION('w')}
+           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now())
        ), "turns" AS (
          -- Turn, due time, and account of one and the same request: the address's earliest turn, the earlier due on a
          -- tie. A request is due at its time, or at its account's last read on probation if that was later.
@@ -619,6 +759,24 @@ export class BitcoinStore {
        WHERE "blockchain" = $1 AND "scripthash" = $2`,
       [this.blockchain, scripthash, errorText(error), first, QUARANTINE_MAX_SECONDS],
     );
+  }
+
+  /**
+   * When the next pause of an address in quarantine ends, and the address whose pause ended last of those
+   * {@link probationAddresses} would answer now. One read by one clock: an address is in either of the two, so none whose
+   * pause ends around this read is missed.
+   */
+  async nextRetry(): Promise<NextDue> {
+    const [row] = await this.db.query<NextDue>(
+      `SELECT ceil(extract(epoch FROM min(w."next_retry_at") FILTER (WHERE w."next_retry_at" > c."now" AND NOT ${refused('w')})
+           - min(c."now")) * 1000)::float8 AS "ms",
+         (array_agg(w."address" || ' ' || w."next_retry_at"::text ORDER BY w."next_retry_at" DESC, w."address")
+           FILTER (WHERE w."next_retry_at" <= c."now" AND ${ON_PROBATION('w')}))[1] AS "overdue"
+       FROM "btc_watched_address" w CROSS JOIN (SELECT clock_timestamp() AS "now") c
+       WHERE w."blockchain" = $1 AND w."next_retry_at" IS NOT NULL`,
+      [this.blockchain],
+    );
+    return row ?? { ms: null, overdue: null };
   }
 
   /**

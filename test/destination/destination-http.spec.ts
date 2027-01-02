@@ -21,6 +21,7 @@ import {
 import { DestinationController } from '../../src/destination/destination.controller';
 import { DestinationModule } from '../../src/destination/destination.module';
 import { DestinationService } from '../../src/destination/destination.service';
+import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { isolatedConfig, p2wpkh, walletCode } from '../bitcoin-fixtures';
 import { encodeLnurl } from '../lnurl/lnurl.fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -33,6 +34,8 @@ import { allNetworksOn } from '../wallet-networks.fixtures';
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ADDRESS = p2wpkh(1, MAINNET_PARAMS);
 const PATH = '/v1/wallet/destination';
+const USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+const EVM_ADDRESS = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
 
 async function start(
   options: {
@@ -40,6 +43,7 @@ async function start(
     families?: WalletFamilies;
     environment?: string;
     lnurl?: boolean;
+    openCryptoPay?: boolean;
     localOrigins?: string;
   } = {},
 ) {
@@ -57,12 +61,27 @@ async function start(
     controllers: [DestinationController],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
-      { provide: WalletFeatures, useValue: featuresWith({ destinationCheck: options.enabled ?? true }) },
+      {
+        provide: WalletFeatures,
+        useValue: featuresWith({
+          destinationCheck: options.enabled ?? true,
+          // As `lnurl` unless the test sets it: both kinds of LNURL targets on, or both off.
+          openCryptoPay: options.openCryptoPay ?? options.lnurl ?? false,
+        }),
+      },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
       { provide: WalletLookups, useValue: lookups },
       { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
       { provide: ConfigService, useValue: config },
       { provide: SessionAccountService, useValue: accounts },
+      // The registry lists one token here: USDC on Ethereum.
+      {
+        provide: EvmReadStore,
+        useValue: {
+          tokenOf: async (network: string, contract: string) =>
+            network === 'Ethereum' && contract === USDC ? 'Ethereum:USDC' : null,
+        },
+      },
       DestinationService,
       DestinationLimiter,
       SessionGuard,
@@ -157,6 +176,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // The host list is the environment's: the local origin only on loc with its variable, prd's host not on loc.
       expect((await on.post({ input: local })).status).toBe(400);
@@ -165,6 +185,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: local,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // A host that is not listed: the code of an unsupported destination, with the reason and its own sentence, which
       // the app shows (docs/spark-scan-to-pay.md, section 4), not the sentence of a kind the wallet cannot pay yet.
@@ -200,6 +221,22 @@ describe('POST /v1/wallet/destination', () => {
     }
   });
 
+  it('answers an OpenCryptoPay link by openCryptoPay and a Lightning address by lnurl, each switch alone', async () => {
+    const link = 'https://api.dfx.swiss/v1/lnurlp/pl_abc';
+    for (const [openCryptoPay, lnurl] of [
+      [true, false],
+      [false, true],
+    ]) {
+      const { app, post } = await start({ environment: 'prd', openCryptoPay, lnurl });
+      try {
+        expect((await post({ input: link })).status).toBe(openCryptoPay ? 200 : 400);
+        expect((await post({ input: 'alice@lightning.example' })).status).toBe(lnurl ? 200 : 400);
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
   it('answers a Spark address and an invoice while the spark family is on', async () => {
     const { app, post, service } = await start();
     try {
@@ -227,6 +264,42 @@ describe('POST /v1/wallet/destination', () => {
       );
     } finally {
       await app.close();
+    }
+  });
+
+  it('answers an ERC-681 request while the evm family is on, and refuses it as before while it is off', async () => {
+    const on = await start();
+    const off = await start({ families: launchFamilies() });
+    const input = `ethereum:${USDC}/transfer?address=${EVM_ADDRESS}&uint256=2e6`;
+    try {
+      const response = await on.post({ input });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        kind: 'evmAddress',
+        family: 'evm',
+        normalized: EVM_ADDRESS,
+        networks: ['Ethereum'],
+        network: 'Ethereum',
+        assetId: 'Ethereum:USDC',
+        amount: '2000000',
+      });
+      const approve = await on.post({ input: `ethereum:${USDC}/approve?address=${EVM_ADDRESS}&uint256=1` });
+      expect(approve.status).toBe(400);
+      expect(await approve.json()).toEqual({
+        statusCode: 400,
+        code: 'DestinationUnsupported',
+        message: 'DestinationUnsupported',
+        userMessage: WALLET_ERROR_REASONS.notAPayment.userMessage,
+        retryable: false,
+        reason: 'notAPayment',
+      });
+      const refused = await off.post({ input });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ code: 'DestinationUnrecognized' });
+      // An unknown blockchain is refused first, whatever the input is.
+      expect((await on.post({ input, blockchain: 'Litecoin' })).status).toBe(404);
+    } finally {
+      await Promise.all([on.app.close(), off.app.close()]);
     }
   });
 
@@ -364,6 +437,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // Another path of the listed host stays refused with its trailing dot as well: it is no third-party server.
       for (const input of [encodeLnurl('https://api.dfx.swiss./v1/auth'), 'lnurlp://api.dfx.swiss./v1/auth']) {

@@ -22,6 +22,53 @@ export type ReceiveAddressState = {
   used: boolean;
 };
 
+/** Whether the read of this address failed, as far as the account of the wallet may know ({@link receiveAddress}). */
+export const readFailed = (row: ReceiveAddressState | undefined, bound: boolean): boolean =>
+  row?.status === 'error' && (row.visible || row.refused || bound);
+
+/**
+ * Addresses {@link deriveLacking} derives at most, about 30 ms of work. A wallet whose gap is full lacks none; one that
+ * lacks more has that many addresses in other wallets of its account.
+ */
+export const MOST_LACKING = 100;
+
+/**
+ * Derives into `derived` what the wallet lacks on both chains (`own`, the rows of receive 0 and change 1 by index), by the
+ * windows of a top-up (`topUpXpubWallet`): for an answer without one, whose work has a bound. Answers `held` when the
+ * wallets of the account hold all of it, `waiting` when a top-up has addresses to add, and `too-many` when it stopped at
+ * `most`, so `derived` is not complete.
+ */
+export function deriveLacking(
+  descriptor: WalletDescriptor,
+  own: readonly [ReadonlyMap<number, ReceiveAddressState>, ReadonlyMap<number, ReceiveAddressState>],
+  elsewhere: (address: string) => ReceiveAddressState | undefined,
+  derived: DerivedAddresses,
+  most = MOST_LACKING,
+): 'held' | 'waiting' | 'too-many' {
+  let left = most;
+  let held = true;
+  for (const chain of [0, 1] as const) {
+    const last = Math.max(-1, ...own[chain].keys());
+    let highest = -1;
+    own[chain].forEach((row, index) => {
+      highest = row.used ? Math.max(highest, index) : highest;
+    });
+    for (let index = 0; index <= Math.max(highest + XPUB_GAP_LIMIT, last); index++) {
+      if (own[chain].has(index)) {
+        continue;
+      }
+      if (left === 0) {
+        return 'too-many';
+      }
+      left -= 1;
+      const row = elsewhere(deriveOnce(derived, descriptor, chain, index).address);
+      held = held && row !== undefined;
+      highest = row?.used ? Math.max(highest, index) : highest;
+    }
+  }
+  return held ? 'held' : 'waiting';
+}
+
 /**
  * The receive address of an `xpub` wallet (README, "Wallets"): chain 0 at the first index after the highest one with a
  * transaction the account sees, in the mempool or in a block, also where another wallet of the account holds the address
@@ -67,8 +114,7 @@ export function receiveAddress(wallet: {
     }
   }
   const missing = (receiveMissing: ReceiveMissing) => ({ receive: null, receiveMissing, scanEnded: false });
-  const failed = (row: ReceiveAddressState | undefined) =>
-    row?.status === 'error' && (row.visible || row.refused || bound);
+  const failed = (row: ReceiveAddressState | undefined) => readFailed(row, bound);
   if ([...known.values()].some(failed) || change.some(failed)) {
     return missing('sync-error');
   }

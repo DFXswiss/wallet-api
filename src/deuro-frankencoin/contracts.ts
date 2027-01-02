@@ -43,6 +43,12 @@ export const CALLS = {
   claimInterest: { name: 'claimInterest', inputs: ['address'] },
 } as const satisfies Record<string, ContractFunction>;
 
+/**
+ * Of both savings contracts: puts the next rate into force. It is only simulated, to see whether a change that is due can
+ * be applied; no transaction ever calls it, so it is not in `CALLS`.
+ */
+export const APPLY_CHANGE: ContractFunction = { name: 'applyChange', inputs: [] };
+
 export interface ContractView extends ContractFunction {
   outputs: readonly AbiType[];
 }

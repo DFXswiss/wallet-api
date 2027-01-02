@@ -11,6 +11,7 @@ import {
   MULTISIG_DESCRIPTOR_PREFIX,
 } from '../chain/chain.store';
 import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../chain/key-proof';
+import { lockWallets } from '../chain/xpub-wallet';
 import { spendLockedTransaction } from '../spend-lock';
 
 /** A key set as a request names it: the text to store, the one form its proofs sign, and its identity. */
@@ -87,11 +88,11 @@ export class UltraStore {
     keySet: KeySet,
     lifetimeSeconds: number,
   ): Promise<ProofChallenge | { retryAfter: number }> {
-    return createProofChallenge(
-      this.dataSource,
-      { walletAccountId, blockchain, descriptor: keySet.canonical },
-      lifetimeSeconds,
-    );
+    return this.dataSource.transaction(async (manager) => {
+      await lockWallets(manager, walletAccountId);
+      const subject = { walletAccountId, blockchain, descriptor: keySet.canonical };
+      return createProofChallenge(manager, subject, lifetimeSeconds);
+    });
   }
 
   challengeNonce(

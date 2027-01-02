@@ -1,28 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { WAYSTONE_DRAFTS, WAYSTONE_RULES_VERSION } from './drafts';
 import {
   Bytes,
-  TAPSCRIPT_LEAF_VERSION,
+  WAYSCRIPT_LEAF_VERSION,
   concatBytes,
   fromHex,
-  isXOnlyKey,
   p2mrAddress,
   p2mrOutput,
+  p2mrProgram,
   sha256,
   toHex,
 } from './p2mr';
-import {
-  Prevout,
-  SIGHASH_DEFAULT,
-  Transaction,
-  parseTransaction,
-  serializeTransaction,
-  signatureMessage,
-} from './p2mr-transaction';
-import { P2mrVerifyResult, verifyP2mrInput } from './p2mr-verify';
-
-/** The BIP-360 text and reference vectors this experiment follows. */
-export const BIP360_SOURCE = { version: '0.13.0', commit: '01b72c1d9261c9c8fef2708387824180c217ee4f' } as const;
+import { Prevout, Transaction, parseTransaction, serializeTransaction } from './p2mr-transaction';
+import { ANNEX_TAG, P2mrVerifyResult, verifyP2mrInput } from './p2mr-verify';
+import { SIGHASH_ALL, checksigScript, isUsablePublicKey, signatureMessage } from './wayscript';
 
 /** The label of the synthetic previous output: its txid is SHA256(label || merkle root), in internal byte order. */
 export const SYNTHETIC_PREVOUT_LABEL = 'dfx.swiss/waystone-regtest/synthetic-prevout/v1';
@@ -37,8 +29,8 @@ export const SYNTHETIC_SEQUENCE = 0xfffffffd;
 export const MAX_VERIFY_TX_BYTES = 100_000;
 export const MAX_VERIFY_INPUTS = 8;
 export const MAX_WITNESS_ELEMENTS = 16;
-/** The longest witness element, the control block of the deepest tree (1 + 32 * 128 bytes) included. */
-export const MAX_WITNESS_ELEMENT_BYTES = 4097;
+/** The longest witness element: the bound of the standard for the elements a script starts with (drafts.ts). */
+export const MAX_WITNESS_ELEMENT_BYTES = 6000;
 export const MAX_PREVOUT_SCRIPT_BYTES = 10_000;
 /** 21 million BTC in sats. */
 export const MAX_SATS = 2_100_000_000_000_000;
@@ -46,33 +38,16 @@ export const MAX_SATS = 2_100_000_000_000_000;
 /** What the experiment does not implement, and why (README.md, "Waystone regtest experiment"). */
 export const UNSUPPORTED_PARTS = [
   {
-    part: 'waystoneLeafType',
+    part: 'generalScripts',
     reason:
-      'The Waystone proposal (delvingbitcoin.org/t/waystone-bitcoin-cryptography-upgrade-proposal/3789) has no BIP ' +
-      'text, no leaf version, no key-type prefix values and no test vectors, so no Waystone leaf can be built or ' +
-      'checked; the tree holds BIP-342 tapscript leaves (0xc0) only.',
-  },
-  {
-    part: 'secp521r1Schnorr',
-    reason:
-      'secp521r1 Schnorr exists only as the experimental libp521 with 132-byte signatures, while Waystone states 131 ' +
-      'bytes; without a specification and vectors there is nothing to implement against.',
-  },
-  {
-    part: 'shrincs',
-    reason: 'SHRINCS is an open proposal (bitcoin/bips#2407) without a merged text or vectors; it is not implemented.',
-  },
-  {
-    part: 'hybridKeys',
-    reason:
-      'CHECKSIGMUX (pqc-workgroup/CHECKSIGMUX@81bcdb2182341e15ad38089888eac635d4da228413d8a03e904558b90e5d54b6) ' +
-      'defines no scheme flags and has no vectors, so no hybrid key or multiplexed signature check is implemented.',
+      'Only `<public key> OP_CHECKSIG` is run. Every other script, an undefined leaf version and an undefined key type ' +
+      'are refused, also where the drafts let such a spend succeed.',
   },
   {
     part: 'consensus',
     reason:
-      'Nothing here is consensus, relay or broadcast support: BIP-360 is not active on any network, the spend is ' +
-      'synthetic, regtest only, never broadcast, and the check is a reading of BIP-360 0.13.0 by this service.',
+      'Nothing here is consensus, relay or broadcast support: the drafts are not active on any network, the spend is ' +
+      'synthetic, regtest only, never broadcast, and the check is a reading of the drafts by this service.',
   },
 ] as const;
 
@@ -80,7 +55,8 @@ export type PrepareAnswer = {
   network: 'regtest';
   blockchain: 'BitcoinRegtest';
   broadcast: false;
-  sources: { bip360: typeof BIP360_SOURCE };
+  rulesVersion: typeof WAYSTONE_RULES_VERSION;
+  sources: typeof WAYSTONE_DRAFTS;
   output: { merkleRoot: string; scriptPubKey: string; address: string };
   leaves: { leafVersion: number; script: string; leafHash: string; controlBlock: string }[];
   spend: {
@@ -94,14 +70,20 @@ export type PrepareAnswer = {
   unsupported: typeof UNSUPPORTED_PARTS;
 };
 
-export type VerifyRequest = { unsignedTx: string; prevouts: unknown[]; inputIndex: number; witness: string[] };
+export type VerifyRequest = {
+  unsignedTx: string;
+  prevouts: unknown[];
+  inputIndex: number;
+  witness: string[];
+  annexes?: unknown[];
+};
 
 const HEX = /^(?:[0-9a-fA-F]{2})*$/;
-const PUBLIC_KEY = /^[0-9a-f]{64}$/;
+const PUBLIC_KEY = /^(?:[0-9a-f]{2})+$/;
 
 /** The two leaves of the experiment for a key: `<pk> OP_CHECKSIG`, and `144 OP_CSV OP_DROP <pk> OP_CHECKSIG`. */
 export function experimentLeaves(publicKey: Bytes): Bytes[] {
-  const checksig = concatBytes(new Uint8Array([0x20]), publicKey, new Uint8Array([0xac]));
+  const checksig = checksigScript(publicKey);
   return [checksig, concatBytes(new Uint8Array([0x02, 0x90, 0x00, 0xb2, 0x75]), checksig)];
 }
 
@@ -124,14 +106,15 @@ function hexOf(value: unknown, maxBytes: number): Bytes {
 export class WaystoneRegtestService {
   /** The P2MR output of a disposable key of the device and a synthetic spend of it through leaf 0. */
   prepare(publicKeyHex: string): PrepareAnswer {
-    if (!PUBLIC_KEY.test(publicKeyHex) || !isXOnlyKey(fromHex(publicKeyHex))) {
+    const publicKey = PUBLIC_KEY.test(publicKeyHex) ? fromHex(publicKeyHex) : new Uint8Array(0);
+    if (!isUsablePublicKey(publicKey)) {
       throw walletError(400, 'WaystonePublicKeyInvalid');
     }
-    const scripts = experimentLeaves(fromHex(publicKeyHex));
+    const scripts = experimentLeaves(publicKey);
     const tree = p2mrOutput({
       scriptTree: [
-        { script: scripts[0], leafVersion: TAPSCRIPT_LEAF_VERSION },
-        { script: scripts[1], leafVersion: TAPSCRIPT_LEAF_VERSION },
+        { script: scripts[0], leafVersion: WAYSCRIPT_LEAF_VERSION },
+        { script: scripts[1], leafVersion: WAYSCRIPT_LEAF_VERSION },
       ],
     });
     const scriptPubKey = tree.scriptPubKey;
@@ -155,12 +138,24 @@ export class WaystoneRegtestService {
       ],
       lockTime: 0,
     };
-    const message = signatureMessage(tx, 0, [prevout], SIGHASH_DEFAULT, tree.leaves[0].leafHash);
+    const message = signatureMessage(
+      {
+        tx,
+        inputIndex: 0,
+        prevouts: [prevout],
+        annexes: [undefined],
+        tapleafHash: tree.leaves[0].leafHash,
+        merklePath: tree.leaves[0].controlBlock.slice(1),
+        publicKey,
+      },
+      SIGHASH_ALL,
+    );
     return {
       network: 'regtest',
       blockchain: 'BitcoinRegtest',
       broadcast: false,
-      sources: { bip360: BIP360_SOURCE },
+      rulesVersion: WAYSTONE_RULES_VERSION,
+      sources: WAYSTONE_DRAFTS,
       output: {
         merkleRoot: toHex(tree.merkleRoot),
         scriptPubKey: toHex(scriptPubKey),
@@ -177,9 +172,9 @@ export class WaystoneRegtestService {
         inputIndex: 0,
         prevouts: [{ amountSats: SYNTHETIC_PREVOUT_SATS, scriptPubKey: toHex(scriptPubKey) }],
         leafIndex: 0,
-        hashType: SIGHASH_DEFAULT,
-        // SIGHASH_DEFAULT always has a message.
-        sigHash: toHex((message as { sigHash: Bytes }).sigHash),
+        hashType: SIGHASH_ALL,
+        // SIGHASH_ALL always has a message.
+        sigHash: toHex((message as { hash: Bytes }).hash),
       },
       unsupported: UNSUPPORTED_PARTS,
     };
@@ -215,6 +210,28 @@ export class WaystoneRegtestService {
       invalid();
     }
     const witness = request.witness.map((element) => hexOf(element, MAX_WITNESS_ELEMENT_BYTES));
-    return verifyP2mrInput(tx, request.inputIndex, prevouts, witness);
+    return verifyP2mrInput(tx, request.inputIndex, prevouts, witness, this.annexes(request, prevouts));
+  }
+
+  /**
+   * The annexes of the other inputs, one entry per input (hex, or null without one); none of the inputs has one when
+   * the request leaves them out. An annex belongs to an input that spends a P2MR output, and that of the checked input
+   * is in its witness.
+   */
+  private annexes(request: VerifyRequest, prevouts: readonly Prevout[]): (Bytes | undefined)[] {
+    const entries = request.annexes ?? prevouts.map(() => null);
+    if (entries.length !== prevouts.length) {
+      invalid();
+    }
+    return entries.map((entry, index) => {
+      if (entry === null) {
+        return undefined;
+      }
+      const annex = hexOf(entry, MAX_WITNESS_ELEMENT_BYTES);
+      if (annex[0] !== ANNEX_TAG || index === request.inputIndex || !p2mrProgram(prevouts[index].scriptPubKey)) {
+        invalid();
+      }
+      return annex;
+    });
   }
 }
