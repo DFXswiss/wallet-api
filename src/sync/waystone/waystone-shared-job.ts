@@ -532,8 +532,8 @@ export function waystoneSharedJob(
 
   /**
    * The scan of all scripts in calls of `scanChunk`, and the scripts it had to leave out (`scanHalved`, `cutDown`). Only
-   * answers of one tip are one scan, so it begins again when it moves. A script whose own outputs fit no answer before is
-   * asked alone, so it costs one call and never the halving of a whole chunk again.
+   * answers of one tip are one scan, so it begins again when it moves. A script whose own outputs did not fit an answer
+   * at its last scan is asked alone, so it costs one call and never the halving of a whole chunk again.
    */
   const scanAll = async (scripts: readonly string[]): Promise<LiveScan> => {
     const alone = scripts.filter((script) => oversized.has(script));
