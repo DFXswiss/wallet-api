@@ -137,6 +137,35 @@ measures the whole request of every call on a new, small database and names each
 
 ## Inventory
 
+- Known violation: `POST /v1/wallet/ultra/{blockchain}/submit`, maximum 500 ms, of a payment with 100 inputs, the most a
+  payment of a key set has: 1 of 100 requests took 696.3 ms (2027-01-02, tr-72bae8ac6f73), the slowest of the others
+  399.1 ms. In the one over the maximum the main thread computed for 77 ms and waited 596 ms for a core, while the
+  test's own process computed for 615 ms; its slowest statement took 67.9 ms. `combine` waited in the same way: 2 of 100
+  requests took 341.1 and 356.1 ms, 300 and 293.9 ms of it the wait for a core. What the service does in the request is
+  about 50 ms in both; the median of 20 requests is below. With the PSBT decoded and encoded again for each step, as
+  before, a payment of 200 inputs took 627.3 to 1,316.4 ms in 15 of 15 runs (tr-f33ca8484cfd, tr-8435ae41cb3a,
+  tr-020892f3d6ef). No pull request repairs it yet.
+
+  The routes of a key set with 1,000 addresses (`submit`: 2), 300,000 further rows per table, over HTTP on a test VM of 2
+  cores shared with the test and Postgres 16 (`test/send/bitcoin-speed-up-volume.db-spec.ts`, tr-9bb1af436620), 20 requests each,
+  fastest, median and slowest in ms:
+
+  | Request                                            | Duration            | Slowest statement |
+  | -------------------------------------------------- | ------------------- | ----------------- |
+  | `submit`, 1 input                                  | 14.1 / 17.4 / 20.8  | 3.3               |
+  | `submit`, 100 inputs                               | 52.0 / 59.8 / 399.1 | 57.8              |
+  | `combine`, 100 inputs                              | 41.8 / 46.8 / 54.7  | 2.2               |
+  | `prepare`, 100 inputs                              | 22.5 / 24.4 / 39.4  | 7.0               |
+  | `account`, 250 outputs                             | 14.8 / 16.0 / 18.4  | 4.3               |
+  | `descriptor/challenge`                             | 8.3 / 9.3 / 11.1    | 3.9               |
+  | `descriptor`, three proofs                         | 18.3 / 20.4 / 22.1  | 3.3               |
+  | `descriptor`, a move with two proofs               | 18.2 / 21.2 / 24.4  | 2.6               |
+  | `descriptor/delete`                                | 5.4 / 11.6 / 15.8   | 6.4               |
+  | `account`, 60,000 outputs, before an analyze       | 22.1 / 23.9 / 29.6  | 8.0               |
+  | `account`, 60,000 outputs, after it                | 26.2 / 34.5 / 85.6  | 37.2              |
+  | `prepare` of 100 inputs, 60,000 outputs, before it | 17.5 / 22.8 / 35.2  | 6.7               |
+  | `prepare` of 100 inputs, 60,000 outputs, after it  | 21.6 / 23.3 / 26.0  | 3.5               |
+
 - Known violation: `POST /v1/wallet/bitcoin/{blockchain}/prepare` and `.../account`, maximum 500 ms, with given
   `addresses`, one of which has many coins. `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`) and
   the newest transactions of the account view (`src/bitcoin/chain/chain.store.ts`) read every coin and transaction of the
